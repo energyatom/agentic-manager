@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use am_api::{BuiltInDto, CreateCompanyBody, ProjectStatusDto, WizardDto};
+use am_api::{CreateCompanyBody, ProjectStatusDto, WizardDto};
 use am_domain::{Actor, BoxFuture};
 use am_server::{AppState, CreateRefusal, CreateRefusalKind, ProjectOpener};
 use am_store::{StoreError, WriteCommand};
@@ -56,23 +56,6 @@ impl FolderOpener {
 
 fn lock(folder: &Mutex<Folder>) -> MutexGuard<'_, Folder> {
     folder.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// What every seat may be given without a key (RULE-20). Every one is
-/// `ready`: nothing here can be starting before the bundled services are
-/// supervised (epic 12). Web search is left out until story 12.18 builds
-/// Local search (owner, 2026-12-26).
-fn built_in() -> Vec<BuiltInDto> {
-    [
-        ("Browse & read pages", "Crawl"),
-        ("Folder access", "your models read the files"),
-    ]
-    .map(|(name, provider)| BuiltInDto {
-        name: name.into(),
-        provider: provider.into(),
-        state: "ready".into(),
-    })
-    .into()
 }
 
 fn refused(kind: CreateRefusalKind, words: &str) -> CreateRefusal {
@@ -203,7 +186,10 @@ impl ProjectOpener for FolderOpener {
                 .and_then(currency_of)
                 .map(str::to_string),
             currencies: currencies().map(str::to_string).collect(),
-            built_in: built_in(),
+            // Search, page reading and folder access are not built yet, so
+            // none is listed (owner, 2026-12-26): each joins with its epic
+            // 12 story.
+            built_in: Vec::new(),
         })
     }
 
@@ -293,13 +279,5 @@ mod tests {
         assert_eq!(next_step(&[1]), Some(2));
         assert_eq!(next_step(&[1, 2]), None);
         assert_eq!(next_step(&[1, 2, 3]), None);
-    }
-
-    #[test]
-    fn everything_built_in_is_named_with_what_does_it() {
-        for b in built_in() {
-            assert!(!b.name.is_empty() && !b.provider.is_empty());
-            assert_eq!(b.state, "ready");
-        }
     }
 }

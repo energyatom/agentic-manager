@@ -336,25 +336,9 @@ fn an_empty_folder_is_served_with_the_wizard_at_step_one() {
         assert!(currencies.contains(&code.into()), "{code}: {wizard}");
     }
     assert!(!currencies.contains(&"ZZZ".into()), "{wizard}");
-    let built_in = wizard["builtIn"].as_array().unwrap();
-    assert!(!built_in.is_empty(), "{wizard}");
-    for b in built_in {
-        assert!(
-            b["name"].is_string() && b["provider"].is_string(),
-            "{wizard}"
-        );
-        assert!(
-            ["ready", "starting"].contains(&b["state"].as_str().unwrap()),
-            "{wizard}"
-        );
-    }
-    // Owner, 2026-12-26 (PR 294): not listed before it is built (12.18).
-    for answer in [&wizard, &status] {
-        let words = answer.to_string().to_lowercase();
-        for absent in ["web search", "local search", "searxng"] {
-            assert!(!words.contains(absent), "{absent}: {answer}");
-        }
-    }
+    // Owner, 2026-12-26 (PR 294): only what a run can use today is listed.
+    // Search, page reading and folder access are epic 12's.
+    assert_eq!(wizard["builtIn"], serde_json::json!([]), "{wizard}");
 
     assert_eq!(names(&root), vec![OPEN_MARKER]);
     let text = std::fs::read_to_string(open_marker(&root)).unwrap();

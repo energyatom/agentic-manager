@@ -43,6 +43,8 @@ test.use({ project: "empty", answers: loaded, macLocale: "de_DE", macTimezone: "
 
 const step = (page: Page, n: number) => page.getByText(`Step ${n} of 4`);
 const next = (page: Page) => page.getByRole("button", { name: "Continue" });
+/** Step 2, once the company is made: the whole project on disk, slow on a busy Mac. */
+const created = (page: Page) => expect(step(page, 2)).toBeVisible({ timeout: 20_000 });
 const orgView = (page: Page) => page.locator("[data-slot='company-name']");
 const addDialog = (page: Page) => page.getByRole("dialog", { name: "Add an Account" });
 const keyField = (dialog: Locator) => dialog.getByLabel("Key", { exact: true });
@@ -80,12 +82,21 @@ async function toModels(page: Page, served: Served): Promise<string> {
   await expect(step(page, 1)).toBeVisible();
   await field(page, "Company name").fill("Example Co");
   await next(page).click();
-  await expect(step(page, 2)).toBeVisible();
+  await created(page);
   return csrf;
 }
 
-/** Not shown or promised before it is built (12.18; owner, 2026-12-26, PR 294). */
-const NOT_BUILT = ["web search", "local search", "searxng", "everything else"];
+/** Not shown or promised before it is built (epic 12; owner, 2026-12-26, PR 294). */
+const NOT_BUILT = [
+  "web search",
+  "local search",
+  "searxng",
+  "browse",
+  "crawl",
+  "folder access",
+  "built in",
+  "everything else",
+];
 
 /** Nothing on the page names a terminal, a command, the program or {@link NOT_BUILT}. */
 async function plainWords(page: Page) {
@@ -130,7 +141,7 @@ test("the company and a local model, with the mouse: the empty Org view opens si
   await field(page, "Company name").fill("Example Co");
   await next(page).click();
 
-  await expect(step(page, 2)).toBeVisible();
+  await created(page);
   expect(readdirSync(served.project).sort()).toEqual([".agentic-open", "company.yaml"]);
   const written = readFileSync(company(served), "utf8");
   for (const said of ["Example Co", "Europe/Berlin", "EUR"]) expect(written).toContain(said);
@@ -153,7 +164,7 @@ test("the same with the keyboard alone", async ({ page, served }) => {
   await page.keyboard.press("Escape");
   await expect(field(page, "Company name")).toHaveValue("Example Co");
   await page.keyboard.press("Enter");
-  await expect(step(page, 2)).toBeVisible();
+  await created(page);
   await expect(next(page)).toBeEnabled();
   await tabTo(page, next(page));
   await page.keyboard.press("Enter");
@@ -167,7 +178,7 @@ test("a reload at either step shows the same step, and after both the Org view",
   await expect(step(page, 1)).toBeVisible();
   await field(page, "Company name").fill("Example Co");
   await next(page).click();
-  await expect(step(page, 2)).toBeVisible();
+  await created(page);
   await reload(page, served, csrf);
   await expect(step(page, 2)).toBeVisible();
   await next(page).click();
@@ -183,6 +194,7 @@ test("both steps have nothing for axe to say, in light and dark", async ({ page,
   await axeClean(page, "step 1");
   await field(page, "Company name").fill("Example Co");
   await next(page).click();
+  await created(page);
   await expect(next(page)).toBeEnabled();
   await axeClean(page, "step 2, a model found");
   await page.getByRole("button", { name: /Add a key later/ }).click();
@@ -208,7 +220,7 @@ test.describe("a Mac set to the United States", () => {
     await set(field(page, "Timezone"), "Asia/Kolkata");
     await set(field(page, "Currency"), "INR");
     await next(page).click();
-    await expect(step(page, 2)).toBeVisible();
+    await created(page);
     const written = readFileSync(company(served), "utf8");
     expect(written).toContain("Asia/Kolkata");
     expect(written).toContain("INR");
@@ -228,7 +240,7 @@ test.describe("a Mac whose region is unknown", () => {
     expect(existsSync(company(served))).toBe(false);
     await set(field(page, "Currency"), "EUR");
     await next(page).click();
-    await expect(step(page, 2)).toBeVisible();
+    await created(page);
   });
 });
 
@@ -263,16 +275,12 @@ test.describe("a folder with seats and no company", () => {
 
 // --------------------------------------------------------------- step 2
 
-test("LM Studio with a model is enough: its card, the built-in list and no key field", async ({ page, served }) => {
+test("LM Studio with a model is enough: its card, no list of what is not built and no key field", async ({ page, served }) => {
   await toModels(page, served);
   await expect(page.locator("body")).toContainText("LM Studio");
   await expect(page.locator("body")).toContainText("On this Mac");
   await expect(page.locator("body")).toContainText("gemma-4-e4b");
   await expect(next(page)).toBeEnabled();
-
-  await expect(page.getByText("Built in, no key needed")).toBeVisible();
-  const folders = page.getByRole("listitem").filter({ hasText: "Folder access" });
-  await expect(folders).toContainText(/ready/i);
 
   const later = page.getByRole("button", { name: /Add a key later/ });
   await expect(later).toHaveAttribute("aria-expanded", "false");

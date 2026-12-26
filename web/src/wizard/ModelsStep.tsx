@@ -260,7 +260,7 @@ export function ModelsStep({ api, waiter, builtIn, onStatus }: ModelsStepProps) 
             </button>
           </div>
         )}
-        <BuiltIn items={builtIn} />
+        {builtIn.length > 0 && <BuiltIn items={builtIn} />}
         <div className="wizard-later">
           <button
             type="button"

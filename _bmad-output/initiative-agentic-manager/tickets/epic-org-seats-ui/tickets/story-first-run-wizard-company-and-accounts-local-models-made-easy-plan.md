@@ -28,7 +28,7 @@ context:
 warnings:
   - oversized
 deferred: []
-source_seal: 31ef3fae066a91d00d19e967031be2ebdc8d4c3b3d8b1daf48cdd07d4d046370
+source_seal: 6dc804c2e15d68b5060793f2e8fa023d515988d3e67a2f609b5b461322411a71
 ---
 
 <intent-contract>
@@ -216,7 +216,37 @@ Expected pattern: not /web search|local search|searxng|everything else/i
 
 After the review the browser check moved into the spec's shared `plainWords`, so every step 2 state is checked, a cloud Account's included.
 
+### Red run, reopened for the owner's second answer on PR 294 (2026-12-26; tests changed, no `src/` change yet)
+
+The owner: show only built-ins that work today; keep Folder access only if `list_files` and `read_file` on linked folders already work end to end; if nothing is left, hide the list and its heading.
+
+Checked: they do not. `am_tools::FolderAccess` has both functions, but its only caller outside tests is the spike (`am-app/src/spike.rs`). A shipped run's gate has no `ToolRunner` and runs only `table_write`, `write_document` and `propose_change`; only tests implement one, and `seam-guard` keeps shipped code from naming `run_plan_with_tools`. Epic 12 story 22 builds the tool. So the list is empty.
+
+`cargo nextest run -p am-app --test serve_wizard an_empty_folder_is_served_with_the_wizard_at_step_one`:
+
+```text
+panicked at crates/am-app/tests/serve_wizard.rs:341:5:
+assertion `left == right` failed
+  left: Array [Object {"name": String("Browse & read pages"), …}, Object {"name": String("Folder access"), …}]
+ right: Array []
+Summary [   1.952s] 1 test run: 0 passed, 1 failed, 9 skipped
+```
+
+`npx vitest run src/wizard`:
+
+```text
+FAIL  src/wizard/wizard.test.tsx > step 2 > shows no built-in list and no heading for it when nothing is built in
+AssertionError: expected <h2 id="wizard-built-in" …(1)></h2> to be null
+Tests  1 failed | 24 passed (25)
+```
+
+`AM_E2E_CHANNEL=chrome npx playwright test wizard`: 7 failed, 12 passed. Six say `Error: the page says "browse"`; the seventh ("Detect again moves on by itself when a model is loaded later") failed with `element(s) not found`, not because of the list.
+
+That seventh failure is step 1's create not answering within 5 s on a busy Mac. It came again after the change, 1 time in 8 at a load of about 83. With the wait in `toModels` at 20 s, as this file's other slow waits have, it passed 10 of 10 at a load of 30 to 84: slow, not stuck. Every wait for a create in the file now uses that limit (`created`).
+
 ## Plan Change Log
+
+- 2026-12-26 (owner, PR 294): step 2 lists only built-ins that work today. None of those the list was drawn with does, so `builtIn` is empty and the list and its heading are hidden. This replaces "built-in list shown" in the LOCAL_READY row and wherever else this plan says the list is shown.
 
 ## Review Triage Log
 
@@ -264,9 +294,18 @@ Summary: 27 tests run: 22 passed, 5 failed
   - `[low]` `[patch]` only one of the step's three sentences was checked — the check moved into `plainWords`, and the cloud Account test calls it.
   - `[low]` `[patch]` an older note in this plan sat under the new red-run heading — moved above it.
 
+### 2026-12-26 — Verify-only review of the hidden built-in list
+- verdicts: 7 findings — high 0, medium 0, low 7, false 0, maybe-false 0. The reviewer checked Folder access on its own and agreed: no shipped run can call it.
+- findings:
+  - `[low]` `[patch]` the longer wait covered one of seven creates in the browser spec — all use `created` now.
+  - `[low]` `[patch]` no test covered a "Ready" row, its name or its provider — the vitest case checks both states' whole text.
+  - `[low]` `[patch]` three passages of this plan and a comment in `opener.rs` claimed too much or were out of date — reworded (three findings).
+  - `[low]` `[patch]` the UX texts the hidden list departs from were not named — named in the Design Note and the PR.
+  - `[low]` `[reject]` `WizardDto`'s doc does not say the list may be empty — optional; the comment where the list is made says it.
+
 ## Design Notes
 
-- **Local search status (owner, 2026-12-26, PR 294).** Its runtime is epic 12's and is not built, so it is not listed, against the ticket's verify ("shows Local search as ready"); story 12.18 adds it with its real status. Browse & read pages, Crawl and Folder access are not built either (epic 12) and are still listed as ready: an open owner decision in the PR.
+- **Built-in list (owner, 2026-12-26, PR 294).** Only what a run can use today is listed, against the ticket's verify ("shows Local search as ready"), `EXPERIENCE.md` (the "Wizard: built in, no key needed" row and the first-run flow) and `mockups/key-first-run.html`, which still draw the full list. Local search, Browse & read pages, Crawl and Folder access are all epic 12's, so the list is empty and hidden. `WizardDto.builtIn` and the page's list stay, for each of those stories to add its line with its real status.
 - **Card words.** Some server words on a card name the CLI, so the wizard shows its own sentence for each state, never `words`.
 - **Failure after the file is placed.** When `company.yaml` stands with our id but History did not commit, the runtime folder is kept: the next open reconciles the intent and its baseline (AD-16). Only a folder with no completed History and no placed file is removed.
 - **Interrupted create.** `PreOpen::create` sets `testing::writer_fail_point(&root)` on its writer, as `open_project_unchanged` does. When `open_project`'s reconcile completes a person's `create` of `company.yaml` and the store holds no wizard step, it completes step 1 as that entry's actor, so the wizard resumes at step 2.
@@ -284,8 +323,8 @@ Summary: 27 tests run: 22 passed, 5 failed
 - **Built:** `agentic serve` on a folder with no company stays up in the pre-open state and shows the wizard. Step 1 creates `company.yaml` through `ConfigCreate` and opens the project in the same process and session; step 2 leads to one working model, one on this Mac first, no key needed.
 - **Files:** am-store (migration 0054, `wizard.rs`), am-config (`new_company.rs`), am-api (status and wizard types), am-server (`wizard.rs`, the pre-open guard, `open_project`), am-app (`locale.rs`, `opener.rs`, `runtime/pre_open.rs`, `serve.rs`), am-e2e (region settings of the test server), `web/src/wizard/`, `App.tsx`, one width token.
 - **Review:** two rounds, 10 findings: 9 patched (6 medium, 3 low), 0 deferred, 1 rejected (no Back button on step 2; reason in the log). Round 2 patched no `high`, so no further round is recommended.
-- **Verified before the commit:** Playwright, all 106; vitest 24 of 24 in `web/src/wizard`; the Rust tests of every file the review fixes touched; clippy clean before the round 2 fixes. The commit gate (`just check`) runs the whole set.
-- **Residual risks:** "Browse & read pages · Crawl" and "Folder access" are shown as ready before they are built (epic 12; open owner decision). The Add Account dialog's own errors can still name `agentic serve`; its files belong to another story. One browser test timed out once on a busy machine and passed after.
+- **Verified before the first commit** (the reopenings' runs are under their Red run headings)**:** Playwright, all 106; vitest 24 of 24 in `web/src/wizard`; the Rust tests of every file the review fixes touched; clippy clean before the round 2 fixes. The commit gate (`just check`) runs the whole set.
+- **Residual risks:** A keyless server's card can say ready without the server being asked; PR 301's health route is to replace that here once it merges. The Add Account dialog's own errors can still name `agentic serve`; its files belong to another story. On a very busy Mac the browser tests' 5 s waits can still run out.
 
 ## Verification
 
@@ -309,3 +348,4 @@ Summary: 27 tests run: 22 passed, 5 failed
 
 - finished 2026-12-26T00:38:14Z, source 8e4a37a842c0
 - finished 2026-12-26T05:29:40Z, source 31ef3fae066a
+- finished 2026-12-26T13:42:18Z, source 6dc804c2e15d

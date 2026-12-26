@@ -329,10 +329,26 @@ describe("step 2", () => {
     for (const word of ["terminal", "command", "agentic "]) expect(text).not.toContain(word);
   });
 
-  it("says a built-in service is starting until it is ready", async () => {
-    rig(AT_TWO);
+  it("lists each built-in with what does it, starting until it is ready", async () => {
+    const { server } = rig(AT_TWO);
+    const [starting] = FACTS.builtIn;
+    server.wizard = () => json(200, { ...FACTS, builtIn: [starting, { ...starting, name: "Other tool", state: "ready" }] });
     await settle();
-    expect(screen.getByText("Starting…")).toBeTruthy();
+    const list = document.querySelector(".wizard-built-in");
+    expect([...(list?.children ?? [])].map((item) => item.textContent)).toEqual([
+      "Example tool · Example providerStarting…",
+      "Other tool · Example providerReady",
+    ]);
+    expect(screen.getByRole("heading", { name: "Built in, no key needed" })).toBeTruthy();
+  });
+
+  it("shows no built-in list and no heading for it when nothing is built in", async () => {
+    const { server } = rig(AT_TWO);
+    server.wizard = () => json(200, { ...FACTS, builtIn: [] });
+    await settle();
+    expect(screen.getByRole("heading", { name: "Connect your models" })).toBeTruthy();
+    expect(screen.queryByText("Built in, no key needed")).toBeNull();
+    expect(document.querySelector(".wizard-built-in")).toBeNull();
   });
 
   it("Return on the step advances once a model works; a refusal is said and the step stays", async () => {
