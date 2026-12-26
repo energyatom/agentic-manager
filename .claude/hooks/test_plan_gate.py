@@ -6,6 +6,7 @@
 # Run: python3 .claude/hooks/test_plan_gate.py
 import hashlib
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -384,18 +385,23 @@ done
             subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.main, env=self.env, check=True,
                            input=next(sampled), stdout=subprocess.PIPE)
         self.write("docs/note.md", "changed\n")
-        self.assert_ok(self.commit())
-        # The hook may already have run before the commit returned. If it did,
-        # or git holds its maintenance lock, wait until it writes in the
-        # background, then leave the folder to tearDown.
+        self.git("add", "-A", cwd=self.wt)
+        # Everything the commit starts inherits the pipe's write end, so the
+        # read end is at its end only once no such process is left.
+        left, held = os.pipe()
+        self.assert_ok(subprocess.run(["git", "commit", "-q", "-m", "m"], cwd=self.wt, env=self.env, pass_fds=(held,),
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True))
+        os.close(held)
+        # git may have run the hook before the commit returned too. If a
+        # process is left, let it get as far as writing, then leave the
+        # folder to tearDown.
         started = os.path.exists(writing)
         if started:
             os.remove(writing)
-        deadline = time.monotonic() + 10
-        while (started or os.path.exists(os.path.join(objects, "maintenance.lock"))) and not os.path.exists(writing):
-            self.assertLess(time.monotonic(), deadline, "git's automatic maintenance ran, but not in the background")
-            time.sleep(0.01)
-        self.assertFalse(os.path.exists(writing), "a commit left git's automatic maintenance writing in the background")
+        while not os.path.exists(writing) and not select.select([left], [], [], 0.01)[0]:
+            pass
+        os.close(left)
+        self.assertFalse(started or os.path.exists(writing), "the commit started git's automatic maintenance")
 
 
 if __name__ == "__main__":

@@ -60,7 +60,10 @@ Oneshot: about 25 changed lines in one helper and a few in one hook test; the re
 
 Test 3 (already exited) passes before the fix too: it guards against a wait that is not needed.
 
-**Item 2.** Not run yet. The new test `test_a_commit_leaves_no_background_work_for_teardown_to_meet` is written and the fix is not in, so the next commit attempt is the red run (DR-372: an agent cannot run an edited hook test).
+**Item 2.** An agent cannot run an edited hook test (DR-372), so each try is a commit attempt with the new test and no fix.
+
+- Try 1, 2026-12-26: **not red**. The gate passed (5078 of 5078, `test_plan_gate.py` 29 of 29) and the commit landed (ddb5998). The test waited only while git's `maintenance.lock` was there, so a pass does not say whether the commit started background work.
+- Try 2: the same test, waiting on a pipe that every process the commit starts inherits.
 
 ### Item 1, after the fix
 
