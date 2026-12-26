@@ -13,11 +13,16 @@
 // outside the app. The server has no push for it, so the page asks
 // `GET /api/v1/config/outside` at sign-in, every few seconds, when the window
 // regains focus and after an undo or a Reload.
+//
+// Story 5.16 (AD-32): before the org the page asks `GET /api/v1/status`. A
+// folder with no company yet shows the first-run wizard, or why it cannot
+// hold one; the wizard gives way to the shell once its last step is done.
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { type Api, createApi, getHold, getOrg } from "../api/client";
 import { connectEvents, EventBus, type EventSocket } from "../api/events";
 import type { OrgDto } from "../api/generated/OrgDto";
 import type { OutsideDto } from "../api/generated/OutsideDto";
+import type { ProjectStatusDto } from "../api/generated/ProjectStatusDto";
 import { pairWithCode, type SignInEnv, type SignInResult, signInFromLocation } from "../api/session";
 import {
   confirmReview,
@@ -33,6 +38,7 @@ import type { OpenTarget } from "../pages/OrgPage";
 import { EditsStore, inTextField, shortcutOf } from "../sheet/edits";
 import { SeatSheet } from "../sheet/SeatSheet";
 import { UndoToast } from "../sheet/UndoToast";
+import { FolderRefused, STATUS_PATH, Wizard } from "../wizard/Wizard";
 import { ConfigBanner } from "./ConfigBanner";
 import { type HoldView, holdViewOf } from "./HoldBanner";
 import { PairingForm, type Refusal } from "./PairingForm";
@@ -43,11 +49,27 @@ type State =
   | { kind: "signing-in" }
   | { kind: "needs-pairing"; refusal: Refusal | null }
   | { kind: "loading-org" }
+  | { kind: "first-run"; api: Api; status: ProjectStatusDto }
   | { kind: "org-failed"; refusal: Refusal }
   | { kind: "ready"; org: OrgDto; api: Api; edits: EditsStore; outside: OutsideDto | null };
 
 /** How often the page asks whether a config file changed outside the app. */
 export const OUTSIDE_POLL_MS = 4000;
+
+/** `am_api::EVENT_PROJECT_UPDATED`. */
+const PROJECT_UPDATED = "project.updated";
+
+/** An event frame's kind; null for anything else. */
+function kindOf(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const frame: unknown = JSON.parse(raw);
+    if (typeof frame !== "object" || frame === null || !("kind" in frame)) return null;
+    return typeof frame.kind === "string" ? frame.kind : null;
+  } catch {
+    return null;
+  }
+}
 
 const SEAT_HASH = /^#seat=(.+)$/;
 
@@ -275,6 +297,8 @@ export function App({ env }: { env: SignInEnv }) {
   const waiter = useRef(new TokenWaiter());
   const bus = useRef(new EventBus());
   const socket = useRef<EventSocket | null>(null);
+  /** The wizard is over, or there was none: it does not come back. */
+  const inShell = useRef(false);
   // The Inbox item `agentic open --item` named; the Inbox story shows it.
   const pendingItem = useRef<string | null>(null);
 
@@ -299,6 +323,45 @@ export function App({ env }: { env: SignInEnv }) {
     if (env.openSocket !== undefined && env.eventsUrl !== undefined && socket.current === null) {
       socket.current = connectEvents(env.openSocket, env.eventsUrl, result.csrf, waiter.current, bus.current);
     }
+    await readStatus(api);
+  };
+
+  /** Story 5.16: shows the wizard, the folder's refusal or the org. */
+  const showStatus = (api: Api, status: ProjectStatusDto) => {
+    if (inShell.current) return;
+    if (status.project !== "not-open" && status.step === null) {
+      inShell.current = true;
+      setState({ kind: "loading-org" });
+      void openOrg(api);
+    } else setState({ kind: "first-run", api, status });
+  };
+
+  /** A status that cannot be read leaves it to the org's own answer. */
+  const readStatus = async (api: Api) => {
+    const read = await api.get<ProjectStatusDto>(STATUS_PATH);
+    showStatus(api, read.ok ? read.data : { project: "open", folder: null, refusal: null, step: null });
+  };
+
+  // Another page may have finished a step: the server says when a project
+  // opened, and what a dropped socket missed is read again.
+  const waiting = state.kind === "first-run" ? state.api : null;
+  useEffect(() => {
+    if (waiting === null) return;
+    const again = async () => {
+      const read = await waiting.get<ProjectStatusDto>(STATUS_PATH);
+      if (read.ok) showStatus(waiting, read.data);
+    };
+    const offEvents = bus.current.subscribe((raw) => {
+      if (kindOf(raw) === PROJECT_UPDATED) void again();
+    });
+    const offReconnect = bus.current.subscribeReconnect(() => void again());
+    return () => {
+      offEvents();
+      offReconnect();
+    };
+  }, [waiting]);
+
+  const openOrg = async (api: Api) => {
     const [answer, read, outside] = await Promise.all([
       getOrg(api),
       getHold(api),
@@ -354,6 +417,18 @@ export function App({ env }: { env: SignInEnv }) {
           onSubmit={(code) => void pairWithCode(env, code, pendingItem.current).then(signedIn)}
         />
       );
+    case "first-run": {
+      const { api, status } = state;
+      if (status.step === null) return <FolderRefused words={status.refusal ?? "No company can be opened here."} />;
+      return (
+        <Wizard
+          api={api}
+          waiter={waiter.current}
+          step={status.step}
+          onStatus={(next) => showStatus(api, next)}
+        />
+      );
+    }
     case "org-failed":
       return (
         <main className="panel-page">

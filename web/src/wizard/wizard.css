@@ -1,0 +1,175 @@
+/* Story 5.16: the first-run wizard (DESIGN.md `wizard-panel`; tokens only).
+   Its cards wear accounts.css's classes. */
+
+.wizard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: var(--wizard-width);
+  max-width: 100%;
+  padding: var(--space-8) var(--space-10);
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  box-shadow: var(--shadow-floating);
+}
+
+.wizard-progress {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.wizard-segment {
+  flex: 1;
+  height: var(--space-1);
+  border-radius: var(--radius-full);
+  background: var(--hairline);
+}
+
+.wizard-segment[data-on="true"] {
+  background: var(--accent);
+}
+
+.wizard-count,
+.wizard-note {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+}
+
+.wizard-step {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.wizard-title {
+  margin: 0;
+  font: var(--weight-semibold) var(--display-size) / var(--display-line) var(--font-display);
+}
+
+/* The heading takes the focus when a step begins; it is no control. */
+.wizard-title:focus {
+  outline: none;
+}
+
+.wizard-field {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.wizard-field label,
+.wizard-lead,
+.wizard-label {
+  font: var(--weight-semibold) var(--body-size) / var(--body-line) var(--font-text);
+}
+
+.wizard .field {
+  width: 100%;
+  font-family: var(--font-text);
+}
+
+.wizard-pair {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.wizard-path {
+  overflow-wrap: anywhere;
+}
+
+.wizard-well {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+
+.wizard-well p,
+.wizard-label {
+  margin: 0;
+}
+
+.wizard-path-steps {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding-left: var(--space-5);
+}
+
+.wizard-apps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+}
+
+.wizard-app {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.wizard-link {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+.wizard-cards,
+.wizard-built-in {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wizard-built-in li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.wizard-grow {
+  flex: 1;
+}
+
+.wizard-later {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.wizard-disclosure {
+  min-height: var(--hit-target-min);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: var(--weight-medium) var(--body-size) / var(--body-line) var(--font-text);
+  cursor: pointer;
+}
+
+.wizard-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-top: var(--space-3);
+}
+
+.wizard .button-primary:disabled {
+  background: var(--surface-2);
+  color: var(--ink-3);
+  cursor: not-allowed;
+}

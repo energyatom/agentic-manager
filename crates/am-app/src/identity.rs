@@ -178,7 +178,11 @@ mod macos {
 
     /// Runs `tool args` (no stdin), waiting at most `limit`; its stdout on
     /// success, otherwise a refusal naming the tool and what it returned.
-    fn run_tool(tool: &Path, args: &[&str], limit: Duration) -> Result<String, IdentityError> {
+    pub(crate) fn run_tool(
+        tool: &Path,
+        args: &[&str],
+        limit: Duration,
+    ) -> Result<String, IdentityError> {
         let mut child = Command::new(tool)
             .args(args)
             .stdin(Stdio::null())
@@ -385,6 +389,8 @@ mod macos {
 
 #[cfg(target_os = "macos")]
 pub use macos::MacosIdentity;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::run_tool;
 
 /// The Linux adapter (CI): std metadata and `/proc/sys/kernel/hostname`.
 #[cfg(target_os = "linux")]

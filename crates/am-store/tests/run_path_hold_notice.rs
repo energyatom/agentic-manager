@@ -71,7 +71,7 @@ fn the_migration_keeps_every_row_adds_the_path_and_accepts_the_held_kind() {
 
     let store = Store::open(&path).expect("migrates");
 
-    assert_eq!(SCHEMA_VERSION, 53);
+    assert_eq!(SCHEMA_VERSION, 54);
     assert_eq!(notices(&path), before, "every notice identical");
     let c = Connection::open(&path).unwrap();
     assert!(insert_notice(&c, "config_held").is_ok());

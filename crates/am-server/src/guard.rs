@@ -18,7 +18,9 @@
 //!    - the session: a non-GET request or an upgrade needs an Origin (403
 //!      `origin-required`); the `am_s_<port>` cookie names a session (401
 //!      `session-required`); the `X-AM-CSRF` header, or on the upgrade the
-//!      `am.csrf.<value>` subprotocol, matches (403 `csrf-required`).
+//!      `am.csrf.<value>` subprotocol, matches (403 `csrf-required`);
+//! 5. with no project open yet (story 5.16), a session or CLI route that
+//!    waits for one is 409 `project_not_open`.
 //!
 //! Every refusal is the envelope; no response carries a CORS header.
 
@@ -225,6 +227,18 @@ fn lookup<'a>(
 }
 
 fn check(g: &Guard, req: &mut Request) -> Result<(), Refused> {
+    let spec = authorised(g, req)?;
+    // 5. The project (story 5.16, AD-32).
+    let of_the_project = matches!(spec.class, RouteClass::UiClass | RouteClass::CliClass)
+        && !crate::wizard::answers_pre_open(spec);
+    if of_the_project && g.app.is_pre_open() {
+        return Err(envelope::project_not_open);
+    }
+    Ok(())
+}
+
+/// Checks 1 to 4; the route the request may reach.
+fn authorised<'g>(g: &'g Guard, req: &mut Request) -> Result<&'g RouteSpec, Refused> {
     let state = &g.app;
     let headers = req.headers();
     // 1. Host.
@@ -245,10 +259,10 @@ fn check(g: &Guard, req: &mut Request) -> Result<(), Refused> {
     let is_upgrade = headers.contains_key(header::UPGRADE);
     let is_read = req.method() == Method::GET || req.method() == Method::HEAD;
     match spec.class {
-        RouteClass::Page => return Ok(()),
+        RouteClass::Page => return Ok(spec),
         RouteClass::Exchange => {
             return if has_origin {
-                Ok(())
+                Ok(spec)
             } else {
                 Err(envelope::origin_required)
             };
@@ -266,7 +280,7 @@ fn check(g: &Guard, req: &mut Request) -> Result<(), Refused> {
             return Err(envelope::cli_token_invalid);
         }
         req.extensions_mut().insert(Authed::Token);
-        return Ok(());
+        return Ok(spec);
     }
     if (!is_read || is_upgrade) && !has_origin {
         return Err(envelope::origin_required);
@@ -286,7 +300,7 @@ fn check(g: &Guard, req: &mut Request) -> Result<(), Refused> {
         return Err(envelope::csrf_required);
     }
     req.extensions_mut().insert(Authed::Session { sid, csrf });
-    Ok(())
+    Ok(spec)
 }
 
 /// Whether the upgrade offers the `am.csrf.<csrf>` subprotocol.

@@ -136,6 +136,7 @@ mod stop_flag;
 mod stop_request;
 mod tries;
 pub mod user;
+mod wizard;
 
 pub use approval::{
     DENIED, HeldCall, RETURNED, RETURNED_UNRUN, ToolApprovalRow, first_record, returned_item,
@@ -1341,6 +1342,13 @@ pub enum WriteCommand {
     SetGlobalStop {
         nonce: Option<String>,
     },
+    /// Story 5.16 (AD-32): a person completes one step (1 to 4) of the
+    /// first-run wizard, after the one before it. Refused, with nothing
+    /// written, for anyone but a person. Audited `wizard.step_completed`;
+    /// a step completed before writes nothing.
+    CompleteWizardStep {
+        step: u8,
+    },
     /// Story 4.4: a person releases Stop everything (`agentic stop
     /// --release`): the flag cleared, no schedule resumed, each fire in
     /// `skipped` (one that fell due during the hold, its next fire computed
@@ -1535,6 +1543,7 @@ impl WriteCommand {
             | WriteCommand::ResumeEventTrigger { .. }
             | WriteCommand::OwnerPauseTrigger { .. }
             | WriteCommand::SetGlobalStop { .. }
+            | WriteCommand::CompleteWizardStep { .. }
             | WriteCommand::ReleaseGlobalStop { .. }
             | WriteCommand::RecordRefusal { .. }
             | WriteCommand::SkipFire { .. }
@@ -3989,6 +3998,14 @@ pub(crate) fn execute(
         }
         WriteCommand::SetGlobalStop { nonce } => {
             built = Some(stop_flag::set(tx, actor, nonce, &now)?);
+        }
+        WriteCommand::CompleteWizardStep { step } => {
+            match wizard::complete(tx, actor, *step, &now)? {
+                Some(entry) => built = Some(vec![entry]),
+                // Complete already: nothing was written, so nothing is
+                // audited.
+                None => return Ok(()),
+            }
         }
         WriteCommand::ReleaseGlobalStop { skipped } => {
             built = Some(stop_flag::release(tx, actor, skipped, &now)?);

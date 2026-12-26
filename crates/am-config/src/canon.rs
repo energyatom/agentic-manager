@@ -284,7 +284,7 @@ impl Serialize for Canon<'_> {
 
 // ------------------------------------------------------------------ edits
 
-fn node_of(v: &Value) -> Result<Node, String> {
+pub(crate) fn node_of(v: &Value) -> Result<Node, String> {
     let kind = match v {
         Value::Null => Kind::Null,
         Value::Bool(b) => Kind::Bool(*b),
