@@ -455,7 +455,7 @@ pub(super) async fn change(
     })
     .await?;
     let Some(key) = key else {
-        return blocking(move || commit_kept(&desk, &plan)).await;
+        return blocking(move || card::telling(|told| commit_kept(&desk, &plan, told))).await;
     };
     let checked = check_new(
         &desk,
@@ -466,7 +466,7 @@ pub(super) async fn change(
         wanted,
     )
     .await?;
-    blocking(move || commit_new_key(&desk, &plan, key, checked)).await
+    blocking(move || card::telling(|told| commit_new_key(&desk, &plan, key, checked, told))).await
 }
 
 /// Under `user.lock`: what was read, again, and the edit, with every check
@@ -575,10 +575,14 @@ fn kept_notes(plan: &Plan, now: &Again) -> Vec<AuditNote> {
 }
 
 /// An address change, or a confirmation with no key: no Keychain call.
-fn commit_kept(desk: &Desk, plan: &Plan) -> Result<AccountDoneDto, AccountRefusal> {
+fn commit_kept(
+    desk: &Desk,
+    plan: &Plan,
+    told: &mut String,
+) -> Result<AccountDoneDto, AccountRefusal> {
     let places = &desk.places;
     let id = &plan.current.id;
-    let locked = card::lock(places, NOT_CHANGED)?;
+    let locked = card::lock(places, NOT_CHANGED, told)?;
     let (now, edit) = built(desk, &locked, plan)?;
     let notes = kept_notes(plan, &now);
     let written = match edit {
@@ -631,10 +635,11 @@ fn commit_new_key(
     plan: &Plan,
     key: SecretString,
     checked: Outcome,
+    told: &mut String,
 ) -> Result<AccountDoneDto, AccountRefusal> {
     let places = &desk.places;
     let id = &plan.current.id;
-    let locked = card::lock(places, NOT_CHANGED_NOR_STORED)?;
+    let locked = card::lock(places, NOT_CHANGED_NOR_STORED, told)?;
     let (again, edit) = built(desk, &locked, plan)?;
     let new = NewEntry {
         kind: change::Kind::Provider,

@@ -153,7 +153,7 @@ fn forget(
 
     // Held to the end, so no Account command decides on a list that changes.
     let locked = crate::user::Locked::take(&ctx.places).map_err(|why| (EXIT_ERRORS, why))?;
-    for line in &locked.lines {
+    for line in locked.told() {
         let _ = writeln!(out, "agentic: {line}");
     }
     let audit = |id: ProjectId, outcome: &str| {

@@ -367,7 +367,8 @@ pub(super) struct NewEntry<'a> {
     /// Where a change cut short is finished: "until you finish …".
     pub(super) finish: &'a str,
     /// What the new-key check said, when there was one to make (story 5.21:
-    /// the card's; the command makes none).
+    /// the card's; the command makes none, and `crate::user` tells its
+    /// record from the card's by that).
     pub(super) key_check: Option<&'a str>,
 }
 

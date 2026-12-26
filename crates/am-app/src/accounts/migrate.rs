@@ -785,7 +785,7 @@ pub(super) fn migrate(
     let done = if ask.rollback {
         roll_back(site, project, ask, binding)
     } else {
-        move_accounts(site, project, &ask.renames, binding)
+        card::telling(|told| move_accounts(site, project, &ask.renames, binding, told))
     };
     (project.after_migrate)();
     done
@@ -974,6 +974,7 @@ fn move_accounts(
     project: &ProjectReads,
     renames: &[(String, String)],
     binding: &str,
+    told: &mut String,
 ) -> Result<AccountDoneDto, AccountRefusal> {
     let places = site.places;
     let root = project.root.as_path();
@@ -993,7 +994,7 @@ fn move_accounts(
     // Under `user.lock`: everything again on a fresh read, then one
     // user-store transaction per new Account.
     let (written, settled) = {
-        let locked = card::lock(places, NOT_MOVED)?;
+        let locked = card::lock(places, NOT_MOVED, told)?;
         let (entries, scans) = still_as_shown(places, &locked, project, renames, &then)
             .map_err(stopped(Kind::Changed))?;
         let mut written: Vec<String> = Vec::new();

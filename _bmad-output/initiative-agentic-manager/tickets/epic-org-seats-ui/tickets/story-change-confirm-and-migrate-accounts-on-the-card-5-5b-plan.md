@@ -30,7 +30,7 @@ deferred:
     location: >-
       crates/am-store/src/grant_set.rs `follow`
     severity: low
-source_seal: e2279c36d687bc1fc1f6961d4839c759cf91ed5ac42207c1d50083489111175e
+source_seal: df3c561011bbe08ec52825611b133d03647edcd0fb784d83137bfaaf64ef630b
 ---
 
 <intent-contract>
@@ -50,7 +50,7 @@ source_seal: e2279c36d687bc1fc1f6961d4839c759cf91ed5ac42207c1d50083489111175e
 - `user.lock` is held only for the fresh re-read and the user-store writes, never while a person is asked, during the key check, or while waiting for the project's writer.
 - Migrate acts on the open project only, through serve's own store; a body field that names a project is refused.
 - `agentic validate`, a run, the pin check and every other loader still refuse a project with the old file. Only the hold, Reload and the org read that draws the shell look past it, and it holds the project.
-- Settlement of an interrupted write stays exactly as it is (DR-460); it is pinned by a test and goes to the owner.
+- Settlement of an interrupted write stays exactly as it is (DR-460); it is pinned by a test and goes to the owner. (Answered 2026-12-26: it still settles as it did, and now says so; see the Plan Change Log.)
 
 **Never:** a new crate or dependency; a second store or lock on the open project; an edit of the register, tickets, architecture or UX; a real key, the Keychain or `golden-local`; department words in `crates/` or `web/src`; a widening kind that is not written already.
 
@@ -203,6 +203,17 @@ FAIL goes on without a new id once the server says there is no clash any more
   AssertionError: expected { …(2) } to deeply equal { renames: [], rollback: false }
 ```
 
+### Red run of the owner's answer to DR-460 (2026-12-26, tests first, before the src edits)
+
+The owner: the next Account command finishes a terminal confirmation cut in its last write, not silently: it prints "Finished the key replacement for <Account> that you confirmed in the terminal at <time>" and records a History entry. The test that pinned the silence is replaced. `cargo nextest run -p am-app --test accounts_change -E 'test(cut) | test(forget)'` → 3 run, 1 passed (a write cut on the card is not said to be the terminal's), 2 failed:
+
+```
+FAIL a_confirmation_cut_in_its_last_write_is_finished_and_said_by_the_next_lock
+  accounts_change.rs:2744: another Account's command: Finished the key replacement for spare that you confirmed in the terminal at 10:56 on 26 Dec 2026: agentic: completed the interrupted write of accounts.yaml (History entry 01a2b0d0-...)  left: 0 right: 1
+FAIL projects_forget_says_that_it_finished_a_cut_confirmation
+  accounts_change.rs:2789: Finished the key replacement for spare ...: agentic: completed the interrupted write of accounts.yaml (History entry 01a2b0d0-...)  left: 0 right: 1
+```
+
 ### Left for the builder
 
 - `web/src/pages/AccountsPage.test.tsx` is under `web/src/`, which the tester may not touch: its rows are not written. Its `card()` fixture will need `baseUrl` and `canChange`, its page fixture `migrate`.
@@ -305,6 +316,14 @@ Replace key… on a confirmed Account still refuses while another write is cut (
 - **Tests to correct once they compile:** in `a_migrate_planned_on_an_older_state_is_refused` the "renamed file" row plans `--as` with no clash, which 2.13's rule refuses. It must first put `cloud` on this Mac at another destination. A test body may be corrected where it contradicts this plan's matrix or cannot compile, never to fit the code; list each correction under Implementation Notes.
 - **Test process:** no test may run a verb that asks the real Keychain through the real binary (story 5.26).
 
+### 2026-12-26, the owner's answers on PR #293 (plan reopened)
+
+- DR-460: accepted, but not silent. Whatever takes this Mac's Accounts lock next and finishes a confirmation cut in its last write says "Finished the key replacement for <Account> that you confirmed in the terminal at <time> (History entry <id>)", for its own Account or another's, also when it is then refused. The time is when that last write began, on this Mac's clock. No key is named. The cut write is one History entry, by the person who confirmed it: AD-16's settlement already made it, so there is no second entry and no migration.
+- How it is told apart: the terminal's `--new-key` record is an `account_added` of a stored key with no `key_check`; the card always records one. A write cut on the card keeps the older words and is never said to be the terminal's.
+- `Locked.finished` (`user.rs`) holds the sentences. The command and `projects forget` print them. On the card, `card::telling` adds them to any refusal after the lock and `card::settled` to a success. A Reload that is refused while taking in this Mac's Accounts file adds them too (not tested: the lock finishes nothing there except in a race).
+- `a_confirmation_cut_in_its_last_write_is_settled_by_the_next_lock`, which pinned the silence, is replaced by three tests. My first draft expected the Account's own card to be refused; it goes through and says the sentence, so the refused cases cut the settling command's own write instead. These refused cases were added after the red run below.
+- Migrate stays as strict as built; the two new routes are approved as built.
+
 ## Review Triage Log
 
 ### 2026-12-26 — Review pass
@@ -335,7 +354,7 @@ Replace key… on a confirmed Account still refuses while another write is cut (
 
 **3. DR-400.** `Patch` gains the Accounts on this Mac, before and after, both empty by default (as today). After: listed Accounts with a confirmed record (`key_use::check`), no key and a loopback endpoint; any error gives none. Before, for the hold: those, and any Account whose approved destination was loopback and whose destination now is another one, or that the project no longer uses, so that a linked folder's files starting to leave this Mac is still reported when the Account moves. `:cloud` and `-cloud` models stay off this Mac. The app's editing and Proposal writers get the "after" set on both sides; the import plan stays with the stricter reading.
 
-**4. DR-460, traced.** `replace_entry`'s last write is an intent that already carries its `account_added` note. When it is cut after the intent, `user::Locked::take` reconciles pending intents before anything else (`am-config` `settle_as` to `reconcile_intent`), and for `--new-key` the before and after bytes are equal, so the intent always counts as written and its record commits. Takers of `user.lock`: the CLI's `change`, each card change, `projects forget`, and a Reload that takes in an outside change of the user file. So another Account's command confirms this one with no click on its card. Pinned by `a_confirmation_cut_in_its_last_write_is_settled_by_the_next_lock`. A fix would change AD-16's settlement, so it is an owner decision in the PR body.
+**4. DR-460, traced.** `replace_entry`'s last write is an intent that already carries its `account_added` note. When it is cut after the intent, `user::Locked::take` reconciles pending intents before anything else (`am-config` `settle_as` to `reconcile_intent`), and for `--new-key` the before and after bytes are equal, so the intent always counts as written and its record commits. Takers of `user.lock`: the CLI's `change`, each card change, `projects forget`, and a Reload that takes in an outside change of the user file. So another Account's command confirms this one with no click on its card. Pinned by `a_confirmation_cut_in_its_last_write_is_settled_by_the_next_lock`. A fix would change AD-16's settlement, so it is an owner decision in the PR body. (Answered 2026-12-26: accepted, but said and never silent; see the Plan Change Log. That test is replaced.)
 
 **5. Contracts** (tests are written against these names before the code exists).
 
@@ -369,7 +388,8 @@ Page words: buttons **Change…**, **Confirm…**, **Migrate…**, **Put the old
 - Files: am-app `accounts/change_card.rs` (new: Change… and Confirm…), `accounts/migrate.rs` (the two-step move inside serve), `accounts/card.rs`, `change.rs`, `grant_hold.rs` (the old file and the Accounts on this Mac in the hold), `key_use.rs`; am-config `widening.rs`, `writer.rs`; am-api and am-server (two routes); web `ChangeDialog.tsx`, `MigrateDialog.tsx`, `calls.ts`, `AccountsPage.tsx`.
 - Review: two rounds, the limit. Round 1: 7 patched (5 medium, 2 low). Round 2: 3 patched (1 medium, 2 low), 1 low deferred, 1 rejected (a confirmed keyless Account never becomes remote: the rule of 2.10 and 2.14). Round 2's patches are tested and have had no review of their own. Follow-up review: false (no high patched).
 - Verified on the final code: `cargo nextest run` 5,052 passed, 8 skipped; web unit tests 419 passed; clippy, fmt, the xtask gates, `just validate` and the UI build clean. Playwright on the installed Chrome: 93 passed, 1 failed in the rig's own clean-up (`ENOTEMPTY`: `stop()` in `web/e2e/server.ts` deletes the folder without waiting for the server to exit; older code, not changed here) after its checks had passed; that spec was rerun once and passed.
-- Left: WebKit, Firefox and Edge run only in CI; a real tab reload right after Migrate is untested; DR-460 waits for the owner.
+- Left: WebKit, Firefox and Edge run only in CI; a real tab reload right after Migrate is untested.
+- After the owner's answers (2026-12-26): DR-460's sentence is added. The commit's gate runs the whole suite again; no file under `web/` changed, so Playwright was not rerun locally.
 
 ## Verification
 
@@ -381,3 +401,4 @@ Page words: buttons **Change…**, **Confirm…**, **Migrate…**, **Put the old
 ## Finishes
 
 - finished 2026-12-26T00:03:12Z, source e2279c36d687
+- finished 2026-12-26T05:40:17Z, source df3c561011bb

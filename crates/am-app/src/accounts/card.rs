@@ -165,7 +165,7 @@ impl AccountsDesk for CardDesk {
         ask: RemoveAsk,
         binding: String,
     ) -> Result<AccountDoneDto, AccountRefusal> {
-        remove::remove(&self.0, &by, &ask, &binding)
+        telling(|told| remove::remove(&self.0, &by, &ask, &binding, told))
     }
 
     fn plan_replace(&self, ask: ReplaceAsk) -> Result<ReplacePlanned, AccountRefusal> {
@@ -309,18 +309,39 @@ pub(super) fn digest(parts: &[&str]) -> String {
     am_config::sha256_hex(all.as_bytes())
 }
 
-/// `user.lock`, with the writes a crash interrupted settled.
-pub(super) fn lock(places: &Places, did_not: &str) -> Result<Locked, AccountRefusal> {
-    Locked::take(places).map_err(|why| no(Kind::Failed, format!("{why}. {did_not}")))
+/// `work`, whose refusals say what [`lock`] put in the words it is given:
+/// a confirmation finished by the lock is told even when the rest is refused.
+pub(super) fn telling<T>(
+    work: impl FnOnce(&mut String) -> Result<T, AccountRefusal>,
+) -> Result<T, AccountRefusal> {
+    let mut told = String::new();
+    work(&mut told).map_err(|mut refusal| {
+        refusal.words.push_str(&told);
+        refusal
+    })
+}
+
+/// `user.lock`, with the writes a crash interrupted settled; `told` is
+/// [`telling`]'s.
+pub(super) fn lock(
+    places: &Places,
+    did_not: &str,
+    told: &mut String,
+) -> Result<Locked, AccountRefusal> {
+    let locked =
+        Locked::take(places).map_err(|why| no(Kind::Failed, format!("{why}. {did_not}")))?;
+    *told = locked.finished_words();
+    Ok(locked)
 }
 
 /// What taking the lock settled, to say after a finished change; empty when
 /// nothing was.
 pub(super) fn settled(locked: &Locked) -> String {
-    if locked.lines.is_empty() {
-        return String::new();
+    let mut words = locked.finished_words();
+    if !locked.lines.is_empty() {
+        words.push_str(&format!(" It also {}.", locked.lines.join(", and ")));
     }
-    format!(" It also {}.", locked.lines.join(", and "))
+    words
 }
 
 /// Every place that names the Account, with what to do there first. A seat

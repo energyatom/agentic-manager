@@ -2659,42 +2659,190 @@ async fn an_interrupted_first_confirmation_names_new_key() {
     }
 }
 
-/// Story 5.22, DR-460: what happens now to a first confirmation whose last
-/// write was cut (the id, `yes` and the key typed, the key stored, the record
-/// pending). The pending write keeps its record, and whatever next takes this
-/// Mac's Accounts lock commits both (AD-16), also for another Account: the
-/// Account is confirmed with no click on its card. Pinned, not judged: the
-/// owner decides whether that is accepted.
-#[tokio::test]
-async fn a_confirmation_cut_in_its_last_write_is_settled_by_the_next_lock() {
+/// `router` and the unconfirmed `spare`, whose confirmation in the terminal
+/// was cut in its last write: the id, `yes` and the key typed, the key
+/// stored, the record pending.
+async fn spare_cut_in_the_terminal() -> (Env, Arc<FakeSecretStore>) {
     let env = env();
     let keychain = FakeSecretStore::with("spare", CANARY);
     router(&env, &keychain).await;
     listed_unconfirmed(&env, "spare");
-    let args = ["change", "spare", "--new-key"];
     let point = Some(am_config::FailPoint::AfterRename);
     am_app::runtime::testing::fail_writer_at(&env.app_data(), point);
     let cut = Kit::typing(&keychain, &["spare", YES, ROTATED]);
-    let ran = cut.run(&env, &args).await;
+    let ran = cut.run(&env, &["change", "spare", "--new-key"]).await;
     am_app::runtime::testing::fail_writer_at(&env.app_data(), None);
     assert_eq!(ran.code, 1, "{}", ran.all());
     assert_eq!(cut.key("spare").as_deref(), Some(ROTATED), "stored");
     assert!(records_of(&env.audit(), "account_added", "spare").is_empty());
-    let sent = test_on_wire(&env, &keychain, "spare", &[]).await;
-    assert!(sent.code == 1 && sent.gets == 0, "{}", sent.all);
+    (env, keychain)
+}
 
-    // Another Account's command, which says nothing of `spare` being
-    // confirmed, takes the lock.
+/// The one pending write: its id, and the owner's words (DR-460) for `id`
+/// with the time it was confirmed, in the zone the person reads.
+fn pending_finish(env: &Env, id: &str) -> (String, String) {
+    am_app::runtime::testing::display_zone(Some("Asia/Kolkata"));
+    let zone = jiff::tz::TimeZone::get("Asia/Kolkata").unwrap();
+    let reader = UserReader::open(&env.places.user).unwrap();
+    let pending = reader.config_intents().unwrap();
+    assert_eq!(pending.len(), 1, "one write waits");
+    let at: jiff::Timestamp = pending[0].at.parse().unwrap();
+    let at = at.to_zoned_datetime(zone);
+    let words = format!(
+        "Finished the key replacement for {id} that you confirmed in the terminal at {}",
+        at.strftime("%H:%M on %-d %b %Y")
+    );
+    (pending[0].id.clone(), words)
+}
+
+/// Story 5.22, DR-460 (owner, 2026-12-26): a confirmation in the terminal
+/// whose last write was cut is finished by whatever next takes this Mac's
+/// Accounts lock, but never silently. That command or card says so once, also
+/// when it is about another Account and when it is itself refused; the cut
+/// write is one History entry, by the person who confirmed it; no key is named.
+#[tokio::test]
+async fn a_confirmation_cut_in_its_last_write_is_finished_and_said_by_the_next_lock() {
+    let new_key: &[&str] = &["change", "router", "--new-key"];
+    let settlers: [(&str, &[&str], &[&str], i32); 7] = [
+        (
+            "another Account's command",
+            new_key,
+            &["router", YES, SECOND_ROTATED],
+            0,
+        ),
+        (
+            "another Account's card",
+            &["change", "router", "--base-url", NEW_REMOTE_URL],
+            &["router", YES],
+            0,
+        ),
+        (
+            "its own command",
+            &["change", "spare", "--new-key"],
+            &["spare", YES, SECOND_ROTATED],
+            0,
+        ),
+        (
+            "its own card",
+            &["change", "spare"],
+            &["spare", YES, SECOND_ROTATED],
+            0,
+        ),
+        // These are cut in their own last write, so they are refused.
+        (
+            "another Account's command, refused",
+            new_key,
+            &["router", YES, SECOND_ROTATED],
+            1,
+        ),
+        (
+            "another Account's card, refused",
+            &["change", "router", "--base-url", NEW_REMOTE_URL],
+            &["router", YES],
+            1,
+        ),
+        (
+            "another Account's card with a new key, refused",
+            &["change", "router", "--provider", "anthropic"],
+            &["router", YES, SECOND_ROTATED],
+            1,
+        ),
+    ];
+    for (what, args, typed, code) in settlers {
+        let (env, keychain) = spare_cut_in_the_terminal().await;
+        let sent = test_on_wire(&env, &keychain, "spare", &[]).await;
+        assert!(sent.code == 1 && sent.gets == 0, "{what}: {}", sent.all);
+        let (entry, words) = pending_finish(&env, "spare");
+        assert!(env.history().iter().all(|e| e.id != entry), "{what}");
+
+        let cut = (code != 0).then_some(am_config::FailPoint::AfterRename);
+        am_app::runtime::testing::fail_writer_at(&env.app_data(), cut);
+        let ran = Kit::typing(&keychain, typed).run(&env, args).await;
+        am_app::runtime::testing::fail_writer_at(&env.app_data(), None);
+
+        assert_eq!(ran.code, code, "{what}: {}", ran.all());
+        let said = ran.all();
+        assert_eq!(said.matches(&words).count(), 1, "{what}: {words}: {said}");
+        for key in [CANARY, ROUTER_CANARY, ROTATED, SECOND_ROTATED] {
+            let end = &key[key.len() - 4..];
+            assert!(!said.contains(end), "{what}: names no key: {said}");
+        }
+        let history = env.history();
+        let of_it: Vec<_> = history.iter().filter(|e| e.id == entry).collect();
+        assert_eq!(of_it.len(), 1, "{what}: one History entry");
+        assert_eq!(of_it[0].actor, owner(), "{what}");
+        assert!(said.contains(&entry), "{what}: names the entry: {said}");
+        let added = records_of(&env.audit(), "account_added", "spare");
+        assert!(
+            has(&added[0], "confirmation", "typed_id_yes_new_key"),
+            "{what}: {added:?}"
+        );
+
+        let next = Kit::typing(&keychain, &["third", CANARY]);
+        let add = ["add", "third", "--provider", "anthropic"];
+        let ran = next.run(&env, &add).await;
+        assert_eq!(ran.code, 0, "{what}: {}", ran.all());
+        assert!(!ran.all().contains(&words), "{what}: said once");
+        // A command cut in the terminal is itself said by the next one.
+        assert_eq!(
+            ran.all()
+                .contains("Finished the key replacement for router"),
+            what == "another Account's command, refused",
+            "{what}: {}",
+            ran.all()
+        );
+        // No key is used while any write is cut, so only now for them all.
+        let sent = test_on_wire(&env, &keychain, "spare", &[]).await;
+        assert_eq!(sent.code, 0, "{what}: {}", sent.all);
+    }
+}
+
+/// DR-460: `projects forget` takes the same lock, so it says so too.
+#[tokio::test]
+async fn projects_forget_says_that_it_finished_a_cut_confirmation() {
+    let (env, _keychain) = spare_cut_in_the_terminal().await;
+    let root = env.naming("gone", "router");
+    std::fs::rename(&root, root.with_extension("aside")).unwrap();
+    let (entry, words) = pending_finish(&env, "spare");
+    let term = FakeTerminal::new();
+    term.line(YES);
+    let ctx = am_app::cli::ProjectsContext {
+        places: env.places.clone(),
+        identity: not_mounted::identity(),
+        terminal: Box::new(term),
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    let code = am_app::cli::projects(&["forget".to_string()], ctx, &mut out, &mut err);
+
+    let said = String::from_utf8([out, err].concat()).unwrap();
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(said.matches(&words).count(), 1, "{words}: {said}");
+    assert_eq!(env.history().iter().filter(|e| e.id == entry).count(), 1);
+}
+
+/// DR-460: only a confirmation in the terminal is said to be one. A key
+/// replaced on the card and cut in the same place is finished as before.
+#[tokio::test]
+async fn a_change_cut_on_the_card_is_never_said_to_be_the_terminals() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    cloud(&env, &keychain).await;
+    router(&env, &keychain).await;
+    let point = Some(am_config::FailPoint::AfterRename);
+    am_app::runtime::testing::fail_writer_at(&env.app_data(), point);
+    let cut = Kit::typing(&keychain, &["cloud", YES, NEW_CANARY]);
+    let ran = cut.run(&env, &TO_ROUTER).await;
+    am_app::runtime::testing::fail_writer_at(&env.app_data(), None);
+    assert_eq!(ran.code, 1, "{}", ran.all());
+
     let other = Kit::typing(&keychain, &["router", YES, ROTATED]);
     let ran = other.run(&env, &["change", "router", "--new-key"]).await;
-    assert_eq!(ran.code, 0, "{}", ran.all());
-    assert!(!ran.all().contains("spare"), "{}", ran.all());
 
-    let added = records_of(&env.audit(), "account_added", "spare");
-    assert_eq!(added.len(), 1, "{added:?}");
-    assert!(has(&added[0], "confirmation", "typed_id_yes_new_key"));
-    let sent = test_on_wire(&env, &keychain, "spare", &[]).await;
-    assert!(sent.code == 0 && sent.carried(ROTATED), "{}", sent.all);
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let said = ran.all();
+    assert!(said.contains("completed the interrupted write"), "{said}");
+    assert!(!said.contains("in the terminal"), "{said}");
 }
 
 /// Row 6: the file names another provider, host, port or key state than the

@@ -266,7 +266,7 @@ pub(super) async fn replace(
         new.check,
     )
     .await?;
-    blocking(move || commit(&desk, plan, key, checked)).await
+    blocking(move || card::telling(|told| commit(&desk, plan, key, checked, told))).await
 }
 
 /// Under `user.lock`: what was read, again, then the three steps.
@@ -275,10 +275,11 @@ fn commit(
     plan: Plan,
     key: SecretString,
     checked: Outcome,
+    told: &mut String,
 ) -> Result<AccountDoneDto, AccountRefusal> {
     let places = &desk.places;
     let (id, provider) = (&plan.current.id, &plan.current.provider);
-    let locked = card::lock(places, NOT_CHANGED_NOR_STORED)?;
+    let locked = card::lock(places, NOT_CHANGED_NOR_STORED, told)?;
     let before = Before {
         kind: change::Kind::Key,
         command_line: false,

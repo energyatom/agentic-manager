@@ -1126,6 +1126,11 @@ impl Reloader {
                         ),
                     ),
                     other => not_done(other.to_string()),
+                })
+                .map_err(|mut refusal| {
+                    // DR-460: a terminal confirmation the lock finished.
+                    refusal.words.push_str(&locked.finished_words());
+                    refusal
                 })?;
         }
         let reader = self.store.reader().map_err(failed)?;

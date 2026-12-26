@@ -690,7 +690,7 @@ fn no_owner_child(scan: &Scan, what: &str, did_not: &str) -> Result<(), Stop> {
 fn lock(places: &Places, did_not: &str, out: &mut dyn Write) -> Result<Locked, Stop> {
     let locked =
         Locked::take(places).map_err(|why| Stop(EXIT_ERRORS, format!("{why}. {did_not}")))?;
-    for line in &locked.lines {
+    for line in locked.told() {
         let _ = writeln!(out, "agentic: {line}");
     }
     Ok(locked)
