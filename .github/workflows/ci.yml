@@ -203,12 +203,6 @@ jobs:
       - name: Install the four browsers
         working-directory: web
         run: bash ../.github/retry.sh npx playwright install --with-deps chromium webkit firefox msedge
-      # TEMPORARY, story 5.29: taken out again before the PR merges.
-      - name: Story 5.29, the two flaky tests 40 times on each browser
-        working-directory: web
-        env:
-          AGENTIC_BIN: ${{ github.workspace }}/target/debug/agentic
-        run: npx playwright test seat-sheet.spec.ts -g "walk the bytes|goal in More|one press" --repeat-each=40
       - name: Playwright
         working-directory: web
         env:

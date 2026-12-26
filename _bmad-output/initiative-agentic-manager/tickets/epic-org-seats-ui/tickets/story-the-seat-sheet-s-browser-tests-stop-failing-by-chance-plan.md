@@ -108,6 +108,8 @@ AssertionError: expected <ul class="sheet-received" …(1)>…(1)</ul> to be nul
 
 On Chrome, with the first version of the fix: the red run's command with `AM_FIXED=1`, 25 of 25 passed. The temporary spec was then deleted, so its copies did not run again on the final version; the two "one press of More" tests, which hold back the same steps, did. With round 1's version: the two flaky and the two new tests with `--repeat-each=40`, 160 of 160. With the final version: every browser spec, 89 of 89. Unit tests, 346 of 346 (`web/src/sheet/press.test.tsx` is new).
 
+In CI, on the final version (PR 300, run 51917175995, web job 160515687818): the two flaky and the two new tests 40 times on each of Chromium, WebKit, Firefox and Edge, 640 of 640; then every browser spec, 356 of 356. The temporary CI step that repeated them is removed in the next commit.
+
 ## Plan Change Log
 
 ## Review Triage Log
