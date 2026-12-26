@@ -150,6 +150,9 @@ test("an address change shows both addresses, keeps the key and calls nobody", a
   await typeIn(page, idField(dialog), "route");
   await typeIn(page, yesField(dialog), "yes");
   await expect(send(dialog)).toBeDisabled();
+  // Back to the id: on CI's Firefox, Tab past the last button did not come round.
+  await page.keyboard.press("Shift+Tab");
+  await expect(idField(dialog)).toBeFocused();
   await confirmWith(page, dialog, null);
 
   await expect(dialog).toBeHidden();
