@@ -199,6 +199,10 @@ const KNOWN: &[&str] = &[
     // (rule_11_budget_probe).
     "ReserveProbeCall",
     "SettleProbeCall",
+    // Story 5.16: a person completes a step of the first-run wizard; Human
+    // only (am-store's `wizard_steps`), it resumes no schedule and raises no
+    // cap.
+    "CompleteWizardStep",
 ];
 
 /// A new writer command fails here until it is classified (does it resume

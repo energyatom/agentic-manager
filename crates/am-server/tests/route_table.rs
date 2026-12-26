@@ -194,6 +194,13 @@ fn expected() -> Vec<RouteSpec> {
             RouteClass::UiClass,
             true,
         ),
+        // Story 5.16 (AD-32): whether a project is open, for the CLI too;
+        // the first-run wizard is the page's alone, and its create and its
+        // step change state.
+        spec("GET", "/api/v1/status", RouteClass::CliClass, false),
+        spec("GET", "/api/v1/wizard", RouteClass::UiClass, false),
+        spec("POST", "/api/v1/wizard/company", RouteClass::UiClass, true),
+        spec("POST", "/api/v1/wizard/complete", RouteClass::UiClass, true),
     ]
 }
 

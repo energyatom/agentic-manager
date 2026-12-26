@@ -1,0 +1,358 @@
+// @vitest-environment happy-dom
+// Story 5.16: the first-run wizard with a fake server and the test's clock:
+// which screen the status asks for, what step 1 sends and keeps, and when
+// step 2 looks again, moves on by itself, or only turns Continue on.
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AccountCardDto } from "../api/generated/AccountCardDto";
+import type { ProjectStatusDto } from "../api/generated/ProjectStatusDto";
+import type { WizardDto } from "../api/generated/WizardDto";
+import type { EventSocket } from "../api/events";
+import type { SignInEnv } from "../api/session";
+import { App } from "../app/App";
+import { LOOK_AGAIN_MS } from "./ModelsStep";
+
+const status = (over: Partial<ProjectStatusDto>): ProjectStatusDto => ({
+  project: "not-open",
+  folder: "/example/folder",
+  refusal: null,
+  step: 1,
+  ...over,
+});
+const AT_TWO = status({ project: "open", step: 2 });
+const DONE = status({ project: "open", step: null });
+const FACTS: WizardDto = {
+  step: 1,
+  companyFile: "/example/folder/company.yaml",
+  timezone: "Europe/Berlin",
+  currency: "EUR",
+  currencies: ["EUR", "USD"],
+  builtIn: [{ name: "Example tool", provider: "Example provider", state: "starting" }],
+};
+const card = (over: Partial<AccountCardDto>): AccountCardDto => ({
+  id: "local-lmstudio",
+  provider: "lmstudio",
+  name: "LM Studio",
+  onThisMac: true,
+  host: "127.0.0.1:1234",
+  key: null,
+  state: "ready",
+  words: "Run agentic accounts in a terminal.",
+  models: ["model-a"],
+  usedBy: [],
+  action: "Check again",
+  ...over,
+});
+const OFF = card({ state: "not-running", models: [] });
+const EMPTY = card({ state: "no-model", models: [] });
+
+const json = (code: number, body: unknown) => new Response(JSON.stringify(body), { status: code });
+
+function rig(first: ProjectStatusDto) {
+  const server = {
+    status: first as ProjectStatusDto | null,
+    facts: FACTS,
+    /** What `GET /api/v1/wizard` answers in place of `facts`. */
+    wizard: null as (() => Response) | null,
+    cards: [OFF],
+    /** What a post answers, by path. */
+    posts: {} as Record<string, () => Response>,
+  };
+  const sent: Array<{ path: string; body: unknown }> = [];
+  const gets: string[] = [];
+  let hear: (raw: string) => void = () => {};
+  const socket: EventSocket = {
+    addEventListener: (type, listener) => {
+      if (type === "message") hear = (raw) => listener({ data: raw });
+    },
+    close: () => {},
+  };
+  const env: SignInEnv = {
+    hash: `#code=${"cd".repeat(32)}`,
+    pathname: "/",
+    replaceUrl: () => {},
+    openSocket: () => socket,
+    eventsUrl: "ws://example.invalid/events",
+    fetch: async (input, init) => {
+      const path = String(input);
+      if (path === "/api/v1/session") return json(200, { csrf: "csrf-value" });
+      if (init?.method === "POST") {
+        sent.push({ path, body: JSON.parse(String(init.body)) });
+        return server.posts[path]?.() ?? json(500, { code: "failed", message: "Not in this test." });
+      }
+      gets.push(path);
+      if (path === "/api/v1/status" && server.status !== null) return json(200, server.status);
+      if (path === "/api/v1/wizard") return server.wizard?.() ?? json(200, server.facts);
+      if (path === "/api/v1/accounts") {
+        return json(200, { cards: server.cards, defaultModel: null, pricesUpdated: null, problem: null });
+      }
+      if (path === "/api/v1/org") return json(200, { company: "Example Co", teams: [], seats: [] });
+      return json(404, { code: "not-found", message: "no such route" });
+    },
+  };
+  render(<App env={env} />);
+  return { server, sent, gets, hear: (raw: string) => act(async () => hear(raw)) };
+}
+
+/** Every answer on its way has come. */
+const settle = () => act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+const pass = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+const press = async (name: string | RegExp) => {
+  fireEvent.click(screen.getByRole("button", { name }));
+  await settle();
+};
+const next = () => screen.getByRole<HTMLButtonElement>("button", { name: "Continue" });
+const inShell = () => screen.queryByText("Example Co", { selector: "[data-slot='company-name']" }) !== null;
+const asked = (gets: string[], path: string) => gets.filter((p) => p === path).length;
+
+beforeEach(() => void vi.useFakeTimers());
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe("which screen", () => {
+  it("asks for the status before the org, and reads no org while the wizard shows", async () => {
+    const { gets } = rig(status({}));
+    await settle();
+    expect(screen.getByText("Step 1 of 4")).toBeTruthy();
+    expect(gets).toEqual(["/api/v1/status", "/api/v1/wizard"]);
+  });
+
+  it("shows why a folder is refused, with nothing to press", async () => {
+    rig(status({ step: null, refusal: "It holds no company.yaml." }));
+    await settle();
+    expect(screen.getByRole("alert").textContent).toContain("It holds no company.yaml.");
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("goes to the shell when the project is open, and when the status cannot be read", async () => {
+    rig(DONE);
+    await settle();
+    expect(inShell()).toBe(true);
+    cleanup();
+    const failing = rig(DONE);
+    failing.server.status = null;
+    await settle();
+    expect(inShell()).toBe(true);
+  });
+
+  it("follows another page: project.updated reads the status again, other frames do not", async () => {
+    const { server, gets, hear } = rig(status({}));
+    await settle();
+    server.status = AT_TWO;
+    await hear("not json");
+    await hear(JSON.stringify({ kind: "run.updated", seq: 1, data: {} }));
+    expect(asked(gets, "/api/v1/status")).toBe(1);
+    await hear(JSON.stringify({ kind: "project.updated", seq: 2, data: {} }));
+    await settle();
+    expect(screen.getByText("Step 2 of 4")).toBeTruthy();
+  });
+});
+
+describe("step 1", () => {
+  it("fills in what this Mac says, sends the three answers, and goes on as the server says", async () => {
+    const { server, sent } = rig(status({}));
+    await settle();
+    expect(screen.getByLabelText<HTMLInputElement>("Timezone").value).toBe("Europe/Berlin");
+    expect(screen.getByLabelText<HTMLSelectElement>("Currency").value).toBe("EUR");
+    fireEvent.change(screen.getByLabelText("Company name"), { target: { value: "Example Co" } });
+    server.posts["/api/v1/wizard/company"] = () => json(200, AT_TWO);
+    await press("Continue");
+    expect(sent).toEqual([
+      { path: "/api/v1/wizard/company", body: { name: "Example Co", timezone: "Europe/Berlin", currency: "EUR" } },
+    ]);
+    expect(screen.getByText("Step 2 of 4")).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Connect your models" }));
+  });
+
+  it("offers exactly the server's currencies", async () => {
+    const { server } = rig(status({}));
+    server.facts = { ...FACTS, currencies: ["EUR", "ZZQ"] };
+    await settle();
+    const select = screen.getByLabelText<HTMLSelectElement>("Currency");
+    expect([...select.options].map((o) => o.value)).toEqual(["", "EUR", "ZZQ"]);
+  });
+
+  it("says which of the two this Mac does not give when it gives one", async () => {
+    const { server } = rig(status({}));
+    server.facts = { ...FACTS, timezone: null };
+    await settle();
+    expect(screen.getByText(/This Mac does not give a timezone/).textContent).toMatch(/choose/i);
+    expect(screen.queryByText(/^From this Mac's settings/)).toBeNull();
+    cleanup();
+    const other = rig(status({}));
+    other.server.facts = { ...FACTS, currency: null };
+    await settle();
+    expect(screen.getByText(/This Mac does not give a currency/).textContent).toMatch(/choose/i);
+    expect(screen.queryByText(/^From this Mac's settings/)).toBeNull();
+  });
+
+  it("guesses nothing the Mac does not say", async () => {
+    const { server } = rig(status({}));
+    server.facts = { ...FACTS, timezone: null, currency: null };
+    await settle();
+    expect(screen.getByLabelText<HTMLInputElement>("Timezone").value).toBe("");
+    expect(screen.getByLabelText<HTMLSelectElement>("Currency").value).toBe("");
+  });
+
+  it("says why it was refused and keeps what was typed", async () => {
+    const { server } = rig(status({}));
+    await settle();
+    fireEvent.change(screen.getByLabelText("Company name"), { target: { value: "Example Co" } });
+    server.posts["/api/v1/wizard/company"] = () => json(422, { code: "invalid", message: "No such timezone." });
+    await press("Continue");
+    expect(screen.getByRole("alert").textContent).toBe("No such timezone.");
+    expect(screen.getByLabelText<HTMLInputElement>("Company name").value).toBe("Example Co");
+    expect(next().disabled).toBe(false);
+  });
+});
+
+describe.each<[string, () => Response, RegExp]>([
+  [
+    "the server is gone",
+    () => {
+      throw new TypeError("failed to fetch");
+    },
+    /could not be reached.*open the app again/i,
+  ],
+  [
+    "the session is over",
+    () =>
+      json(401, {
+        code: "session-required",
+        message: "Sign in first: open the app from `agentic serve`, or enter its pairing code.",
+        fix: "Run `agentic serve` and open the address it prints.",
+      }),
+    /no longer signed in.*open the app again/i,
+  ],
+  [
+    "the words name another tool",
+    () => json(500, { code: "failed", message: "Type this Command in a Terminal." }),
+    /something went wrong/i,
+  ],
+])("when %s", (_, answer, words) => {
+  const said = () => {
+    const text = screen.getByRole("alert").textContent;
+    expect(text).toMatch(words);
+    for (const word of ["terminal", "command", "agentic "]) expect(text.toLowerCase()).not.toContain(word);
+  };
+
+  it("step 1 says so in the wizard's own words", async () => {
+    const { server } = rig(status({}));
+    await settle();
+    fireEvent.change(screen.getByLabelText("Company name"), { target: { value: "Example Co" } });
+    server.posts["/api/v1/wizard/company"] = answer;
+    await press("Continue");
+    said();
+  });
+
+  it("step 2's Continue says so too", async () => {
+    const { server } = rig(AT_TWO);
+    server.cards = [card({})];
+    server.posts["/api/v1/wizard/complete"] = answer;
+    await settle();
+    await press("Continue");
+    said();
+  });
+
+  it("so does a wizard that cannot be read", async () => {
+    const { server } = rig(status({}));
+    server.wizard = answer;
+    await settle();
+    said();
+  });
+});
+
+describe("step 2", () => {
+  const complete = (server: ReturnType<typeof rig>["server"]) => {
+    server.posts["/api/v1/wizard/complete"] = () => json(200, DONE);
+  };
+
+  it("looks again while no model works; one found that way only turns Continue on", async () => {
+    const { server, sent, gets } = rig(AT_TWO);
+    await settle();
+    expect(next().disabled).toBe(true);
+    expect(screen.getByText("No model server found on this Mac.")).toBeTruthy();
+    server.cards = [card({})];
+    await pass(LOOK_AGAIN_MS);
+    expect(next().disabled).toBe(false);
+    expect(sent).toEqual([]);
+    const before = asked(gets, "/api/v1/accounts");
+    await pass(LOOK_AGAIN_MS * 3);
+    expect(asked(gets, "/api/v1/accounts"), "a model works: nothing more to look for").toBe(before);
+  });
+
+  it("moves on by itself after Detect again, also when the model comes later", async () => {
+    const { server, sent } = rig(AT_TWO);
+    complete(server);
+    await settle();
+    await press("Detect again");
+    expect(sent).toEqual([]);
+    server.cards = [EMPTY];
+    await pass(LOOK_AGAIN_MS);
+    expect(sent).toEqual([]);
+    server.cards = [card({})];
+    await pass(LOOK_AGAIN_MS);
+    expect(sent).toEqual([{ path: "/api/v1/wizard/complete", body: { step: 2 } }]);
+    expect(inShell()).toBe(true);
+  });
+
+  it("stops looking while the Account dialog is open, and once the step is gone", async () => {
+    const { gets } = rig(AT_TWO);
+    await settle();
+    await press(/Add a key later/);
+    await press("Add API key");
+    const before = asked(gets, "/api/v1/accounts");
+    await pass(LOOK_AGAIN_MS * 3);
+    expect(asked(gets, "/api/v1/accounts")).toBe(before);
+    await press("Cancel");
+    await pass(LOOK_AGAIN_MS);
+    expect(asked(gets, "/api/v1/accounts")).toBe(before + 1);
+    cleanup();
+    await pass(LOOK_AGAIN_MS * 3);
+    expect(asked(gets, "/api/v1/accounts")).toBe(before + 1);
+  });
+
+  it("says every state in its own words, never the card's", async () => {
+    const { server } = rig(AT_TWO);
+    const states = ["no-model", "not-running", "key-missing", "key-refused", "unfinished", "not-in-file", "unknown"];
+    server.cards = [
+      EMPTY,
+      card({ id: "local-ollama", name: "Ollama", state: "no-model" }),
+      ...states.map((state) => card({ id: `own-${state}`, name: state, state })),
+    ];
+    await settle();
+    expect(screen.getByText(/^LM Studio is running, but no model is loaded\./)).toBeTruthy();
+    expect(screen.getByText(/^Ollama is running, but no model /)).toBeTruthy();
+    const text = document.body.textContent.toLowerCase();
+    for (const word of ["terminal", "command", "agentic "]) expect(text).not.toContain(word);
+  });
+
+  it("says a built-in service is starting until it is ready", async () => {
+    rig(AT_TWO);
+    await settle();
+    expect(screen.getByText("Starting…")).toBeTruthy();
+  });
+
+  it("Return on the step advances once a model works; a refusal is said and the step stays", async () => {
+    const { server, sent } = rig(AT_TWO);
+    await settle();
+    const title = screen.getByRole("heading", { name: "Connect your models" });
+    fireEvent.keyDown(title, { key: "Enter" });
+    await settle();
+    expect(sent).toEqual([]);
+    server.cards = [card({})];
+    await press("Detect again");
+    expect(screen.getByRole("alert").textContent).toBe("Not in this test.");
+    expect(sent).toHaveLength(1);
+    fireEvent.keyDown(title, { key: "Escape" });
+    fireEvent.keyDown(title, { key: "Enter", repeat: true });
+    await settle();
+    expect(sent).toHaveLength(1);
+    complete(server);
+    fireEvent.keyDown(title, { key: "Enter" });
+    await settle();
+    expect(inShell()).toBe(true);
+  });
+});

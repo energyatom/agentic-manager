@@ -207,6 +207,16 @@ pub(crate) fn no_project() -> Response {
     )
 }
 
+/// Story 5.16 (AD-32): the served folder holds no open project yet.
+pub(crate) fn project_not_open() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "project_not_open",
+        "No project is open in this folder yet. Nothing was read or written.",
+        Some("Open the app's page to set up the company."),
+    )
+}
+
 /// Story 4.33b: a server started without am-app's Proposal applier never
 /// applies or undoes one; nothing written.
 pub(crate) fn proposal_apply_unavailable() -> Response {

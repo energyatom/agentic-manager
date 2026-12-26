@@ -744,6 +744,8 @@ async fn serve(args: &[String]) -> i32 {
         extend: |builder, places, root, store| {
             builder.proposal_applier(am_app::proposal_apply::applier(places, root, store))
         },
+        // Story 5.16 (AD-47): what the first-run wizard fills in.
+        locale: am_app::locale::system,
     };
     am_app::serve::serve(args, parts).await
 }
