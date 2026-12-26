@@ -63,12 +63,16 @@ pub(crate) fn is_item_id(id: &str) -> bool {
 }
 
 /// Writes one `browser.open` entry; `Err` when it could not be written.
+/// With no project open there is no audit log (story 5.16).
 fn audit(
-    writer: &am_store::Writer,
+    writer: &Option<am_store::Writer>,
     outcome: &str,
     reason: &str,
     item: Option<&str>,
 ) -> Result<(), String> {
+    let Some(writer) = writer else {
+        return Ok(());
+    };
     let mut args = BTreeMap::new();
     args.insert("reason".to_string(), reason.to_string());
     if let Some(item) = item {
@@ -125,8 +129,13 @@ pub(crate) async fn open(
             None,
         );
     }
-    let (Some(db), Some(writer)) = (state.project_db(), state.project_writer()) else {
-        return envelope::no_project();
+    // Story 5.16 (AD-32): with no project open yet there is no Inbox item to
+    // land on and no audit log to write to; everything else holds.
+    let (db, writer) = match (state.project_db(), state.project_writer()) {
+        (Some(db), Some(writer)) => (Some(db), Some(writer)),
+        _ if state.is_pre_open() && body.item.is_none() => (None, None),
+        _ if state.is_pre_open() => return envelope::project_not_open(),
+        _ => return envelope::no_project(),
     };
     let Some(launcher) = state.browser_launcher() else {
         return envelope::error(
@@ -137,7 +146,7 @@ pub(crate) async fn open(
         );
     };
     let item = body.item;
-    if let Some(id) = item.clone() {
+    if let (Some(id), Some(db)) = (item.clone(), db) {
         let found = tokio::task::spawn_blocking(move || Reader::open(&db)?.inbox_item(&id)).await;
         match found {
             Ok(Ok(Some(_))) => {}

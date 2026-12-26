@@ -71,6 +71,7 @@ mod hand_offs;
 mod kinds;
 mod linediff;
 mod migrate;
+mod new_company;
 mod node;
 mod refs;
 pub mod role_templates;
@@ -102,6 +103,7 @@ pub use base_url::{
 pub use entities::*;
 pub use finding::{Finding, Severity};
 pub use migrate::{MigrationOffer, accept_migrations, migration_offers};
+pub use new_company::{NewCompany, new_company};
 pub use session::{
     ConfigEvent, ConfigSession, FileChange, ReloadError, SessionError, file_changes,
 };

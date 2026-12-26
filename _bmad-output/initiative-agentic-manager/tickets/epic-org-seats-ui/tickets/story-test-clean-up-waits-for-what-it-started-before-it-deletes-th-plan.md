@@ -86,6 +86,10 @@ So item 2 has no red run, and its test is taken out (a test that never failed pr
 
 The other hook tests that make a repo the same way (`test_check_before_commit.py`, `test_check_cargo_target.py`, `test_ref_gate.py`) were read, and commit with the same defaults. They are left for the owner (manager, 2026-12-26).
 
+### Merge of main (2026-12-27, after PR #294)
+
+One file conflicted, `web/e2e/server.ts`, at the signature of `start(...)`. Both sides are kept: #294's `mac` parameter and this story's `stop(limitMs)`. `mac` got a default (both settings unsaid), so `server-stop.spec.ts` calls `start` as before. The `served` fixture merged by itself: it passes `mac` and awaits `stop()`.
+
 ## Plan Change Log
 
 ## Review Triage Log

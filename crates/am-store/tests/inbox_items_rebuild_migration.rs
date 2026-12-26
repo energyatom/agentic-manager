@@ -320,7 +320,7 @@ fn leftovers(path: &Path) -> i64 {
 
 #[test]
 fn the_schema_is_version_49() {
-    assert_eq!(SCHEMA_VERSION, 53);
+    assert_eq!(SCHEMA_VERSION, 54);
 }
 
 #[test]

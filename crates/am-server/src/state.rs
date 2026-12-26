@@ -7,6 +7,7 @@
 //! (written by `agentic serve`).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -49,7 +50,13 @@ pub(crate) struct Auth {
 
 struct Shared {
     clock: Arc<dyn Clock>,
-    project_db: Option<PathBuf>,
+    /// Story 5.16 (AD-32): a folder is served and no project is open in it
+    /// yet, so the guard answers most routes `project_not_open`.
+    pre_open: AtomicBool,
+    /// Story 5.16: am-app's opener of the served folder, released with the
+    /// writer.
+    project_opener: Mutex<Option<Arc<dyn crate::wizard::ProjectOpener>>>,
+    project_db: Mutex<Option<PathBuf>>,
     /// Story 3.4: the open project's writer, released at shutdown
     /// ([`AppState::release_project_writer`]).
     project_writer: Mutex<Option<am_store::Writer>>,
@@ -69,9 +76,9 @@ struct Shared {
     /// Story 5.4: am-app's model desk, released with the writer.
     model_desk: Mutex<Option<Arc<dyn crate::models::ModelDesk>>>,
     run_driver: Mutex<Option<Arc<dyn am_domain::RunDriver>>>,
-    budget_source: Option<Arc<dyn BudgetSource>>,
-    source_status: Option<Arc<dyn SourceStatus>>,
-    org_source: Option<Arc<dyn OrgSource>>,
+    budget_source: Mutex<Option<Arc<dyn BudgetSource>>>,
+    source_status: Mutex<Option<Arc<dyn SourceStatus>>>,
+    org_source: Mutex<Option<Arc<dyn OrgSource>>>,
     events: EventLog,
     cli_token: CliToken,
     auth: Mutex<Auth>,
@@ -106,6 +113,8 @@ pub struct AppStateBuilder {
     port: u16,
     clock: Option<Arc<dyn Clock>>,
     event_window: usize,
+    pre_open: bool,
+    project_opener: Option<Arc<dyn crate::wizard::ProjectOpener>>,
     project_db: Option<PathBuf>,
     project_writer: Option<am_store::Writer>,
     pin_check: Option<Arc<dyn PinCheck>>,
@@ -148,7 +157,36 @@ pub trait OrgSource: Send + Sync {
     fn org(&self) -> Result<am_api::OrgDto, String>;
 }
 
+/// What `slot` holds now.
+fn held<T: Clone>(slot: &Mutex<Option<T>>) -> Option<T> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Puts `value` into `slot`.
+fn install<T>(slot: &Mutex<Option<T>>, value: Option<T>) {
+    *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
+}
+
 impl AppStateBuilder {
+    /// Story 5.16 (AD-32): am-app's opener of the served folder, behind
+    /// `GET /api/v1/status` and the wizard's routes. Without one, no folder
+    /// is served and the wizard's routes refuse.
+    pub fn project_opener(mut self, opener: Arc<dyn crate::wizard::ProjectOpener>) -> Self {
+        self.project_opener = Some(opener);
+        self
+    }
+
+    /// Story 5.16 (AD-32): whether the server starts with its folder's
+    /// project not open; [`AppState::open_project`] ends that state.
+    pub fn pre_open(mut self, pre_open: bool) -> Self {
+        self.pre_open = pre_open;
+        self
+    }
+
     /// Story 5.1: the source of the Org route's company and teams.
     pub fn org_source(mut self, source: Arc<dyn OrgSource>) -> Self {
         self.org_source = Some(source);
@@ -287,7 +325,9 @@ impl AppStateBuilder {
             extra_origins: self.extra_origins,
             shared: Arc::new(Shared {
                 clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
-                project_db: self.project_db,
+                pre_open: AtomicBool::new(self.pre_open),
+                project_opener: Mutex::new(self.project_opener),
+                project_db: Mutex::new(self.project_db),
                 project_writer: Mutex::new(self.project_writer),
                 pin_check: Mutex::new(self.pin_check),
                 proposal_applier: Mutex::new(self.proposal_applier),
@@ -297,9 +337,9 @@ impl AppStateBuilder {
                 accounts_desk: Mutex::new(self.accounts_desk),
                 model_desk: Mutex::new(self.model_desk),
                 run_driver: Mutex::new(self.run_driver),
-                budget_source: self.budget_source,
-                source_status: self.source_status,
-                org_source: self.org_source,
+                budget_source: Mutex::new(self.budget_source),
+                source_status: Mutex::new(self.source_status),
+                org_source: Mutex::new(self.org_source),
                 events: EventLog::new(self.event_window),
                 cli_token: CliToken::generate(),
                 auth: Mutex::new(Auth::default()),
@@ -325,6 +365,8 @@ impl AppState {
             port,
             clock: None,
             event_window: EVENT_WINDOW,
+            pre_open: false,
+            project_opener: None,
             project_db: None,
             project_writer: None,
             pin_check: None,
@@ -420,7 +462,42 @@ impl AppState {
     }
 
     pub(crate) fn project_db(&self) -> Option<PathBuf> {
-        self.shared.project_db.clone()
+        held(&self.shared.project_db)
+    }
+
+    /// Story 5.16: the served folder's project is not open yet.
+    pub(crate) fn is_pre_open(&self) -> bool {
+        self.shared.pre_open.load(Ordering::SeqCst)
+    }
+
+    /// Story 5.16: the opener, if the server was given one.
+    pub(crate) fn project_opener(&self) -> Option<Arc<dyn crate::wizard::ProjectOpener>> {
+        held(&self.shared.project_opener)
+    }
+
+    /// Story 5.16 (AD-32): installs the project `parts` holds in this
+    /// running server, sessions kept, then ends the pre-open state and
+    /// publishes one `project.updated`. What belongs to the server and not
+    /// to a project (the clock, the CLI token, the browser launcher, the
+    /// approval tools) stays as it was built.
+    pub fn open_project(&self, parts: AppStateBuilder) {
+        let s = &self.shared;
+        install(&s.project_db, parts.project_db);
+        install(&s.project_writer, parts.project_writer);
+        install(&s.pin_check, parts.pin_check);
+        install(&s.proposal_applier, parts.proposal_applier);
+        install(&s.config_reloader, parts.config_reloader);
+        install(&s.import_applier, parts.import_applier);
+        install(&s.config_editor, parts.config_editor);
+        install(&s.accounts_desk, parts.accounts_desk);
+        install(&s.model_desk, parts.model_desk);
+        install(&s.run_driver, parts.run_driver);
+        install(&s.budget_source, parts.budget_source);
+        install(&s.source_status, parts.source_status);
+        install(&s.org_source, parts.org_source);
+        s.pre_open.store(false, Ordering::SeqCst);
+        s.events
+            .publish(am_api::EVENT_PROJECT_UPDATED, serde_json::json!({}));
     }
 
     pub(crate) fn project_writer(&self) -> Option<am_store::Writer> {
@@ -453,15 +530,15 @@ impl AppState {
     }
 
     pub(crate) fn budget_source(&self) -> Option<Arc<dyn BudgetSource>> {
-        self.shared.budget_source.clone()
+        held(&self.shared.budget_source)
     }
 
     pub(crate) fn source_status(&self) -> Option<Arc<dyn SourceStatus>> {
-        self.shared.source_status.clone()
+        held(&self.shared.source_status)
     }
 
     pub(crate) fn org_source(&self) -> Option<Arc<dyn OrgSource>> {
-        self.shared.org_source.clone()
+        held(&self.shared.org_source)
     }
 
     pub(crate) fn pin_check(&self) -> Option<Arc<dyn PinCheck>> {
@@ -578,6 +655,9 @@ impl AppState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        // Story 5.16: so do the opener and the drop folders' status.
+        install(&self.shared.project_opener, None);
+        install(&self.shared.source_status, None);
         // Story 4.1: the run driver holds a handle on the store too.
         self.shared
             .run_driver
