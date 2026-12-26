@@ -236,6 +236,12 @@ fn shipped() -> Vec<Route> {
             UiClass,
             crate::accounts::migrate,
         ),
+        // Story 5.24 (AD-15): asks one keyless Account's server.
+        Route::read(
+            "/api/v1/accounts/{id}/health",
+            UiClass,
+            crate::accounts::health,
+        ),
         // Story 5.4 (AD-15, AD-31): the seat's Account › Model picker and
         // "Test this model". The read asks this Mac's local servers.
         Route::read("/api/v1/seats/{id}/models", UiClass, crate::models::models),

@@ -1015,14 +1015,18 @@ pub struct MigrateOfferDto {
 
 /// One Account card. `key` is the masked key only (never more than its last
 /// four characters); `host` the host its calls go to; `state` one of
-/// `ready`, `no-model`, `not-running`, `key-missing`, `key-refused`,
-/// `not-confirmed` (nobody confirmed where its calls go, or a change of it
-/// did not finish; story 5.5b), `unfinished`, `not-in-file` (its record is
-/// live and the Accounts file no longer holds it) and `unknown`, with
-/// `words` when there is something to say and `action` what the card's
+/// `ready`, `checking` (a keyless server the person added, which was not
+/// asked yet: `GET /api/v1/accounts/{id}/health` asks it and answers this
+/// card; story 5.24), `no-model`, `not-running`, `key-missing`,
+/// `key-refused`, `not-confirmed` (nobody confirmed where its calls go, or a
+/// change of it did not finish; story 5.5b), `unfinished`, `not-in-file` (its
+/// record is live and the Accounts file no longer holds it) and `unknown`,
+/// with `words` when there is something to say and `action` what the card's
 /// button does about it. `baseUrl` is the address its entry names, and
 /// `canChange` whether its provider or address can be changed here; beside
 /// `unfinished` it says that where its calls go can be confirmed again.
+/// `builtIn` marks LM Studio's and Ollama's own cards, which no Account of
+/// the file stands behind.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -1040,6 +1044,7 @@ pub struct AccountCardDto {
     pub action: Option<String>,
     pub base_url: Option<String>,
     pub can_change: bool,
+    pub built_in: bool,
 }
 
 /// One place that names an Account, and what to do there before the

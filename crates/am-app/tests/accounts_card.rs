@@ -24,7 +24,8 @@ use am_app::runtime::{OpenRequest, Opened, Places, Prompt, open_project};
 use am_domain::money::{CallPrice, Rate};
 use am_domain::net::{EgressDirectory, HttpMethod};
 use am_domain::{
-    Actor, AuditNote, AuditSink, EgressClient, SecretError, SecretStore, SecretString, Taint, Usage,
+    Actor, AuditNote, AuditSink, BoxFuture, EgressClient, EgressError, HttpRequest, HttpResponse,
+    SecretError, SecretStore, SecretString, Taint, Usage,
 };
 use am_server::{
     AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, AddPlanned, ChangeAsk, ChangeKey,
@@ -166,8 +167,17 @@ impl Env {
     }
 
     fn desk_in(&self, project: Option<ProjectReads>) -> Arc<dyn AccountsDesk> {
-        let (egress, check, checks) =
-            (self.egress.clone(), self.check.clone(), self.checks.clone());
+        self.desk_asking(project, self.check.clone())
+    }
+
+    /// The desk whose one-Account client (the key check's, and story 5.24's
+    /// question to a keyless server) is `check`.
+    fn desk_asking(
+        &self,
+        project: Option<ProjectReads>,
+        check: Arc<dyn EgressClient>,
+    ) -> Arc<dyn AccountsDesk> {
+        let (egress, checks) = (self.egress.clone(), self.checks.clone());
         desk(CardParts {
             places: self.places.clone(),
             identity: not_mounted::identity(),
@@ -183,7 +193,7 @@ impl Env {
                         .lock()
                         .unwrap()
                         .push(CheckClient { directory, secrets });
-                    check.clone() as Arc<dyn EgressClient>
+                    check.clone()
                 },
             ),
             project,
@@ -1772,6 +1782,481 @@ async fn a_hand_written_address_and_name_show_nothing_they_should_not() {
     assert!(named.is_none_or(|c| !c.name.contains('\u{202e}')), "{text}");
 }
 
+// ------------------------------------ a keyless server is asked (story 5.24)
+
+/// What a server does with the question.
+#[derive(Clone)]
+enum Does {
+    /// The connection is refused: nothing runs there.
+    Refuses,
+    /// The connection is taken and no answer ever comes.
+    NeverAnswers,
+    Answers(FakeResponse),
+    /// am-net follows no redirect there, in these words.
+    SentOn(String),
+}
+
+/// The servers of this Mac, by a part of the URL; the last word counts, and
+/// one nobody spoke of refuses the connection. Every request is kept.
+#[derive(Default)]
+struct Servers {
+    does: Mutex<Vec<(String, Does)>>,
+    asked: Mutex<Vec<HttpRequest>>,
+}
+
+impl Servers {
+    fn that(url_part: &str, does: Does) -> Arc<Servers> {
+        let servers = Arc::new(Servers::default());
+        servers.now(url_part, does);
+        servers
+    }
+
+    fn now(&self, url_part: &str, does: Does) {
+        self.does.lock().unwrap().push((url_part.into(), does));
+    }
+
+    fn asked(&self) -> Vec<HttpRequest> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl EgressClient for Servers {
+    fn send(&self, request: HttpRequest) -> BoxFuture<Result<HttpResponse, EgressError>> {
+        self.asked.lock().unwrap().push(request.clone());
+        let does = self
+            .does
+            .lock()
+            .unwrap()
+            .iter()
+            .rfind(|(part, _)| request.url.contains(part))
+            .map_or(Does::Refuses, |(_, does)| does.clone());
+        Box::pin(async move {
+            match does {
+                Does::Refuses => Err(EgressError::Network("connection refused".into())),
+                Does::NeverAnswers => std::future::pending().await,
+                Does::SentOn(words) => Err(EgressError::Blocked(words)),
+                Does::Answers(response) => {
+                    let one = FakeEgress::new();
+                    one.respond("", response);
+                    one.send(request).await
+                }
+            }
+        })
+    }
+}
+
+/// A keyless Account of each provider: its id, its server's address and the
+/// one URL it is asked at.
+struct Keyless {
+    id: &'static str,
+    at: &'static str,
+    models: &'static str,
+}
+
+const LLAMA: Keyless = Keyless {
+    id: "llama",
+    at: "127.0.0.1:8080",
+    models: "http://127.0.0.1:8080/v1/models",
+};
+const OLLA: Keyless = Keyless {
+    id: "olla",
+    at: "127.0.0.1:11500",
+    models: "http://127.0.0.1:11500/v1/models",
+};
+const BOTH: [Keyless; 2] = [LLAMA, OLLA];
+
+/// An env with both keyless Accounts and `cloud`, confirmed and not asked.
+async fn keyless_env() -> Env {
+    let env = env();
+    env.cloud().await;
+    env.add(|| compatible(LLAMA.id, LOOP, true), no_key(false))
+        .await
+        .unwrap();
+    let olla = || AddAsk {
+        provider: "ollama".into(),
+        ..compatible(OLLA.id, "http://127.0.0.1:11500", false)
+    };
+    env.add(olla, no_key(false)).await.unwrap();
+    env.calls();
+    env
+}
+
+async fn health(desk: &Arc<dyn AccountsDesk>, id: &str) -> AccountCardDto {
+    desk.card_health(id.into()).await.map_err(told).unwrap()
+}
+
+fn a_list(body: &str) -> Does {
+    Does::Answers(FakeResponse::json(200, body))
+}
+
+/// `c` is not ready, is `state` in exactly `words`, and can be asked again.
+fn says(c: &AccountCardDto, state: &str, words: &str) {
+    assert_eq!(c.state, state, "{}: {:?}", c.id, c.words);
+    assert_eq!(c.words.as_deref(), Some(words), "{}", c.id);
+    assert_eq!(c.action.as_deref(), Some("Check again"), "{}", c.id);
+}
+
+/// LIST: a confirmed keyless Account is being checked, not ready; the list
+/// sends its server nothing. Only LM Studio's and Ollama's own cards are the
+/// built-in ones.
+#[tokio::test]
+async fn the_list_says_checking_and_asks_no_keyless_server() {
+    let env = keyless_env().await;
+    let servers = Arc::new(Servers::default());
+
+    let all = cards(&env.desk_asking(None, servers.clone())).await;
+
+    for (server, can_change) in [(LLAMA, true), (OLLA, false)] {
+        let c = card(&all, server.id);
+        assert_eq!((c.state.as_str(), &c.words), ("checking", &None));
+        assert_eq!(c.action.as_deref(), Some("Check again"), "{}", server.id);
+        assert_eq!((c.on_this_mac, c.can_change), (true, can_change));
+        assert_eq!(c.host, server.at);
+        assert!(!c.built_in, "{}", server.id);
+    }
+    assert!(!card(&all, "cloud").built_in);
+    for id in ["local-lmstudio", "local-ollama"] {
+        assert!(card(&all, id).built_in, "{id}");
+    }
+    assert!(servers.asked().is_empty());
+    assert!(env.checks.lock().unwrap().is_empty(), "no client is built");
+    for r in env.egress.requests() {
+        assert!(
+            BOTH.iter().all(|server| !r.url.contains(server.at)),
+            "{}",
+            r.url
+        );
+    }
+}
+
+/// READY: a list with a model. One GET at the confirmed address, with no
+/// credential and no Keychain call; nothing is recorded, and the card is the
+/// list's own but for its state: the server's models are not on it.
+#[tokio::test]
+async fn a_server_that_lists_a_model_is_ready_after_one_get() {
+    let env = keyless_env().await;
+    let root = env.project("p", &[("alpha.md", seat("Alpha", LLAMA.id))]);
+    let open = env.open(&root);
+    for server in BOTH {
+        for body in [
+            r#"{"object":"list","data":[{"id":"canary-model"}]}"#,
+            r#"{"data":[{"name":"no id"},{"id":"canary-model (v2)"}]}"#,
+        ] {
+            let servers = Servers::that(server.models, a_list(body));
+            let desk = env.desk_asking(Some(reads(&root, &open)), servers.clone());
+            let listed = card(&cards(&desk).await, server.id).clone();
+            let before = env.state();
+            env.calls();
+            env.checks.lock().unwrap().clear();
+
+            let c = health(&desk, server.id).await;
+
+            let ready = AccountCardDto {
+                state: "ready".into(),
+                ..listed
+            };
+            assert_eq!(c, ready, "{}: {body}", server.id);
+            assert_eq!(c.words, None);
+            let asked = servers.asked();
+            assert_eq!(asked.len(), 1, "one request");
+            assert_eq!(asked[0].method, HttpMethod::Get);
+            assert_eq!(asked[0].url, server.models);
+            assert!(asked[0].auth.is_none(), "no credential");
+            assert!(asked[0].body.is_empty());
+            assert!(env.calls().is_empty(), "no Keychain call");
+            assert_eq!(env.state(), before, "nothing recorded");
+
+            // Its client knows this one Account, and no key.
+            let checks = env.checks.lock().unwrap();
+            assert_eq!(checks.len(), 1);
+            let CheckClient { directory, secrets } = &checks[0];
+            let at = directory.account_endpoint(server.id).expect("its endpoint");
+            assert_eq!(format!("{}:{}", at.host, at.port), server.at);
+            assert!(directory.account_endpoint("cloud").is_none());
+            assert!(secrets.get(server.id).ok().flatten().is_none());
+        }
+    }
+}
+
+/// STOPPED: nothing runs there. The card says what to start, and the same
+/// question once it runs says ready.
+#[tokio::test]
+async fn a_stopped_server_is_not_running_until_it_is_started() {
+    let env = keyless_env().await;
+    let words = [
+        "The server at 127.0.0.1:8080 is not answering on this Mac. Start it, then Check again.",
+        "Ollama is not answering at 127.0.0.1:11500 on this Mac. Start it there, then Check again.",
+    ];
+    for (server, words) in BOTH.into_iter().zip(words) {
+        let servers = Arc::new(Servers::default());
+        let desk = env.desk_asking(None, servers.clone());
+
+        says(&health(&desk, server.id).await, "not-running", words);
+
+        servers.now(server.models, a_list(r#"{"data":[{"id":"m"}]}"#));
+        let c = health(&desk, server.id).await;
+        assert_eq!((c.state.as_str(), &c.words), ("ready", &None));
+        assert_eq!(servers.asked().len(), 2, "asked again");
+    }
+}
+
+/// SILENT: no answer, or one that stops in its body, is given up after at
+/// most 3 s. The list and another server's card do not wait for it.
+#[tokio::test(start_paused = true)]
+async fn a_silent_server_delays_its_own_card_only_and_at_most_three_seconds() {
+    let env = keyless_env().await;
+    let stops = FakeResponse::json(200, r#"{"data":[{"id":"m"}"#).hanging();
+    for silence in [Does::NeverAnswers, Does::Answers(stops)] {
+        let servers = Servers::that(LLAMA.models, silence);
+        servers.now(OLLA.models, a_list(r#"{"data":[{"id":"m"}]}"#));
+        let desk = env.desk_asking(None, servers.clone());
+        let started = tokio::time::Instant::now();
+        let soon = Duration::from_millis(500);
+
+        let silent = async {
+            let c = health(&desk, LLAMA.id).await;
+            (c, started.elapsed())
+        };
+        let others = async {
+            let all = cards(&desk).await;
+            assert_eq!(card(&all, LLAMA.id).state, "checking");
+            assert_eq!(health(&desk, OLLA.id).await.state, "ready");
+            started.elapsed()
+        };
+        let ((c, silent), others) = tokio::join!(silent, others);
+
+        says(
+            &c,
+            "not-running",
+            "The server at 127.0.0.1:8080 is not answering on this Mac. Start it, then Check again.",
+        );
+        assert!(silent <= Duration::from_millis(3_100), "{silent:?}");
+        assert!(others < soon, "{others:?}");
+    }
+}
+
+/// NO_MODEL: a list with nothing in it, as Ollama has sent it too.
+#[tokio::test]
+async fn a_server_with_no_model_says_what_to_do() {
+    let env = keyless_env().await;
+    let words = [
+        "The server at 127.0.0.1:8080 is running, but it lists no model. Load one there, then Check again.",
+        "Ollama is running at 127.0.0.1:11500, but no model is pulled. Run OLLAMA_HOST=127.0.0.1:11500 ollama pull <model>, then Check again.",
+    ];
+    for (server, words) in BOTH.into_iter().zip(words) {
+        for body in [r#"{"data":[]}"#, r#"{"object":"list","data":null}"#] {
+            let servers = Servers::that(server.models, a_list(body));
+            let desk = env.desk_asking(None, servers);
+            says(&health(&desk, server.id).await, "no-model", words);
+        }
+    }
+}
+
+/// STATUS: named by its number alone. The body, which echoes a canary, is
+/// not read: one that never ends is not waited for.
+#[tokio::test(start_paused = true)]
+async fn an_error_status_is_named_and_its_body_is_not_read() {
+    let env = keyless_env().await;
+    let echo = format!(r#"{{"error":{{"message":"canary body {KEY}"}}}}"#);
+    for server in BOTH {
+        for status in [500, 401, 403] {
+            let answer = FakeResponse::json(status, &echo).hanging();
+            let servers = Servers::that(server.models, Does::Answers(answer));
+            let desk = env.desk_asking(None, servers);
+            let before = env.state();
+            let started = tokio::time::Instant::now();
+
+            let c = health(&desk, server.id).await;
+
+            assert!(started.elapsed() < Duration::from_secs(1), "{status}");
+            let begins = format!(
+                "The server at {} answered HTTP {status} instead of its model list.",
+                server.at
+            );
+            if status == 500 {
+                says(
+                    &c,
+                    "unknown",
+                    &format!("{begins} Check it, then Check again."),
+                );
+            } else {
+                let words = c.words.clone().unwrap_or_default();
+                says(&c, "unknown", &words);
+                assert!(words.starts_with(&begins), "{words}");
+                assert!(words.contains("key"), "it asks for one: {words}");
+                assert!(words.ends_with("then Check again."), "{words}");
+            }
+            let shown = format!("{c:?}");
+            assert!(!shown.contains("canary body"), "{shown}");
+            no_canary("the card", &shown);
+            assert_eq!(env.state(), before, "nothing recorded");
+        }
+    }
+}
+
+/// NOT_A_LIST: something else answers there. It is not ready, and not a
+/// server with no model either.
+#[tokio::test]
+async fn an_answer_that_is_no_model_list_is_not_known() {
+    let env = keyless_env().await;
+    let long = "m".repeat(1 << 20);
+    let too_long = format!(r#"{{"data":[{{"id":"m"}},{{"id":"{long}"}}]}}"#);
+    for server in BOTH {
+        for body in [
+            "<!doctype html><title>canary page</title>",
+            "{}",
+            "[]",
+            r#"{"data":[{"name":"canary page"}]}"#,
+            r#"{"data":[{"id":""},{"id":7}]}"#,
+            r#"{"data":[{"id":"cut"#,
+            &too_long,
+        ] {
+            let servers = Servers::that(server.models, a_list(body));
+            let desk = env.desk_asking(None, servers);
+            let c = health(&desk, server.id).await;
+            says(
+                &c,
+                "unknown",
+                &format!(
+                    "Something answers at {}, but not with a model list. Check what runs there, then Check again.",
+                    server.at
+                ),
+            );
+            assert!(!format!("{c:?}").contains("canary page"));
+        }
+    }
+}
+
+/// REDIRECT: said, and where to is not: that address is the server's text.
+#[tokio::test]
+async fn a_server_that_sends_the_request_on_is_not_known() {
+    let env = keyless_env().await;
+    for server in BOTH {
+        let blocked = format!("a redirect to https://elsewhere.example/{KEY} is not followed");
+        let servers = Servers::that(server.models, Does::SentOn(blocked));
+        let desk = env.desk_asking(None, servers.clone());
+        let c = health(&desk, server.id).await;
+        says(
+            &c,
+            "unknown",
+            &format!(
+                "The server at {} sent the request on to an address the app does not follow. Check it, then Check again.",
+                server.at
+            ),
+        );
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("elsewhere"), "{shown}");
+        no_canary("the card", &shown);
+        assert_eq!(servers.asked().len(), 1, "one request");
+    }
+}
+
+/// OWN_PORT: the app itself now listens on the Account's port. It does not
+/// ask itself.
+#[tokio::test]
+async fn a_server_whose_port_is_now_the_apps_own_is_not_asked() {
+    for (server, port) in [(LLAMA, 8080), (OLLA, 11_500)] {
+        let env = keyless_env().await;
+        let servers = Servers::that(server.models, a_list(r#"{"data":[{"id":"m"}]}"#));
+        let desk = env.desk_asking(None, servers.clone());
+        am_app::runtime::record_serving(&env.places.app_data, port).unwrap();
+
+        let c = health(&desk, server.id).await;
+
+        am_app::runtime::clear_serving(&env.places.app_data);
+        let words = c.words.clone().unwrap_or_default();
+        says(&c, "unknown", &words);
+        let lower = words.to_lowercase();
+        assert!(
+            lower.contains(&format!("own server is listening on port {port}")),
+            "{words}"
+        );
+        assert!(lower.contains("nothing was sent"), "{words}");
+        assert!(words.ends_with("then Check again."), "{words}");
+        assert!(servers.asked().is_empty(), "nothing was sent");
+    }
+}
+
+/// KEYED: an Account with a key is not asked, on this Mac or off it, and
+/// its key is not touched.
+#[tokio::test]
+async fn an_account_with_a_key_is_refused_unasked() {
+    let env = env();
+    env.cloud().await;
+    env.add(router, unchecked(EARLIER)).await.unwrap();
+    let near = || compatible("near", "http://127.0.0.1:9090/v1", false);
+    env.add(near, unchecked(EARLIER)).await.unwrap();
+    let servers = Arc::new(Servers::default());
+    let desk = env.desk_asking(None, servers.clone());
+    env.calls();
+    for id in ["cloud", "router", "near"] {
+        let refused = desk.card_health(id.into()).await.expect_err(id);
+        assert!(refused.kind == AccountRefusalKind::Invalid, "{id}");
+        assert!(!refused.words.is_empty(), "{id}");
+    }
+    assert!(servers.asked().is_empty() && env.egress.requests().is_empty());
+    assert!(env.calls().is_empty(), "no Keychain call");
+}
+
+/// NOT_ASKED: an Account no person has confirmed, one whose removal did not
+/// finish and one whose file was edited by hand keep the list's card.
+#[tokio::test]
+async fn an_account_that_is_not_in_order_keeps_its_card_unasked() {
+    type Make = fn(&Env);
+    let cases: [(&str, &str, Make); 3] = [
+        ("mine", "not-confirmed", |env| {
+            unconfirmed(
+                env,
+                "  - id: mine\n    provider: openai-compatible\n    base_url: http://127.0.0.1:9191/v1\n",
+            );
+        }),
+        ("llama", "unfinished", |env| {
+            started_by_the_cli(env, "llama")
+        }),
+        ("llama", "unknown", |env| {
+            let moved = env.text().replace(LOOP, "http://127.0.0.1:8181/v1");
+            std::fs::write(env.places.user.accounts_file(), moved).unwrap();
+        }),
+    ];
+    for (id, state, make) in cases {
+        let env = keyless_env().await;
+        make(&env);
+        let servers = Servers::that("127.0.0.1", a_list(r#"{"data":[{"id":"m"}]}"#));
+        let desk = env.desk_asking(None, servers.clone());
+        let listed = card(&cards(&desk).await, id).clone();
+        assert_eq!(listed.state, state, "{:?}", listed.words);
+        env.calls();
+
+        assert_eq!(health(&desk, id).await, listed);
+
+        assert!(servers.asked().is_empty(), "{state}: nothing was sent");
+        assert!(env.calls().is_empty(), "{state}: no Keychain call");
+    }
+}
+
+/// GONE: an id nobody has, one the file has lost, and the two local servers
+/// this Mac's file never holds.
+#[tokio::test]
+async fn an_id_the_file_does_not_hold_is_not_found_and_not_asked() {
+    let env = env();
+    env.cloud().await;
+    let without = env.text();
+    env.add(|| compatible(LLAMA.id, LOOP, true), no_key(false))
+        .await
+        .unwrap();
+    edited_by_hand(&env, &without);
+    let servers = Arc::new(Servers::default());
+    let desk = env.desk_asking(None, servers.clone());
+    env.calls();
+    for id in ["nobody", LLAMA.id, "local-lmstudio", "local-ollama", ""] {
+        let refused = desk.card_health(id.into()).await.expect_err(id);
+        assert!(refused.kind == AccountRefusalKind::NotFound, "{id}");
+        assert!(!refused.words.is_empty(), "{id}");
+    }
+    assert!(servers.asked().is_empty() && env.egress.requests().is_empty());
+    assert!(env.calls().is_empty(), "no Keychain call");
+}
+
 // --------------------------------------------------------------- KEY_REVOKED
 
 /// Journals one call of `account` as the engine does: settled with the
@@ -2347,9 +2832,10 @@ async fn a_cut_write_of_another_account_leaves_a_confirmed_one_its_change() {
         .unwrap();
 
         let all = cards(&env.desk()).await;
-        for id in ["cloud", "llama"] {
+        // Story 5.24: a keyless server is not Ready before it is asked.
+        for (id, state) in [("cloud", "ready"), ("llama", "checking")] {
             let c = card(&all, id);
-            assert_eq!((c.state.as_str(), &c.words), ("ready", &None), "{id}");
+            assert_eq!((c.state.as_str(), &c.words), (state, &None), "{id}");
         }
     }
 }
