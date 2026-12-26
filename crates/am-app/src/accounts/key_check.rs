@@ -7,6 +7,9 @@
 //! its key store is this one key in memory, so no Keychain entry is made or
 //! read. am-net follows no redirect to another host. The caller learns the
 //! status and the model ids of a 200; an error's body is never read.
+//!
+//! Story 5.24: [`ask`] is that request. A keyless Account's card
+//! ([`super::server_health`]) asks its server with it too.
 
 use std::time::Duration;
 
@@ -174,8 +177,7 @@ impl SecretStore for OneKey {
     }
 }
 
-/// Asks `endpoint` for its models as the Account `id` of `provider`, with
-/// `key` (none for a keyless server on this Mac).
+/// Asks `endpoint` about `key`, as [`ask`] does.
 async fn check(
     egress: &KeyedEgressFactory,
     places: &Places,
@@ -184,6 +186,40 @@ async fn check(
     endpoint: &AccountEndpoint,
     key: Option<&SecretString>,
 ) -> Checked {
+    match ask(egress, places, id, provider, endpoint, key, WITHIN).await {
+        Asked::Status(status) => Checked::Status(status, Vec::new()),
+        Asked::List(body) => Checked::Status(200, models(&body, Limits::default())),
+        Asked::Moved | Asked::Silent | Asked::Unusable => Checked::NoAnswer,
+    }
+}
+
+/// How the one request ended.
+pub(super) enum Asked {
+    /// This HTTP status, not 200. The body was not read.
+    Status(u16),
+    /// A 200 with this body: empty when it was too long or cut short.
+    List(Vec<u8>),
+    /// am-net blocked it: a redirect to an address the app does not follow,
+    /// or an address refused before anything was sent.
+    Moved,
+    /// Nothing answered, or not `within` the time given.
+    Silent,
+    /// An answer nothing can be read from.
+    Unusable,
+}
+
+/// Asks `endpoint` for its models as the Account `id` of `provider`, with
+/// `key` (none for a keyless server on this Mac), its whole answer `within`
+/// that time.
+pub(super) async fn ask(
+    egress: &KeyedEgressFactory,
+    places: &Places,
+    id: &str,
+    provider: &str,
+    endpoint: &AccountEndpoint,
+    key: Option<&SecretString>,
+    within: Duration,
+) -> Asked {
     let directory = OneAccount {
         id: id.to_string(),
         endpoint: endpoint.to_domain(),
@@ -225,19 +261,21 @@ async fn check(
         account: id.to_string(),
         seat: None,
     });
-    let limits = Limits::default();
     let answer = async {
-        let response = client.send(request).await.ok()?;
-        if response.status != 200 {
-            return Some(Checked::Status(response.status, Vec::new()));
+        match client.send(request).await {
+            Ok(response) if response.status != 200 => Asked::Status(response.status),
+            Ok(response) => {
+                let max = Limits::default().max_body;
+                Asked::List(read(response.body.as_ref(), max).await)
+            }
+            Err(EgressError::Blocked(_)) => Asked::Moved,
+            Err(EgressError::Network(_)) => Asked::Silent,
+            Err(_) => Asked::Unusable,
         }
-        let body = read(response.body.as_ref(), limits.max_body).await;
-        Some(Checked::Status(200, models(&body, limits)))
     };
-    match tokio::time::timeout(WITHIN, answer).await {
-        Ok(Some(checked)) => checked,
-        Ok(None) | Err(_) => Checked::NoAnswer,
-    }
+    tokio::time::timeout(within, answer)
+        .await
+        .unwrap_or(Asked::Silent)
 }
 
 /// The body up to `max` bytes; empty when it is longer or cut short (the

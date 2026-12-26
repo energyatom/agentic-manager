@@ -41,10 +41,27 @@ const card = (over: Partial<AccountCardDto>): AccountCardDto => ({
   models: ["model-a"],
   usedBy: [],
   action: "Check again",
+  baseUrl: null,
+  canChange: false,
+  builtIn: true,
   ...over,
 });
 const OFF = card({ state: "not-running", models: [] });
 const EMPTY = card({ state: "no-model", models: [] });
+/** A keyless server the person added, as the list gives it: not asked yet. */
+const bench = (state = "checking") =>
+  card({
+    id: "bench",
+    provider: "openai-compatible",
+    name: "bench",
+    host: "127.0.0.1:8080",
+    state,
+    models: [],
+    baseUrl: "http://127.0.0.1:8080/v1",
+    canChange: true,
+    builtIn: false,
+  });
+const BENCH_HEALTH = "/api/v1/accounts/bench/health";
 
 const json = (code: number, body: unknown) => new Response(JSON.stringify(body), { status: code });
 
@@ -55,6 +72,8 @@ function rig(first: ProjectStatusDto) {
     /** What `GET /api/v1/wizard` answers in place of `facts`. */
     wizard: null as (() => Response) | null,
     cards: [OFF],
+    /** What asking `bench`'s server answers (story 5.24's route). */
+    health: (() => json(200, bench("not-running"))) as () => Response | Promise<Response>,
     /** What a post answers, by path. */
     posts: {} as Record<string, () => Response>,
   };
@@ -86,6 +105,7 @@ function rig(first: ProjectStatusDto) {
       if (path === "/api/v1/accounts") {
         return json(200, { cards: server.cards, defaultModel: null, pricesUpdated: null, problem: null });
       }
+      if (path === BENCH_HEALTH) return server.health();
       if (path === "/api/v1/org") return json(200, { company: "Example Co", teams: [], seats: [] });
       return json(404, { code: "not-found", message: "no such route" });
     },
@@ -316,7 +336,16 @@ describe("step 2", () => {
 
   it("says every state in its own words, never the card's", async () => {
     const { server } = rig(AT_TWO);
-    const states = ["no-model", "not-running", "key-missing", "key-refused", "unfinished", "not-in-file", "unknown"];
+    const states = [
+      "no-model",
+      "not-running",
+      "key-missing",
+      "key-refused",
+      "not-confirmed",
+      "unfinished",
+      "not-in-file",
+      "unknown",
+    ];
     server.cards = [
       EMPTY,
       card({ id: "local-ollama", name: "Ollama", state: "no-model" }),
@@ -325,8 +354,99 @@ describe("step 2", () => {
     await settle();
     expect(screen.getByText(/^LM Studio is running, but no model is loaded\./)).toBeTruthy();
     expect(screen.getByText(/^Ollama is running, but no model /)).toBeTruthy();
+    expect(screen.getByText(/^Nobody confirmed where its calls go\./)).toBeTruthy();
     const text = document.body.textContent.toLowerCase();
     for (const word of ["terminal", "command", "agentic "]) expect(text).not.toContain(word);
+  });
+
+  // Story 5.24: a keyless server the person added is ready only once asked.
+  it("counts a keyless server only once it answered that it is ready", async () => {
+    const { server, sent, gets } = rig(AT_TWO);
+    server.cards = [OFF, bench()];
+    let answer: (response: Response) => void = () => {};
+    server.health = () => new Promise((resolve) => (answer = resolve));
+    await settle();
+    expect(asked(gets, BENCH_HEALTH)).toBe(1);
+    expect(screen.getByText("Checking…")).toBeTruthy();
+    expect(screen.queryByText("Ready")).toBeNull();
+    expect(next().disabled).toBe(true);
+    await pass(LOOK_AGAIN_MS * 3);
+    expect(asked(gets, BENCH_HEALTH), "it is still being asked").toBe(1);
+    answer(json(200, bench("ready")));
+    await settle();
+    expect(screen.getByText("Ready")).toBeTruthy();
+    expect(next().disabled).toBe(false);
+    expect(sent, "only Detect again moves on").toEqual([]);
+    await pass(LOOK_AGAIN_MS * 3);
+    expect(asked(gets, BENCH_HEALTH), "a model works: nothing more to look for").toBe(1);
+  });
+
+  it("asks a stopped keyless server again, and says so meanwhile", async () => {
+    const { server, gets } = rig(AT_TWO);
+    server.cards = [OFF, bench()];
+    await settle();
+    const stopped = "It is not answering. Start it, then Check again.";
+    expect(screen.getByText(stopped)).toBeTruthy();
+    expect(next().disabled).toBe(true);
+    let answer: (response: Response) => void = () => {};
+    server.health = () => new Promise((resolve) => (answer = resolve));
+    await pass(LOOK_AGAIN_MS);
+    expect(asked(gets, BENCH_HEALTH)).toBe(2);
+    expect(screen.getByText(stopped), "what it last said stays while it is asked").toBeTruthy();
+    answer(json(422, { code: "invalid", message: "Run this in a terminal." }));
+    await settle();
+    expect(screen.getByText("It could not be checked.")).toBeTruthy();
+    expect(next().disabled).toBe(true);
+    server.health = () => json(200, bench("ready"));
+    await press("Check again");
+    expect(next().disabled).toBe(false);
+  });
+
+  it("moves on by itself after Detect again once a keyless server answers", async () => {
+    const { server, sent } = rig(AT_TWO);
+    complete(server);
+    await settle();
+    server.cards = [OFF, bench()];
+    await press("Detect again");
+    expect(sent, "it is not answering").toEqual([]);
+    server.health = () => json(200, bench("ready"));
+    await pass(LOOK_AGAIN_MS);
+    expect(sent).toEqual([{ path: "/api/v1/wizard/complete", body: { step: 2 } }]);
+    expect(inShell()).toBe(true);
+  });
+
+  it("goes on looking after a health answer that was cut off", async () => {
+    const { server } = rig(AT_TWO);
+    server.cards = [OFF, bench()];
+    server.health = () => new Response("{", { status: 200, headers: { "content-type": "application/json" } });
+    await settle();
+    expect(screen.getByText("It could not be checked.")).toBeTruthy();
+    server.health = () => json(200, bench("ready"));
+    await pass(LOOK_AGAIN_MS);
+    expect(next().disabled).toBe(false);
+  });
+
+  it("drops a health answer that a newer look has replaced", async () => {
+    const { server } = rig(AT_TWO);
+    server.cards = [OFF, bench()];
+    let late: (response: Response) => void = () => {};
+    server.health = () => new Promise((resolve) => (late = resolve));
+    await settle();
+    server.health = () => json(200, bench("not-running"));
+    await press("Check again");
+    late(json(200, bench("ready")));
+    await settle();
+    expect(screen.queryByText("Ready")).toBeNull();
+    expect(next().disabled).toBe(true);
+  });
+
+  it("is not held up by a slow keyless server when another model works", async () => {
+    const { server } = rig(AT_TWO);
+    server.cards = [card({}), bench()];
+    server.health = () => new Promise(() => {});
+    await settle();
+    expect(next().disabled).toBe(false);
+    expect(screen.getByText("Checking…")).toBeTruthy();
   });
 
   it("lists each built-in with what does it, starting until it is ready", async () => {

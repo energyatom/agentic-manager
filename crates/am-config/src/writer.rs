@@ -54,7 +54,7 @@
 //! the one file the writer ever removes, as a `removal` entry whose intent
 //! is committed before the unlink (reconcile treats an absent file as
 //! written). [`ConfigWriter::restore_legacy_accounts`] puts that file back
-//! byte for byte from a backup (`accounts migrate --rollback`), as a
+//! byte for byte from a backup (the card's *Put the old file back…*), as a
 //! `create`. Both are for the owner only, and only in a project.
 //!
 //! Story 1.10 (AD-7): the owner's accept of migration offers (see `migrate`)
@@ -394,11 +394,18 @@ pub struct ConfigWriter {
     /// Runs each intent, write and commit sequence alone.
     serial: Mutex<()>,
     own: Mutex<VecDeque<(String, String)>>,
+    /// The Accounts whose calls stay on this Mac, for the guard's
+    /// classification (story 5.5b, DR-400), read at each write; none unless
+    /// [`ConfigWriter::with_local_accounts`] names them.
+    local_accounts: Option<LocalAccounts>,
     #[cfg(feature = "test-support")]
     fail: Mutex<Option<FailPoint>>,
     #[cfg(feature = "test-support")]
     after_classify: Mutex<Option<ClassifyHook>>,
 }
+
+/// The ids of the Accounts whose calls stay on this Mac now.
+pub type LocalAccounts = Arc<dyn Fn() -> BTreeSet<String> + Send + Sync>;
 
 /// The test-only hook run right after the guard classified a write.
 #[cfg(feature = "test-support")]
@@ -434,6 +441,7 @@ impl ConfigWriter {
             history,
             serial: Mutex::new(()),
             own: Mutex::new(VecDeque::new()),
+            local_accounts: None,
             #[cfg(feature = "test-support")]
             fail: Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -469,11 +477,30 @@ impl ConfigWriter {
             history,
             serial: Mutex::new(()),
             own: Mutex::new(VecDeque::new()),
+            local_accounts: None,
             #[cfg(feature = "test-support")]
             fail: Mutex::new(None),
             #[cfg(feature = "test-support")]
             after_classify: Mutex::new(None),
         })
+    }
+
+    /// This writer, told which Accounts' calls stay on this Mac (story 5.5b,
+    /// DR-400): its writes change no Account, so the set holds on both sides
+    /// of each. `ids` is asked at each write, as an Account may move
+    /// meanwhile. An import stays with the stricter reading.
+    pub fn with_local_accounts(mut self, ids: LocalAccounts) -> ConfigWriter {
+        self.local_accounts = Some(ids);
+        self
+    }
+
+    /// A plain write's [`Patch`], with this writer's local Accounts.
+    fn plain(&self) -> Patch {
+        let ids = self
+            .local_accounts
+            .as_ref()
+            .map_or_else(BTreeSet::new, |ids| ids());
+        Patch::plain().with_local_accounts(ids.clone(), ids)
     }
 
     /// The kind of `file` this writer writes: the user Accounts file only
@@ -661,7 +688,7 @@ impl ConfigWriter {
             return Err(WriteError::Secret { file, lines });
         }
         self.step_checks(&file, &before, &after)?;
-        let (audit, tracked) = self.guard(&file, &after, Some(consent), &Patch::plain())?;
+        let (audit, tracked) = self.guard(&file, &after, Some(consent), &self.plain())?;
         self.write_step_bound(
             actor,
             &file,
@@ -758,7 +785,7 @@ impl ConfigWriter {
     /// new file has an error it does not have now, and when the volume
     /// refuses hard links. Missing parent folders are created.
     pub fn create(&self, actor: Actor, create: ConfigCreate) -> Result<HistoryEntry, WriteError> {
-        self.create_with(actor, create, None, &Patch::plain())
+        self.create_with(actor, create, None, &self.plain())
     }
 
     /// [`ConfigWriter::create`], refused (story 4.17, AD-15) when the new
@@ -1207,13 +1234,13 @@ impl ConfigWriter {
         }
         if !moved.is_empty() {
             why.push(format!(
-                "change the provider or address of the Account {}, which is confirmed only with `agentic accounts change <id>` (a new key when the provider changes)",
+                "change the provider or address of the Account {}, which is confirmed only on the Account card in Models & Costs (with a new key when the provider changes)",
                 named(moved)
             ));
         }
         if !rekeyed.is_empty() {
             why.push(format!(
-                "add or remove the `secret_ref` of the Account {} (whether its calls carry a key), which is confirmed only with `agentic accounts change <id>`",
+                "add or remove the `secret_ref` of the Account {} (whether its calls carry a key), which is confirmed only on the Account card in Models & Costs",
                 named(rekeyed)
             ));
         }
@@ -1297,7 +1324,7 @@ impl ConfigWriter {
         // has the record of a removal that left the file as it was (4.52).
         if self.user && entry.before == entry.after {
             return Err(WriteError::BadEdit(format!(
-                "{}: entry {} is a confirmation that changed nothing in the file (a replaced key, an Account confirmed again, or a step of a removal), and a replaced or deleted key is not kept, so it cannot be undone; use `agentic accounts change <id>` in a terminal (with `--new-key` to type another key), or add an Account that was removed again on the Account card in Models & Costs",
+                "{}: entry {} is a confirmation that changed nothing in the file (a replaced key, an Account confirmed again, or a step of a removal), and a replaced or deleted key is not kept, so it cannot be undone; change the Account, replace its key or add a removed one again on the Account card in Models & Costs",
                 entry.file, entry.id
             )));
         }
@@ -1855,7 +1882,7 @@ impl ConfigWriter {
         Ok(self.history.commit_entry(actor, id)?)
     }
 
-    /// Story 2.13 (`accounts migrate --rollback`; AD-15, AD-16): re-creates
+    /// Story 2.13 (*Put the old file back…*; AD-15, AD-16): re-creates
     /// the project's old `models/accounts.yaml` holding exactly `bytes` (a
     /// backup's, never emitted canonically), as a `create` entry placed
     /// without replacing anything, for the owner only and only in a
@@ -2200,7 +2227,7 @@ impl ConfigWriter {
     ) -> Result<HistoryEntry, WriteError> {
         Self::refuse_agent(&actor)?;
         self.step_checks(file, &change.before, &change.after)?;
-        let (notes, tracked) = self.guard(file, &change.after, consent, &Patch::plain())?;
+        let (notes, tracked) = self.guard(file, &change.after, consent, &self.plain())?;
         change.audit.extend(notes);
         self.write_step(actor, file, change, tracked)
     }
@@ -3078,14 +3105,14 @@ fn insert_after_schema_version(text: &str, line: &str) -> Option<String> {
 }
 
 /// Refuses an Undo or Restore of a `removal` entry (story 2.13): the one
-/// way back is `agentic accounts migrate --rollback`, which re-creates the
-/// file byte for byte from its backup.
+/// way back is Put the old file back… on the Account card, which re-creates
+/// the file byte for byte from its backup.
 fn refuse_removal(entry: &HistoryEntry, action: &str) -> Result<(), WriteError> {
     if entry.kind != HistoryKind::Removal {
         return Ok(());
     }
     Err(WriteError::BadEdit(format!(
-        "{}: entry {} removed the file when its Accounts moved to this Mac, so an {action} of it is refused; put the file back with `agentic accounts migrate --project <folder> --rollback`, which re-creates it from its backup",
+        "{}: entry {} removed the file when its Accounts moved to this Mac, so an {action} of it is refused; use Put the old file back… on the Account card in Models & Costs, which re-creates it from its backup",
         entry.file, entry.id
     )))
 }

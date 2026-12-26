@@ -16,6 +16,7 @@ import { WideningDialog } from "../confirm/WideningDialog";
 import type { EditsStore } from "./edits";
 import { Chips, ModelPicker } from "./ModelPicker";
 import { confirmPick, errorWords, pick, type Picked, type PickReview, readable, seatPath, type Slot } from "./models";
+import { afterPress } from "./press";
 import "./models.css";
 
 export interface BrainProps {
@@ -146,7 +147,7 @@ export function ModelSection({
 
   const choose = async (slot: Slot, choice: ModelRefDto | null) => {
     setError(null);
-    const done = await write((sha) => pick(api, waiter, seatId, slot, choice, sha));
+    const done = await write((sha) => afterPress(pick(api, waiter, seatId, slot, choice, sha)));
     if (done.kind === "refused") setError(done.words);
     if (done.kind === "review") {
       setRefusal(null);
@@ -247,7 +248,7 @@ export function ModelSection({
             className="button-secondary model-alone"
             onClick={() => {
               setError(null);
-              void onReview().then(setError);
+              void afterPress(onReview()).then(setError);
             }}
           >
             Review where its calls go…

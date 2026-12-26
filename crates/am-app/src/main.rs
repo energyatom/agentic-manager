@@ -9,12 +9,10 @@
 //! - `agentic validate [--template] [<folder>]` (exit 0 no errors, 1 errors, 2 usage or no folder)
 //! - `agentic audit export <project> [--out <file>]`, `agentic audit verify <file>`
 //!   (exit 0 OK, 1 failure or a broken chain, 2 usage)
-//! - `agentic accounts change <id>`, `list`, `test <id> [--model M]` (story
-//!   2.1, AD-15; since story 2.12 no project, and since story 5.5a Accounts
-//!   are added and removed on the Account card in Models & Costs only),
-//!   and `migrate --project <folder> [--as <old>=<new>]... [--dry-run |
-//!   --rollback]` (story 2.13: a project's old `models/accounts.yaml` to this
-//!   Mac's Accounts; only in a terminal, `--dry-run` anywhere)
+//! - `agentic accounts change <id> --new-key`, `list`, `test <id> [--model
+//!   M]`, `probe` and `chips` (story 2.1, AD-15; since story 2.12 no project;
+//!   since stories 5.5a and 5.5b Accounts are added, removed, changed,
+//!   confirmed and migrated on the Account card in Models & Costs only)
 //! - `agentic run <workflow> [--project <folder>]` (epic 3 story 1: one run of
 //!   a configured workflow, only in a terminal; exit 0 succeeded, 1 failed or
 //!   refused, 2 usage) and `agentic status [--project <folder>]` (the runs,
@@ -256,7 +254,7 @@ async fn app_main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts change|list|test|migrate|probe|chips | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic sources load <id> | agentic export <team> --out <path> | agentic import <folder|file.zip> | agentic doctor --sandbox | agentic service install|uninstall|status | agentic open [--item <id>] | agentic projects forget [--project <id|path>] | agentic spike c3|c7",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts list|test|probe|chips | agentic accounts change <id> --new-key | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic sources load <id> | agentic export <team> --out <path> | agentic import <folder|file.zip> | agentic doctor --sandbox | agentic service install|uninstall|status | agentic open [--item <id>] | agentic projects forget [--project <id|path>] | agentic spike c3|c7",
             );
             std::process::exit(2);
         }
@@ -383,7 +381,7 @@ fn projects(args: &[String]) -> i32 {
     am_app::cli::projects(args, ctx, &mut std::io::stdout(), &mut std::io::stderr())
 }
 
-/// `agentic accounts change|list|test|migrate|probe|chips` (stories 2.1, 2.13; AD-15): the command
+/// `agentic accounts change|list|test|probe|chips` (story 2.1; AD-15): the command
 /// with the owner's side ([`owner_side`]), the Keychain and `am-net`'s
 /// client over the directory and audit sink the command hands it.
 async fn accounts(args: &[String]) -> i32 {

@@ -32,7 +32,8 @@
 //!   caller; one per 10 s, each audited.
 //! - story 5.5a: `/api/v1/accounts` (UI class), this Mac's Accounts through
 //!   am-app's [`AccountsDesk`]; an add and a remove take two calls and a
-//!   confirm token.
+//!   confirm token. Story 5.24: `/api/v1/accounts/{id}/health` asks one
+//!   keyless Account's server.
 //! - story 5.4: a seat's models, its pick and "Test this model" (UI class),
 //!   through am-app's [`ModelDesk`]; a pick that widens takes two calls and
 //!   a confirm token.
@@ -78,8 +79,9 @@ use axum::Router;
 use tokio::net::TcpListener;
 
 pub use accounts::{
-    AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, AddPlanned, KeyStep, NewKey,
-    RemoveAsk, RemovePlanned, ReplaceAsk, ReplacePlanned,
+    AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, AddPlanned, ChangeAsk, ChangeKey,
+    ChangePlanned, KeyStep, MigrateAsk, MigratePlanned, NewKey, RemoveAsk, RemovePlanned,
+    ReplaceAsk, ReplacePlanned,
 };
 pub use config_edit::{ConfigEditor, EditRefusal, EditRefusalKind};
 pub use events::{EventLog, watch_runs};

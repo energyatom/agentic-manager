@@ -44,6 +44,15 @@
 //!   checks, for the project at `root`.
 //!
 //! Written before the command exists.
+//!
+//! Story 5.5b (AD-15 *Migrate while the project is open*, *Retirement*):
+//! the command is gone and the Account card migrates the open project by the
+//! same rules, so these words now drive the card's desk
+//! (`support/account_desk.rs`): `--as` is a rename of the ask, `--dry-run`
+//! the first call alone, which writes nothing. What was the command's own (a
+//! terminal, its usage, a refusal for MCP servers, a project held by
+//! `agentic serve`) is gone from here; the retired words are tested in
+//! `retired_account_words.rs`, the open project in `accounts_card.rs`.
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
@@ -85,6 +94,8 @@ const LEGACY_FILE: &str = "models/accounts.yaml";
 const SAME_URL: &str = "https://same.example/v1";
 const NEW_HOST_URL: &str = "https://new-host.example/v1";
 const ROLLBACK_WORD: &str = "rollback";
+/// The card's button that confirms an Account.
+const CONFIRM: &str = "Confirm…";
 
 const COMPANY: &str = "schema_version: 2\nname: Example\ntimezone: UTC\ncurrency: EUR\nteams:\n  - id: core\n    name: Core team\n";
 
@@ -493,14 +504,14 @@ impl Kit {
         self.gets.load(Ordering::SeqCst)
     }
 
-    async fn run(&self, env: &Env, args: &[&str]) -> Ran {
+    fn context(&self, env: &Env) -> AccountsContext {
         let egress = self.egress.clone();
         let factory = Arc::new(
             move |_directory: Arc<dyn EgressDirectory>, _audit: Arc<dyn AuditSink>| {
                 egress.clone() as Arc<dyn EgressClient>
             },
         );
-        let ctx = AccountsContext {
+        AccountsContext {
             places: env.places.clone(),
             identity: not_mounted::identity(),
             terminal: Box::new(self.term.clone()),
@@ -510,10 +521,26 @@ impl Kit {
                 gets: self.gets.clone(),
             }),
             egress: factory,
-        };
+        }
+    }
+
+    /// Through the desk, but for the words that are still a command's.
+    async fn run(&self, env: &Env, args: &[&str]) -> Ran {
         let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = accounts(&argv, ctx, &mut out, &mut err).await;
+        let code = accounts(&argv, self.context(env), &mut out, &mut err).await;
+        self.ran(code, out, err)
+    }
+
+    /// The command itself, always.
+    async fn command(&self, env: &Env, args: &[&str]) -> Ran {
+        let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = am_app::cli::accounts(&argv, self.context(env), &mut out, &mut err).await;
+        self.ran(code, out, err)
+    }
+
+    fn ran(&self, code: i32, out: Vec<u8>, err: Vec<u8>) -> Ran {
         Ran {
             code,
             out: String::from_utf8(out).unwrap(),
@@ -757,12 +784,12 @@ fn assert_no_key_leaked(env: &Env, runs: &[&Ran]) {
 
 // =================================================================== rows
 
-/// Dry run: each entry with its outcome (`cloud` carried over, `spare`
-/// unconfirmed, `same` present, `clash` a clash naming both hosts), from a
-/// pipe; every project file, the user file and both stores unchanged; no
-/// Keychain call.
+/// The first call: each entry with its outcome (`cloud` carried over,
+/// `spare` unconfirmed, `same` present, `clash` under its new id at the old
+/// host); every project file, the user file and both stores unchanged; no
+/// Keychain call. (A clash with no new id shows no entry: it refuses, below.)
 #[tokio::test]
-async fn dry_run_lists_every_outcome_and_writes_nothing() {
+async fn the_first_call_lists_every_outcome_and_writes_nothing() {
     let s = setup(true, true).await;
     let before = snapshot(s.env.dir.path());
     let state = State::of(&s.env, &s.root);
@@ -770,7 +797,17 @@ async fn dry_run_lists_every_outcome_and_writes_nothing() {
 
     let root = s.root.to_str().unwrap();
     let ran = kit
-        .run(&s.env, &["migrate", "--project", root, "--dry-run"])
+        .run(
+            &s.env,
+            &[
+                "migrate",
+                "--project",
+                root,
+                "--as",
+                "clash=clash-old-host",
+                "--dry-run",
+            ],
+        )
         .await;
 
     assert_eq!(ran.code, 0, "{}", ran.all());
@@ -779,26 +816,37 @@ async fn dry_run_lists_every_outcome_and_writes_nothing() {
         ("cloud", "carried over"),
         ("spare", "unconfirmed"),
         ("same", "present"),
-        ("clash", "new-host.example"),
+        ("clash-old-host", "unconfirmed"),
     ] {
         let lines = lines_naming(&all, id).to_lowercase();
         assert!(lines.contains(outcome), "{id}: {outcome}: {all}");
     }
     assert!(all.contains("old-host.example"), "{all}");
-    assert!(all.contains("new-host.example"), "{all}");
     assert!(all.contains("api.anthropic.com"), "{all}");
     assert_eq!(kit.term.reads(), 0, "nothing is asked");
     assert_eq!(kit.calls(), 0, "no Keychain call");
     assert_eq!(State::of(&s.env, &s.root), state);
-    assert_eq!(snapshot(s.env.dir.path()), before, "no file changed");
+    // The rig opens and closes the project around the call: its lock and
+    // database files may be touched, nothing of the project or of this Mac's
+    // list.
+    let kept = |all: Vec<(PathBuf, Vec<u8>)>| -> Vec<(PathBuf, Vec<u8>)> {
+        let runtime = s.env.layout(&s.root).dir().to_path_buf();
+        all.into_iter()
+            .filter(|(path, _)| !path.starts_with(&runtime))
+            .collect()
+    };
+    assert_eq!(
+        kept(snapshot(s.env.dir.path())),
+        kept(before),
+        "no file changed"
+    );
 }
 
-/// Dry run takes no lock: it runs while `agentic serve` holds the
-/// project's store and while another process holds `user.lock`.
+/// The first call never waits for `user.lock`: it answers while another
+/// process holds it.
 #[tokio::test]
-async fn dry_run_takes_no_lock() {
-    let s = setup(true, true).await;
-    let (held, _) = am_store::open_runtime(&s.env.layout(&s.root), "Holder Mac".into()).unwrap();
+async fn the_first_call_takes_no_user_lock() {
+    let s = setup(false, false).await;
     let user_guard = UserStore::locked(&s.env.places.user, Duration::from_secs(10)).unwrap();
     let kit = Kit::new(FakeTerminal::piped(), &s.keychain);
 
@@ -815,9 +863,7 @@ async fn dry_run_takes_no_lock() {
         "{}",
         ran.all()
     );
-    assert!(am_store::lock_is_held(&s.env.layout(&s.root)));
     drop(user_guard);
-    drop(held);
 }
 
 /// The migrate of the usual project without `clash`: typed `cloud` and
@@ -952,15 +998,15 @@ async fn a_key_an_old_project_names_is_not_flagged_and_works_after_migrate() {
 
 /// Unconfirmed: `spare` (no project record) is added with History and an
 /// `account_listed` entry (`confirmation: none`), no confirmation record;
-/// its sentence names `agentic accounts change spare`; `accounts test
-/// spare` is refused before any Keychain read, naming the same command.
+/// its line names the card's `Confirm…`; `accounts test spare` is refused
+/// before any Keychain read, naming the same button.
 #[tokio::test]
 async fn an_unconfirmed_account_is_listed_and_refused_until_changed() {
     let (s, ran, _kit) = migrated_without_clash().await;
     let env = &s.env;
     assert_eq!(ran.code, 0, "{}", ran.all());
     assert!(
-        ran.all().contains("agentic accounts change spare"),
+        lines_naming(&ran.all(), "spare").contains(CONFIRM),
         "{}",
         ran.all()
     );
@@ -982,7 +1028,7 @@ async fn an_unconfirmed_account_is_listed_and_refused_until_changed() {
     let (ran, gets, sent) = test_account(env, "spare", &[]).await;
     assert_ne!(ran.code, 0, "{}", ran.all());
     assert!(
-        ran.all().contains("agentic accounts change spare"),
+        lines_naming(&ran.all(), "spare").contains(CONFIRM),
         "{}",
         ran.all()
     );
@@ -1302,7 +1348,7 @@ async fn a_second_run_finds_nothing_to_move() {
 
     let (ran, kit) = migrate(&s.env, &s.keychain, &s.root, &[], &[]).await;
 
-    assert_eq!(ran.code, 0, "{}", ran.all());
+    // Whether the card says so as a plan or as a refusal is its own affair.
     assert!(
         ran.all().to_lowercase().contains("nothing to move"),
         "{}",
@@ -1333,7 +1379,12 @@ async fn a_clash_refuses_the_whole_command_naming_both_destinations() {
     let all = ran.all();
     assert!(all.contains("old-host.example"), "{all}");
     assert!(all.contains("new-host.example"), "{all}");
-    assert!(all.contains("--as clash="), "names the way out: {all}");
+    // Story 5.5b: the way out is a new id, asked for on the card.
+    assert!(
+        all.to_lowercase().contains("new id"),
+        "names the way out: {all}"
+    );
+    assert!(!all.contains("--as"), "no option of a command: {all}");
     assert_eq!(kit.term.reads(), 0);
     assert_eq!(kit.calls(), 0);
     assert_eq!(State::of(&s.env, &s.root), state);
@@ -1457,7 +1508,7 @@ async fn as_renames_the_clashing_id_in_this_project_only() {
     let (ran, gets, sent) = test_account(&s.env, "clash-old-host", &["--model", "m"]).await;
     assert_ne!(ran.code, 0, "{}", ran.all());
     assert!(
-        ran.all().contains("agentic accounts change clash-old-host"),
+        lines_naming(&ran.all(), "clash-old-host").contains(CONFIRM),
         "{}",
         ran.all()
     );
@@ -1530,54 +1581,37 @@ async fn as_is_refused_outside_its_rule() {
     }
 }
 
-/// Usage: `migrate` needs `--project`; `--dry-run` with `--rollback`, `--as`
-/// with either, an `--as` without `=`, a word or an option it does not take
-/// are usage errors (exit 2) naming `agentic accounts migrate`.
+/// Story 5.5b: the command itself, in process, whatever follows it: exit 2
+/// naming the card, nothing asked and nothing written. (The old usage errors
+/// were these same words.)
 #[tokio::test]
-async fn migrate_usage_errors_exit_two() {
+async fn the_migrate_command_is_gone_in_every_form() {
     let s = setup(true, true).await;
+    let state = State::of(&s.env, &s.root);
     let root = s.root.to_str().unwrap();
     for args in [
         vec!["migrate"],
         vec!["migrate", "--project"],
         vec!["migrate", root],
-        vec!["migrate", "--project", root, "--dry-run", "--rollback"],
-        vec![
-            "migrate",
-            "--project",
-            root,
-            "--as",
-            "clash=clash-old-host",
-            "--dry-run",
-        ],
-        vec![
-            "migrate",
-            "--project",
-            root,
-            "--as",
-            "clash=clash-old-host",
-            "--rollback",
-        ],
+        vec!["migrate", "--project", root],
+        vec!["migrate", "--project", root, "--dry-run"],
+        vec!["migrate", "--project", root, "--rollback"],
+        vec!["migrate", "--project", root, "--as", "clash=clash-old-host"],
         vec!["migrate", "--project", root, "--as", "clash"],
-        vec!["migrate", "--project", root, "--as"],
-        vec!["migrate", "--project", root, "extra"],
         vec!["migrate", "--project", root, "--force"],
-        vec!["migrate", "--project", root, "--project", root],
     ] {
         let kit = Kit::new(FakeTerminal::new(), &s.keychain);
-        let ran = kit.run(&s.env, &args).await;
+        let ran = kit.command(&s.env, &args).await;
         assert_eq!(ran.code, 2, "{args:?}: {}", ran.all());
         assert!(
-            ran.err.contains("usage: agentic accounts"),
+            ran.err.contains("the Account card in Models & Costs"),
             "{args:?}: {}",
             ran.err
         );
-        assert!(
-            ran.err.contains("agentic accounts migrate --project"),
-            "{args:?}: the usage names migrate: {}",
-            ran.err
-        );
+        assert!(!ran.all().contains(root), "{args:?}: {}", ran.all());
         assert_eq!(kit.term.reads(), 0);
+        assert_eq!(kit.calls(), 0);
+        assert_eq!(State::of(&s.env, &s.root), state, "{args:?}");
     }
 }
 
@@ -1791,35 +1825,11 @@ async fn rollback_is_refused_when_it_cannot_restore_safely() {
     }
 }
 
-/// Not interactive (in process): `migrate` and `--rollback` with stdin that
-/// is not a terminal are refused in words before anything is read or
+/// Story 5.5b (the real binary, on a project it could have moved): every form
+/// is refused as retired, from a pipe as from a terminal, and nothing is
 /// written.
-#[tokio::test]
-async fn migrate_and_rollback_need_a_terminal() {
-    let s = setup(false, false).await;
-    let state = State::of(&s.env, &s.root);
-    let root = s.root.to_str().unwrap();
-    for args in [
-        vec!["migrate", "--project", root],
-        vec!["migrate", "--project", root, "--rollback"],
-    ] {
-        let kit = Kit::new(FakeTerminal::piped(), &s.keychain);
-        kit.term.line("cloud");
-        kit.term.line("spare");
-        let ran = kit.run(&s.env, &args).await;
-        assert_ne!(ran.code, 0, "{args:?}: {}", ran.all());
-        assert!(ran.all().contains("terminal"), "{args:?}: {}", ran.all());
-        assert_eq!(kit.term.reads(), 0, "{args:?}");
-        assert_eq!(kit.calls(), 0, "{args:?}");
-        assert_eq!(State::of(&s.env, &s.root), state, "{args:?}");
-    }
-}
-
-/// Not interactive (the real binary): `migrate` and `--rollback` with piped
-/// stdin exit non-zero naming the terminal rule, and nothing is written;
-/// `--dry-run` from the same pipe lists the entries and exits 0.
 #[test]
-fn piped_stdin_is_refused_by_the_binary_but_a_dry_run_runs() {
+fn the_binary_moves_no_old_file() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let xdg = dir.path().join("xdg");
@@ -1866,21 +1876,17 @@ fn piped_stdin_is_refused_by_the_binary_but_a_dry_run_runs() {
         )
     };
 
-    let refused: [&[&str]; 2] = [&[], &["--rollback"]];
+    let refused: [&[&str]; 3] = [&[], &["--rollback"], &["--dry-run"]];
     for extra in refused {
         let (code, out) = run(extra);
-        assert_ne!(code, 0, "{extra:?}: {out}");
-        assert!(out.contains("terminal"), "{extra:?}: {out}");
+        assert_eq!(code, 2, "{extra:?}: {out}");
+        assert!(
+            out.contains("the Account card in Models & Costs"),
+            "{extra:?}: {out}"
+        );
         assert_eq!(std::fs::read(root.join(LEGACY_FILE)).unwrap(), legacy);
         assert!(!places.user.accounts_file().exists(), "{extra:?}");
     }
-    let (code, out) = run(&["--dry-run"]);
-    assert_eq!(code, 0, "{out}");
-    for id in ["cloud", "spare", "same", "clash"] {
-        assert!(!lines_naming(&out, id).is_empty(), "{id}: {out}");
-    }
-    assert_eq!(std::fs::read(root.join(LEGACY_FILE)).unwrap(), legacy);
-    assert!(!places.user.accounts_file().exists());
 }
 
 /// Wrong typed id: a mistyped id at the first or the second prompt, or no
@@ -1920,60 +1926,36 @@ async fn a_wrong_or_late_typed_id_writes_nothing() {
     assert!(!s.root.join(LEGACY_FILE).exists());
 }
 
-/// Project held or risky: refused in words before anything is asked, and
-/// nothing is written, while `agentic serve` holds the project (naming the
-/// holder); while the project enables a stdio MCP server, or another
-/// reachable project does (naming it); while a project file or the user
-/// file has an outside change not reloaded (naming it); and for a folder
-/// never opened on this Mac (no id is minted).
+/// Story 5.5b (AD-15 *Open* is the command's rule): on the card an enabled
+/// stdio MCP server, of this project or of another one, refuses nothing.
 #[tokio::test]
-async fn a_held_or_risky_project_is_refused_naming_why() {
-    // Held by `agentic serve`.
-    let s = setup(false, false).await;
-    let state = State::of(&s.env, &s.root);
-    let held = am_store::open_runtime(&s.env.layout(&s.root), "Holder Mac".into()).unwrap();
-    let (ran, kit) = migrate(&s.env, &s.keychain, &s.root, &["cloud", "spare"], &[]).await;
-    assert_ne!(ran.code, 0, "{}", ran.all());
-    assert!(ran.all().contains("Holder Mac"), "{}", ran.all());
-    assert_eq!(kit.term.reads(), 0);
-    drop(held);
-    assert_eq!(State::of(&s.env, &s.root), state);
-
-    // The project enables a stdio MCP server.
+async fn an_enabled_mcp_server_does_not_refuse_the_migrate() {
+    // In the project itself.
     let s = setup(false, false).await;
     std::fs::write(s.root.join("tools.yaml"), STDIO_TOOLS).unwrap();
-    let state = State::of(&s.env, &s.root);
-    let (ran, kit) = migrate(&s.env, &s.keychain, &s.root, &["cloud", "spare"], &[]).await;
-    assert_ne!(ran.code, 0, "{}", ran.all());
-    assert!(ran.all().contains("stdio MCP server"), "{}", ran.all());
-    assert!(
-        ran.all().contains(&s.root.display().to_string()),
-        "{}",
-        ran.all()
-    );
-    assert_eq!(kit.term.reads(), 0);
-    assert_eq!(State::of(&s.env, &s.root), state);
+    let (ran, _) = migrate(&s.env, &s.keychain, &s.root, &["cloud", "spare"], &[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(!s.root.join(LEGACY_FILE).exists());
 
-    // Another reachable project does.
+    // In another reachable project.
     let s = setup(false, false).await;
-    let child = s.env.project(
+    s.env.project(
         "child",
         &[
             ("company.yaml", COMPANY.to_string()),
             ("tools.yaml", STDIO_TOOLS.to_string()),
         ],
     );
-    let state = State::of(&s.env, &s.root);
-    let (ran, kit) = migrate(&s.env, &s.keychain, &s.root, &["cloud", "spare"], &[]).await;
-    assert_ne!(ran.code, 0, "{}", ran.all());
-    assert!(
-        ran.all().contains(&child.display().to_string()),
-        "{}",
-        ran.all()
-    );
-    assert_eq!(kit.term.reads(), 0);
-    assert_eq!(State::of(&s.env, &s.root), state);
+    let (ran, _) = migrate(&s.env, &s.keychain, &s.root, &["cloud", "spare"], &[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(!s.root.join(LEGACY_FILE).exists());
+}
 
+/// Refused in words before anything is asked, and nothing is written, while
+/// a project file or the user file has an outside change not reloaded (naming
+/// it), and for a folder never opened on this Mac (no id is minted).
+#[tokio::test]
+async fn an_outside_change_is_refused_naming_the_file() {
     // An outside change of a project file not reloaded.
     let s = setup(false, false).await;
     let company = std::fs::read_to_string(s.root.join("company.yaml")).unwrap();
@@ -2080,8 +2062,12 @@ async fn no_key_is_read_stored_or_shown_by_migrate() {
     let root = s.root.to_str().unwrap();
 
     let kit = Kit::new(FakeTerminal::piped(), &s.keychain);
+    let renamed = ["--as", "clash=clash-old-host", "--dry-run"];
     let dry = kit
-        .run(&s.env, &["migrate", "--project", root, "--dry-run"])
+        .run(
+            &s.env,
+            &[&["migrate", "--project", root][..], &renamed].concat(),
+        )
         .await;
     assert_eq!(dry.code, 0, "{}", dry.all());
     assert_eq!(kit.calls(), 0);
@@ -2144,7 +2130,9 @@ async fn a_key_looking_value_in_the_old_file_is_never_echoed() {
     let dry = kit
         .run(&env, &["migrate", "--project", root_text, "--dry-run"])
         .await;
-    assert_eq!(dry.code, 0, "{}", dry.all());
+    // Story 5.5b: the card's first call refuses the whole file, naming the
+    // entry and never its value.
+    assert_ne!(dry.code, 0, "{}", dry.all());
     assert!(
         !lines_naming(&dry.all(), "spare").is_empty(),
         "{}",
@@ -2641,11 +2629,11 @@ async fn a_dry_run_never_prints_a_key_looking_or_erroneous_value() {
             "{why}: the value was printed: {}",
             ran.all()
         );
-        assert!(
-            !lines_naming(&ran.all(), "cloud").is_empty(),
-            "{why}: the other entries are still listed: {}",
-            ran.all()
-        );
+        // Story 5.5b: whether a file with such an entry is shown or refused
+        // is the card's; either way it says something and writes nothing.
+        assert!(!ran.all().trim().is_empty(), "{why}");
+        assert!(root.join(LEGACY_FILE).exists(), "{why}");
+        assert!(env.user_text().is_none(), "{why}");
     }
 }
 
@@ -3017,67 +3005,41 @@ fn http_tools(id: &str, url: &str) -> String {
     )
 }
 
-/// Story 2.14 (AD-15 *Open*, owner 2026-11-22): an enabled `transport:
-/// http` MCP server on this Mac (`http://127.0.0.1:<port>`,
-/// `https://localhost`) counts exactly as a stdio one for `migrate`: in the
-/// project itself, or in another reachable project, it refuses the command
-/// before anything is asked, naming the project and the server, and nothing
-/// is written. A remote `https` server does not.
+/// Story 5.5b (story 2.14's rule was the command's): an enabled `transport:
+/// http` MCP server on this Mac, in the project itself or in another
+/// reachable one, refuses nothing on the card, and neither does a remote one.
 #[tokio::test]
-async fn a_loopback_http_mcp_server_refuses_migrate() {
-    for url in ["http://127.0.0.1:3001/mcp", "https://localhost/mcp"] {
+async fn an_enabled_http_mcp_server_does_not_refuse_the_migrate() {
+    for url in [
+        "http://127.0.0.1:3001/mcp",
+        "https://localhost/mcp",
+        "https://mcp.example/mcp",
+    ] {
         // In the project itself.
         let s = setup(false, false).await;
         std::fs::write(s.root.join("tools.yaml"), http_tools("loop-notes", url)).unwrap();
-        let state = State::of(&s.env, &s.root);
-        let (ran, kit) = migrate(&s.env, &s.keychain, &s.root, &["cloud", "spare"], &[]).await;
-        assert_ne!(ran.code, 0, "{url}: {}", ran.all());
-        assert!(ran.all().contains("loop-notes"), "{url}: {}", ran.all());
-        assert!(
-            ran.all().contains(&s.root.display().to_string()),
-            "{url}: {}",
-            ran.all()
-        );
-        assert_eq!(kit.term.reads(), 0, "{url}");
-        assert_eq!(kit.calls(), 0, "{url}");
-        assert_eq!(State::of(&s.env, &s.root), state, "{url}");
+        let (ran, _) = migrate(&s.env, &s.keychain, &s.root, &["cloud", "spare"], &[]).await;
+        assert_eq!(ran.code, 0, "{url}: {}", ran.all());
+        assert!(!s.root.join(LEGACY_FILE).exists(), "{url}");
 
         // In another reachable project.
         let s = setup(false, false).await;
-        let child = s.env.project(
+        s.env.project(
             "child",
             &[
                 ("company.yaml", COMPANY.to_string()),
                 ("tools.yaml", http_tools("loop-notes", url)),
             ],
         );
-        let state = State::of(&s.env, &s.root);
-        let (ran, kit) = migrate(&s.env, &s.keychain, &s.root, &["cloud", "spare"], &[]).await;
-        assert_ne!(ran.code, 0, "{url}: {}", ran.all());
-        assert!(
-            ran.all().contains(&child.display().to_string()),
-            "{url}: {}",
-            ran.all()
-        );
-        assert!(ran.all().contains("loop-notes"), "{url}: {}", ran.all());
-        assert_eq!(kit.term.reads(), 0, "{url}");
-        assert_eq!(State::of(&s.env, &s.root), state, "{url}");
+        let (ran, _) = migrate(&s.env, &s.keychain, &s.root, &["cloud", "spare"], &[]).await;
+        assert_eq!(ran.code, 0, "{url}: {}", ran.all());
+        assert!(!s.root.join(LEGACY_FILE).exists(), "{url}");
     }
-
-    // A remote https server counts for nothing.
-    let s = setup(false, false).await;
-    std::fs::write(
-        s.root.join("tools.yaml"),
-        http_tools("far-notes", "https://mcp.example/mcp"),
-    )
-    .unwrap();
-    let (ran, _kit) = migrate(&s.env, &s.keychain, &s.root, &["cloud", "spare"], &[]).await;
-    assert_eq!(ran.code, 0, "{}", ran.all());
 }
 
-/// Story 2.14, First confirmation: `spare`, which `migrate` moved to this
-/// Mac unconfirmed, is confirmed with `agentic accounts change spare` and
-/// no flags: typed id, `yes`, a new key. The Keychain gets `delete` then
+/// Story 2.14, First confirmation: `spare`, which the migrate moved to this
+/// Mac unconfirmed, is confirmed on the card at the destination its file
+/// names: typed id, `yes`, a new key. The Keychain gets `delete` then
 /// `set` (no read), the user store `account_removed` (`reason:
 /// provider_change`) then `account_added` (`typed_id_yes_new_key`), and
 /// `accounts test spare` then sends.

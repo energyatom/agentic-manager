@@ -121,7 +121,8 @@ fn sentence(
 
 /// What a new key finishes, or `None` when it may not be taken: owner,
 /// 2026-12-25, a new key on the card never begins an Account's first
-/// confirmation, as the command's does; the change flow (story 5.22) will.
+/// confirmation, as the command's does; that is the card's *Confirm…*
+/// ([`super::change_card`]).
 /// `live`: it has a live record.
 fn confirmed_or_finishes(
     places: &Places,
@@ -162,10 +163,10 @@ fn only_records_its_key(standing: &Standing, id: &str) -> bool {
         })
 }
 
-fn unconfirmed(places: &Places, id: &str, did_not: &str) -> String {
+fn unconfirmed(id: &str, did_not: &str) -> String {
     format!(
-        "The Account '{id}' has no confirmation on this Mac (it was never confirmed, was moved here unconfirmed, was removed, or an earlier change did not finish), and replacing a key here never confirms an Account. First confirm where its calls go by changing the Account, with `{}` in a terminal. {did_not}",
-        key_use::change_command(places, id)
+        "The Account '{id}' has no confirmation on this Mac (it was never confirmed, was moved here unconfirmed, was removed, or an earlier change did not finish), and replacing a key here never confirms an Account. First confirm where its calls go, with {}. {did_not}",
+        key_use::confirm_on_card(id)
     )
 }
 
@@ -199,7 +200,7 @@ pub(super) fn plan(desk: &Desk, ask: &ReplaceAsk) -> Result<Plan, AccountRefusal
         .map_err(&invalid)?;
     let finishes = confirmed_or_finishes(places, id, live.is_some())
         .map_err(failed)?
-        .ok_or_else(|| no(Kind::Invalid, unconfirmed(places, id, NOT_CHANGED)))?;
+        .ok_or_else(|| no(Kind::Invalid, unconfirmed(id, NOT_CHANGED)))?;
     let scan = crate::user::scan(places, id);
     let sentence = sentence(desk, &current, &endpoint, finishes, &scan);
     // Owner answer (a), 2026-11-29 (AD-15): a person confirms only what they
@@ -265,7 +266,7 @@ pub(super) async fn replace(
         new.check,
     )
     .await?;
-    blocking(move || commit(&desk, plan, key, checked)).await
+    blocking(move || card::telling(|told| commit(&desk, plan, key, checked, told))).await
 }
 
 /// Under `user.lock`: what was read, again, then the three steps.
@@ -274,10 +275,11 @@ fn commit(
     plan: Plan,
     key: SecretString,
     checked: Outcome,
+    told: &mut String,
 ) -> Result<AccountDoneDto, AccountRefusal> {
     let places = &desk.places;
     let (id, provider) = (&plan.current.id, &plan.current.provider);
-    let locked = card::lock(places, NOT_CHANGED_NOR_STORED)?;
+    let locked = card::lock(places, NOT_CHANGED_NOR_STORED, told)?;
     let before = Before {
         kind: change::Kind::Key,
         command_line: false,
@@ -296,7 +298,7 @@ fn commit(
     confirmed_or_finishes(places, id, again.live.is_some())
         .map_err(|why| no(Kind::Failed, format!("{why}. {NOT_CHANGED_NOR_STORED}")))?
         .ok_or_else(|| {
-            let words = unconfirmed(places, id, NOT_CHANGED_NOR_STORED);
+            let words = unconfirmed(id, NOT_CHANGED_NOR_STORED);
             no(Kind::Changed, words)
         })?;
     let new = NewEntry {

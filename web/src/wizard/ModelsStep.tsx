@@ -6,11 +6,15 @@
 // one the page finds without it only turns Continue on. A key is optional,
 // behind one closed row, and typed only into the Accounts' own dialog.
 //
+// A keyless server the person added is listed unasked, so each look asks it by
+// a call of its own (story 5.24): it works once it answers so, and a slow one
+// holds up no other card.
+//
 // A card's own words from the server may name other tools of the app, so this
 // step says each state in its own words.
 import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 import { AddDialog } from "../accounts/AddDialog";
-import { ACCOUNTS_PATH } from "../accounts/calls";
+import { ACCOUNTS_PATH, healthPath } from "../accounts/calls";
 import type { Api } from "../api/client";
 import type { AccountCardDto } from "../api/generated/AccountCardDto";
 import type { AccountDoneDto } from "../api/generated/AccountDoneDto";
@@ -32,6 +36,14 @@ const OLLAMA = { id: "local-ollama", name: "Ollama", host: "ollama.com", page: "
 const APPS = [LM_STUDIO, OLLAMA];
 
 const works = (card: AccountCardDto) => card.state === "ready";
+/** A keyless server that was not asked yet. */
+const unasked = (card: AccountCardDto) => card.state === "checking";
+/** An unasked card as it last answered, until it answers again. Never as
+    ready: that is not known now. */
+function asBefore(card: AccountCardDto, before: AccountCardDto[] | null): AccountCardDto {
+  const last = before?.find((b) => b.id === card.id && b.provider === card.provider && b.baseUrl === card.baseUrl);
+  return unasked(card) && last && !works(last) ? { ...card, state: last.state } : card;
+}
 /** One of the two apps, not started or not there: nothing to show. */
 const absent = (card: AccountCardDto) =>
   card.state === "not-running" && APPS.some((app) => app.id === card.id);
@@ -39,6 +51,10 @@ const absent = (card: AccountCardDto) =>
 /** What a card that does not work says. */
 function sentence(card: AccountCardDto): string {
   switch (card.state) {
+    case "checking":
+      return "Checking…";
+    case "not-confirmed":
+      return "Nobody confirmed where its calls go. You can do that later in Models & Costs.";
     case "no-model":
       if (card.id === LM_STUDIO.id) {
         return "LM Studio is running, but no model is loaded. Load one in LM Studio, then Check again.";
@@ -181,9 +197,23 @@ export function ModelsStep({ api, waiter, builtIn, onStatus }: ModelsStepProps) 
     const answer = await api.get<AccountsDto>(ACCOUNTS_PATH);
     if (mine !== latest.current) return;
     setUnread(!answer.ok || answer.data.problem !== null);
-    if (answer.ok) setCards(answer.data.cards);
+    if (answer.ok) {
+      const found = answer.data.cards;
+      setCards((before) => found.map((card) => asBefore(card, before)));
+      if (moveOn.current && found.some(works)) void next();
+      await Promise.all(
+        found.filter(unasked).map(async (card) => {
+          // An answer cut off half way rejects: it must not end the looking.
+          const health = await api.get<AccountCardDto>(healthPath(card.id)).catch(() => null);
+          if (mine !== latest.current) return;
+          const now = health?.ok ? health.data : { ...card, state: "unknown" };
+          setCards((cards) => cards && cards.map((c) => (c.id === card.id ? now : c)));
+          if (moveOn.current && works(now)) void next();
+        }),
+      );
+      if (mine !== latest.current) return;
+    }
     setLooks((n) => n + 1);
-    if (moveOn.current && answer.ok && answer.data.cards.some(works)) void next();
   }, [api, next]);
 
   useEffect(() => {

@@ -5,7 +5,7 @@
 // bytes back, an edit made outside the app shows the banner (Show diff,
 // Reload), an invalid one shows its file:line fix, Esc returns focus to the
 // seat card, and Settings › History lists the entries with Undo and Restore.
-import type { APIRequestContext, Page } from "@playwright/test";
+import type { APIRequestContext, Locator, Page } from "@playwright/test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { axeFor } from "./axe";
@@ -72,6 +72,8 @@ test("saves the instructions on blur, shows History as You, and ⌘Z and ⇧⌘Z
 
   await page.keyboard.press(`${MOD}+z`);
   await expect.poll(() => text(served.project)).toBe(original);
+  // The file is written before its History entry; the undo is answered after both (5.29).
+  await expect(page.getByRole("status").filter({ hasText: "Undid Instructions." })).toBeVisible();
   expect((await history(request, served.origin, served.cliToken())).map((e) => e.kind)).toEqual(["undo", "edit"]);
   await expect(sheet.getByRole("textbox", { name: "Instructions" })).toHaveValue("Read the new items and list them.\n");
 
@@ -98,6 +100,60 @@ test("a goal in More saves on Return and is listed under Also receives", async (
   await goal.press("Enter");
   await expect.poll(() => text(served.project)).toContain("goal: List every new item by noon.");
   await expect(sheet.getByRole("list", { name: "Also receives" })).toContainText("List every new item by noon.");
+});
+
+// Story 5.29 (DR-470): what loads or saves while a button is pressed waits for
+// the release. A section put in above the button would move it away from the
+// pointer, and the browser then makes no click of the press.
+async function press(button: Locator) {
+  const box = await button.boundingBox();
+  if (box === null) throw new Error("the button is not on the page");
+  await button.page().mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await button.page().mouse.down();
+}
+
+/** The page has drawn what it did with an answer it has. */
+const drawn = (page: Page) =>
+  page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+
+test("one press of More opens it though the seat's models arrive while it is pressed", async ({ page, served }) => {
+  let arrive = () => {};
+  const pressed = new Promise<void>((done) => {
+    arrive = done;
+  });
+  await page.route("**/api/v1/seats/scout/models", async (route) => {
+    await pressed;
+    await route.continue();
+  });
+  await openOrg(page, served.origin, served.pairingCode);
+  const sheet = await openSheet(page);
+  const more = sheet.getByRole("button", { name: "More", exact: true });
+  await expect(more).toBeVisible();
+  const models = page.waitForResponse((r) => r.url().endsWith("/api/v1/seats/scout/models"));
+  await press(more);
+  arrive();
+  await (await models).finished();
+  await drawn(page);
+  await page.mouse.up();
+  await expect(sheet.getByRole("region", { name: "Brain" })).toBeVisible();
+  await expect(more).toHaveAttribute("aria-expanded", "true");
+  await expect(sheet.getByRole("textbox", { name: "Goal" })).toBeVisible();
+});
+
+test("one press of More closes it though it saves a goal that adds Also receives", async ({ page, served }) => {
+  await openOrg(page, served.origin, served.pairingCode);
+  const sheet = await openSheet(page);
+  await expect(sheet.getByRole("region", { name: "Brain" })).toBeVisible();
+  const more = sheet.getByRole("button", { name: "More", exact: true });
+  await more.click();
+  await sheet.getByRole("textbox", { name: "Goal" }).fill("List every new item by noon.");
+  const saved = page.waitForResponse((r) => r.url().endsWith("/api/v1/config/edit"));
+  await press(more);
+  await (await saved).finished();
+  await drawn(page);
+  await page.mouse.up();
+  await expect(sheet.getByRole("list", { name: "Also receives" })).toContainText("List every new item by noon.");
+  await expect(more).toHaveAttribute("aria-expanded", "false");
 });
 
 test("Esc closes the sheet and focus returns to the seat card", async ({ page, served }) => {
@@ -179,6 +235,8 @@ test("Settings › History lists the entries with Undo on the latest and Restore
     await expect.poll(() => text(served.project)).toContain(value);
   }
   await page.keyboard.press("Escape");
+  // The sheet closes once its saves are answered; the page reads History once (5.29).
+  await expect(sheet).toBeHidden();
   await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Settings" }).click();
   await expect(page).toHaveURL(`${served.origin}/settings/history`);
   await expect(page.getByRole("heading", { level: 1, name: "Settings" })).toBeVisible();

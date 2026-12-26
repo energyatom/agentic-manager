@@ -28,6 +28,9 @@ const card = (over: Partial<AccountCardDto>): AccountCardDto => ({
   models: [],
   usedBy: [],
   action: null,
+  baseUrl: null,
+  canChange: false,
+  builtIn: false,
   ...over,
 });
 
@@ -49,15 +52,21 @@ function rig(options: {
   page?: Partial<AccountsDto>;
   first?: (body: Body, nth: number) => Answer<unknown> | object;
   confirmed?: (body: Body) => Answer<unknown> | Promise<Answer<unknown>>;
+  /** Story 5.24: a keyless server's card, by the path it is asked at. */
+  health?: (path: string) => Promise<Answer<unknown>>;
+  /** When the answer to the `nth` read of the page lands; at once without it. */
+  lands?: (nth: number) => Promise<void> | undefined;
 }) {
   const waiter = new TokenWaiter();
   const posts: Array<{ path: string; body: Body }> = [];
-  const state = { cards: options.cards ?? [card({})], reads: 0 };
+  const state = { cards: options.cards ?? [card({})], reads: 0, problem: null as string | null };
   let asked = 0;
   const api: Api = {
-    get: async <T,>() => {
+    get: async <T,>(path: string) => {
+      if (path !== "/api/v1/accounts") return (await options.health!(path)) as Answer<T>;
       state.reads += 1;
-      const data: AccountsDto = { cards: state.cards, defaultModel: null, pricesUpdated: null, problem: null, ...options.page };
+      const data: AccountsDto = { cards: state.cards, defaultModel: null, pricesUpdated: null, problem: state.problem, migrate: null, ...options.page };
+      await options.lands?.(state.reads);
       return { ok: true, status: 200, data } as Answer<T>;
     },
     post: async <T,>(path: string, sent: unknown) => {
@@ -80,13 +89,14 @@ function rig(options: {
       return { ok: true, status: 202, data } as Answer<T>;
     },
   };
-  render(
+  const page = (revision: string) => (
     <>
-      <AccountsPage api={api} waiter={waiter} />
+      <AccountsPage api={api} waiter={waiter} revision={revision} />
       <DialogRoot />
-    </>,
+    </>
   );
-  return { posts, state, waiter };
+  const { rerender } = render(page("0"));
+  return { posts, state, waiter, moveConfig: (revision: string) => act(async () => rerender(page(revision))) };
 }
 
 async function toKey() {
@@ -135,7 +145,7 @@ describe("the Account cards", () => {
   });
 
   it("offer Check again and no Remove on a built-in local server, and ask only when pressed", async () => {
-    const local = card({ id: "local-lmstudio", name: "LM Studio", onThisMac: true, key: null, state: "no-model", words: "No model is loaded.", action: "Check again" });
+    const local = card({ id: "local-lmstudio", name: "LM Studio", onThisMac: true, key: null, state: "no-model", words: "No model is loaded.", action: "Check again", builtIn: true });
     const { state } = rig({ cards: [local] });
     const again = await screen.findByRole("button", { name: "Check again" });
     expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
@@ -188,6 +198,250 @@ describe("the Account cards", () => {
     expect(item.textContent).toContain("Not in the Accounts file");
     const dialog = await openRemove();
     expect(within(dialog).getByRole("textbox", { name: "Type cloud to confirm" })).toBeTruthy();
+  });
+});
+
+// Story 5.24 (DR-433).
+describe("a keyless Account's server", () => {
+  const listed = (id: string, over: Partial<AccountCardDto> = {}) =>
+    card({ id, name: id, provider: "openai-compatible", onThisMac: true, host: "127.0.0.1:8080", key: null, state: "checking", action: "Check again", baseUrl: "http://127.0.0.1:8080/v1", ...over });
+  const ELSEWHERE = { host: "127.0.0.1:9090", baseUrl: "http://127.0.0.1:9090/v1" };
+  const NOT_ASKED = "Whether the server is running is not known. Check again asks it.";
+  const ready = (id: string): Answer<unknown> => ({ ok: true, status: 200, data: { ...listed(id), state: "ready" } });
+  const stopped = (id: string): Answer<unknown> => ({
+    ok: true,
+    status: 200,
+    data: { ...listed(id), state: "not-running", words: "Start it, then Check again." },
+  });
+
+  /** The page, with every question to a server held until the test answers it. */
+  function held(cards: AccountCardDto[], options: Parameters<typeof rig>[0] = {}) {
+    const asks: Array<{ path: string; answer(answer: Answer<unknown>): Promise<void> }> = [];
+    const page = rig({
+      ...options,
+      cards,
+      health: (path) =>
+        new Promise((resolve) => asks.push({ path, answer: (answer) => act(async () => resolve(answer)) })),
+    });
+    return { ...page, asks };
+  }
+  const item = async (id: string) => (await screen.findByText(id, { selector: ".account-name" })).closest("li")!;
+  const again = (li: HTMLElement) => within(li).getByRole("button", { name: "Check again" });
+  const press = (li: HTMLElement) => act(async () => void fireEvent.click(again(li)));
+
+  it("reads Checking… until its own answer, and each is asked once", async () => {
+    const { asks, state } = held([listed("bench"), listed("a/b"), card({})]);
+    const bench = await item("bench");
+    const other = await item("a/b");
+    expect(asks.map((ask) => ask.path)).toEqual(["/api/v1/accounts/bench/health", "/api/v1/accounts/a%2Fb/health"]);
+    for (const li of [bench, other]) {
+      expect(li.textContent).toContain("Checking…");
+      expect(li.textContent).not.toContain("Ready");
+      expect(within(li).getByRole("button", { name: "Remove" })).toBeTruthy();
+    }
+    expect((await item("cloud")).textContent, "it waits for nobody").toContain("Ready");
+
+    await asks[1]!.answer(ready("a/b"));
+    expect(other.textContent).toContain("Ready");
+    expect(bench.textContent).toContain("Checking…");
+    await asks[0]!.answer(stopped("bench"));
+    expect(bench.textContent).toContain("Not running");
+    expect(bench.textContent).toContain("Start it, then Check again.");
+    expect(within(bench).getByRole("button", { name: "Remove" })).toBeTruthy();
+    expect(asks).toHaveLength(2);
+    expect(state.reads).toBe(1);
+  });
+
+  it("is asked alone by Check again, once however often it is pressed", async () => {
+    const { asks, state } = held([listed("bench"), listed("other")]);
+    const bench = await item("bench");
+    await press(bench);
+    expect(asks, "the page's own question is under way").toHaveLength(2);
+    await asks[0]!.answer(stopped("bench"));
+    await asks[1]!.answer(stopped("other"));
+
+    const button = again(bench);
+    button.focus();
+    await press(bench);
+    await press(bench);
+    expect(asks).toHaveLength(3);
+    expect(asks[2]!.path).toBe("/api/v1/accounts/bench/health");
+    expect(bench.textContent).toContain("Checking…");
+    expect(bench.textContent, "the last answer's words are gone").not.toContain("Start it");
+    expect((await item("other")).textContent).toContain("Not running");
+    await asks[2]!.answer(ready("bench"));
+    expect(bench.textContent).toContain("Ready");
+    expect(again(bench)).toBe(button);
+    expect(document.activeElement).toBe(button);
+    expect(state.reads, "the page is not read again").toBe(1);
+  });
+
+  /** Confirms a new key for `cloud`, in its dialog. */
+  async function replaceKey() {
+    fireEvent.click(await screen.findByRole("button", { name: "Replace key…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Replace the key of cloud" });
+    await waitFor(() => expect(dialog.textContent).toContain("Add cloud."));
+    fireEvent.change(within(dialog).getByLabelText("New key"), { target: { value: CANARY } });
+    typeId(dialog);
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Type yes to replace it" }), { target: { value: "yes" } });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Replace key" }));
+    });
+  }
+  const keyed = card({ action: "Replace key…" });
+
+  it("is not asked when only the configuration moved, and its question under way still counts", async () => {
+    const { asks, state, moveConfig } = held([listed("bench")]);
+    const bench = await item("bench");
+    await moveConfig("1");
+    expect(state.reads).toBe(2);
+    expect(asks, "nobody pressed anything").toHaveLength(1);
+    expect(bench.textContent).toContain("Checking…");
+    await press(bench);
+    expect(asks, "the question is still under way").toHaveLength(1);
+    await asks[0]!.answer(stopped("bench"));
+    expect(bench.textContent).toContain("Not running");
+    await moveConfig("2");
+    expect(asks).toHaveLength(1);
+    expect(bench.textContent, "the answer is kept").toContain("Not running");
+    expect(bench.textContent).toContain("Start it, then Check again.");
+  });
+
+  it("reads Not known after a move of the configuration that left it without an answer of its own", async () => {
+    const { asks, state, moveConfig } = held([listed("moved"), listed("swapped"), listed("lost"), listed("same")]);
+    const [moved, swapped, lost, same] = await Promise.all(["moved", "swapped", "lost", "same"].map(item));
+    await asks[0]!.answer(ready("moved"));
+    await asks[1]!.answer(ready("swapped"));
+    await asks[2]!.answer({ ok: false, error: UNREACHABLE });
+    await asks[3]!.answer(ready("same"));
+    state.cards = [listed("moved", ELSEWHERE), listed("swapped", { provider: "ollama" }), listed("lost"), listed("same"), listed("new")];
+    await moveConfig("1");
+    expect(asks).toHaveLength(4);
+    for (const li of [moved!, swapped!, lost!, await item("new")]) {
+      expect(li.textContent).toContain("Not known");
+      expect(li.textContent).toContain(NOT_ASKED);
+    }
+    expect(same!.textContent).toContain("Ready");
+    await press(moved!);
+    expect(asks).toHaveLength(5);
+    expect(moved!.textContent).not.toContain(NOT_ASKED);
+    await asks[4]!.answer({ ok: true, status: 200, data: listed("moved", { ...ELSEWHERE, state: "ready" }) });
+    expect(moved!.textContent).toContain("Ready");
+  });
+
+  it("has a late answer dropped for another address, and for a card that is no longer to be asked", async () => {
+    const { asks, state, moveConfig } = held([listed("moved"), listed("held")]);
+    const moved = await item("moved");
+    const other = await item("held");
+    state.cards = [listed("moved", ELSEWHERE), listed("held", { state: "not-confirmed", action: "Confirm…" })];
+    await moveConfig("1");
+    await press(moved);
+    expect(asks, "the old question does not stand in for the new address").toHaveLength(3);
+    await asks[0]!.answer(ready("moved"));
+    await asks[1]!.answer(ready("held"));
+    expect(moved.textContent).toContain("Checking…");
+    expect(other.textContent).toContain("Not confirmed");
+    await asks[2]!.answer({ ok: true, status: 200, data: listed("moved", { ...ELSEWHERE, state: "ready" }) });
+    expect(moved.textContent).toContain("Ready");
+  });
+
+  it.each([
+    ["a change", () => done("Replaced the key of cloud.")],
+    ["a refused change", () => refusal("account-failed", "The file is locked.")],
+  ])("is asked again after %s made here, but not while its question is under way", async (_name, confirmed) => {
+    const { asks, state } = held([listed("bench"), listed("slow"), keyed], { confirmed });
+    const bench = await item("bench");
+    await asks[0]!.answer(ready("bench"));
+    await replaceKey();
+    await waitFor(() => expect(state.reads).toBe(2));
+    expect(asks.map((ask) => ask.path)).toEqual(["bench", "slow", "bench"].map((id) => `/api/v1/accounts/${id}/health`));
+    expect(bench.textContent).toContain("Checking…");
+    await asks[1]!.answer(stopped("slow"));
+    expect((await item("slow")).textContent, "its one answer counts").toContain("Not running");
+    await asks[2]!.answer(stopped("bench"));
+    expect(bench.textContent).toContain("Not running");
+  });
+
+  it("is still asked when a move of the configuration overtakes the read that owed it", async () => {
+    let land = () => {};
+    const first = new Promise<void>((resolve) => (land = resolve));
+    let landChange = () => {};
+    const third = new Promise<void>((resolve) => (landChange = resolve));
+    const { asks, moveConfig } = held([listed("bench"), keyed], {
+      confirmed: () => done("Replaced the key of cloud."),
+      lands: (nth) => (nth === 1 ? first : nth === 3 ? third : undefined),
+    });
+    await moveConfig("1");
+    expect(asks, "the page opened").toHaveLength(1);
+    await act(async () => land());
+    expect(asks, "the overtaken read is dropped").toHaveLength(1);
+    await asks[0]!.answer(ready("bench"));
+    await replaceKey();
+    expect(asks).toHaveLength(1);
+    await moveConfig("2");
+    expect(asks, "a change was made here").toHaveLength(2);
+    await act(async () => landChange());
+    await asks[1]!.answer(ready("bench"));
+    await moveConfig("3");
+    expect(asks, "nothing is owed any more").toHaveLength(2);
+  });
+
+  it("is not asked by Check again on a built-in card, which reads the page again", async () => {
+    const studio = card({ id: "local-lmstudio", name: "LM Studio", key: null, state: "not-running", action: "Check again", builtIn: true });
+    const { asks, state } = held([studio, listed("bench")]);
+    const bench = await item("bench");
+    await asks[0]!.answer(ready("bench"));
+    await press(await item("LM Studio"));
+    expect(state.reads).toBe(2);
+    expect(asks).toHaveLength(1);
+    expect(bench.textContent).toContain("Ready");
+  });
+
+  it("keeps its answer, and what is owed, while this Mac's Accounts cannot be read", async () => {
+    const { asks, state, moveConfig } = held([listed("bench"), keyed], { confirmed: () => done("Replaced the key of cloud.") });
+    await item("bench");
+    await asks[0]!.answer(ready("bench"));
+    const { cards } = state;
+    const unreadable = () => Object.assign(state, { cards: [], problem: "accounts.yaml cannot be read." });
+    const readable = () => Object.assign(state, { cards, problem: null });
+    unreadable();
+    await moveConfig("1");
+    expect(screen.getByRole("alert").textContent).toContain("cannot be read");
+    readable();
+    await moveConfig("2");
+    expect(asks).toHaveLength(1);
+    expect((await item("bench")).textContent).toContain("Ready");
+
+    unreadable();
+    await replaceKey();
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("cannot be read"));
+    readable();
+    await moveConfig("3");
+    expect(asks, "the change still owed it").toHaveLength(2);
+  });
+
+  it("keeps an answer that came from an address changed elsewhere", async () => {
+    const { asks, state, moveConfig } = held([listed("bench")]);
+    const bench = await item("bench");
+    await asks[0]!.answer({ ok: true, status: 200, data: listed("bench", { ...ELSEWHERE, state: "ready" }) });
+    expect(bench.textContent).toContain("Ready");
+    state.cards = [listed("bench", ELSEWHERE)];
+    await moveConfig("1");
+    expect(bench.textContent).toContain("Ready");
+    expect(asks).toHaveLength(1);
+  });
+
+  it("is not Ready when it could not be asked, and can be asked again", async () => {
+    const { asks } = held([listed("bench")]);
+    const bench = await item("bench");
+    await asks[0]!.answer({ ok: false, error: UNREACHABLE });
+    expect(bench.textContent).toContain("Not known");
+    expect(bench.textContent).toContain(UNREACHABLE.message);
+    expect(bench.textContent).not.toContain("Ready");
+    await press(bench);
+    await asks[1]!.answer(ready("bench"));
+    expect(bench.textContent).toContain("Ready");
+    expect(bench.textContent).not.toContain(UNREACHABLE.message);
   });
 });
 
@@ -637,6 +891,219 @@ describe("replacing a key", () => {
     typeYes(dialog);
     expect(button(dialog).disabled).toBe(true);
     expect(posts).toHaveLength(1);
+  });
+});
+
+// Story 5.5b. The whole paths are web/e2e/{change-account,migrate-accounts}.spec.ts.
+describe("changing and confirming an Account", () => {
+  const router = (over: Partial<AccountCardDto> = {}) =>
+    card({ id: "router", name: "router", provider: "openai-compatible", baseUrl: "https://a.example/v1", canChange: true, ...over });
+  const field = (dialog: HTMLElement, name: string) => within(dialog).getByRole("textbox", { name }) as HTMLInputElement;
+  const fill = (dialog: HTMLElement, name: string, value: string) =>
+    fireEvent.change(field(dialog, name), { target: { value } });
+  const press = (dialog: HTMLElement, name: string) =>
+    act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name }));
+    });
+  const disabled = (dialog: HTMLElement, name: string) =>
+    (within(dialog).getByRole("button", { name }) as HTMLButtonElement).disabled;
+
+  it("offers Change… only where the server says so, and Confirm… beside an unfinished removal it may replace", async () => {
+    rig({ cards: [card({}), card({ id: "u", name: "u", state: "unfinished", action: "Finish removing", canChange: true })] });
+    await screen.findByRole("button", { name: "Confirm…" });
+    expect(screen.queryByRole("button", { name: "Change…" })).toBeNull();
+  });
+
+  it("shows both addresses and asks for no key when the address changes", async () => {
+    const { posts } = rig({
+      cards: [router()],
+      first: () => ({ sentence: "Changing router.", key: "kept", from: "a.example", to: "b.example" }),
+      confirmed: () => done("Changed router."),
+    });
+    const opener = await screen.findByRole("button", { name: "Change…" });
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = await screen.findByRole("dialog", { name: "Change router" });
+    expect(field(dialog, "Server URL").value).toBe("https://a.example/v1");
+    fill(dialog, "Server URL", "https://b.example/v1");
+    await press(dialog, "Continue");
+    expect(dialog.textContent).toContain("a.example");
+    expect(dialog.textContent).toContain("b.example");
+    expect(within(dialog).queryByLabelText("New key")).toBeNull();
+    fill(dialog, "Type router to confirm", "router");
+    expect(disabled(dialog, "Change"), "no yes").toBe(true);
+    fill(dialog, "Type yes to change it", "yes");
+    await press(dialog, "Change");
+    const body = { id: "router", provider: "openai-compatible", baseUrl: "https://b.example/v1", noKey: false, checkKey: true };
+    expect(posts.map((p) => [p.path, p.body])).toEqual([
+      ["/api/v1/accounts/change", body],
+      ["/api/v1/accounts/change", { ...body, confirmToken: TOKEN, typedId: "router", yes: true }],
+    ]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Change…" }));
+  });
+
+  it("takes a new key for another provider, empties it on a refusal and then keeps the check", async () => {
+    const { posts } = rig({
+      cards: [router()],
+      confirmed: () => refusal("key-refused", "That key was refused by Anthropic."),
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Change…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Change router" });
+    fireEvent.change(within(dialog).getByRole("combobox", { name: "Provider" }), { target: { value: "anthropic" } });
+    expect(within(dialog).queryByRole("textbox", { name: "Server URL" })).toBeNull();
+    await press(dialog, "Continue");
+    const key = within(dialog).getByLabelText("New key") as HTMLInputElement;
+    expect(key.type).toBe("password");
+    fireEvent.change(key, { target: { value: CANARY } });
+    fill(dialog, "Type router to confirm", "router");
+    fill(dialog, "Type yes to change it", "yes");
+    await press(dialog, "Change");
+    expect(posts[0]!.body).toEqual({ id: "router", provider: "anthropic", noKey: false, checkKey: true });
+    expect(posts[1]!.body.key).toBe(CANARY);
+    expect(within(dialog).getByRole("alert").textContent).toContain("That key was refused by Anthropic.");
+    expect((within(dialog).getByLabelText("New key") as HTMLInputElement).value).toBe("");
+    const check = within(dialog).getByRole("checkbox", { name: "Check the key with the provider" }) as HTMLInputElement;
+    expect([check.checked, check.disabled]).toEqual([true, true]);
+    expect(field(dialog, "Type yes to change it").value, "a new yes").toBe("");
+    expect(document.body.innerHTML).not.toContain(CANARY);
+  });
+
+  it("goes back to the first step, saying why, when the first call is refused", async () => {
+    rig({ cards: [router()], first: () => refusal("account-invalid", "Nothing would change.") });
+    fireEvent.click(await screen.findByRole("button", { name: "Change…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Change router" });
+    await press(dialog, "Continue");
+    expect(within(dialog).getByRole("alert").textContent).toBe("Nothing would change.");
+    expect(within(dialog).getByRole("button", { name: "Continue" })).toBeTruthy();
+  });
+
+  it("opens Confirm… at the sentence, and asks again for a server that needs no key", async () => {
+    const { posts } = rig({
+      cards: [router({ state: "not-confirmed", action: "Confirm…", canChange: false, onThisMac: true, key: null })],
+      first: (body) => ({ sentence: body.noKey === true ? "With no key." : "With a new key.", key: body.noKey === true ? "none" : "new" }),
+      confirmed: () => done("Confirmed router."),
+    });
+    expect((await screen.findByRole("list", { name: "Accounts" })).textContent).toContain("Not confirmed");
+    fireEvent.click(screen.getByRole("button", { name: "Confirm…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Confirm router" });
+    await waitFor(() => expect(dialog.textContent).toContain("With a new key."));
+    expect(within(dialog).getByLabelText("New key")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("checkbox", { name: "This server needs no key" }));
+    });
+    expect(dialog.textContent).toContain("With no key.");
+    expect(within(dialog).queryByLabelText("New key")).toBeNull();
+    fill(dialog, "Type router to confirm", "router");
+    fill(dialog, "Type yes to confirm it", "yes");
+    await press(dialog, "Confirm");
+    expect(posts.at(-1)!.body).toEqual({ id: "router", noKey: true, checkKey: true, confirmToken: TOKEN, typedId: "router", yes: true });
+  });
+});
+
+describe("moving the project's old Accounts file", () => {
+  const offer = (rollback: boolean) => ({ page: { migrate: { words: "The old file models/accounts.yaml waits.", rollback } } });
+  const entry = (id: string, newId: string | null) => ({ id, newId, destination: "api.anthropic.com", outcome: "unconfirmed", words: "Unconfirmed." });
+  const fill = (dialog: HTMLElement, name: string, value: string) =>
+    fireEvent.change(within(dialog).getByRole("textbox", { name }), { target: { value } });
+  const button = (dialog: HTMLElement, name: string) => within(dialog).getByRole("button", { name }) as HTMLButtonElement;
+
+  it("offers nothing when there is no old file and no backup", async () => {
+    rig({});
+    await screen.findByRole("list", { name: "Accounts" });
+    expect(screen.queryByRole("button", { name: "Migrate…" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Put the old file back…" })).toBeNull();
+  });
+
+  it("needs every id and a yes", async () => {
+    const { posts } = rig({
+      ...offer(false),
+      first: () => ({ sentence: "Moving two.", key: undefined, entries: [entry("a", null), entry("b", null)], typed: ["a", "b"] }),
+      confirmed: () => done("Moved."),
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Migrate…" }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(dialog.textContent).toContain("Moving two."));
+    fill(dialog, "Type a to confirm", "a");
+    fill(dialog, "Type yes to move it", "yes");
+    expect(button(dialog, "Migrate").disabled).toBe(true);
+    fill(dialog, "Type b to confirm", "b");
+    await act(async () => {
+      fireEvent.click(button(dialog, "Migrate"));
+    });
+    expect(posts.map((p) => [p.path, p.body])).toEqual([
+      ["/api/v1/accounts/migrate", { renames: [], rollback: false }],
+      ["/api/v1/accounts/migrate", { renames: [], rollback: false, confirmToken: TOKEN, typedIds: ["a", "b"], yes: true }],
+    ]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("asks for a new id on a clash, showing both destinations, and keeps it when it is refused", async () => {
+    const clash = refusal("account-clash", "Choose a new id.", { clashes: [{ id: "a", ours: "127.0.0.1:8080", theirs: "api.anthropic.com" }] });
+    const { posts } = rig({
+      ...offer(false),
+      first: (_, nth) =>
+        nth === 1
+          ? clash
+          : nth === 2
+            ? refusal("account-invalid", "That id is reserved.")
+            : { sentence: "Moving a.", key: undefined, entries: [entry("a", "a2")], typed: ["a2"] },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Migrate…" }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(dialog.textContent).toContain("127.0.0.1:8080"));
+    expect(dialog.textContent).toContain("api.anthropic.com");
+    expect(button(dialog, "Continue").disabled).toBe(true);
+    for (const id of ["ollama", "a2"]) {
+      fill(dialog, "New id for a", id);
+      await act(async () => {
+        fireEvent.click(button(dialog, "Continue"));
+      });
+      if (id === "ollama") expect(within(dialog).getByRole("alert").textContent).toBe("That id is reserved.");
+    }
+    expect(posts.at(-1)!.body).toEqual({ renames: [{ old: "a", new: "a2" }], rollback: false });
+    expect(within(dialog).getByRole("textbox", { name: "Type a2 to confirm" })).toBeTruthy();
+  });
+
+  it("goes on without a new id once the server says there is no clash any more", async () => {
+    const clash = refusal("account-clash", "Choose a new id.", { clashes: [{ id: "a", ours: "127.0.0.1:8080", theirs: "api.anthropic.com" }] });
+    const { posts } = rig({
+      ...offer(false),
+      first: (_, nth) =>
+        nth === 1
+          ? clash
+          : nth === 2
+            ? refusal("account-invalid", "'a' does not clash.")
+            : { sentence: "Moving a.", key: undefined, entries: [entry("a", null)], typed: ["a"] },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Migrate…" }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(dialog.textContent).toContain("127.0.0.1:8080"));
+    for (const id of ["a2", ""]) {
+      fill(dialog, "New id for a", id);
+      await act(async () => {
+        fireEvent.click(button(dialog, "Continue"));
+      });
+    }
+    expect(posts.at(-1)!.body).toEqual({ renames: [], rollback: false });
+    expect(dialog.textContent).toContain("Moving a.");
+  });
+
+  it("puts the old file back after the word and a yes", async () => {
+    const { posts } = rig({
+      ...offer(true),
+      first: () => ({ sentence: "Putting it back.", key: undefined, entries: [], typed: ["rollback"] }),
+      confirmed: () => done("Put back."),
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Put the old file back…" }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(dialog.textContent).toContain("Putting it back."));
+    fill(dialog, "Type rollback to confirm", "rollback");
+    fill(dialog, "Type yes to put it back", "yes");
+    await act(async () => {
+      fireEvent.click(button(dialog, "Put it back"));
+    });
+    expect(posts.at(-1)!.body).toEqual({ renames: [], rollback: true, confirmToken: TOKEN, typedIds: ["rollback"], yes: true });
   });
 });
 

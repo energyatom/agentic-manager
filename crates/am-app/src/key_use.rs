@@ -22,8 +22,8 @@
 //!    `key: stored` needs `secret_ref: <id>` in the entry, one with `key:
 //!    none` needs no `secret_ref`, at `http://127.0.0.1:<port>` only; any
 //!    other pairing refuses). An Account whose latest
-//!    record is `account_listed` (story 2.13: listed unconfirmed by
-//!    `accounts migrate`) is refused naming `agentic accounts change <id>`,
+//!    record is `account_listed` (story 2.13: listed unconfirmed by a
+//!    migrate) is refused naming the card's *Confirm…* (story 5.5b),
 //!    one whose key replacement did not finish (story 4.48) naming
 //!    `agentic accounts change <id> --new-key`, and one whose removal did
 //!    not finish (story 4.52) naming the Account card (story 5.5a).
@@ -37,6 +37,7 @@
 //! gave; a record that moved meanwhile drops the key unsent and the check
 //! runs again. Any failure reads no key and says in words what to do.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use am_config::{Account, KeyState, USER_ACCOUNTS_FILE};
@@ -47,9 +48,14 @@ use crate::accounts::{self, AccountEndpoint};
 use crate::runtime::Places;
 use crate::user::{LOCK_WAIT, Standing};
 
-/// Where a person adds or removes an Account (story 5.5a), as every refusal
-/// names it.
+/// Where a person adds, changes, confirms or removes an Account (stories
+/// 5.5a and 5.5b), as every refusal names it.
 pub(crate) const CARD: &str = "the Account card in Models & Costs";
+/// Story 5.5b: the card's button that confirms an Account on this Mac.
+pub(crate) const CONFIRM: &str = "Confirm…";
+/// Story 5.5b: the page's button that moves a project's old Accounts file to
+/// this Mac's Accounts.
+pub(crate) const MIGRATE: &str = "Migrate…";
 
 /// Why a key may not be read for an Account.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,9 +79,9 @@ pub enum Refused {
     /// The file holds the bytes of a write that was interrupted (its
     /// History entry not recorded yet) and no process is finishing it.
     Interrupted,
-    /// Listed unconfirmed by `agentic accounts migrate` (story 2.13, an
-    /// `account_listed` record with no confirmation after it): no key is
-    /// used until `agentic accounts change <id>` confirms it.
+    /// Listed unconfirmed by a migrate (story 2.13, an `account_listed`
+    /// record with no confirmation after it): no key is used until the
+    /// card's *Confirm…* confirms it.
     Unconfirmed,
     /// Story 4.48: `change <id> --new-key` ended its confirmation and did
     /// not finish: no key is used until that command runs again.
@@ -107,7 +113,8 @@ impl Refused {
             Refused::SecretRef(_) => "its `secret_ref` names another Keychain entry; a key is only ever read from the entry named by the Account's own id".to_string(),
             Refused::NotConfirmed(why) => {
                 format!(
-                    "it is not confirmed on this Mac ({why}); confirm it with `agentic accounts change {id}` in a terminal"
+                    "it is not confirmed on this Mac ({why}); confirm it with {}",
+                    confirm_on_card(id)
                 )
             }
             Refused::Interrupted => interrupted_words(),
@@ -128,7 +135,8 @@ impl Refused {
 /// an outside change, so none is offered.
 pub fn keyed_without_line_words(id: &str) -> String {
     format!(
-        "it was confirmed with a key, but its entry in {USER_ACCOUNTS_FILE} has no `secret_ref`, so no key is read for it and nothing is sent; run `agentic accounts change {id}` in a terminal: it confirms it again with its key and writes `secret_ref: {id}` to its entry"
+        "it was confirmed with a key, but its entry in {USER_ACCOUNTS_FILE} has no `secret_ref`, so no key is read for it and nothing is sent; use {}: it confirms it again with its key and writes `secret_ref: {id}` to its entry",
+        confirm_on_card(id)
     )
 }
 
@@ -137,22 +145,29 @@ pub fn keyed_without_line_words(id: &str) -> String {
 /// a key is given only by removing it and adding it again.
 pub fn keyless_with_line_words(id: &str) -> String {
     format!(
-        "it was confirmed with no key, but its entry in {USER_ACCOUNTS_FILE} has a `secret_ref`, so nothing is read or sent for it; run `agentic accounts change {id}` in a terminal: it confirms it keyless again and removes its `secret_ref` line. To give it a key instead, remove it and add it again with one, on {CARD}"
+        "it was confirmed with no key, but its entry in {USER_ACCOUNTS_FILE} has a `secret_ref`, so nothing is read or sent for it; use {}: it confirms it keyless again and removes its `secret_ref` line. To give it a key instead, remove it and add it again with one, on {CARD}",
+        confirm_on_card(id)
     )
 }
 
 /// The words for a write of the user file that was interrupted.
 pub fn interrupted_words() -> String {
     format!(
-        "a write of this Mac's {USER_ACCOUNTS_FILE} was interrupted before its History entry was recorded, so no key is read until it is settled; the next `agentic accounts change`, or an add or a removal on {CARD}, settles it, then run this command again"
+        "a write of this Mac's {USER_ACCOUNTS_FILE} was interrupted before its History entry was recorded, so no key is read until it is settled; the next change to an Account on {CARD} settles it ({CONFIRM} for one that is not confirmed), then run this command again"
     )
 }
 
-/// The words for an Account `accounts migrate` listed unconfirmed.
+/// The words for an Account a migrate listed unconfirmed.
 pub fn unconfirmed_words(id: &str) -> String {
     format!(
-        "'{id}' was moved to this Mac's Accounts unconfirmed (by `agentic accounts migrate`), so no key is used for it until you confirm it with `agentic accounts change {id}`, which asks for a new key"
+        "'{id}' was moved to this Mac's Accounts from a project's old file unconfirmed, so no key is used for it until you confirm it with {}, which asks for a new key",
+        confirm_on_card(id)
     )
+}
+
+/// The card's *Confirm…* of `id`, as a refusal names it.
+pub(crate) fn confirm_on_card(id: &str) -> String {
+    format!("{CONFIRM} for '{id}' on {CARD}")
 }
 
 /// The words for an Account whose key replacement did not finish (story
@@ -165,11 +180,11 @@ pub fn key_not_replaced_words(id: &str) -> String {
 }
 
 /// The words for an Account whose removal did not finish (story 4.52): it is
-/// still in the file, so never that it was removed. `instead` is the command
-/// that confirms it again ([`confirm_instead`]).
+/// still in the file, so never that it was removed. `instead` is what
+/// confirms it again ([`confirm_instead`]).
 pub fn removal_unfinished_words(id: &str, instead: Option<&str>) -> String {
-    let instead = instead.map_or_else(String::new, |command| {
-        format!(", or keep the Account and confirm it again with `{command}`")
+    let instead = instead.map_or_else(String::new, |with| {
+        format!(", or keep the Account and confirm it again with {with}")
     });
     format!(
         "the removal of '{id}' did not finish, so no key is used for it; finish it on {CARD}{instead}"
@@ -656,9 +671,9 @@ pub(crate) fn finished_removal(places: &Places, id: &str) -> Result<Option<Strin
         .map(|n| n.args.get(am_config::SAID).cloned().unwrap_or_default()))
 }
 
-/// The command that confirms `account` again instead of finishing its
-/// removal (story 4.52): with a new key, or with none for a keyless one on
-/// this Mac. `None` when `change` does not take it.
+/// What confirms `account` again instead of finishing its removal (story
+/// 4.52): the command that types a new key, or the card for a keyless one on
+/// this Mac. `None` when no change takes it.
 pub(crate) fn confirm_instead(account: &Account) -> Option<String> {
     let endpoint =
         accounts::endpoint_of(&account.provider, account.base_url.as_deref(), "base_url").ok()?;
@@ -666,10 +681,8 @@ pub(crate) fn confirm_instead(account: &Account) -> Option<String> {
         return None;
     }
     match am_config::key_state(account) {
-        KeyState::Stored => Some(new_key_command(&account.id)),
-        KeyState::None if endpoint.loopback => {
-            Some(format!("agentic accounts change {} --no-key", account.id))
-        }
+        KeyState::Stored => Some(format!("`{}`", new_key_command(&account.id))),
+        KeyState::None if endpoint.loopback => Some(confirm_on_card(&account.id)),
         KeyState::None => None,
     }
 }
@@ -681,8 +694,8 @@ pub(crate) fn confirm_instead(account: &Account) -> Option<String> {
 pub(crate) struct Unfinished {
     /// Where the new key was to be sent.
     pub dest: Destination,
-    /// The `base_url` typed for it: known once the key was set, and none
-    /// for a provider with one endpoint.
+    /// The `base_url` typed for it: for a key replacement known once the key
+    /// was set, and none for a provider with one endpoint.
     pub base_url: Option<String>,
     /// It was `change <id> --new-key`, not a provider change.
     pub key_replaced: bool,
@@ -720,48 +733,63 @@ pub(crate) fn unfinished(places: &Places, id: &str) -> Result<Option<Unfinished>
         Destination::key_for(set.unwrap_or(removed)).map(|dest| Unfinished {
             first,
             dest,
-            base_url: set.and_then(|n| n.args.get("key_for_base_url").cloned()),
+            base_url: set.unwrap_or(removed).args.get("key_for_base_url").cloned(),
             key_replaced: reason == Some(KEY_REPLACED),
             key_set: set.is_some(),
         }),
     )
 }
 
-/// The unfinished replacement whose new key the Keychain entry already
-/// holds, which `change <id>` with no flags finishes at its destination.
-/// Never one whose URL the secret check flags (review follow-up): it is
-/// neither used nor offered.
+/// The unfinished replacement that the card's *Confirm…* finishes at its
+/// destination: one whose new key the Keychain entry already holds, or a
+/// provider change cut before that (story 5.5b) whose records tell its whole
+/// address. Never one whose URL the secret check flags (review follow-up):
+/// it is neither used nor offered.
 pub(crate) fn pending_change(places: &Places, id: &str) -> Result<Option<Unfinished>, String> {
     Ok(unfinished(places, id)?.filter(|u| {
-        u.key_set
-            && !u
-                .base_url
-                .as_deref()
-                .is_some_and(am_config::looks_like_a_secret)
+        let url = u.base_url.as_deref();
+        let whole = || {
+            !u.key_replaced
+                && accounts::endpoint_of(&u.dest.provider, url, "base_url")
+                    .is_ok_and(|e| u.dest.names(&u.dest.provider, &e))
+        };
+        (u.key_set || whole()) && !url.is_some_and(am_config::looks_like_a_secret)
     }))
 }
 
-/// The command that confirms `id`: `agentic accounts change <id>`, with
-/// `--new-key` for an interrupted key replacement (story 4.48) and the
-/// exact flags, `--provider P[ --base-url U]`, of an interrupted provider
-/// change.
-pub(crate) fn change_command(places: &Places, id: &str) -> String {
-    if let Ok(Some(Unfinished {
-        key_replaced: true, ..
-    })) = unfinished(places, id)
-    {
-        return new_key_command(id);
+/// What confirms `id`: the card's *Confirm…* (story 5.5b), or for an
+/// interrupted key replacement (story 4.48) the command that finishes it.
+pub(crate) fn confirm_with(places: &Places, id: &str) -> String {
+    match unfinished(places, id) {
+        Ok(Some(Unfinished {
+            key_replaced: true, ..
+        })) => format!("`{}` in a terminal", new_key_command(id)),
+        _ => confirm_on_card(id),
     }
-    match pending_change(places, id) {
-        Ok(Some(Unfinished { dest, base_url, .. })) => {
-            let url = base_url.map_or_else(String::new, |url| format!(" --base-url {url}"));
-            format!(
-                "agentic accounts change {id} --provider {}{url}",
-                dest.provider
-            )
-        }
-        _ => format!("agentic accounts change {id}"),
-    }
+}
+
+/// Story 5.5b (DR-400): the listed Accounts whose calls stay on this Mac, as
+/// the widening classifier takes them: confirmed ([`check`]), with no key,
+/// at a loopback endpoint. Whatever cannot be read gives none, and so does a
+/// write in flight: this never waits for `user.lock`, because the holds and
+/// pin checks that ask run on the async runtime (RULE-9, story 2.6). No
+/// Keychain call.
+pub fn local_accounts(places: &Places) -> BTreeSet<String> {
+    let Ok(standing) = Standing::read(places) else {
+        return BTreeSet::new();
+    };
+    let keyless = standing
+        .file
+        .accounts
+        .iter()
+        .filter(|a| am_config::key_state(a) == KeyState::None);
+    keyless
+        .filter(|a| match once(places, &a.id) {
+            Once::Done(done) => done.is_ok_and(|c| c.key == KeyState::None && c.endpoint.loopback),
+            Once::InFlight(_) => false,
+        })
+        .map(|a| a.id.clone())
+        .collect()
 }
 
 /// `agentic accounts change <id> --new-key` (story 4.48).
@@ -853,8 +881,7 @@ fn once(places: &Places, id: &str) -> Once {
         }
         let why = if reason == Some(PROVIDER_CHANGE) {
             format!(
-                "a confirmation of '{id}' with a new key ended its last confirmation and did not finish; finish it with `{}`",
-                change_command(places, id)
+                "a confirmation of '{id}' with a new key ended its last confirmation and did not finish"
             )
         } else {
             format!("'{id}' was removed after it was last added")

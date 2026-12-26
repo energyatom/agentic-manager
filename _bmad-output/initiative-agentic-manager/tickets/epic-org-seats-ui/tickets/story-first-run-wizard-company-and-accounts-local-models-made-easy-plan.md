@@ -28,7 +28,7 @@ context:
 warnings:
   - oversized
 deferred: []
-source_seal: 6dc804c2e15d68b5060793f2e8fa023d515988d3e67a2f609b5b461322411a71
+source_seal: 2a610be333ea1e72ba9e81fa26aea349456e2a591236dacb2115cb9177654ca9
 ---
 
 <intent-contract>
@@ -244,7 +244,45 @@ Tests  1 failed | 24 passed (25)
 
 That seventh failure is step 1's create not answering within 5 s on a busy Mac. It came again after the change, 1 time in 8 at a load of about 83. With the wait in `toModels` at 20 s, as this file's other slow waits have, it passed 10 of 10 at a load of 30 to 84: slow, not stuck. Every wait for a create in the file now uses that limit (`created`).
 
+### Red run, reopened for the merge of main and story 5.24's health route (2026-12-26; tests changed, the switch not made)
+
+The owner approved merging `origin/main` (`e0ed94d`) here and making the wizard ask a keyless Account's server through `GET /api/v1/accounts/{id}/health`. On main such a card is listed as `checking` until then, so without the switch the wizard never calls it ready.
+
+`npx vitest run src/wizard`:
+
+```text
+× says every state in its own words, never the card's: no text /^Nobody confirmed where its calls go\./
+× counts a keyless server only once it answered that it is ready: expected +0 to be 1
+× asks a stopped keyless server again, and says so meanwhile: no text "It is not answering. Start it, then Check again."
+× moves on by itself after Detect again once a keyless server answers: expected [] to deeply equal [ { …(2) } ]
+× is not held up by a slow keyless server when another model works: no text "Checking…"
+Tests  5 failed | 24 passed (29)
+```
+
+`AM_E2E_CHANNEL=chrome npx playwright test wizard -g "OpenAI-compatible URL"`, on the merged code before the switch:
+
+```text
+✘ shows its host before Add and its models after: expect(locator).toBeEnabled() failed. Received: disabled
+✘ whose server is stopped is not ready; Continue waits until it answers
+  Expected substring: "It is not answering. Start it, then Check again."
+  Received string:    "benchOn this MacIt could not be checked."
+2 failed
+```
+
+After the review of the switch, for a health answer cut off mid-body (B2 below), before its fix:
+
+```text
+× goes on looking after a health answer that was cut off: no text "It could not be checked."
+Unhandled Rejection: SyntaxError: Expected property name or '}' in JSON at position 1
+Tests  1 failed | 30 passed (31)
+```
+
+After the fix: vitest 471 of 471; `cargo nextest run -p am-app -p am-server -p am-store -p am-api` 2,045 of 2,045; Playwright wizard 20 of 20. The whole Playwright suite ran just before that fix: 121 of 122, one test of `migrate-accounts.spec.ts` failing with ENOTEMPTY as `server.ts` deleted its scratch folder without waiting for the server to exit (main does the same). That file passed 9 of 9 on repeat.
+
 ## Plan Change Log
+
+- 2026-12-26 (owner, PR 294): `origin/main` merged. Two files conflicted. `crates/am-app/src/serve.rs`: story 5.5b's parts of the Accounts' desk (project id, store, writer, what follows a migrate) moved into `Host::project_reads`, so a project the wizard opens has them too. `web/e2e/server.ts`: both sides' seeds kept. Migration 0054 is still free: main ends at 0053.
+- 2026-12-26 (owner, PR 294): step 2 asks each `checking` card's server through the health route, at each look, and counts it only once it answers `ready`. A slow one holds up no other card of that look, but the next look waits for its answer; what it last said stays while it is asked again, except `ready`.
 
 - 2026-12-26 (owner, PR 294): step 2 lists only built-ins that work today. None of those the list was drawn with does, so `builtIn` is empty and the list and its heading are hidden. This replaces "built-in list shown" in the LOCAL_READY row and wherever else this plan says the list is shown.
 
@@ -303,6 +341,18 @@ Summary: 27 tests run: 22 passed, 5 failed
   - `[low]` `[patch]` the UX texts the hidden list departs from were not named — named in the Design Note and the PR.
   - `[low]` `[reject]` `WizardDto`'s doc does not say the list may be empty — optional; the comment where the list is made says it.
 
+### 2026-12-26 — Verify-only review of the merge and the health route
+
+A fresh read-only reviewer: nothing medium or higher, seven low.
+
+- A1, not changed: `card.rs`'s comment says `project_writer` is only for a process that starts, and the wizard's hand-over now calls it too, before the project takes requests. Safe, but the wording is out of date; that file is not this story's.
+- A2, not changed: no test asks the desk of a project the wizard opened for a migrate. Both ways of opening share `Host::build`.
+- B1, accepted: a server that never answers delays the next look by up to 3 s. Said in the change log.
+- B2, fixed, test first: a health answer cut off mid-body ended the looking. It now counts as "could not be checked".
+- B3, accepted: a ready keyless server is asked again after another Account is added, and Continue is off until it answers.
+- B4, partly: a test now shows that an answer a newer look replaced is dropped. The other guards are untested.
+- B5, fixed: two passages of this plan were out of date.
+
 ## Design Notes
 
 - **Built-in list (owner, 2026-12-26, PR 294).** Only what a run can use today is listed, against the ticket's verify ("shows Local search as ready"), `EXPERIENCE.md` (the "Wizard: built in, no key needed" row and the first-run flow) and `mockups/key-first-run.html`, which still draw the full list. Local search, Browse & read pages, Crawl and Folder access are all epic 12's, so the list is empty and hidden. `WizardDto.builtIn` and the page's list stay, for each of those stories to add its line with its real status.
@@ -314,7 +364,7 @@ Summary: 27 tests run: 22 passed, 5 failed
 - **The opener holds store handles**, so it is released with the other project parts at shutdown.
 - **Status is read fresh.** Before the open, `status` reads the folder each time, so a `company.yaml` or `seats/` that appears is shown as its refusal, worded for a page (no CLI words).
 - **Events.** Nothing is published before the open, so the log's `seq` starts when the store opens (AD-32). Another tab on the wizard reads `status` again on `project.updated`.
-- **Step 2 polling.** `ModelsStep` reads the Accounts every 4 s only while no card is `ready` and no dialog is open, and stops at unmount. Detect again arms moving on; a model found by the timer alone only enables Continue. An Account works when its card's state is `ready`.
+- **Step 2 polling.** `ModelsStep` reads the Accounts every 4 s only while no card is `ready` and no dialog is open, and stops at unmount. Detect again arms moving on; a model found by the timer alone only enables Continue. An Account works when its card's state is `ready`. A `checking` card (a keyless server the person added) is asked through its health route at each look, and the next look waits for those answers.
 - **Opening the download pages.** Plain links with `target="_blank" rel="noopener noreferrer"`, styled as buttons, hosts written beside them.
 - **Compatible URL.** `AddDialog` takes no provider, so both optional rows open the same dialog with nothing chosen.
 
@@ -324,7 +374,7 @@ Summary: 27 tests run: 22 passed, 5 failed
 - **Files:** am-store (migration 0054, `wizard.rs`), am-config (`new_company.rs`), am-api (status and wizard types), am-server (`wizard.rs`, the pre-open guard, `open_project`), am-app (`locale.rs`, `opener.rs`, `runtime/pre_open.rs`, `serve.rs`), am-e2e (region settings of the test server), `web/src/wizard/`, `App.tsx`, one width token.
 - **Review:** two rounds, 10 findings: 9 patched (6 medium, 3 low), 0 deferred, 1 rejected (no Back button on step 2; reason in the log). Round 2 patched no `high`, so no further round is recommended.
 - **Verified before the first commit** (the reopenings' runs are under their Red run headings)**:** Playwright, all 106; vitest 24 of 24 in `web/src/wizard`; the Rust tests of every file the review fixes touched; clippy clean before the round 2 fixes. The commit gate (`just check`) runs the whole set.
-- **Residual risks:** A keyless server's card can say ready without the server being asked; PR 301's health route is to replace that here once it merges. The Add Account dialog's own errors can still name `agentic serve`; its files belong to another story. On a very busy Mac the browser tests' 5 s waits can still run out.
+- **Residual risks:** Once a model is ready the looking stops, so a server that stops later still shows Ready. The Add Account dialog's own errors can still name `agentic serve`; its files belong to another story. On a very busy Mac the browser tests' 5 s waits can still run out.
 
 ## Verification
 
@@ -349,3 +399,4 @@ Summary: 27 tests run: 22 passed, 5 failed
 - finished 2026-12-26T00:38:14Z, source 8e4a37a842c0
 - finished 2026-12-26T05:29:40Z, source 31ef3fae066a
 - finished 2026-12-26T13:42:18Z, source 6dc804c2e15d
+- finished 2026-12-26T16:21:08Z, source 2a610be333ea

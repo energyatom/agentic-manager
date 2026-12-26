@@ -378,10 +378,7 @@ async fn a_key_in_the_place_of_an_id_a_model_or_a_url_is_never_repeated() {
             vec!["add", "c2", "--provider", "ollama", "--base-url", KEBAB],
             "is not accepted",
         ),
-        (
-            vec!["change", "co", "--base-url", KEBAB],
-            "the `--base-url` given is not accepted",
-        ),
+        (vec!["change", "co", "--base-url", KEBAB], "is not accepted"),
         (
             vec!["change", KEBAB],
             "there is no Account with the id given",

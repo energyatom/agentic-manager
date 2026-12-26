@@ -7,9 +7,17 @@ use std::path::{Path, PathBuf};
 
 use am_api::{OrgDto, SeatDto, TeamDto};
 
-/// The org of the project at `root`, or why its config cannot be read.
+/// The org of the project at `root`, or why its config cannot be read. The
+/// old Accounts file alone does not stop it (story 5.5b): that project is
+/// held, and the shell this draws is the way to the Accounts page's Migrate….
 pub fn project_org(root: &Path) -> Result<OrgDto, String> {
-    let loaded = am_config::load(root).map_err(|e| e.to_string())?;
+    let mut loaded = am_config::load(root).map_err(|e| e.to_string())?;
+    if loaded.snapshot.is_none() {
+        let mut files = am_config::grant_files(root);
+        if files.remove(am_config::LEGACY_ACCOUNTS_FILE).is_some() {
+            loaded = am_config::snapshot_of_files(root, files).map_err(|e| e.to_string())?;
+        }
+    }
     let Some(snapshot) = loaded.snapshot else {
         let problems: Vec<String> = loaded
             .findings

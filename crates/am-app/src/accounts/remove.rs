@@ -360,18 +360,19 @@ pub(super) fn plan(desk: &Desk, ask: &RemoveAsk) -> Result<RemovePlanned, Accoun
     }
 }
 
-/// The confirmed removal.
+/// The confirmed removal; `told` is [`card::telling`]'s.
 pub(super) fn remove(
     desk: &Desk,
     by: &Actor,
     ask: &RemoveAsk,
     binding: &str,
+    told: &mut String,
 ) -> Result<AccountDoneDto, AccountRefusal> {
     person_only(by)?;
     let (places, id, keep_key) = (&desk.places, ask.id.as_str(), ask.keep_key);
     let whole = match planned(desk, ask)? {
         Planned::Finish { binding: now, .. } if now == binding => {
-            return finish_left(desk, id, keep_key);
+            return finish_left(desk, id, keep_key, told);
         }
         Planned::Whole(whole) if whole.binding(ask) == binding => whole,
         _ => return Err(changed(id)),
@@ -379,7 +380,7 @@ pub(super) fn remove(
     blocked(desk, id, &whole)?;
 
     // Under `user.lock`: everything the sentence said, again.
-    let locked = card::lock(places, NOT_REMOVED)?;
+    let locked = card::lock(places, NOT_REMOVED, told)?;
     let since = key_use::notes_after(places, id, whole.known.seq).map_err(failed)?;
     let Planned::Whole(now) = planned(desk, ask)? else {
         return Err(changed(id));
@@ -563,9 +564,14 @@ fn done(id: &str, words: String, entry_id: Option<String>) -> AccountDoneDto {
 /// file: nothing is typed again and nothing deleted. The lock settles the cut
 /// write, which commits its `removed`; with none, the end is recorded here
 /// with a History entry that changes nothing.
-fn finish_left(desk: &Desk, id: &str, keep_key: bool) -> Result<AccountDoneDto, AccountRefusal> {
+fn finish_left(
+    desk: &Desk,
+    id: &str,
+    keep_key: bool,
+    told: &mut String,
+) -> Result<AccountDoneDto, AccountRefusal> {
     let places = &desk.places;
-    let locked = card::lock(places, NOT_REMOVED)?;
+    let locked = card::lock(places, NOT_REMOVED, told)?;
     let now = locked.standing(places).map_err(failed)?;
     if now.outside_change() {
         return Err(no(
@@ -585,7 +591,8 @@ fn finish_left(desk: &Desk, id: &str, keep_key: bool) -> Result<AccountDoneDto, 
         return Ok(done(
             id,
             format!(
-                "The removal of the Account '{id}' is finished and recorded in History. {said}"
+                "The removal of the Account '{id}' is finished and recorded in History. {said}{}",
+                locked.finished_words()
             ),
             now.last.map(|e| e.id),
         ));
@@ -650,7 +657,8 @@ fn finish_left(desk: &Desk, id: &str, keep_key: bool) -> Result<AccountDoneDto, 
     Ok(done(
         id,
         format!(
-            "The removal of the Account '{id}' is finished: it was no longer in {USER_ACCOUNTS_FILE}. {key}"
+            "The removal of the Account '{id}' is finished: it was no longer in {USER_ACCOUNTS_FILE}. {key}{}",
+            locked.finished_words()
         ),
         Some(entry.id),
     ))

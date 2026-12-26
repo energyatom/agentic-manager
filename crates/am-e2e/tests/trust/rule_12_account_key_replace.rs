@@ -24,7 +24,6 @@ mod server;
 
 use std::sync::Arc;
 
-use am_app::accounts::card::ProjectReads;
 use am_app::logging::{LOG_FILE, Logger};
 use am_domain::{EgressClient, HttpMethod};
 use am_providers::AnthropicProvider;
@@ -261,11 +260,7 @@ async fn neither_key_is_in_anything_but_the_keychain() {
     logger.open_file(&opened.layout).unwrap();
     let _default = tracing::subscriber::set_default(logger.clone());
     tracing::info!("the log is open");
-    let project = ProjectReads {
-        root: env.root.clone(),
-        layout: opened.layout.clone(),
-    };
-    let app = serve(&env, &keychain, &wire, Some(project)).await;
+    let app = serve(&env, &keychain, &wire, Some(reads(&env, &opened))).await;
     let mut me = app.browser().await;
 
     on_models(&wire, error(401, &format!("invalid {KEY_A2}; not {KEY_A}")));
@@ -601,11 +596,7 @@ async fn replacing_a_revoked_key_makes_the_card_ready() {
     assert!(reason.contains("401"), "the run is refused: {reason}");
 
     on_models(&wire, Reply::ok(r#"{"data":[]}"#));
-    let project = ProjectReads {
-        root: env.root.clone(),
-        layout: opened.layout.clone(),
-    };
-    let app = serve(&env, &keychain, &wire, Some(project)).await;
+    let app = serve(&env, &keychain, &wire, Some(reads(&env, &opened))).await;
     let mut me = app.browser().await;
     let card = app.card_of(&me, ACCOUNT_A).await;
     assert_eq!(card["state"], "key-refused", "{card}");

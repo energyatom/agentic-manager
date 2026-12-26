@@ -157,6 +157,30 @@ impl Host {
         })
     }
 
+    /// The open project `o` at `root`, as the Accounts' desk takes it.
+    fn project_reads(&self, o: &Opened, root: &Path) -> card::ProjectReads {
+        // Story 5.5b (AD-15 *Migrate while the project is open*): after a
+        // move, a fresh hold decides the Inbox notice, as after a Reload;
+        // every start reads the config afresh.
+        let store = Arc::new(o.store.handle());
+        let reloader =
+            crate::grant_hold::reloader(&self.places, root, store.clone(), &o.project_id);
+        card::ProjectReads {
+            root: root.to_path_buf(),
+            layout: o.layout.clone(),
+            project_id: o.project_id,
+            store: o.store.handle(),
+            writer: card::project_writer(root, &o.store),
+            after_migrate: Arc::new(move || {
+                crate::grant_hold::settle_hold_notice(
+                    reloader.as_ref(),
+                    &store,
+                    crate::runtime::owner(),
+                );
+            }),
+        }
+    }
+
     /// Builds the server's part of the project `opened` at `project` into
     /// `builder`, and records the port in its runtime folder. In words why
     /// not; then the port record is gone again.
@@ -205,10 +229,7 @@ impl Host {
         let editor = crate::config_edit::open_on_this_mac(places, &root, &o.store);
         let (make, keychain) = (self.egress.clone(), self.secrets.clone());
         let builder = builder
-            .accounts_desk(self.accounts(Some(card::ProjectReads {
-                root: root.clone(),
-                layout: o.layout.clone(),
-            })))
+            .accounts_desk(self.accounts(Some(self.project_reads(o, &root))))
             .config_editor(editor.clone())
             .model_desk(model_desk::desk(model_desk::ModelDeskParts {
                 places: places.clone(),

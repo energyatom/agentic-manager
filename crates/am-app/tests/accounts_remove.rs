@@ -908,8 +908,9 @@ async fn the_usage_lines_are_aligned() {
         .filter(|l| l.starts_with("usage: ") || l.trim_start().starts_with("agentic accounts"))
         .map(|l| l.find("agentic accounts").unwrap())
         .collect();
-    // Story 5.5a: `add` and `remove` are no longer among them.
-    assert_eq!(columns, vec![7; 7], "{}", ran.err);
+    // Story 5.5a: `add` and `remove` are no longer among them; story 5.5b:
+    // nor are `migrate` and the other forms of `change`.
+    assert_eq!(columns, vec![7; 5], "{}", ran.err);
 }
 
 /// Row 7: an accepted hand edit took a confirmed Account out of the file.
@@ -1001,12 +1002,9 @@ async fn an_unfinished_removal_can_be_confirmed_again_instead() {
         keyless(&env, &keychain, id, provider, url).await;
         cut(&env, &keychain, &["remove", id], Cut::BeforeFile).await;
         for words in unfinished(&env, &keychain, id, provider).await {
-            let other = format!("agentic accounts change {id} --no-key");
-            assert_eq!(words.contains(&other), id == "llama", "{words}");
-            assert!(!words.contains("--new-key"), "{words}");
-            if id == "olla" {
-                assert!(!words.contains("accounts change"), "{words}");
-            }
+            // Story 5.5b: a keyless one is confirmed on the card.
+            assert_eq!(words.contains("Confirm…"), id == "llama", "{words}");
+            assert!(!words.contains("accounts change"), "{words}");
         }
     }
     let (kit, ran) = confirmed(&env, &keychain, &["change", "llama", "--no-key"]).await;

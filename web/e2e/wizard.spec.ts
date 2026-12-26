@@ -480,4 +480,27 @@ test.describe("an OpenAI-compatible URL", () => {
     await expect(next(page)).toBeEnabled();
     expect(keychainSets(served)).toEqual([]);
   });
+
+  // Story 5.24: ready is what the server answers, not that it was added.
+  test("whose server is stopped is not ready; Continue waits until it answers", async ({ page, served }) => {
+    served.answer({});
+    await toModels(page, served);
+    const dialog = await openAdd(page, "+ OpenAI-compatible URL");
+    await dialog.getByRole("combobox", { name: "Provider" }).selectOption({ label: "OpenAI-compatible" });
+    await dialog.getByRole("textbox", { name: "Id" }).fill("bench");
+    await dialog.getByRole("textbox", { name: "Server URL" }).fill("http://127.0.0.1:8080/v1");
+    await dialog.getByRole("checkbox", { name: "This server needs no key" }).check();
+    await dialog.getByRole("button", { name: "Continue" }).click();
+    await typeId(dialog, "bench");
+    await dialog.getByRole("button", { name: "Add", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    const bench = page.getByRole("list", { name: "Your models" }).getByRole("listitem").filter({ hasText: "bench" });
+    await expect(bench).toContainText("It is not answering. Start it, then Check again.");
+    await expect(bench).not.toContainText("Ready");
+    await expect(next(page)).toBeDisabled();
+    await plainWords(page);
+    served.answer({ [LOCAL]: { status: 200, body: '{"data":[{"id":"model-a"}]}' } });
+    await expect(bench).toContainText("Ready", { timeout: 20_000 });
+    await expect(next(page)).toBeEnabled();
+  });
 });
