@@ -238,6 +238,67 @@ async fn a_change_between_the_calls_stops_both() {
     assert_eq!(stored(&keychain, ACCOUNT_A).as_deref(), Some(KEY_A));
 }
 
+/// Story 5.5b: a change of destination widens, so it takes its own fresh
+/// token too: another session's, an expired, a used one or one for another
+/// address changes nothing, and neither does a change without the id and a
+/// yes. Done, it is recorded as widened.
+#[tokio::test]
+async fn no_change_without_its_own_fresh_token() {
+    let env = rule12::env();
+    let keychain = FakeSecretStore::new();
+    let app = serve(&env, &keychain, &wire(), None).await;
+    let mut me = app.browser().await;
+    let mut other = app.browser().await;
+    let key = json!({ "key": KEY_C, "checkKey": false });
+    let r = app
+        .confirm(&mut me, ADD, &compatible(ACCOUNT_C, COMPAT_URL), key)
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let before = state(&env);
+    app.store.clear();
+    let to = |url: &str| json!({ "id": ACCOUNT_C, "baseUrl": url, "noKey": false });
+    let send = |url: &str, token: &str| {
+        with(
+            with(to(url), typed(ACCOUNT_C)),
+            json!({ "confirmToken": token }),
+        )
+    };
+
+    let r = app.post(&me, CHANGE, &send(COMPAT_URL_2, "made-up")).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    let (_, token) = app.ask(&mut other, CHANGE, &to(COMPAT_URL_2)).await;
+    let r = app.post(&me, CHANGE, &send(COMPAT_URL_2, &token)).await;
+    assert_eq!(r.status, 403, "another session's: {}", r.body);
+    let (_, token) = app.ask(&mut me, CHANGE, &to(COMPAT_URL_2)).await;
+    app.clock.advance(secs(121));
+    let r = app.post(&me, CHANGE, &send(COMPAT_URL_2, &token)).await;
+    assert_eq!(r.status, 403, "expired: {}", r.body);
+    let (_, token) = app.ask(&mut me, CHANGE, &to(COMPAT_URL_2)).await;
+    let elsewhere = send("https://models3.example/v1", &token);
+    let r = app.post(&me, CHANGE, &elsewhere).await;
+    assert_eq!(r.status, 403, "another address: {}", r.body);
+    for typed in [json!({ "typedId": "compat" }), json!({ "yes": false })] {
+        let (_, token) = app.ask(&mut me, CHANGE, &to(COMPAT_URL_2)).await;
+        let r = app
+            .post(&me, CHANGE, &with(send(COMPAT_URL_2, &token), typed))
+            .await;
+        assert_eq!(r.status, 400, "{}", r.body);
+    }
+    assert_eq!(state(&env), before);
+
+    let (_, token) = app.ask(&mut me, CHANGE, &to(COMPAT_URL_2)).await;
+    let r = app.post(&me, CHANGE, &send(COMPAT_URL_2, &token)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let changed = notes(&env, "account_changed");
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert!(changed[0].contains("config.widened"), "{}", changed[0]);
+    let after = state(&env);
+    let r = app.post(&me, CHANGE, &send(COMPAT_URL_2, &token)).await;
+    assert_eq!(r.status, 403, "used: {}", r.body);
+    assert_eq!(state(&env), after);
+    assert!(app.store.calls().is_empty(), "{:?}", app.store.calls());
+}
+
 /// CLI_TOKEN: refused on both writes, before anything is planned, and no
 /// token reaches a browser for it.
 #[tokio::test]

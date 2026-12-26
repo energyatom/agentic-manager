@@ -1,15 +1,15 @@
-//! `agentic accounts migrate --project <path> [--as <old>=<new>]...
-//! [--dry-run | --rollback]` (story 2.13; AD-15 *Migrate*, *Record*,
-//! *Terminal*; AD-16; AD-17 *Old project files*; AD-32): moves a project's
-//! old `models/accounts.yaml` (stories 2.1 and 2.3) to this Mac's user list,
-//! one entry at a time, and removes the file with one `ConfigMigration`.
+//! *Migrate…* on the Accounts page (stories 2.13 and 5.5b; AD-15 *Migrate*,
+//! *Migrate while the project is open*, *Record*; AD-16; AD-17 *Old project
+//! files*; AD-32): moves the open project's old `models/accounts.yaml`
+//! (stories 2.1 and 2.3) to this Mac's user list, one entry at a time, and
+//! removes the file with one `ConfigMigration`, through serve's own store.
 //!
 //! **Per entry** it decides one of four outcomes:
 //!
 //! - *present*: this Mac's list holds the id at the same provider, scheme,
 //!   host and port; nothing is done;
-//! - *clash*: it holds the id at another destination; the whole command is
-//!   refused unless `--as <old>=<new>` renames it;
+//! - *clash*: it holds the id at another destination; the whole move is
+//!   refused, giving both, unless the person gives it a new id;
 //! - *carried over*: the project store (read-only, its audit chain
 //!   verifying) holds a latest `account_added` of the id, with no
 //!   `account_removed` after it, naming the entry's provider, scheme, host
@@ -19,155 +19,79 @@
 //!   sequence number and hash;
 //! - *unconfirmed*: otherwise; the user store gets an `account_listed`
 //!   record, which is no confirmation, so the Key-use check refuses it
-//!   until `agentic accounts change <id>` confirms it.
+//!   until the card's *Confirm…* confirms it.
 //!
-//! **No key, ever:** no path here makes a `SecretStore` call.
+//! **No key, ever:** nothing here is given a `SecretStore`; both calls take
+//! the [`Site`], which has none.
 //!
-//! **Order:** the terminal rule; the project opened read-only by
-//! `open_project_unchanged` (its store's lock held for the whole command);
-//! the refusals (children that run as the owner in this or any reachable
-//! project, an outside change of a project file or of the user file); the
-//! old file read and the plan made; one sentence per entry and the id of
-//! each new Account typed within 2 minutes; then `user.lock`, a fresh read
-//! of everything the sentences were built on (any change refuses, to be
-//! run again), and one user-store transaction per new Account. The lock
-//! goes, the backup and its manifest are written to
+//! **First call** ([`plan`]): reads only, with no lock: the refusals (no
+//! project open, a link, an outside change of another project file or of
+//! the user file), the old file, what happens to each entry, what the person
+//! types, and a hash of everything read (the binding).
+//!
+//! **Second call** ([`migrate`]): the same plan with the same binding; then
+//! `user.lock`, a fresh read of everything the sentences were built on (any
+//! change refuses), and one user-store transaction per new Account. The lock
+//! goes; the backup and its manifest are written to
 //! `<app data dir>/backups/accounts-migrate/<project-id>/` and checked by
-//! hash, and last one `ConfigMigration` (the `--as` renames, then the
-//! removal) commits in the project store. A crash between leaves the file
-//! to migrate again; the next run finds its entries present.
+//! hash; and last one `ConfigMigration` (the renames, then the removal)
+//! commits in the project store. A crash between leaves the file to move
+//! again; the next move finds its entries present.
 //!
-//! **`--dry-run`** only reads: no lock, no terminal, nothing written.
-//! **`--rollback`** re-creates the file byte for byte from the latest
-//! backup (a `create` in the project's History) after the word `rollback`
-//! is typed, and leaves the renames, this Mac's list, the user store and
-//! the Keychain as they are.
+//! **A rollback** re-creates the file byte for byte from the latest backup (a
+//! `create` in the project's History), and leaves the renames, this Mac's
+//! list, the user store and the Keychain as they are.
+//!
+//! The running project takes in what either wrote (`after_migrate`).
 
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use am_api::{AccountDoneDto, MigrateEntryDto, MigrateOfferDto};
 use am_config::{
-    AccountsFile, ConfigCreate, ConfigMigration, LEGACY_ACCOUNTS_FILE, LegacyAccounts,
-    MigrationStep, RenamedFile, USER_ACCOUNTS_FILE, sha256_hex,
+    AccountsFile, ConfigCreate, ConfigMigration, ConfigWriter, LEGACY_ACCOUNTS_FILE,
+    LegacyAccounts, MigrationStep, RenamedFile, USER_ACCOUNTS_FILE, sha256_hex,
 };
 use am_domain::widening::WideningConsent;
-use am_domain::{Actor, AuditNote, ProjectId, TerminalError};
+use am_domain::{Actor, AuditNote, ProjectId, ProjectIdentity};
+use am_server::{AccountRefusal, AccountRefusalKind as Kind, MigrateAsk, MigratePlanned};
 use am_store::ConfigNote;
 
+use super::card::{self, ProjectReads, digest, no, person_only, stopped};
 use super::{
-    AccountEndpoint, AccountsContext, CONFIRM_WITHIN, Stop, endpoint_of, interrupted,
-    is_model_provider, not_checked, refuse, require_terminal, reserved, stand, write_words,
+    AccountEndpoint, Stop, add, change, endpoint_of, is_model_provider, not_checked, refuse,
+    reserved, stand, write_words,
 };
 use crate::cli::EXIT_ERRORS;
-use crate::run::NOT_REPEATED;
+use crate::key_use::{self, MIGRATE};
 use crate::runtime::{Places, owner};
-use crate::user::{Scan, Standing, shown};
+use crate::user::{Locked, Scan, Standing, shown};
 
-/// What a refused `migrate` did not do.
+/// What a refused move did not do.
 const NOT_MOVED: &str = "No Account was moved and nothing was written";
-/// What a refused `--rollback` did not do.
+/// What a refused rollback did not do.
 const NOT_ROLLED_BACK: &str = "Nothing was restored and nothing was written";
-/// The word `--rollback` asks for.
+/// The word a rollback asks for.
 const ROLLBACK_WORD: &str = "rollback";
+/// Why a word given in an id's place is not repeated.
+const NOT_SHOWN: &str = "It is not shown here, as it may be a key";
 
-/// How `migrate` runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mode {
-    Migrate,
-    DryRun,
-    Rollback,
+/// What a move works with: never the Keychain.
+pub(super) struct Site<'a> {
+    pub(super) places: &'a Places,
+    pub(super) identity: &'a dyn ProjectIdentity,
+    pub(super) project: Option<&'a ProjectReads>,
 }
 
-/// The parsed `migrate` command line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Migrate {
-    pub project: PathBuf,
-    /// `--as <old>=<new>`, in the order given.
-    pub renames: Vec<(String, String)>,
-    pub mode: Mode,
-}
-
-/// Parses the words after `migrate`.
-pub(super) fn parse(words: &[String]) -> Result<Migrate, String> {
-    let mut project: Option<PathBuf> = None;
-    let mut renames: Vec<(String, String)> = Vec::new();
-    let (mut dry, mut rollback) = (false, false);
-    let mut words = words.iter();
-    while let Some(word) = words.next() {
-        match word.as_str() {
-            "--project" => {
-                let value = words
-                    .next()
-                    .filter(|v| !v.starts_with("--") && !v.is_empty())
-                    .ok_or("--project needs a value: the project folder")?;
-                if project.is_some() {
-                    return Err("--project is given twice".into());
-                }
-                project = Some(PathBuf::from(value));
-            }
-            "--as" => {
-                let value = words
-                    .next()
-                    .filter(|v| !v.starts_with("--") && !v.is_empty())
-                    .ok_or("--as needs a value: <old>=<new>")?;
-                let Some((old, new)) = value
-                    .split_once('=')
-                    .filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains('='))
-                else {
-                    return Err("--as takes <old>=<new>: the clashing id and its new id".into());
-                };
-                renames.push((old.to_string(), new.to_string()));
-            }
-            "--dry-run" => {
-                if dry {
-                    return Err("--dry-run is given twice".into());
-                }
-                dry = true;
-            }
-            "--rollback" => {
-                if rollback {
-                    return Err("--rollback is given twice".into());
-                }
-                rollback = true;
-            }
-            w if w.starts_with('-') => {
-                return Err(crate::run::unknown_option(w, &["--project", "--as"]));
-            }
-            _ => {
-                return Err(format!(
-                    "`accounts migrate` takes no word of its own; name the project with --project <path>. {}",
-                    NOT_REPEATED
-                ));
-            }
-        }
-    }
-    let project = project.ok_or("accounts migrate needs --project <path>")?;
-    if dry && rollback {
-        return Err("--dry-run and --rollback cannot be given together".into());
-    }
-    if !renames.is_empty() && (dry || rollback) {
-        return Err("--as is given only to a migrate, not with --dry-run or --rollback".into());
-    }
-    Ok(Migrate {
-        project,
-        renames,
-        mode: if dry {
-            Mode::DryRun
-        } else if rollback {
-            Mode::Rollback
-        } else {
-            Mode::Migrate
-        },
-    })
-}
-
-/// Runs the parsed command.
-pub(super) fn run(ctx: AccountsContext, m: Migrate, out: &mut dyn Write) -> Result<(), Stop> {
-    match m.mode {
-        Mode::DryRun => dry_run(&ctx, &m.project, out),
-        Mode::Migrate => migrate(ctx, &m.project, &m.renames, out),
-        Mode::Rollback => rollback(ctx, &m.project, out),
+impl<'a> Site<'a> {
+    fn open(&self) -> Result<&'a ProjectReads, AccountRefusal> {
+        self.project.ok_or_else(|| {
+            no(
+                Kind::Invalid,
+                format!("no project is open, and only the open project's old Accounts file is moved. {NOT_MOVED}"),
+            )
+        })
     }
 }
 
@@ -179,7 +103,7 @@ enum Outcome {
     /// This Mac's list holds the id (or its new id) at the same destination.
     Present,
     /// This Mac's list holds the id at another destination (in words).
-    Clash { theirs: String },
+    Clash { here: String },
     /// The project's confirmation is carried over (its audit entry).
     Carried { seq: i64, hash: String },
     /// Added unconfirmed (why, in words).
@@ -191,7 +115,7 @@ enum Outcome {
 struct Entry {
     /// The id in the old file.
     id: String,
-    /// The id on this Mac's list: `id`, or the new id of `--as`.
+    /// The id on this Mac's list: `id`, or the new id given to it.
     target: String,
     provider: String,
     name: Option<String>,
@@ -229,11 +153,9 @@ struct Inputs<'a> {
     recovered: bool,
     user_notes: Notes<'a>,
     project: &'a ProjectRecords,
-    /// The `--as` renames this project's latest backup manifest records
-    /// (a re-run after a crash finds their new ids present).
+    /// The renames this project's latest backup manifest records (a re-run
+    /// after a crash finds their new ids present).
     manifest_renames: &'a [(String, String)],
-    /// Plan only the entries that may be shown (`--dry-run`).
-    only_clean: bool,
 }
 
 /// The project store's records, read once (read-only).
@@ -357,30 +279,22 @@ fn same_destination(a: &AccountEndpoint, b: &AccountEndpoint) -> bool {
     a.scheme == b.scheme && a.host == b.host && a.port == b.port
 }
 
-/// The plan: one entry per Account of the old file, in file order.
-fn plan(inputs: &Inputs<'_>, did_not: &str) -> Result<Vec<Entry>, Stop> {
+/// What happens to each Account of the old file, in file order.
+fn outcomes(inputs: &Inputs<'_>) -> Result<Vec<Entry>, Stop> {
+    let did_not = NOT_MOVED;
     let mut out = Vec::new();
     for account in inputs.legacy.accounts.accounts() {
         let id = account.id.clone();
-        if inputs.only_clean && !inputs.legacy.is_clean(&id) {
-            continue;
-        }
         // Story 4.43: an `ollama` entry does not move in this version (add it
         // on the Account card), as before.
         if !is_model_provider(&account.provider) || account.provider == super::OLLAMA_PROVIDER {
             return refuse(format!(
-                "the entry '{id}' of {LEGACY_ACCOUNTS_FILE} is a {} Account, and only model Accounts (anthropic, openai or openai-compatible) move from the command line. {did_not}",
+                "the entry '{id}' of {LEGACY_ACCOUNTS_FILE} is a {} Account, and only model Accounts (anthropic, openai or openai-compatible) move to this Mac in this version. {did_not}",
                 account.provider
             ));
         }
-        let endpoint = match endpoint_of(&account.provider, account.base_url.as_deref(), "base_url")
-        {
-            // The dry run never repeats the refusal's words (they may quote
-            // the entry's value): such an entry is named as not shown.
-            Err(_) if inputs.only_clean => continue,
-            other => other,
-        }
-        .map_err(|why| {
+        let endpoint = endpoint_of(&account.provider, account.base_url.as_deref(), "base_url")
+            .map_err(|why| {
                 Stop(
                     EXIT_ERRORS,
                     format!("the entry '{id}' of {LEGACY_ACCOUNTS_FILE} cannot be moved: {why}. {did_not}"),
@@ -427,11 +341,11 @@ fn plan(inputs: &Inputs<'_>, did_not: &str) -> Result<Vec<Entry>, Stop> {
                     };
                 }
                 None => {
-                    let theirs = match dest {
+                    let here = match dest {
                         Ok(d) => format!("provider {provider} at {}", d.goes_to()),
                         Err(why) => format!("provider {provider} ({why})"),
                     };
-                    entry.outcome = Outcome::Clash { theirs };
+                    entry.outcome = Outcome::Clash { here };
                 }
             }
             out.push(entry);
@@ -488,7 +402,7 @@ fn reader_notes(
     }
 }
 
-/// The rule of `--as` (owner, 2026-11-22, AD-15 *Migrate*): only on a real
+/// The rule of a new id (owner, 2026-11-22, AD-15 *Migrate*): only on a real
 /// clash, a new id the owner typed that is an Account id, not reserved,
 /// named nowhere in this project and not on this Mac's list, unless the
 /// list already holds it at this entry's destination (a re-run after a
@@ -509,24 +423,24 @@ fn check_renames(
         // the project's file or this Mac's list holds.
         if olds.contains(&old.as_str()) {
             return refuse(format!(
-                "the same entry is given to --as twice. {NOT_REPEATED}. {NOT_MOVED}"
+                "one Account is given a new id twice. {NOT_SHOWN}. {NOT_MOVED}"
             ));
         }
         if news.contains(&new.as_str()) {
             return refuse(format!(
-                "two --as renames give the same new id. {NOT_REPEATED}. {NOT_MOVED}"
+                "two Accounts are given the same new id. {NOT_SHOWN}. {NOT_MOVED}"
             ));
         }
         olds.push(old);
         news.push(new);
         let Some(entry) = base.iter().find(|e| e.id == *old) else {
             return refuse(format!(
-                "an --as is refused: its first id is not an entry of this project's {LEGACY_ACCOUNTS_FILE}; --as renames only an entry that clashes with this Mac's Accounts. {NOT_REPEATED}. {NOT_MOVED}"
+                "a new id is refused: the id it replaces is not an entry of this project's {LEGACY_ACCOUNTS_FILE}; only an entry that clashes with this Mac's Accounts gets one. {NOT_SHOWN}. {NOT_MOVED}"
             ));
         };
         if !matches!(entry.outcome, Outcome::Clash { .. }) {
             return refuse(format!(
-                "the --as of '{old}' is refused: '{old}' does not clash with this Mac's Accounts (it is {}), and --as is only for an id this Mac holds at another destination. {NOT_MOVED}",
+                "the new id for '{old}' is refused: '{old}' does not clash with this Mac's Accounts (it is {}), and a new id is only for one this Mac holds at another destination. {NOT_MOVED}",
                 outcome_word(&entry.outcome)
             ));
         }
@@ -543,12 +457,12 @@ fn check_renames(
         }
         if !am_config::is_config_id(new) {
             return refuse(format!(
-                "the --as of '{old}' is refused: its new id is not an Account id; use lowercase letters, digits and single hyphens (kebab-case), for example `{old}-old`. {NOT_REPEATED}. {NOT_MOVED}"
+                "the new id for '{old}' is refused: it is not an Account id; use lowercase letters, digits and single hyphens (kebab-case), for example {old}-old. {NOT_SHOWN}. {NOT_MOVED}"
             ));
         }
         if reserved(new) {
             return refuse(format!(
-                "the --as of '{old}' is refused: '{new}' is a reserved local Account id. {NOT_MOVED}"
+                "the new id for '{old}' is refused: '{new}' is a reserved local Account id. {NOT_MOVED}"
             ));
         }
         let uses = am_config::account_uses(root, new);
@@ -567,13 +481,13 @@ fn check_renames(
                     .join(", ")
             };
             return refuse(format!(
-                "the --as of '{old}' is refused: its new id is already named in this project ({}); choose an id named nowhere in it. {NOT_MOVED}",
+                "the new id for '{old}' is refused: it is already named in this project ({}); choose an id named nowhere in it. {NOT_MOVED}",
                 shown(&where_)
             ));
         }
         if user.has(new) {
             return refuse(format!(
-                "the --as of '{old}' is refused: this Mac's Accounts already hold '{new}' (and no earlier run of this migrate added it there); choose an id this Mac does not have. {NOT_MOVED}"
+                "the new id for '{old}' is refused: this Mac's Accounts already hold '{new}' (and no earlier move of this file added it there); choose an id this Mac does not have. {NOT_MOVED}"
             ));
         }
     }
@@ -589,28 +503,51 @@ fn outcome_word(outcome: &Outcome) -> &'static str {
     }
 }
 
-/// The refusal of a clash without `--as`, naming both destinations.
-fn clash_refusal(entries: &[Entry]) -> Result<(), Stop> {
-    let clashes: Vec<String> = entries
+/// The outcome as the page's answer spells it.
+fn outcome_code(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Outcome::Carried { .. } => "carried-over",
+        other => outcome_word(other),
+    }
+}
+
+/// The refusal of a clash without a new id, giving both destinations: `ours`
+/// is this Mac's, `theirs` the project's.
+fn clash_refusal(entries: &[Entry]) -> Result<(), AccountRefusal> {
+    let clashes: Vec<(&Entry, &String)> = entries
         .iter()
         .filter_map(|e| match &e.outcome {
-            Outcome::Clash { theirs } => Some(format!(
-                "'{}' in this project's {LEGACY_ACCOUNTS_FILE} goes to {}, and this Mac's Accounts hold '{}' at {theirs}; pass `--as {}=<new-id>` to add this project's one under a new id of your choosing (its references in this project are renamed), or rename one of them first",
-                e.id,
-                e.destination(),
-                e.id,
-                e.id
-            )),
+            Outcome::Clash { here } => Some((e, here)),
             _ => None,
         })
         .collect();
     if clashes.is_empty() {
         return Ok(());
     }
-    refuse(format!(
-        "{}. The whole command is refused. {NOT_MOVED}",
-        clashes.join("; ")
-    ))
+    let words: Vec<String> = clashes
+        .iter()
+        .map(|(e, here)| {
+            format!(
+                "'{0}' in this project's {LEGACY_ACCOUNTS_FILE} goes to {1}, and this Mac's Accounts hold '{0}' at {here}",
+                e.id,
+                e.destination()
+            )
+        })
+        .collect();
+    let details: Vec<serde_json::Value> = clashes
+        .iter()
+        .map(|(e, here)| serde_json::json!({ "id": e.id, "ours": here, "theirs": e.destination() }))
+        .collect();
+    Err(AccountRefusal {
+        details: Some(serde_json::json!({ "clashes": details })),
+        ..no(
+            Kind::Clash,
+            format!(
+                "{}. Choose a new id for this project's one: it is added to this Mac under it, and what names it in this project is renamed. {NOT_MOVED}",
+                words.join("; ")
+            ),
+        )
+    })
 }
 
 // ------------------------------------------------------------ the sentences
@@ -624,86 +561,49 @@ fn named(scan: &Scan) -> String {
     }
 }
 
-/// One entry's sentence (one line, the id and its outcome first).
-/// `checked` is what the projects not checked add to it.
-fn sentence(
+/// One entry's words (one line; the page shows its id, its destination and
+/// its outcome before them). `checked` is what the projects not checked add,
+/// `here` where this Mac's Account of a renamed one's old id goes.
+fn entry_words(
     e: &Entry,
     scan: &Scan,
     checked: &str,
     renamed: &[RenamedFile],
-    theirs: Option<&str>,
+    here: Option<&str>,
 ) -> String {
+    let (id, target, to) = (&e.id, &e.target, e.endpoint.goes_to());
+    let named = named(scan);
+    let after_rename = || {
+        format!(
+            "Renamed in this project, each keeping its destination: {} (each now names '{target}'). A template, another project or another Mac that names '{id}' will reach the existing '{id}' at its own destination, not this one, and this project's exports will carry '{target}'. {named}{checked}",
+            renamed_lines(renamed)
+        )
+    };
     match &e.outcome {
         Outcome::Present if e.renamed() => format!(
-            "'{}' as '{}' (provider {}): present. This Mac's Accounts already hold '{}' at {}, added by an earlier run of this migrate (its manifest records the rename); nothing to add. Renamed in this project, each keeping its destination: {} (each now names '{}'). A template, another project or another Mac that names '{}' will reach the existing '{}' at its own destination, not this one, and this project's exports will carry '{}'. {}{checked}",
-            e.id,
-            e.target,
-            e.provider,
-            e.target,
-            e.endpoint.goes_to(),
-            renamed_lines(renamed),
-            e.target,
-            e.id,
-            e.id,
-            e.target,
-            named(scan)
+            "This Mac's Accounts already hold '{target}' there, added by an earlier move of this file; nothing to add. {}",
+            after_rename()
         ),
-        Outcome::Present => format!(
-            "'{}' ({}): present. This Mac's Accounts already hold '{}' at the same provider and endpoint; nothing to add.",
-            e.id,
-            e.destination(),
-            e.target
-        ),
-        Outcome::Clash { theirs } => format!(
-            "'{}' ({}): clash. This Mac's Accounts hold '{}' at {theirs}; `migrate` is refused unless `--as {}=<new-id>` adds this one under a new id.",
-            e.id,
-            e.destination(),
-            e.id,
-            e.id
+        Outcome::Present | Outcome::Clash { .. } => format!(
+            "This Mac's Accounts already hold '{target}' at the same provider and endpoint; nothing to add."
         ),
         Outcome::Carried { seq, .. } => format!(
-            "'{}' (provider {}): carried over. Moving the Account '{}' to this Mac's Accounts, for every project: its calls go to {}. This project's confirmation of it for that provider and endpoint (its audit entry {seq}) is carried over, so the key stored under '{}' in this Mac's Keychain, if one exists, will be used for that destination; no key is read, asked for or stored now. {}{checked}",
-            e.id,
-            e.provider,
-            e.id,
-            e.endpoint.goes_to(),
-            e.id,
-            named(scan)
+            "It moves to this Mac's Accounts, for every project: its calls go to {to}. This project's confirmation of it for that provider and endpoint (its audit entry {seq}) is carried over, so the key stored under '{id}' in this Mac's Keychain, if one exists, will be used for that destination; no key is read, asked for or stored now. {named}{checked}"
         ),
-        Outcome::Unconfirmed { why } if e.renamed() => {
-            let lines = renamed_lines(renamed);
-            format!(
-                "'{}' as '{}' (provider {}): unconfirmed. This project's '{}' goes to {}, and this Mac's Accounts hold '{}' at {}; with --as it is added to this Mac's Accounts as '{}' at {}, unconfirmed ({why}): no key will be used for it until you confirm it with `agentic accounts change {}` (a new key typed then). Renamed in this project, each keeping its destination: {lines} (each now names '{}'). A template, another project or another Mac that names '{}' will reach the existing '{}' at its own destination, not this one, and this project's exports will carry '{}'. {}{checked}",
-                e.id,
-                e.target,
-                e.provider,
-                e.id,
-                e.endpoint.goes_to(),
-                e.id,
-                theirs.unwrap_or("another destination"),
-                e.target,
-                e.endpoint.goes_to(),
-                e.target,
-                e.target,
-                e.id,
-                e.id,
-                e.target,
-                named(scan)
-            )
-        }
+        Outcome::Unconfirmed { why } if e.renamed() => format!(
+            "This project's '{id}' goes to {to}, and this Mac's Accounts hold '{id}' at {}; it is added to this Mac's Accounts as '{target}', unconfirmed ({why}): no key will be used for it until you confirm it with {} (a new key typed then). {}",
+            here.unwrap_or("another destination"),
+            key_use::confirm_on_card(target),
+            after_rename()
+        ),
         Outcome::Unconfirmed { why } => format!(
-            "'{}' (provider {}): unconfirmed. Moving the Account '{}' to this Mac's Accounts, for every project: its calls go to {}. It enters this Mac's list unconfirmed ({why}): no key will be used for it until you confirm it with `agentic accounts change {}` (a new key typed then). {}{checked}",
-            e.id,
-            e.provider,
-            e.id,
-            e.endpoint.goes_to(),
-            e.target,
-            named(scan)
+            "It moves to this Mac's Accounts, for every project: its calls go to {to}. It enters this Mac's list unconfirmed ({why}): no key will be used for it until you confirm it with {} (a new key typed then). {named}{checked}",
+            key_use::confirm_on_card(target)
         ),
     }
 }
 
-/// The lines `--as` renames in this project, in words.
+/// The lines a new id renames in this project, in words.
 fn renamed_lines(renamed: &[RenamedFile]) -> String {
     let lines: Vec<String> = renamed
         .iter()
@@ -752,7 +652,7 @@ fn note(e: &Entry, project: &ProjectId, references: &[String]) -> AuditNote {
 }
 
 /// The scans of every id the entries name on this Mac's list (references
-/// and projects not checked), and the children that run as the owner.
+/// and projects not checked), and one of no id.
 fn scans(places: &Places, entries: &[Entry]) -> BTreeMap<String, Scan> {
     let mut out = BTreeMap::new();
     for e in entries {
@@ -764,75 +664,59 @@ fn scans(places: &Places, entries: &[Entry]) -> BTreeMap<String, Scan> {
     out
 }
 
-/// Refuses while this project or any reachable project enables a child
-/// that runs as the owner (AD-13, AD-15).
-fn no_children(root: &Path, scan: &Scan, what: &str, did_not: &str) -> Result<(), Stop> {
-    let own = am_config::owner_children(root).account_words();
-    let found = own
-        .map(|why| (root.to_path_buf(), why))
-        .or_else(|| scan.children.first().cloned());
-    let Some((project, why)) = found else {
-        return Ok(());
-    };
-    refuse(format!(
-        "`agentic accounts {what}` cannot be used from the command line while the project {} has {}: a program that runs as you could type here. {did_not}; remove or disable it first",
-        shown(&project.display().to_string()),
-        shown(&why)
-    ))
-}
-
 /// Refuses while a file of the project has an outside change not reloaded
-/// (AD-16).
-fn no_outside_change(opened: &crate::runtime::OpenedUnchanged, did_not: &str) -> Result<(), Stop> {
-    let history = am_store::StoreConfigHistory::new(&opened.store)
+/// (AD-16), but the old file itself, which no Reload takes in.
+fn no_outside_change(project: &ProjectReads, did_not: &str) -> Result<(), Stop> {
+    let history = am_store::StoreConfigHistory::new(&project.store)
         .map_err(|e| Stop(EXIT_ERRORS, format!("{e}. {did_not}")))?;
-    let changed = am_config::outside_changes(&opened.root, &history)
+    let mut changed = am_config::outside_changes(&project.root, &history)
         .map_err(|e| Stop(EXIT_ERRORS, format!("{e}. {did_not}")))?;
+    changed.retain(|file| file != LEGACY_ACCOUNTS_FILE);
     if changed.is_empty() {
         return Ok(());
     }
     refuse(format!(
-        "{} in the project {} changed on disk outside the app and the change is not reloaded, so this command writes nothing over it. {did_not}. Put each file back as the app last wrote it, or open the project with `agentic serve --project {}` and Reload, then run this command again",
+        "{} in the project {} changed on disk outside the app and the change is not reloaded, so nothing is written over it. {did_not}. Put each file back as the app last wrote it, or choose Reload at the top of the page, then try again",
         shown(&changed.join(", ")),
-        shown(&opened.root.display().to_string()),
-        shown(&opened.root.display().to_string())
+        shown(&project.root.display().to_string())
     ))
 }
 
 /// The old file's errors as a refusal (no value from the file is shown).
 fn legacy_problems(legacy: &LegacyAccounts, root: &Path, did_not: &str) -> Result<(), Stop> {
     let file = shown(&root.join(LEGACY_ACCOUNTS_FILE).display().to_string());
+    // Only an id that is one and looks like no key.
+    let ids: Vec<String> = legacy
+        .entries
+        .iter()
+        .filter(|e| !e.clean)
+        .filter_map(|e| e.id.as_ref().map(|id| format!("'{id}'")))
+        .collect();
+    let named = if ids.is_empty() {
+        String::new()
+    } else {
+        format!(", in the entry {}", ids.join(", "))
+    };
     if !legacy.secret_lines.is_empty() {
         let lines: Vec<String> = legacy.secret_lines.iter().map(u32::to_string).collect();
         return refuse(format!(
-            "{file} holds a secret-looking value (line {}), and no key may reach this Mac's list, History or a backup; remove it from the file by hand (keys live in the Keychain), then run this command again. {did_not}",
+            "{file} holds a secret-looking value (line {}{named}), and no key may reach this Mac's list, History or a backup; remove it from the file by hand (keys live in the Keychain), then run this command again. {did_not}",
             lines.join(", ")
         ));
     }
+    // Never the errors' own words, which may quote a value.
     if !legacy.errors.is_empty() {
+        let lines: Vec<String> = legacy.error_lines.iter().map(u32::to_string).collect();
+        let at = if lines.is_empty() {
+            String::new()
+        } else {
+            format!(" (line {}{named})", lines.join(", "))
+        };
         return refuse(format!(
-            "{file} has errors ({}); fix them by hand, then run this command again. {did_not}",
-            shown(&legacy.errors.join("; "))
+            "{file} has errors{at}, which `agentic validate` names; fix them by hand, then run this command again. {did_not}"
         ));
     }
     Ok(())
-}
-
-/// One typed confirmation, echoed, within 2 minutes.
-fn typed(ctx: &mut AccountsContext, expect: &str, what: &str, did_not: &str) -> Result<(), Stop> {
-    match ctx.terminal.read_line(Some(CONFIRM_WITHIN)) {
-        Ok(line) if line.trim() == expect => Ok(()),
-        Ok(_) => refuse(format!("what was typed is not {what}. {did_not}")),
-        Err(TerminalError::TimedOut) => {
-            ctx.terminal.show("\n");
-            refuse(format!("{what} was not typed within 2 minutes. {did_not}"))
-        }
-        Err(TerminalError::Interrupted) => {
-            ctx.terminal.show("\n");
-            Err(interrupted(did_not))
-        }
-        Err(e) => refuse(format!("{what} was not typed ({e}). {did_not}")),
-    }
 }
 
 fn read_legacy(root: &Path, did_not: &str) -> Result<Option<Vec<u8>>, Stop> {
@@ -846,218 +730,130 @@ fn read_legacy(root: &Path, did_not: &str) -> Result<Option<Vec<u8>>, Stop> {
     }
 }
 
-fn nothing_to_move(root: &Path, out: &mut dyn Write) {
-    let _ = writeln!(
-        out,
-        "agentic: nothing to move: the project {} has no {LEGACY_ACCOUNTS_FILE}; its Accounts are on this Mac's list already (`agentic accounts list`)",
-        shown(&root.display().to_string())
-    );
-}
+// -------------------------------------------------------------------- move
 
-// ----------------------------------------------------------------- dry run
-
-/// `--dry-run`: lists each entry with its outcome and writes nothing; it
-/// takes no lock and runs from any stdin.
-fn dry_run(ctx: &AccountsContext, project: &Path, out: &mut dyn Write) -> Result<(), Stop> {
-    const DRY: &str = "Nothing was written";
-    let places = &ctx.places;
-    let root = project.canonicalize().map_err(|_| {
-        Stop(
-            EXIT_ERRORS,
-            format!(
-                "the project folder {} does not exist",
-                shown(&project.display().to_string())
-            ),
-        )
-    })?;
-    let layout = crate::runtime::find_runtime(places, &root)
-        .map_err(|r| Stop(EXIT_ERRORS, format!("{r}. {DRY}")))?;
-    let Some(bytes) = read_legacy(&root, DRY)? else {
-        nothing_to_move(&root, out);
-        return Ok(());
-    };
-    let legacy = am_config::legacy_accounts(&bytes);
-    let standing =
-        Standing::read(places).map_err(|why| Stop(EXIT_ERRORS, format!("{why}. {DRY}")))?;
-    let recovered =
-        crate::user::recovered(places).map_err(|why| Stop(EXIT_ERRORS, format!("{why}. {DRY}")))?;
-    let user_reader =
-        crate::user::reader(places).map_err(|why| Stop(EXIT_ERRORS, format!("{why}. {DRY}")))?;
-    let notes = reader_notes(&user_reader);
-    let ids = legacy.accounts.ids();
-    let records = ProjectRecords::read(&layout.state_db(), &ids);
-    let project_id = am_config::read_company(&root)
-        .ok()
-        .and_then(|h| h.project_id);
-    let recorded = project_id
-        .map(|id| recorded_renames(places, &id))
-        .unwrap_or_default();
-    // Only the entries with no error and no secret-looking value are
-    // planned and shown; the others are named by their line alone.
-    let entries = plan(
-        &Inputs {
-            legacy: &legacy,
-            user: &standing.file,
-            renames: &[],
-            recovered,
-            user_notes: &notes,
-            project: &records,
-            manifest_renames: &recorded,
-            only_clean: true,
-        },
-        DRY,
-    )?;
-    let _ = writeln!(
-        out,
-        "agentic: dry run of `agentic accounts migrate --project {}` ({} on this Mac); nothing is written:",
-        shown(&root.display().to_string()),
-        shown(&places.user.accounts_file().display().to_string())
-    );
-    for e in &entries {
-        let _ = writeln!(
-            out,
-            "  {}  {}  {}  {}",
-            e.id,
-            e.provider,
-            e.endpoint.host_shown(),
-            match &e.outcome {
-                Outcome::Present =>
-                    "present: already on this Mac's list at the same destination".to_string(),
-                Outcome::Clash { theirs } => format!(
-                    "clash: this Mac's list holds '{}' at {theirs}; migrate needs `--as {}=<new-id>`",
-                    e.id, e.id
-                ),
-                Outcome::Carried { seq, .. } => format!(
-                    "carried over: this project's confirmation (audit entry {seq}) moves with it"
-                ),
-                Outcome::Unconfirmed { why } => format!(
-                    "unconfirmed ({why}): no key is used until `agentic accounts change {}`",
-                    e.target
-                ),
-            }
-        );
-    }
-    let planned_ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
-    for e in legacy.entries.iter().filter(|e| {
-        !e.clean
-            || e.id
-                .as_deref()
-                .is_none_or(|id| !planned_ids.contains(&id) || !legacy.is_clean(id))
-    }) {
-        let which = match &e.id {
-            Some(id) => format!("'{id}' (line {})", e.line),
-            None => format!("at line {}", e.line),
-        };
-        let _ = writeln!(
-            out,
-            "  the entry {which}: its values are not shown (it has an error or a secret-looking value)"
-        );
-    }
-    if !legacy.secret_lines.is_empty() || !legacy.errors.is_empty() {
-        let mut lines: Vec<u32> = legacy
-            .secret_lines
-            .iter()
-            .chain(&legacy.error_lines)
-            .copied()
-            .collect();
-        lines.sort_unstable();
-        lines.dedup();
-        let lines: Vec<String> = lines.iter().map(u32::to_string).collect();
-        let _ = writeln!(
-            out,
-            "agentic: migrate refuses {LEGACY_ACCOUNTS_FILE} until it is fixed by hand: it has an error or a secret-looking value (line {}); `agentic validate` names each error",
-            lines.join(", ")
-        );
-    }
-    if entries
-        .iter()
-        .all(|e| !e.is_new() && e.outcome == Outcome::Present)
-    {
-        let _ = writeln!(
-            out,
-            "agentic: every entry is present: migrate only removes {LEGACY_ACCOUNTS_FILE} (after a backup)"
-        );
-    }
-    Ok(())
-}
-
-// ----------------------------------------------------------------- migrate
-
-/// What the sentences were built on, read again under `user.lock`.
-struct Shown {
+/// A planned move: what the person is shown, and what it was built on, read
+/// again under `user.lock`.
+struct Move {
+    sentence: String,
+    shown: Vec<MigrateEntryDto>,
+    typed: Vec<String>,
+    binding: String,
     standing: Standing,
     entries: Vec<Entry>,
     scans: BTreeMap<String, Scan>,
     bytes: Vec<u8>,
+    /// The new ids given: `(old, new)`.
+    pairs: Vec<(String, String)>,
+    /// What each of `pairs` renames on its own.
+    renamed_by: BTreeMap<String, Vec<RenamedFile>>,
+    /// The whole rename, in order, as the writer applies it.
+    planned: Vec<RenamedFile>,
 }
 
-fn migrate(
-    mut ctx: AccountsContext,
-    project: &Path,
-    renames: &[(String, String)],
-    out: &mut dyn Write,
-) -> Result<(), Stop> {
-    require_terminal(&ctx, "migrate", NOT_MOVED)?;
-    let places = ctx.places.clone();
-    let opened = crate::runtime::open_project_unchanged(&places, ctx.identity.as_ref(), project)
-        .map_err(|r| Stop(EXIT_ERRORS, format!("{r}. {NOT_MOVED}")))?;
-    for line in &opened.lines {
-        let _ = writeln!(out, "agentic: {line}");
+/// What a move or a rollback would do: reads only.
+pub(super) fn plan(site: &Site<'_>, ask: &MigrateAsk) -> Result<MigratePlanned, AccountRefusal> {
+    let project = site.open()?;
+    if ask.rollback {
+        let back = plan_rollback(site, project, ask)?;
+        return Ok(MigratePlanned {
+            sentence: back.sentence,
+            entries: Vec::new(),
+            typed: vec![ROLLBACK_WORD.to_string()],
+            binding: back.binding,
+        });
     }
-    let root = opened.root.clone();
-    let root_shown = shown(&root.display().to_string());
-    no_links(&root, NOT_MOVED)?;
-    let all = crate::user::scan(&places, "");
-    no_children(&root, &all, "migrate", NOT_MOVED)?;
-    no_outside_change(&opened, NOT_MOVED)?;
-    let standing = stand(&places, NOT_MOVED)?;
-    let Some(bytes) = read_legacy(&root, NOT_MOVED)? else {
-        nothing_to_move(&root, out);
-        return Ok(());
+    let planned = plan_move(site, project, &ask.renames)?;
+    Ok(MigratePlanned {
+        sentence: planned.sentence,
+        entries: planned.shown,
+        typed: planned.typed,
+        binding: planned.binding,
+    })
+}
+
+/// The confirmed move or rollback; the open project then takes it in, also
+/// when it failed, which may be after it changed the project's files.
+pub(super) fn migrate(
+    site: &Site<'_>,
+    by: &Actor,
+    ask: &MigrateAsk,
+    binding: &str,
+) -> Result<AccountDoneDto, AccountRefusal> {
+    person_only(by)?;
+    let project = site.open()?;
+    let done = if ask.rollback {
+        roll_back(site, project, ask, binding)
+    } else {
+        card::telling(|told| move_accounts(site, project, &ask.renames, binding, told))
+    };
+    (project.after_migrate)();
+    done
+}
+
+/// What the page offers for the open project's old file: *Migrate…* while it
+/// is there, *Put the old file back…* once it is gone and its backup fits.
+pub(super) fn offer(places: &Places, project: &ProjectReads) -> Option<MigrateOfferDto> {
+    if std::fs::symlink_metadata(project.root.join(LEGACY_ACCOUNTS_FILE)).is_ok() {
+        return Some(MigrateOfferDto {
+            words: format!(
+                "This project still has its old Accounts file ({LEGACY_ACCOUNTS_FILE}), so nothing in it can run. Accounts are kept on this Mac now, for every project: {MIGRATE} moves them here and removes the file, after a backup. No key is read."
+            ),
+            rollback: false,
+        });
+    }
+    latest_backup(places, &project.project_id, NOT_ROLLED_BACK).ok()?;
+    Some(MigrateOfferDto {
+        words: format!(
+            "This project's Accounts were moved to this Mac, and its old file ({LEGACY_ACCOUNTS_FILE}) is kept as a backup. With the old file back, nothing in this project runs."
+        ),
+        rollback: true,
+    })
+}
+
+fn plan_move(
+    site: &Site<'_>,
+    project: &ProjectReads,
+    renames: &[(String, String)],
+) -> Result<Move, AccountRefusal> {
+    let invalid = stopped(Kind::Invalid);
+    let unread = |why: String| no(Kind::Failed, format!("{why}. {NOT_MOVED}"));
+    let (places, root) = (site.places, project.root.as_path());
+    no_links(root, NOT_MOVED).map_err(&invalid)?;
+    no_outside_change(project, NOT_MOVED).map_err(&invalid)?;
+    let standing = stand(places, NOT_MOVED).map_err(&invalid)?;
+    let Some(bytes) = read_legacy(root, NOT_MOVED).map_err(&invalid)? else {
+        return Err(no(
+            Kind::Invalid,
+            format!(
+                "there is nothing to move: the project {} has no {LEGACY_ACCOUNTS_FILE}, and its Accounts are on this Mac already. {NOT_MOVED}",
+                shown(&root.display().to_string())
+            ),
+        ));
     };
     let legacy = am_config::legacy_accounts(&bytes);
-    legacy_problems(&legacy, &root, NOT_MOVED)?;
-    let recovered = crate::user::recovered(&places)
-        .map_err(|why| Stop(EXIT_ERRORS, format!("{why}. {NOT_MOVED}")))?;
-    let user_reader = crate::user::reader(&places)
-        .map_err(|why| Stop(EXIT_ERRORS, format!("{why}. {NOT_MOVED}")))?;
+    legacy_problems(&legacy, root, NOT_MOVED).map_err(&invalid)?;
+    let recovered = crate::user::recovered(places).map_err(unread)?;
+    let user_reader = crate::user::reader(places).map_err(unread)?;
     let notes = reader_notes(&user_reader);
-    let ids = legacy.accounts.ids();
-    let records = ProjectRecords::read(&opened.layout.state_db(), &ids);
-    let mut recorded = recorded_renames(&places, &opened.project_id);
-    recorded.extend(
-        listed_renames(renames, &legacy, &notes, &opened.project_id)
-            .map_err(|why| Stop(EXIT_ERRORS, format!("{why}. {NOT_MOVED}")))?,
-    );
-    let base = plan(
-        &Inputs {
-            legacy: &legacy,
-            user: &standing.file,
-            renames: &[],
-            recovered,
-            user_notes: &notes,
-            project: &records,
-            manifest_renames: &recorded,
-            only_clean: false,
-        },
-        NOT_MOVED,
-    )?;
-    check_renames(&root, &base, &legacy, &standing.file, renames, &recorded)?;
-    let entries = plan(
-        &Inputs {
-            legacy: &legacy,
-            user: &standing.file,
-            renames,
-            recovered,
-            user_notes: &notes,
-            project: &records,
-            manifest_renames: &recorded,
-            only_clean: false,
-        },
-        NOT_MOVED,
-    )?;
+    let records = ProjectRecords::read(&project.layout.state_db(), &legacy.accounts.ids());
+    let mut recorded = recorded_renames(places, &project.project_id);
+    recorded.extend(listed_renames(renames, &legacy, &notes, &project.project_id).map_err(unread)?);
+    let mut inputs = Inputs {
+        legacy: &legacy,
+        user: &standing.file,
+        renames: &[],
+        recovered,
+        user_notes: &notes,
+        project: &records,
+        manifest_renames: &recorded,
+    };
+    let base = outcomes(&inputs).map_err(&invalid)?;
+    check_renames(root, &base, &legacy, &standing.file, renames, &recorded).map_err(&invalid)?;
+    inputs.renames = renames;
+    let entries = outcomes(&inputs).map_err(&invalid)?;
     clash_refusal(&entries)?;
-    let scans = scans(&places, &entries);
+    let scans = scans(places, &entries);
     // The renames, as they would be written (named in the sentence and
     // recorded in the manifest).
     let pairs: Vec<(String, String)> = entries
@@ -1065,70 +861,142 @@ fn migrate(
         .filter(|e| e.renamed())
         .map(|e| (e.id.clone(), e.target.clone()))
         .collect();
+    let renamed_files = |pairs: &[(String, String)]| {
+        am_config::account_renames(root, pairs)
+            .map_err(|e| no(Kind::Invalid, format!("{}. {NOT_MOVED}", write_words(&e))))
+    };
     let mut renamed_by: BTreeMap<String, Vec<RenamedFile>> = BTreeMap::new();
-    for (old, new) in &pairs {
-        let files = am_config::account_renames(&root, &[(old.clone(), new.clone())])
-            .map_err(|e| Stop(EXIT_ERRORS, format!("{}. {NOT_MOVED}", write_words(&e))))?;
-        renamed_by.insert(old.clone(), files);
+    for pair in &pairs {
+        renamed_by.insert(pair.0.clone(), renamed_files(std::slice::from_ref(pair))?);
     }
     // The whole rename, planned in order as the writer applies it: its
     // before and after bytes are what the manifest records and what the
     // writer must still find.
-    let planned = am_config::account_renames(&root, &pairs)
-        .map_err(|e| Stop(EXIT_ERRORS, format!("{}. {NOT_MOVED}", write_words(&e))))?;
-    // The sentences, and each new Account's id typed.
-    ctx.terminal.show(&format!(
-        "Moving the Accounts of {} to this Mac's Accounts ({}). Each new one is added only once you type its id; then {LEGACY_ACCOUNTS_FILE} is backed up to {} and removed from the project (`agentic accounts migrate --project {root_shown} --rollback` puts it back). No key is read, asked for or stored.\n",
+    let planned = renamed_files(&pairs)?;
+    let sentence = format!(
+        "This moves the Accounts of {} to this Mac's Accounts ({}). Each new one is added only once you type its id; then {LEGACY_ACCOUNTS_FILE} is backed up to {} and removed from the project (you can put it back from there on this page). No key is read, asked for or stored.",
         shown(&root.join(LEGACY_ACCOUNTS_FILE).display().to_string()),
         shown(&places.user.accounts_file().display().to_string()),
-        shown(&places.user.accounts_migrate_backups(&opened.project_id).display().to_string()),
-    ));
+        shown(
+            &places
+                .user
+                .accounts_migrate_backups(&project.project_id)
+                .display()
+                .to_string()
+        ),
+    );
     // The same projects for every id, from the scan the recheck under the
     // lock compares.
     let checked = scans.get("").map_or_else(String::new, |scan| {
-        not_checked(&scan.unreachable_words(ctx.identity.as_ref()))
+        not_checked(&scan.unreachable_words(site.identity))
     });
-    for e in &entries {
-        let scan = scans.get(&e.target).cloned().unwrap_or_default();
-        let theirs = user_destination(&standing.file, &e.id).map(|(provider, dest)| match dest {
-            Ok(d) => format!("provider {provider} at {}", d.goes_to()),
-            Err(why) => format!("provider {provider} ({why})"),
-        });
-        let renamed = renamed_by.get(&e.id).cloned().unwrap_or_default();
-        ctx.terminal.show(&format!(
-            "{}\n",
-            sentence(e, &scan, &checked, &renamed, theirs.as_deref())
-        ));
-        if e.is_new() || e.renamed() {
-            ctx.terminal.show(&format!(
-                "To confirm, type the Account's id ({}) within 2 minutes: ",
-                e.target
-            ));
-            typed(
-                &mut ctx,
-                &e.target,
-                &format!("the Account's id '{}'", e.target),
-                NOT_MOVED,
-            )?;
-        }
+    let shown_entries: Vec<MigrateEntryDto> = entries
+        .iter()
+        .map(|e| {
+            let scan = scans.get(&e.target).cloned().unwrap_or_default();
+            let here = user_destination(&standing.file, &e.id).map(|(provider, dest)| match dest {
+                Ok(d) => format!("provider {provider} at {}", d.goes_to()),
+                Err(why) => format!("provider {provider} ({why})"),
+            });
+            let renamed = renamed_by.get(&e.id).cloned().unwrap_or_default();
+            MigrateEntryDto {
+                id: e.id.clone(),
+                new_id: e.renamed().then(|| e.target.clone()),
+                destination: e.destination(),
+                outcome: outcome_code(&e.outcome).to_string(),
+                words: entry_words(e, &scan, &checked, &renamed, here.as_deref()),
+            }
+        })
+        .collect();
+    // What the person cannot read whole, they cannot confirm.
+    if !change::shown_whole(&sentence)
+        || !shown_entries
+            .iter()
+            .all(|e| change::shown_whole(&e.destination) && change::shown_whole(&e.words))
+    {
+        return Err(no(Kind::Invalid, change::not_shown_whole(NOT_MOVED)));
     }
-    if ctx.terminal.interrupted() {
-        return Err(interrupted(NOT_MOVED));
-    }
-    let shown_then = Shown {
+    let binding = digest(&[
+        "migrate",
+        &format!("{renames:?}"),
+        &sentence,
+        &format!("{shown_entries:?}"),
+        &format!("{entries:?}"),
+        &format!("{:?}", standing.file.sha256),
+        &sha256_hex(&bytes),
+        &planned
+            .iter()
+            .map(|r| format!("{:?} {}", r.file, r.before_sha256()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        &scans
+            .iter()
+            .map(|(id, s)| format!("{id:?} {:?} {:?}", s.uses, s.unreachable))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ]);
+    Ok(Move {
+        sentence,
+        shown: shown_entries,
+        typed: entries
+            .iter()
+            .filter(|e| e.is_new() || e.renamed())
+            .map(|e| e.target.clone())
+            .collect(),
+        binding,
         standing,
         entries,
         scans,
         bytes,
-    };
+        pairs,
+        renamed_by,
+        planned,
+    })
+}
+
+/// The project's writer the desk holds, never one opened here: that would
+/// remove the temp file of a save under way.
+fn project_writer<'a>(
+    project: &'a ProjectReads,
+    did_not: &str,
+) -> Result<&'a ConfigWriter, AccountRefusal> {
+    let writer = project
+        .writer
+        .as_deref()
+        .map_err(|why| no(Kind::Failed, format!("{why}. {did_not}")))?;
+    #[cfg(feature = "test-support")]
+    writer.fail_at(crate::runtime::testing::writer_fail_point(&project.root));
+    Ok(writer)
+}
+
+fn move_accounts(
+    site: &Site<'_>,
+    project: &ProjectReads,
+    renames: &[(String, String)],
+    binding: &str,
+    told: &mut String,
+) -> Result<AccountDoneDto, AccountRefusal> {
+    let places = site.places;
+    let root = project.root.as_path();
+    let root_shown = shown(&root.display().to_string());
+    let then = plan_move(site, project, renames).map_err(add::again)?;
+    if then.binding != binding {
+        return Err(no(
+            Kind::Changed,
+            format!(
+                "something this was built on changed since you were shown it: the project's {LEGACY_ACCOUNTS_FILE}, this Mac's Accounts, their records, or what names them. {NOT_MOVED}; start again to see how things are now"
+            ),
+        ));
+    }
+    // Before the lock: a project that cannot be written is refused before
+    // this Mac's Accounts are.
+    let writer = project_writer(project, NOT_MOVED)?;
     // Under `user.lock`: everything again on a fresh read, then one
     // user-store transaction per new Account.
-    let written = {
-        let locked = super::lock(&places, NOT_MOVED, out)?;
-        let (entries, scans) = still_as_shown(&places, &locked, &opened, renames, &shown_then)?;
-        if ctx.terminal.interrupted() {
-            return Err(interrupted(NOT_MOVED));
-        }
+    let (written, settled) = {
+        let locked = card::lock(places, NOT_MOVED, told)?;
+        let (entries, scans) = still_as_shown(places, &locked, project, renames, &then)
+            .map_err(stopped(Kind::Changed))?;
         let mut written: Vec<String> = Vec::new();
         for e in entries.iter().filter(|e| e.is_new()) {
             let references: Vec<String> = scans
@@ -1140,7 +1008,7 @@ fn migrate(
                         .collect()
                 })
                 .unwrap_or_default();
-            let note = note(e, &opened.project_id, &references);
+            let note = note(e, &project.project_id, &references);
             let file = am_config::accounts_file(places.user.dir());
             // Story 4.17 (AD-15 *Record*): the new id typed for this Account
             // confirms its widening only.
@@ -1185,22 +1053,25 @@ fn migrate(
                     "No Account was added".to_string()
                 } else {
                     format!(
-                        "Already added to this Mac's Accounts: {} (a run again finds them present)",
+                        "Already added to this Mac's Accounts: {} (they count as present from now on)",
                         written.join(", ")
                     )
                 };
-                return refuse(format!(
-                    "the Account '{}' was not added: {}. {done}; {LEGACY_ACCOUNTS_FILE} was not removed. Run the command again",
-                    e.target,
-                    write_words(&err)
+                return Err(no(
+                    Kind::Failed,
+                    format!(
+                        "the Account '{}' was not added: {}. {done}; {LEGACY_ACCOUNTS_FILE} was not removed. Choose {MIGRATE} again",
+                        e.target,
+                        write_words(&err)
+                    ),
                 ));
             }
             written.push(format!("{} ({})", e.target, outcome_word(&e.outcome)));
         }
-        written
+        (written, card::settled(&locked))
     };
-    let entries = &shown_then.entries;
-    let bytes = &shown_then.bytes;
+    let (entries, bytes) = (&then.entries, &then.bytes);
+    const FINISH: &str = "choose Migrate… again to finish (the Accounts count as present)";
     let added = if written.is_empty() {
         "no Account needed adding".to_string()
     } else {
@@ -1208,23 +1079,24 @@ fn migrate(
     };
     // The backup, then its checks, then the removal.
     let backup = write_backup(
-        &places,
-        &opened.project_id,
+        places,
+        &project.project_id,
         bytes,
-        &pairs,
-        &renamed_by,
-        &planned,
+        &then.pairs,
+        &then.renamed_by,
+        &then.planned,
     )
     .map_err(|why| {
-        Stop(
-            EXIT_ERRORS,
+        no(
+            Kind::Failed,
             format!(
-                "this Mac's Accounts are updated ({added}), but the backup of {LEGACY_ACCOUNTS_FILE} could not be written ({why}), so the file was not removed; run the command again to finish (the Accounts count as present)"
+                "this Mac's Accounts are updated ({added}), but the backup of {LEGACY_ACCOUNTS_FILE} could not be written ({}), so the file was not removed; {FINISH}",
+                shown(&why)
             ),
         )
     })?;
     #[cfg(feature = "test-support")]
-    crate::runtime::testing::run_before_backup_check(&root);
+    crate::runtime::testing::run_before_backup_check(root);
     let parsed = sha256_hex(bytes);
     let copy_ok = std::fs::read(&backup.0).is_ok_and(|b| sha256_hex(&b) == parsed);
     let file_ok =
@@ -1235,11 +1107,15 @@ fn migrate(
         } else {
             "the project's file"
         };
-        return refuse(format!(
-            "{which} no longer holds the bytes this command read from {LEGACY_ACCOUNTS_FILE}, so nothing was removed. This Mac's Accounts are updated ({added}); run the command again to finish (the Accounts count as present)"
+        return Err(no(
+            Kind::Failed,
+            format!(
+                "{which} no longer holds the bytes read from {LEGACY_ACCOUNTS_FILE}, so nothing was removed. This Mac's Accounts are updated ({added}); {FINISH}"
+            ),
         ));
     }
-    let mut steps: Vec<MigrationStep> = pairs
+    let mut steps: Vec<MigrationStep> = then
+        .pairs
         .iter()
         .map(|(old, new)| MigrationStep::RenameAccount {
             old: old.clone(),
@@ -1248,7 +1124,8 @@ fn migrate(
         .collect();
     // The exact files the renames may write, as shown (empty included).
     steps.push(MigrationStep::Expects {
-        files: planned
+        files: then
+            .planned
             .iter()
             .map(|r| (r.file.clone(), r.before_sha256()))
             .collect(),
@@ -1257,23 +1134,25 @@ fn migrate(
         file: LEGACY_ACCOUNTS_FILE.into(),
         before_sha256: parsed,
     });
-    let history = opened
-        .writer
+    let history = writer
         .apply_migration(owner(), ConfigMigration { steps })
         .map_err(|e| {
-            Stop(
-                EXIT_ERRORS,
+            no(
+                Kind::Failed,
                 format!(
-                    "this Mac's Accounts are updated ({added}) and {LEGACY_ACCOUNTS_FILE} is backed up to {}, but the project's migration did not finish: {}. Run `agentic accounts migrate --project {root_shown}` again to finish (the Accounts count as present)",
+                    "this Mac's Accounts are updated ({added}) and {LEGACY_ACCOUNTS_FILE} is backed up to {}, but the project's files were not changed to the end: {}. To go on, {FINISH}",
                     shown(&backup.0.display().to_string()),
                     write_words(&e)
                 ),
             )
         })?;
-    let removal = history
+    let entry_id = history
         .iter()
         .find(|h| h.file == LEGACY_ACCOUNTS_FILE)
-        .map_or_else(String::new, |h| format!(" (History entry {})", h.id));
+        .map(|h| h.id.to_string());
+    let removal = entry_id
+        .as_ref()
+        .map_or_else(String::new, |id| format!(" (History entry {id})"));
     let renamed: Vec<String> = history
         .iter()
         .filter(|h| h.file != LEGACY_ACCOUNTS_FILE)
@@ -1293,35 +1172,40 @@ fn migrate(
         String::new()
     } else {
         format!(
-            " Unconfirmed, so no key is used until each is confirmed with `agentic accounts change <id>`: {}.",
+            " Unconfirmed, so no key is used until each is confirmed with {} on its card: {}.",
+            key_use::CONFIRM,
             unconfirmed.join(", ")
         )
     };
-    let _ = writeln!(
-        out,
-        "agentic: moved the Accounts of {root_shown} to this Mac's Accounts ({}): {added}.{confirm}{renamed} Removed {LEGACY_ACCOUNTS_FILE}{removal}; backup: {} (`agentic accounts migrate --project {root_shown} --rollback` puts it back)",
+    let words = format!(
+        "Moved the Accounts of {root_shown} to this Mac's Accounts ({}): {added}.{confirm}{renamed} Removed {LEGACY_ACCOUNTS_FILE}{removal}; its backup is {}, and Put the old file back… restores it.{settled}",
         shown(&places.user.accounts_file().display().to_string()),
         shown(&backup.0.display().to_string())
     );
-    Ok(())
+    Ok(AccountDoneDto {
+        id: project.project_id.to_string(),
+        words,
+        entry_id,
+        models: Vec::new(),
+        key_check: None,
+    })
 }
 
 /// Under `user.lock`: the user file, the ids and their records, the old
-/// file's bytes, the references and the children read again; anything that
-/// changed since the sentences refuses, to be run again. Returns the fresh
-/// plan and scans (equal to what was shown).
+/// file's bytes and the references read again; anything that changed since
+/// the sentences refuses, to start again. Returns the fresh entries and
+/// scans (equal to what was shown).
 fn still_as_shown(
     places: &Places,
-    locked: &crate::user::Locked,
-    opened: &crate::runtime::OpenedUnchanged,
+    locked: &Locked,
+    project: &ProjectReads,
     renames: &[(String, String)],
-    then: &Shown,
+    then: &Move,
 ) -> Result<(Vec<Entry>, BTreeMap<String, Scan>), Stop> {
-    let root = opened.root.as_path();
-    let again = format!("{NOT_MOVED}; run the command again");
+    let root = project.root.as_path();
     let changed = |what: &str| -> Result<(), Stop> {
         refuse(format!(
-            "{what} changed while this command waited at its prompts, so what you confirmed is not what would be written. {again}"
+            "{what} changed since you were shown this, so what you confirmed is not what would be written. {NOT_MOVED}; start again"
         ))
     };
     let now = locked
@@ -1333,7 +1217,7 @@ fn still_as_shown(
     // The project as shown: no link, no outside change, the old file's
     // bytes.
     no_links(root, NOT_MOVED)?;
-    no_outside_change(opened, NOT_MOVED)?;
+    no_outside_change(project, NOT_MOVED)?;
     if read_legacy(root, NOT_MOVED)?.as_deref() != Some(then.bytes.as_slice()) {
         changed(&format!("the project's {LEGACY_ACCOUNTS_FILE}"))?;
     }
@@ -1355,10 +1239,10 @@ fn still_as_shown(
         .history
         .is_recovered()
         .map_err(|e| Stop(EXIT_ERRORS, format!("{e}. {NOT_MOVED}")))?;
-    let records = ProjectRecords::read(&opened.layout.state_db(), &legacy.accounts.ids());
-    let mut recorded = recorded_renames(places, &opened.project_id);
+    let records = ProjectRecords::read(&project.layout.state_db(), &legacy.accounts.ids());
+    let mut recorded = recorded_renames(places, &project.project_id);
     recorded.extend(
-        listed_renames(renames, &legacy, &notes, &opened.project_id)
+        listed_renames(renames, &legacy, &notes, &project.project_id)
             .map_err(|why| Stop(EXIT_ERRORS, format!("{why}. {NOT_MOVED}")))?,
     );
     let mut inputs = Inputs {
@@ -1369,19 +1253,16 @@ fn still_as_shown(
         user_notes: &notes,
         project: &records,
         manifest_renames: &recorded,
-        only_clean: false,
     };
-    // `--as`'s rule again: the new id may have been named meanwhile.
-    let base = plan(&inputs, NOT_MOVED)?;
+    // A new id's rule again: it may have been named meanwhile.
+    let base = outcomes(&inputs)?;
     check_renames(root, &base, &legacy, &now.file, renames, &recorded)?;
     inputs.renames = renames;
-    let entries = plan(&inputs, NOT_MOVED)?;
+    let entries = outcomes(&inputs)?;
     if entries != then.entries {
         changed("this Mac's Accounts or their records (or this project's records)")?;
     }
     let scans = scans(places, &entries);
-    let all = scans.get("").cloned().unwrap_or_default();
-    no_children(root, &all, "migrate", NOT_MOVED)?;
     for (id, scan) in &scans {
         let before = then.scans.get(id);
         if before.map(|s| (&s.uses, &s.unreachable)) != Some((&scan.uses, &scan.unreachable)) {
@@ -1500,7 +1381,8 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
 struct Backup {
     path: PathBuf,
     bytes: Vec<u8>,
-    /// The ids the manifest lists as renamed by `--as` (`old`, `new`).
+    manifest_sha256: String,
+    /// The ids the manifest lists as given a new id (`old`, `new`).
     renames: Vec<(String, String)>,
 }
 
@@ -1511,7 +1393,7 @@ fn latest_backup(places: &Places, project: &ProjectId, did_not: &str) -> Result<
     let dir = places.user.accounts_migrate_backups(project);
     let none = || {
         refuse(format!(
-            "there is no backup of this project's {LEGACY_ACCOUNTS_FILE} on this Mac (`agentic accounts migrate` writes one in {} before it removes the file), so there is nothing to roll back to. {did_not}",
+            "there is no backup of this project's {LEGACY_ACCOUNTS_FILE} on this Mac ({MIGRATE} writes one in {} before it removes the file), so there is nothing to put back. {did_not}",
             shown(&dir.display().to_string())
         ))
     };
@@ -1582,11 +1464,12 @@ fn latest_backup(places: &Places, project: &ProjectId, did_not: &str) -> Result<
     Ok(Backup {
         path,
         bytes,
+        manifest_sha256: sha256_hex(manifest.as_bytes()),
         renames,
     })
 }
 
-/// The `--as` renames a manifest lists (`old`, `new`).
+/// The renames a manifest lists (`old`, `new`).
 fn manifest_renames(manifest: &str) -> Vec<(String, String)> {
     let mut renames = Vec::new();
     let mut old: Option<String> = None;
@@ -1604,7 +1487,7 @@ fn manifest_renames(manifest: &str) -> Vec<(String, String)> {
 
 /// The renames this project's latest manifest records (none when there is
 /// no manifest, or it names another project): a re-run after a crash finds
-/// their new ids present (story 2.13, `--as` rule 2).
+/// their new ids present (story 2.13).
 fn recorded_renames(places: &Places, project: &ProjectId) -> Vec<(String, String)> {
     let dir = places.user.accounts_migrate_backups(project);
     let Ok(read) = std::fs::read_dir(&dir) else {
@@ -1635,11 +1518,11 @@ fn recorded_renames(places: &Places, project: &ProjectId) -> Vec<(String, String
     }
 }
 
-/// The `--as` renames whose new id an earlier run of this migrate already
-/// listed (an owner `account_listed` record of `new` naming this project and
-/// the old entry's provider, scheme, host and port): a run stopped after the
-/// user records committed and before the manifest existed is completed by a
-/// re-run (story 2.13, `--as` rule 2).
+/// The renames whose new id an earlier move already listed (an owner
+/// `account_listed` record of `new` naming this project and the old entry's
+/// provider, scheme, host and port): a move stopped after the user records
+/// committed and before the manifest existed is completed by the next one
+/// (story 2.13).
 fn listed_renames(
     renames: &[(String, String)],
     legacy: &LegacyAccounts,
@@ -1693,8 +1576,8 @@ fn no_links(root: &Path, did_not: &str) -> Result<(), Stop> {
 // ---------------------------------------------------------------- rollback
 
 /// Refuses a restored id this Mac's list holds at another destination than
-/// the backup's entry (ids `--as` renamed are exempt: the project names
-/// their new ids).
+/// the backup's entry (renamed ids are exempt: the project names their new
+/// ids).
 fn restorable(backup: &Backup, user: &AccountsFile, did_not: &str) -> Result<(), Stop> {
     let legacy = am_config::legacy_accounts(&backup.bytes);
     for account in legacy.accounts.accounts() {
@@ -1722,41 +1605,52 @@ fn restorable(backup: &Backup, user: &AccountsFile, did_not: &str) -> Result<(),
     Ok(())
 }
 
-fn rollback(mut ctx: AccountsContext, project: &Path, out: &mut dyn Write) -> Result<(), Stop> {
-    require_terminal(&ctx, "migrate --rollback", NOT_ROLLED_BACK)?;
-    let places = ctx.places.clone();
-    let opened = crate::runtime::open_project_unchanged(&places, ctx.identity.as_ref(), project)
-        .map_err(|r| Stop(EXIT_ERRORS, format!("{r}. {NOT_ROLLED_BACK}")))?;
-    for line in &opened.lines {
-        let _ = writeln!(out, "agentic: {line}");
-    }
-    let root = opened.root.clone();
-    let root_shown = shown(&root.display().to_string());
-    let file = root.join(LEGACY_ACCOUNTS_FILE);
-    let back_again = || {
-        refuse(format!(
-            "the project's {LEGACY_ACCOUNTS_FILE} ({}) exists again, and a rollback only re-creates it when it is absent. {NOT_ROLLED_BACK}",
-            shown(&file.display().to_string())
-        ))
-    };
-    if std::fs::symlink_metadata(&file).is_ok() {
-        return back_again();
-    }
-    let all = crate::user::scan(&places, "");
-    no_children(&root, &all, "migrate --rollback", NOT_ROLLED_BACK)?;
-    no_outside_change(&opened, NOT_ROLLED_BACK)?;
-    let standing = stand(&places, NOT_ROLLED_BACK)?;
-    let backup = latest_backup(&places, &opened.project_id, NOT_ROLLED_BACK)?;
-    let legacy = am_config::legacy_accounts(&backup.bytes);
-    if !legacy.secret_lines.is_empty() {
-        return refuse(format!(
-            "the backup {} holds a secret-looking value, so it is not restored. {NOT_ROLLED_BACK}",
-            shown(&backup.path.display().to_string())
+/// A planned rollback.
+struct Back {
+    sentence: String,
+    binding: String,
+    backup: Backup,
+}
+
+fn plan_rollback(
+    site: &Site<'_>,
+    project: &ProjectReads,
+    ask: &MigrateAsk,
+) -> Result<Back, AccountRefusal> {
+    let invalid = stopped(Kind::Invalid);
+    if !ask.renames.is_empty() {
+        return Err(no(
+            Kind::Invalid,
+            format!("putting the old file back takes no new ids. {NOT_ROLLED_BACK}"),
         ));
     }
-    restorable(&backup, &standing.file, NOT_ROLLED_BACK)?;
+    let places = site.places;
+    let file = project.root.join(LEGACY_ACCOUNTS_FILE);
+    if std::fs::symlink_metadata(&file).is_ok() {
+        return Err(no(
+            Kind::Invalid,
+            format!(
+                "the project's {LEGACY_ACCOUNTS_FILE} ({}) exists again, and it is put back only when it is absent. {NOT_ROLLED_BACK}",
+                shown(&file.display().to_string())
+            ),
+        ));
+    }
+    no_outside_change(project, NOT_ROLLED_BACK).map_err(&invalid)?;
+    let standing = stand(places, NOT_ROLLED_BACK).map_err(&invalid)?;
+    let backup = latest_backup(places, &project.project_id, NOT_ROLLED_BACK).map_err(&invalid)?;
+    let legacy = am_config::legacy_accounts(&backup.bytes);
+    if !legacy.secret_lines.is_empty() {
+        return Err(no(
+            Kind::Invalid,
+            format!(
+                "the backup {} holds a secret-looking value, so it is not restored. {NOT_ROLLED_BACK}",
+                shown(&backup.path.display().to_string())
+            ),
+        ));
+    }
+    restorable(&backup, &standing.file, NOT_ROLLED_BACK).map_err(&invalid)?;
     let renames = if backup.renames.is_empty() {
-        "The migration renamed nothing in this project.".to_string()
+        "The move renamed nothing in this project.".to_string()
     } else {
         let all: Vec<String> = backup
             .renames
@@ -1764,7 +1658,7 @@ fn rollback(mut ctx: AccountsContext, project: &Path, out: &mut dyn Write) -> Re
             .map(|(old, new)| format!("'{new}' (was '{old}')"))
             .collect();
         shown(&format!(
-            "The renames --as made stay: this project's references keep {}, because each keeps its original destination, while '{}' on this Mac's Accounts is another Account at another destination; reverting them would move them there.",
+            "The new ids given when it was moved stay: this project's references keep {}, because each keeps its original destination, while '{}' on this Mac's Accounts is another Account at another destination; reverting them would move them there.",
             all.join(", "),
             backup
                 .renames
@@ -1774,45 +1668,61 @@ fn rollback(mut ctx: AccountsContext, project: &Path, out: &mut dyn Write) -> Re
                 .join("', '")
         ))
     };
-    ctx.terminal.show(&format!(
-        "Rolling back the Accounts move of {root_shown}: {LEGACY_ACCOUNTS_FILE} is re-created byte for byte from the backup {} (it is a project file again, read by nothing and an error in `agentic validate`). {renames} This Mac's Accounts, their records and the Keychain are left as they are, so the Accounts moved stay on this Mac.\nTo confirm, type `{ROLLBACK_WORD}` within 2 minutes: ",
+    let sentence = format!(
+        "This puts the old Accounts file of {} back: {LEGACY_ACCOUNTS_FILE} is re-created byte for byte from the backup {}. It is a project file again, read by nothing, and nothing in this project runs while it is there. {renames} This Mac's Accounts, their records and the Keychain are left as they are, so the Accounts moved stay on this Mac.",
+        shown(&project.root.display().to_string()),
         shown(&backup.path.display().to_string())
-    ));
-    typed(
-        &mut ctx,
-        ROLLBACK_WORD,
-        &format!("the word `{ROLLBACK_WORD}`"),
-        NOT_ROLLED_BACK,
-    )?;
-    if ctx.terminal.interrupted() {
-        return Err(interrupted(NOT_ROLLED_BACK));
+    );
+    if !change::shown_whole(&sentence) {
+        return Err(no(Kind::Invalid, change::not_shown_whole(NOT_ROLLED_BACK)));
     }
-    // Everything again, now that the word is typed.
-    if std::fs::symlink_metadata(&file).is_ok() {
-        return back_again();
-    }
-    let again = latest_backup(&places, &opened.project_id, NOT_ROLLED_BACK)?;
-    if again.path != backup.path || again.bytes != backup.bytes {
-        return refuse(format!(
-            "the latest backup changed while this command waited. {NOT_ROLLED_BACK}; run the command again"
+    let binding = digest(&[
+        "rollback",
+        &sentence,
+        &sha256_hex(&backup.bytes),
+        &backup.manifest_sha256,
+        &format!("{:?}", standing.file.sha256),
+    ]);
+    Ok(Back {
+        sentence,
+        binding,
+        backup,
+    })
+}
+
+fn roll_back(
+    site: &Site<'_>,
+    project: &ProjectReads,
+    ask: &MigrateAsk,
+    binding: &str,
+) -> Result<AccountDoneDto, AccountRefusal> {
+    let back = plan_rollback(site, project, ask).map_err(add::again)?;
+    if back.binding != binding {
+        return Err(no(
+            Kind::Changed,
+            format!(
+                "the backup or this Mac's Accounts changed since you were shown this. {NOT_ROLLED_BACK}; start again to see how things are now"
+            ),
         ));
     }
-    let now = stand(&places, NOT_ROLLED_BACK)?;
-    restorable(&again, &now.file, NOT_ROLLED_BACK)?;
-    let entry = opened
-        .writer
-        .restore_legacy_accounts(owner(), again.bytes)
+    let entry = project_writer(project, NOT_ROLLED_BACK)?
+        .restore_legacy_accounts(owner(), back.backup.bytes)
         .map_err(|e| {
-            Stop(
-                EXIT_ERRORS,
+            no(
+                Kind::Failed,
                 format!("{}. {NOT_ROLLED_BACK}", write_words(&e)),
             )
         })?;
-    let _ = writeln!(
-        out,
-        "agentic: re-created {LEGACY_ACCOUNTS_FILE} in {root_shown} from {} (History entry {}). This Mac's Accounts are unchanged.",
-        shown(&backup.path.display().to_string()),
-        entry.id
-    );
-    Ok(())
+    Ok(AccountDoneDto {
+        id: project.project_id.to_string(),
+        words: format!(
+            "Put {LEGACY_ACCOUNTS_FILE} back in {} from {} (History entry {}). This Mac's Accounts are unchanged.",
+            shown(&project.root.display().to_string()),
+            shown(&back.backup.path.display().to_string()),
+            entry.id
+        ),
+        entry_id: Some(entry.id.to_string()),
+        models: Vec::new(),
+        key_check: None,
+    })
 }

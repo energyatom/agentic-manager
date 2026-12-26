@@ -4,7 +4,8 @@
 //!
 //! - `add` and `remove` (story 5.5a: retired) exit 2 naming the Account card
 //!   whatever is ready on stdin, and nothing is written or stored. The rows
-//!   at the hidden key prompt, first written for `add`, now run `change`.
+//!   at the hidden key prompt, first written for `add`, now run
+//!   `change --new-key` (story 5.5b: the one form of `change` that is left).
 //! - Not a terminal: `change` with piped or redirected stdin exits non-zero
 //!   with a worded refusal naming the terminal rule.
 //! - Interrupt: on a pseudo-terminal (`nix::pty::openpty`), a typed `^C` at
@@ -207,7 +208,7 @@ fn change_with_stdin_that_is_not_a_terminal_is_refused() {
     let id = unconfirmed_account(&e);
     let before = std::fs::read(e.accounts_file()).unwrap();
     let input = format!("{id}\nyes\n{CANARY}\n");
-    let args = ["change", id.as_str(), "--provider", "openai"];
+    let args = ["change", id.as_str(), "--new-key"];
 
     let mut child = e
         .command(&args)
@@ -356,7 +357,7 @@ mod pty {
     /// `change` of an Account with no confirmation record, which asks for a
     /// new key.
     fn start(e: &super::Env, id: &str) -> OnPty {
-        start_with(e, &["change", id, "--provider", "openai"])
+        start_with(e, &["change", id, "--new-key"])
     }
 
     fn start_with(e: &super::Env, args: &[&str]) -> OnPty {
@@ -462,7 +463,7 @@ mod pty {
         temp_keychain(&e);
         let id = super::unconfirmed_account(&e);
         let before = std::fs::read(e.accounts_file()).unwrap();
-        let mut on = start_with(&e, &["change", id.as_str(), "--provider", "openai"]);
+        let mut on = start_with(&e, &["change", id.as_str(), "--new-key"]);
         on.wait_until("the id prompt", |p| p.seen().contains(id.as_str()));
         on.master
             .write_all(format!("{id}\nyes\n").as_bytes())

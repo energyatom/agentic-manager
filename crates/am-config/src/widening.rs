@@ -55,6 +55,12 @@ pub struct Patch {
     /// approved version and how many versions it holds. A declaration from
     /// another team takes those versions over.
     pub(crate) last_owners: BTreeMap<String, LastOwner>,
+    /// Story 5.5b (DR-400): the Accounts whose calls stayed on this Mac on
+    /// the before side, beside the reserved local ones. Empty: none is
+    /// known to (the stricter reading).
+    pub(crate) local_before: BTreeSet<String>,
+    /// The same on the after side.
+    pub(crate) local_after: BTreeSet<String>,
 }
 
 /// The team that last declared a document id in an approved version of
@@ -76,6 +82,20 @@ impl Patch {
     /// the before side declares it) against its last owner (story 4.18b).
     pub fn with_last_owners(mut self, owners: BTreeMap<String, LastOwner>) -> Patch {
         self.last_owners = owners;
+        self
+    }
+
+    /// This patch, told which Accounts' calls stay on this Mac (a confirmed
+    /// keyless one at a loopback address), before and after the change
+    /// (story 5.5b, DR-400). The classifier knows no destination of its own:
+    /// an Account not named here is off this Mac.
+    pub fn with_local_accounts(
+        mut self,
+        before: BTreeSet<String>,
+        after: BTreeSet<String>,
+    ) -> Patch {
+        self.local_before = before;
+        self.local_after = after;
         self
     }
 }
@@ -298,12 +318,13 @@ fn workflow_file(id: &str) -> String {
     format!("workflows/{id}.yaml")
 }
 
-/// Whether `m` runs on this Mac: a reserved local Account, with no `-cloud`
-/// or `:cloud` tag (owner, PR 187). Every other Account counts as off this
-/// Mac until story 4.18 gives the classifier the confirmed destinations.
-fn local(m: &ModelRef) -> bool {
+/// Whether `m` runs on this Mac: a reserved local Account, or one of `here`
+/// (the confirmed keyless Accounts at a loopback address; story 5.5b,
+/// DR-400), with no `-cloud` or `:cloud` tag (owner, PR 187). Every other
+/// Account counts as off this Mac.
+fn local(m: &ModelRef, here: &BTreeSet<String>) -> bool {
     let ModelRef { account, model } = m;
-    am_domain::net::RESERVED_LOCAL_ACCOUNTS.contains(&account.as_str())
+    (am_domain::net::RESERVED_LOCAL_ACCOUNTS.contains(&account.as_str()) || here.contains(account))
         && !model.ends_with("-cloud")
         && !model.ends_with(":cloud")
 }
@@ -485,7 +506,7 @@ impl Cx<'_> {
         if let Some(m) = default_model {
             let ModelRef { account, model: _ } = m;
             let old = b.default_model.as_ref().map(|o| self.renamed(&o.account));
-            if old.as_deref() != Some(account.as_str()) && !local(m) {
+            if old.as_deref() != Some(account.as_str()) && !local(m, &self.patch.local_after) {
                 let from = old.unwrap_or_else(|| "none".into());
                 self.push(
                     WideningKind::DefaultModelAccount,
@@ -873,7 +894,7 @@ impl Cx<'_> {
             before_accounts.extend(s.fallback.iter().map(|m| self.renamed(&m.account)));
         }
         for m in model.iter().chain(fallback.iter()) {
-            if !before_accounts.contains(&m.account) && !local(m) {
+            if !before_accounts.contains(&m.account) && !local(m, &self.patch.local_after) {
                 self.push(
                     WideningKind::AccountNamed,
                     &f,
@@ -2006,13 +2027,14 @@ impl Cx<'_> {
     /// local-repository Source, whose seat's model or a fallback is off
     /// this Mac, where before it was not, or the folder or input is new.
     fn cloud_moves(&mut self) {
+        let (before, after) = (&self.patch.local_before, &self.patch.local_after);
         let mut found: Vec<(String, String, String, String)> = Vec::new();
         for (id, seat) in &self.a.seats {
-            if seat.folders.is_empty() || !off_mac(self.a, seat) {
+            if seat.folders.is_empty() || !off_mac(self.a, seat, after) {
                 continue;
             }
             let old = self.b.seats.get(id);
-            let was_off = old.is_some_and(|o| off_mac(self.b, o));
+            let was_off = old.is_some_and(|o| off_mac(self.b, o, before));
             for fo in &seat.folders {
                 let had = old
                     .is_some_and(|o| o.folders.iter().any(|x| x.id == fo.id && x.path == fo.path));
@@ -2035,7 +2057,7 @@ impl Cx<'_> {
                 let Some(seat) = self.a.seats.get(seat_id) else {
                     continue;
                 };
-                if !off_mac(self.a, seat) {
+                if !off_mac(self.a, seat, after) {
                     continue;
                 }
                 let old_step = self
@@ -2049,7 +2071,7 @@ impl Cx<'_> {
                 let was_off = old_step
                     .and_then(|o| o.seat.as_ref())
                     .and_then(|x| self.b.seats.get(x))
-                    .is_some_and(|o| off_mac(self.b, o));
+                    .is_some_and(|o| off_mac(self.b, o, before));
                 for src in &st.sources {
                     let drop = self
                         .a
@@ -2213,10 +2235,10 @@ fn access_words(access: Access) -> &'static str {
 }
 
 /// Whether `seat`'s model (its own or the company default) or a fallback
-/// runs off this Mac.
-fn off_mac(snap: &ConfigSnapshot, seat: &Seat) -> bool {
+/// runs off this Mac; `here`: the Accounts that stay on it (see [`local`]).
+fn off_mac(snap: &ConfigSnapshot, seat: &Seat, here: &BTreeSet<String>) -> bool {
     let primary = seat.model.as_ref().or(snap.company.default_model.as_ref());
-    primary.is_some_and(|m| !local(m)) || seat.fallback.iter().any(|m| !local(m))
+    primary.is_some_and(|m| !local(m, here)) || seat.fallback.iter().any(|m| !local(m, here))
 }
 
 /// Each declared document id → the team of its declaring step's seat.
@@ -2272,9 +2294,14 @@ mod tests {
             account: a.into(),
             model: m.into(),
         };
-        assert!(local(&m("local-ollama", "small")));
-        assert!(!local(&m("local-ollama", "big:cloud")));
-        assert!(!local(&m("local-ollama", "big-cloud")));
-        assert!(!local(&m("cloud", "x")));
+        let none = BTreeSet::new();
+        assert!(local(&m("local-ollama", "small"), &none));
+        assert!(!local(&m("local-ollama", "big:cloud"), &none));
+        assert!(!local(&m("local-ollama", "big-cloud"), &none));
+        assert!(!local(&m("cloud", "x"), &none));
+        let here = BTreeSet::from(["bench".to_string()]);
+        assert!(local(&m("bench", "small"), &here));
+        assert!(!local(&m("bench", "big:cloud"), &here));
+        assert!(!local(&m("cloud", "x"), &here));
     }
 }

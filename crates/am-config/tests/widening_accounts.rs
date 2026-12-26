@@ -3,17 +3,28 @@
 //! its provider or `base_url` changed (a path-only change included), and
 //! its key state flipped either way are widening; the typed id stands in
 //! for the confirm token only for that one Account. Written first.
+//!
+//! Story 5.5b (DR-400): the classifier is given the Accounts whose calls stay
+//! on this Mac, before and after (`Patch::with_local_accounts`); it knows no
+//! destination of its own. A linked folder on a seat of such an Account sends
+//! no file off this Mac; without that word, or with a cloud model, it does.
 #![forbid(unsafe_code)]
 
+mod common;
+
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use am_config::{
-    ConfigCreate, ConfigWriter, KeyState, USER_ACCOUNTS_FILE, WriteError, accounts_file,
-    add_account_edit, change_account_edit, new_accounts_file,
+    ConfigCreate, ConfigWriter, KeyState, Patch, USER_ACCOUNTS_FILE, WriteError, accounts_file,
+    add_account_edit, change_account_edit, grant_files, held_widenings, held_widenings_with,
+    new_accounts_file,
 };
 use am_domain::Actor;
-use am_domain::widening::WideningConsent;
+use am_domain::widening::{Widening, WideningConsent};
 use am_testkit::InMemoryConfigHistory;
+use common::{copy_of, edit, snapshot};
 
 fn owner() -> Actor {
     Actor::Human {
@@ -134,4 +145,122 @@ fn a_key_state_flip_is_widening_both_ways() {
             .any(|f| f.kind.as_str() == "account_key_state" && f.subject == "cloud"),
         "{found:?}"
     );
+}
+
+// -------------------------------------------- on this Mac, or not (DR-400)
+
+const SEAT: &str = "seats/alpha.md";
+const LOCAL_MODEL: &str = "model:\n  account: local-lmstudio\n  model: example-local\n";
+const FOLDER: &str = "folders:\n  - id: work\n    path: files/in\n    access: read\n";
+/// The keyless Account of a server on this Mac.
+const BENCH: &str = "bench";
+
+fn bench(model: &str) -> String {
+    format!("model:\n  account: {BENCH}\n  model: {model}\n")
+}
+
+/// The `scheduled` fixture, its one seat with these front matter lines in
+/// place of its model's.
+fn seat_with(lines: &str) -> tempfile::TempDir {
+    let p = copy_of("scheduled");
+    std::fs::create_dir_all(p.path().join("files/in")).unwrap();
+    edit(p.path(), SEAT, LOCAL_MODEL, lines);
+    p
+}
+
+fn on_this_mac(ids: &[&str]) -> BTreeSet<String> {
+    ids.iter().map(|id| id.to_string()).collect()
+}
+
+/// What holds the project at `root`, approved as `approved`, with these
+/// Accounts on this Mac before and after.
+fn held(
+    root: &Path,
+    approved: &std::collections::BTreeMap<String, Vec<u8>>,
+    before: &[&str],
+    after: &[&str],
+) -> Vec<Widening> {
+    let patch = Patch::plain().with_local_accounts(on_this_mac(before), on_this_mac(after));
+    held_widenings_with(root, Some(approved), &snapshot(root), &patch)
+}
+
+fn files_leave(found: &[Widening]) -> bool {
+    found.iter().any(|w| w.kind.as_str() == "folder_to_cloud")
+}
+
+/// A folder linked to a seat on `bench`: its files stay here when `bench` is
+/// confirmed on this Mac, and only then. It is still a linked folder.
+#[test]
+fn a_folder_on_a_confirmed_server_of_this_mac_sends_nothing_away() {
+    let p = seat_with(&bench("example-local"));
+    let root = p.path();
+    let approved = grant_files(root);
+    edit(root, SEAT, "model:\n", &format!("{FOLDER}model:\n"));
+
+    let here = held(root, &approved, &[BENCH], &[BENCH]);
+    assert!(!files_leave(&here), "{here:#?}");
+    assert!(
+        here.iter().any(|w| w.kind.as_str() == "folder_linked"),
+        "{here:#?}"
+    );
+    for after in [&[][..], &["another"]] {
+        let away = held(root, &approved, after, after);
+        assert!(files_leave(&away), "not confirmed ({after:?}): {away:#?}");
+    }
+    // With no word on it, as every other caller: off this Mac.
+    let plain = held_widenings(root, Some(&approved), &snapshot(root));
+    assert!(files_leave(&plain), "{plain:#?}");
+}
+
+/// A cloud model behind a server on this Mac is off this Mac all the same.
+#[test]
+fn a_cloud_tag_on_a_confirmed_server_of_this_mac_is_off_it() {
+    for model in ["big:cloud", "big-cloud"] {
+        let p = seat_with(&format!("{FOLDER}{LOCAL_MODEL}"));
+        let root = p.path();
+        let approved = grant_files(root);
+        edit(root, SEAT, LOCAL_MODEL, &bench(model));
+        let found = held(root, &approved, &[BENCH], &[BENCH]);
+        assert!(files_leave(&found), "{model}: {found:#?}");
+    }
+}
+
+/// A seat with a folder moved between this Mac's servers, as its model or as
+/// its fallback: nothing leaves when `bench` is confirmed, all of it when not.
+#[test]
+fn a_seat_moved_to_a_confirmed_server_of_this_mac_keeps_its_files_here() {
+    let fallback =
+        format!("{LOCAL_MODEL}fallback:\n  - account: {BENCH}\n    model: example-local\n");
+    for (place, to) in [("model", bench("example-local")), ("fallback", fallback)] {
+        let p = seat_with(&format!("{FOLDER}{LOCAL_MODEL}"));
+        let root = p.path();
+        let approved = grant_files(root);
+        edit(root, SEAT, LOCAL_MODEL, &to);
+        let here = held(root, &approved, &[], &[BENCH]);
+        assert!(!files_leave(&here), "{place}: {here:#?}");
+        let away = held(root, &approved, &[], &[]);
+        assert!(files_leave(&away), "{place}: {away:#?}");
+    }
+}
+
+/// The Account moves, not the project: its files are as they were approved,
+/// and what is read from the folder now leaves this Mac.
+#[test]
+fn an_account_that_moves_off_this_mac_takes_the_folder_with_it() {
+    let p = seat_with(&format!("{FOLDER}{}", bench("example-local")));
+    let root = p.path();
+    let approved = grant_files(root);
+
+    let moved = held(root, &approved, &[BENCH], &[]);
+    let w = moved
+        .iter()
+        .find(|w| w.kind.as_str() == "folder_to_cloud")
+        .unwrap_or_else(|| panic!("no folder_to_cloud: {moved:#?}"));
+    assert_eq!((w.subject.as_str(), w.value.as_str()), ("alpha", "work"));
+    assert!(w.sentence.contains("leave this Mac"), "{}", w.sentence);
+
+    for (before, after) in [(&[BENCH][..], &[BENCH][..]), (&[], &[]), (&[], &[BENCH])] {
+        let same = held(root, &approved, before, after);
+        assert_eq!(same, vec![], "{before:?} to {after:?}");
+    }
 }

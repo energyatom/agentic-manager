@@ -1102,7 +1102,7 @@ fn writer_restore_refuses_a_file_saved_outside_while_it_runs_and_keeps_the_save(
 /// Account's key state is widening both ways). In user mode the writer
 /// refuses an Undo or a Restore that would add or remove an Account's
 /// `secret_ref` (keyless to keyed, or keyed to keyless), naming the Account
-/// and `agentic accounts change`, as it refuses a move (story 2.14); it
+/// and the Account card, as it refuses a move (stories 2.14 and 5.5b); it
 /// writes and records nothing. An Undo and a Restore of a name edit still
 /// apply. Written before the change.
 #[test]
@@ -1171,7 +1171,7 @@ fn an_undo_or_restore_that_adds_or_removes_a_secret_ref_is_refused() {
             let err = act().expect_err(&format!("{id}: {what} is refused"));
             let words = err.to_string();
             assert!(
-                words.contains("agentic accounts change"),
+                words.contains("the Account card in Models & Costs"),
                 "{id}: {what}: {words}"
             );
             assert!(words.contains(&format!("'{id}'")), "{id}: {what}: {words}");

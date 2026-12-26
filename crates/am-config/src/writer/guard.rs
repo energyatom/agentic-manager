@@ -213,7 +213,7 @@ impl ConfigWriter {
     /// person is shown before they confirm).
     pub fn classify_edit(&self, edit: &ConfigEdit) -> Result<Vec<Widening>, WriteError> {
         let (file, _, after) = self.edited(edit.clone(), None)?;
-        self.classify_change(&file, &after, &Patch::plain())
+        self.classify_change(&file, &after, &self.plain())
     }
 
     /// What `edits` (each of another file) would widen together.
@@ -232,24 +232,24 @@ impl ConfigWriter {
             then.insert(file.clone(), after);
             files.push(file);
         }
-        self.classify_files(&files.join(", "), now, then, &Patch::plain())
+        self.classify_files(&files.join(", "), now, then, &self.plain())
     }
 
     /// What `create` would widen, writing nothing.
     pub fn classify_create(&self, create: &ConfigCreate) -> Result<Vec<Widening>, WriteError> {
-        self.classify_change(&create.file, &create.bytes, &Patch::plain())
+        self.classify_change(&create.file, &create.bytes, &self.plain())
     }
 
     /// What the Undo of entry `id` would widen, writing nothing.
     pub fn classify_undo(&self, id: &str) -> Result<Vec<Widening>, WriteError> {
         let entry = self.entry(id)?;
-        self.classify_change(&entry.file, &entry.before, &Patch::plain())
+        self.classify_change(&entry.file, &entry.before, &self.plain())
     }
 
     /// What the Restore of entry `id` would widen, writing nothing.
     pub fn classify_restore(&self, id: &str) -> Result<Vec<Widening>, WriteError> {
         let entry = self.entry(id)?;
-        self.classify_change(&entry.file, &entry.after, &Patch::plain())
+        self.classify_change(&entry.file, &entry.after, &self.plain())
     }
 
     /// [`ConfigWriter::restore`] of an entry whose Restore widens,
@@ -293,7 +293,7 @@ impl ConfigWriter {
         create: ConfigCreate,
         consent: &WideningConsent,
     ) -> Result<HistoryEntry, WriteError> {
-        self.create_with(actor, create, Some(consent), &Patch::plain())
+        self.create_with(actor, create, Some(consent), &self.plain())
     }
 
     /// [`ConfigWriter::undo`] of an entry whose Undo widens, confirmed.
@@ -332,7 +332,7 @@ impl ConfigWriter {
         let bytes = canon::emit(&doc).map_err(WriteError::BadEdit)?.into_bytes();
         let patch = Patch {
             shipped_seat: Some(seat.to_string()),
-            ..Patch::default()
+            ..self.plain()
         };
         self.create_with(
             actor,

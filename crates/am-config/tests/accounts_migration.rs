@@ -529,7 +529,7 @@ fn a_migration_is_all_or_nothing() {
 // ======================================================================
 
 /// Quick 9: Undo and Restore of a `removal` entry are refused in words
-/// naming `agentic accounts migrate --rollback` (the one way back); the
+/// naming Put the old file back… on the Account card (the one way back); the
 /// file stays absent and nothing is recorded.
 #[test]
 fn undo_and_restore_of_a_removal_are_refused_naming_rollback() {
@@ -552,7 +552,10 @@ fn undo_and_restore_of_a_removal_are_refused_naming_rollback() {
     ] {
         let err = result.expect_err(what);
         assert!(
-            err.to_string().contains("--rollback"),
+            err.to_string().contains("Put the old file back…")
+                && err
+                    .to_string()
+                    .contains("the Account card in Models & Costs"),
             "{what}: names the way back: {err}"
         );
         assert!(!root.join(LEGACY_FILE).exists(), "{what}: still absent");

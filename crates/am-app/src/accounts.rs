@@ -1,11 +1,11 @@
-//! This Mac's Accounts. Since story 5.5a (AD-15) they are added and removed
-//! on the Account card in Models & Costs only: [`card`] is its desk, behind
-//! am-server's UI-class routes, with [`add`], [`key_check`], [`remove`]
-//! and [`replace_key`] (story 5.21).
-//! `agentic accounts change|list|test|migrate|probe|chips` stay (story 2.1;
-//! `migrate`, story 2.13, is in [`migrate`]; `change`, story 2.14, which
-//! confirms an Account, is in [`change`]; the card's Replace key… never
-//! gives one its first confirmation). Story 2.3 adds the
+//! This Mac's Accounts. Since stories 5.5a and 5.5b (AD-15) they are added,
+//! changed, confirmed and removed, and a project's old file is moved here, on
+//! the Account card in Models & Costs only: [`card`] is its desk, behind
+//! am-server's UI-class routes, with [`add`], [`key_check`], [`remove`],
+//! [`replace_key`] (story 5.21), [`change_card`] and [`migrate`].
+//! `agentic accounts change <id> --new-key` ([`change`], story 4.48) and
+//! `list`, `test`, `probe` and `chips` stay (story 2.1; the card's Replace
+//! key… never gives an Account its first confirmation). Story 2.3 adds the
 //! providers `openai` and `openai-compatible`; one function,
 //! [`endpoint_of`], derives an Account's endpoint (scheme, host, port, base
 //! URL) for every one of them.
@@ -27,8 +27,8 @@
 //! streams one short reply through an egress client over a directory that
 //! pins the Account to its endpoint.
 //!
-//! Story 2.10 (AD-15 *Keyless loopback Account*): an add with no key and
-//! `change --no-key` take an `openai-compatible` Account at
+//! Story 2.10 (AD-15 *Keyless loopback Account*): an add and a change with
+//! no key take an `openai-compatible` Account at
 //! `http://127.0.0.1:<port>` only (refused in words before any prompt for
 //! every other endpoint) and write no `secret_ref`; a keyless Account's
 //! add, `test`, `list` line and change make no Keychain call of any kind
@@ -83,6 +83,7 @@ use tokio_util::sync::CancellationToken;
 mod add;
 pub mod card;
 mod change;
+mod change_card;
 mod error_words;
 mod key_check;
 mod migrate;
@@ -119,15 +120,12 @@ const OLLAMA: &str = "ollama";
 /// The `ollama` provider, as a run and `probe` name it (story 4.43).
 pub(crate) const OLLAMA_PROVIDER: &str = OLLAMA;
 
-/// The four providers as a refusal or a hint names them.
-const PROVIDERS: &str = "`--provider anthropic`, `--provider openai`, `--provider openai-compatible` or `--provider ollama`";
-/// The hint of an empty `list` and the providers `change` takes: the three
-/// of before story 4.43 (an Ollama server on this Mac is already the
-/// built-in `local-ollama`, shown above that hint).
-pub(crate) const FIRST_PROVIDERS: &str =
-    "`--provider anthropic`, `--provider openai` or `--provider openai-compatible`";
+/// The four providers as a refusal names them.
+const PROVIDERS: &str = "anthropic, openai, openai-compatible or ollama";
+/// The providers a change takes: the three of before story 4.43.
+const FIRST_PROVIDERS: &str = "anthropic, openai or openai-compatible";
 
-const USAGE: &str = "usage: agentic accounts change <id> [--provider anthropic|openai|openai-compatible] [--base-url <url>] [--no-key]\n       agentic accounts change <id> --new-key\n       agentic accounts list\n       agentic accounts test <id> [--model <model>] [--show-thinking]\n       agentic accounts migrate --project <path> [--as <old>=<new>]... [--dry-run | --rollback]\n       agentic accounts probe <account> <model> [--project <folder>]\n       agentic accounts chips [--project <folder>]\n       (Accounts are added and removed in the app, on the Account card in Models & Costs;\n        Accounts belong to this Mac: no command but migrate, probe and chips take a project;\n        probe tests one model on an Account on this Mac with one tool call and one JSON reply, and stores the result in the project (--project, default the current folder); a cloud Account is probed only where the project's record holds where it sends its calls, with the model priced in models/prices.yaml, each call reserved toward the company week before it is sent, and no file sent off this Mac;\n        chips shows the Tools, Structured output, Context and Cost chips of every model the project names, known from the shipped model list or models/capabilities.yaml, or tested by a passing probe;\n        migrate moves a project's old models/accounts.yaml to this Mac's Accounts, --as names a clashing id anew, --dry-run only shows what it would do, --rollback puts the file back from its backup;\n        --base-url is for openai-compatible: https://<host>[/path], or http://127.0.0.1:<port>[/path] for a server on this Mac;\n        change confirms an Account again: a new address of the same provider keeps its key, a new provider (or an Account with no confirmation) asks for a new key and deletes the old one;\n        --new-key replaces an Account's key (wrong, expired or leaked) and changes nothing else: the new key is typed at a hidden prompt, and the old one is deleted from this Mac but works at the provider until you revoke it there;\n        --no-key confirms an openai-compatible Account at http://127.0.0.1:<port> with no key: its calls stay on this Mac and carry no credential;\n        list shows the local Accounts local-lmstudio (LM Studio, 127.0.0.1:1234) and local-ollama (Ollama, 127.0.0.1:11434) first, with their health, models and loaded context windows, asking only those two servers, and last the names of the keys in the Keychain that no Account uses;\n        test calls them too, with no key, and without --model uses the one model the server has loaded;\n        --model is required for an openai or openai-compatible Account;\n        a local Account (local-lmstudio, local-ollama, or a keyless one at http://127.0.0.1:<port>) gets 2048 output tokens, any other 64; a model's thinking is kept apart from its reply, and --show-thinking prints it on stderr)";
+const USAGE: &str = "usage: agentic accounts change <id> --new-key\n       agentic accounts list\n       agentic accounts test <id> [--model <model>] [--show-thinking]\n       agentic accounts probe <account> <model> [--project <folder>]\n       agentic accounts chips [--project <folder>]\n       (Accounts are added, changed, confirmed and removed in the app, on the Account card in Models & Costs, and a project's old Accounts file is moved to this Mac there;\n        Accounts belong to this Mac: only probe and chips take a project;\n        probe tests one model on an Account on this Mac with one tool call and one JSON reply, and stores the result in the project (--project, default the current folder); a cloud Account is probed only where the project's record holds where it sends its calls, with the model priced in models/prices.yaml, each call reserved toward the company week before it is sent, and no file sent off this Mac;\n        chips shows the Tools, Structured output, Context and Cost chips of every model the project names, known from the shipped model list or models/capabilities.yaml, or tested by a passing probe;\n        --new-key replaces an Account's key (wrong, expired or leaked) and changes nothing else: the new key is typed at a hidden prompt, and the old one is deleted from this Mac but works at the provider until you revoke it there;\n        list shows the local Accounts local-lmstudio (LM Studio, 127.0.0.1:1234) and local-ollama (Ollama, 127.0.0.1:11434) first, with their health, models and loaded context windows, asking only those two servers, and last the names of the keys in the Keychain that no Account uses;\n        test calls them too, with no key, and without --model uses the one model the server has loaded;\n        --model is required for an openai or openai-compatible Account;\n        a local Account (local-lmstudio, local-ollama, or a keyless one at http://127.0.0.1:<port>) gets 2048 output tokens, any other 64; a model's thinking is kept apart from its reply, and --show-thinking prints it on stderr)";
 
 /// Builds the egress client over a directory, reporting blocks to a sink.
 pub type EgressFactory = Arc<
@@ -139,8 +137,7 @@ pub type EgressFactory = Arc<
 /// tests pass am-testkit's fakes.
 pub struct AccountsContext {
     pub places: Places,
-    /// The OS identity adapter: no command here opens a project since story
-    /// 2.12; `accounts migrate` (story 13) resolves one with it.
+    /// The OS identity adapter, which names the projects not checked.
     pub identity: Arc<dyn ProjectIdentity>,
     pub terminal: Box<dyn Terminal>,
     pub secrets: Arc<dyn SecretStore>,
@@ -151,15 +148,9 @@ pub struct AccountsContext {
 
 /// The parsed command line.
 enum Command {
-    /// Story 2.14: `change <id> [--provider P] [--base-url U]`; story 2.10
-    /// adds `--no-key`.
-    Change {
+    /// Story 4.48: `change <id> --new-key`, with no other flag.
+    NewKey {
         id: String,
-        provider: Option<String>,
-        base_url: Option<String>,
-        no_key: bool,
-        /// Story 4.48: `change <id> --new-key`, with no other flag.
-        replace_key: bool,
     },
     List,
     Test {
@@ -168,8 +159,6 @@ enum Command {
         /// Story 2.6: print the model's thinking on stderr, apart.
         show_thinking: bool,
     },
-    /// Story 2.13: `migrate --project <path> …`.
-    Migrate(migrate::Migrate),
     /// Story 2.7: `probe <account> <model> [--project <folder>]`.
     Probe {
         id: String,
@@ -184,9 +173,7 @@ enum Command {
 
 fn parse(args: &[String]) -> Result<Command, String> {
     let Some(verb) = args.first().map(String::as_str) else {
-        return Err(
-            "accounts needs `change`, `list`, `test`, `migrate`, `probe` or `chips`".into(),
-        );
+        return Err("accounts needs `change`, `list`, `test`, `probe` or `chips`".into());
     };
     // Story 4.48 (review round 1): beside `--new-key` a word may be a key
     // typed there by mistake, and redaction does not know every key's
@@ -197,15 +184,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
             "--new-key belongs to `agentic accounts change <id> --new-key` only. {NOT_REPEATED}"
         ));
     }
-    if verb == "migrate" {
-        return migrate::parse(&args[1..]).map(Command::Migrate);
-    }
     if !["change", "list", "test", "probe", "chips"].contains(&verb) {
         return Err(format!("the accounts command is unknown. {NOT_REPEATED}"));
     }
     let mut positional: Vec<String> = Vec::new();
     let mut flags: BTreeMap<&str, String> = BTreeMap::new();
-    let mut no_key = false;
     let mut replace_key = false;
     let mut show_thinking = false;
     let mut words = args[1..].iter();
@@ -218,13 +201,6 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 show_thinking = true;
                 continue;
             }
-            ("--no-key", "change") => {
-                if no_key {
-                    return Err("--no-key is given twice".into());
-                }
-                no_key = true;
-                continue;
-            }
             ("--new-key", "change") => {
                 if replace_key {
                     return Err("--new-key is given twice".into());
@@ -235,8 +211,12 @@ fn parse(args: &[String]) -> Result<Command, String> {
             (w, _) if w.starts_with("--new-key=") => {
                 return Err(format!("--new-key takes no value. {NOT_REPEATED}"));
             }
-            ("--provider", "change") => "--provider",
-            ("--base-url", "change") => "--base-url",
+            // Stories 4.48 and 5.5b: these are the card's.
+            ("--provider" | "--base-url" | "--no-key", "change") => {
+                return Err(format!(
+                    "--new-key replaces an Account's key and changes nothing else, so no other option is given beside it; a provider and an address are changed on {CARD}. Nothing was read or changed"
+                ));
+            }
             ("--model", "test") => "--model",
             ("--project", "probe" | "chips") => "--project",
             ("--project", _) => {
@@ -251,7 +231,6 @@ fn parse(args: &[String]) -> Result<Command, String> {
             }
             (w, _) if w.starts_with('-') => {
                 let valued: &[&str] = match verb {
-                    "change" => &["--provider", "--base-url"],
                     "test" => &["--model"],
                     "probe" | "chips" => &["--project"],
                     _ => &[],
@@ -276,26 +255,16 @@ fn parse(args: &[String]) -> Result<Command, String> {
         [id] => Ok(id.clone()),
         [] => Err(format!("accounts {verb} needs {what}")),
         _ if new_key_given => Err(format!(
-            "accounts change takes one Account id beside --new-key, and nothing more. {NOT_REPEATED}"
+            "--new-key takes one Account id beside it, and nothing more. {NOT_REPEATED}"
         )),
         _ => Err(format!("accounts {verb} takes one Account id")),
     };
     Ok(match verb {
-        "change" => {
-            if replace_key && (no_key || !flags.is_empty()) {
-                return Err(
-                    "--new-key replaces an Account's key and changes nothing else, so it is given without --provider, --base-url or --no-key; nothing was read or changed"
-                        .into(),
-                );
-            }
-            Command::Change {
-                id: one_id("the Account's id")?,
-                provider: flags.remove("--provider"),
-                base_url: flags.remove("--base-url"),
-                no_key,
-                replace_key,
-            }
-        }
+        // Without `--new-key` it never comes here ([`retired`]).
+        "change" if replace_key => Command::NewKey {
+            id: one_id("the Account's id")?,
+        },
+        "change" => return Err("--new-key is missing".into()),
         "test" => Command::Test {
             id: one_id("the Account's id")?,
             model: flags.remove("--model"),
@@ -378,18 +347,28 @@ pub async fn accounts(
     run_accounts(args, ctx, &mut out, &mut err).await
 }
 
+/// Whether `args` are a verb that left the command line (stories 5.5a and
+/// 5.5b): of `change`, every form but `--new-key`'s.
+fn retired(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("add" | "remove" | "migrate") => true,
+        Some("change") => !args.iter().any(|w| w.starts_with("--new-key")),
+        _ => false,
+    }
+}
+
 async fn run_accounts(
     args: &[String],
     ctx: AccountsContext,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    // Story 5.5a: these left the command line. One word more could be a key,
-    // so nothing typed is repeated, and nothing is read or opened.
-    if let Some("add" | "remove") = args.first().map(String::as_str) {
+    // One word more could be a key, so nothing typed is repeated, and
+    // nothing is read or opened.
+    if retired(args) {
         let _ = writeln!(
             err,
-            "agentic: Accounts are added and removed on {CARD}: open the app with `agentic serve`. {NOT_REPEATED}. Nothing was read or changed"
+            "agentic: Accounts are added, changed, confirmed and removed on {CARD}, and a project's old Accounts file is moved to this Mac there: open the app with `agentic serve`. Here, `agentic accounts change <id> --new-key` replaces a key. {NOT_REPEATED}. Nothing was read or changed"
         );
         return EXIT_USAGE;
     }
@@ -402,21 +381,7 @@ async fn run_accounts(
         }
     };
     let done = match command {
-        Command::Change {
-            id,
-            provider,
-            base_url,
-            no_key,
-            replace_key,
-        } => change::change(
-            ctx,
-            &id,
-            provider.as_deref(),
-            base_url.as_deref(),
-            no_key,
-            replace_key,
-            out,
-        ),
+        Command::NewKey { id } => change::new_key(ctx, &id, out),
         Command::List => list(&ctx, out).await,
         Command::Test {
             id,
@@ -432,7 +397,6 @@ async fn run_accounts(
                 .await
                 .map_err(|stop| stop.without_key_as_model(typed.as_deref()))
         }
-        Command::Migrate(m) => migrate::run(ctx, m, out),
         Command::Probe { id, model, project } => {
             probe::probe(&ctx, &id, &model, std::path::Path::new(&project), out)
                 .await
@@ -565,7 +529,7 @@ pub(crate) fn endpoint_of(
     let fixed = |host: &str, url: &str| match base_url {
         None => Ok(AccountEndpoint::fixed(host, url)),
         Some(_) => Err(format!(
-            "`{flag}` is not accepted for an {provider} Account: its calls go only to {url}. For another endpoint use an {OPENAI_COMPATIBLE} Account (`--provider {OPENAI_COMPATIBLE} --base-url <url>`)"
+            "`{flag}` is not accepted for an {provider} Account: its calls go only to {url}. For another endpoint use an {OPENAI_COMPATIBLE} Account"
         )),
     };
     match provider {
@@ -681,7 +645,7 @@ fn compatible_endpoint(typed: &str) -> Result<AccountEndpoint, String> {
 
 // ------------------------------------------------------------- the edit
 
-/// Check 2: the terminal rule of AD-15. `what` is `change`.
+/// Check 2: the terminal rule of AD-15. `what` is the command's words.
 fn require_terminal(ctx: &AccountsContext, what: &str, did_not: &str) -> Result<(), Stop> {
     if ctx.terminal.interactive() {
         return Ok(());
@@ -726,7 +690,7 @@ fn no_owner_child(scan: &Scan, what: &str, did_not: &str) -> Result<(), Stop> {
 fn lock(places: &Places, did_not: &str, out: &mut dyn Write) -> Result<Locked, Stop> {
     let locked =
         Locked::take(places).map_err(|why| Stop(EXIT_ERRORS, format!("{why}. {did_not}")))?;
-    for line in &locked.lines {
+    for line in locked.told() {
         let _ = writeln!(out, "agentic: {line}");
     }
     Ok(locked)
@@ -779,24 +743,6 @@ fn not_checked(unreached: &str) -> String {
             " These projects this Mac knows could not be reached and were not checked: {unreached}."
         )
     }
-}
-
-/// Story 2.10 (AD-15 *Keyless loopback Account*, owner Q2): why `--no-key`
-/// is refused for `endpoint`, or `None` for an endpoint on this Mac.
-fn no_key_refusal(provider: &str, endpoint: &AccountEndpoint, did_not: &str) -> Option<String> {
-    if endpoint.loopback {
-        return None;
-    }
-    Some(if endpoint.own {
-        format!(
-            "`--no-key` is accepted only for an {OPENAI_COMPATIBLE} Account at http://127.0.0.1:<port> on this Mac: a remote endpoint always needs a key. {did_not}; leave out `--no-key`"
-        )
-    } else {
-        format!(
-            "`--no-key` is not accepted for an {provider} Account: its calls go only to {}, a remote endpoint, which always needs a key. {did_not}; leave out `--no-key`",
-            endpoint.base_url
-        )
-    })
 }
 
 /// Story 2.10 (owner Q1; review K4): an endpoint on this Mac at a reserved
@@ -1080,8 +1026,8 @@ fn account_rows(ctx: &AccountsContext, standing: &Standing, out: &mut dyn Write)
                     }
                 }
                 Ok(_) => format!(
-                    "  unconfirmed: no key is used until `{}` confirms it",
-                    key_use::change_command(places, &account.id)
+                    "  unconfirmed: no key is used until you confirm it with {}",
+                    key_use::confirm_with(places, &account.id)
                 ),
                 Err(why) => format!("  confirmed: unknown ({why})"),
             }
@@ -1253,7 +1199,7 @@ fn refused_words(id: &str, refused: &Refused, confirm: &str) -> String {
         ),
         Refused::NotConfirmed(why) => {
             format!(
-                "the Account '{id}' is not called: it was not confirmed on this Mac, or {USER_ACCOUNTS_FILE} changed since ({why}). No key was read or sent. If {USER_ACCOUNTS_FILE} was changed by hand, put it back as the app last wrote it; otherwise confirm it in a terminal with `{confirm}` (a new key is asked for when it has no confirmation), or remove the Account and add it again on {CARD}"
+                "the Account '{id}' is not called: it was not confirmed on this Mac, or {USER_ACCOUNTS_FILE} changed since ({why}). No key was read or sent. If {USER_ACCOUNTS_FILE} was changed by hand, put it back as the app last wrote it; otherwise confirm it with {confirm} (a new key is asked for when it has no confirmation), or remove the Account and add it again on {CARD}"
             )
         }
     }
@@ -1264,7 +1210,7 @@ fn checked(places: &Places, id: &str) -> Result<key_use::Confirmed, Stop> {
     key_use::check(places, id).map_err(|refused| {
         Stop(
             EXIT_ERRORS,
-            refused_words(id, &refused, &key_use::change_command(places, id)),
+            refused_words(id, &refused, &key_use::confirm_with(places, id)),
         )
     })
 }

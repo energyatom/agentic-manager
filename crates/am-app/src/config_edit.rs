@@ -67,7 +67,13 @@ fn open_editor(root: &Path, store: &Store, places: Option<Places>) -> Editor {
         .map_err(|e| e.to_string());
     let writer = history.clone().and_then(|h| {
         let port: Arc<dyn ConfigHistory> = h;
-        ConfigWriter::open(&root, port).map_err(|e| e.to_string())
+        let writer = ConfigWriter::open(&root, port).map_err(|e| e.to_string())?;
+        // Story 5.5b (DR-400): a keyless Account on this Mac is no way off it.
+        Ok(match places.clone() {
+            Some(places) => writer
+                .with_local_accounts(Arc::new(move || crate::key_use::local_accounts(&places))),
+            None => writer,
+        })
     });
     let baseline = am_config::config_files(&root)
         .into_iter()
@@ -791,8 +797,19 @@ impl ConfigEditor for Editor {
     }
 
     fn outside(&self) -> Result<OutsideDto, String> {
-        let changed = self.changed()?;
-        let loaded = am_config::load(&self.root).map_err(|e| e.to_string())?;
+        // Story 5.5b (AD-16): the project's old Accounts file is Migrate's,
+        // never a change to take in or the error that stops a Reload.
+        let old = am_config::LEGACY_ACCOUNTS_FILE;
+        let mut changed = self.changed()?;
+        changed.retain(|(file, _, _)| file != old);
+        let loaded = if std::fs::symlink_metadata(self.root.join(old)).is_ok() {
+            let mut files = am_config::grant_files(&self.root);
+            files.remove(old);
+            am_config::snapshot_of_files(&self.root, files)
+        } else {
+            am_config::load(&self.root)
+        }
+        .map_err(|e| e.to_string())?;
         let problems: Vec<ProblemDto> = loaded
             .findings
             .iter()

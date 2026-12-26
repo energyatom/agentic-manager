@@ -839,7 +839,7 @@ pub(crate) fn accounts(rep: &mut Report, root: &Node) -> Vec<Account> {
                     id.value
                 ),
                 format!(
-                    "for an Account with a key, write `secret_ref: {0}`; for a keyless Account, run `agentic accounts change {0}`, which confirms it keyless again",
+                    "for an Account with a key, write `secret_ref: {0}`; for a keyless Account, confirm '{0}' keyless again on the Account card in Models & Costs",
                     id.value
                 ),
             );

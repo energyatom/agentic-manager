@@ -989,7 +989,9 @@ pub struct ProblemDto {
 /// Story 5.5a: `GET /api/v1/accounts`, the Models & Costs › Accounts page.
 /// `defaultModel` (`<Account's name> › <model>`) and `pricesUpdated` (the
 /// price file's own date) are the open project's; `problem` says why this
-/// Mac's Accounts cannot be shown beside the local servers' cards.
+/// Mac's Accounts cannot be shown beside the local servers' cards. `migrate`
+/// (story 5.5b) is there while the open project has an old Accounts file to
+/// move to this Mac, or a backup of one to put back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -998,14 +1000,29 @@ pub struct AccountsDto {
     pub default_model: Option<String>,
     pub prices_updated: Option<String>,
     pub problem: Option<String>,
+    pub migrate: Option<MigrateOfferDto>,
+}
+
+/// Story 5.5b: what the page offers for the open project's old Accounts
+/// file: to move it (`rollback` false), or to put it back from its backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MigrateOfferDto {
+    pub words: String,
+    pub rollback: bool,
 }
 
 /// One Account card. `key` is the masked key only (never more than its last
 /// four characters); `host` the host its calls go to; `state` one of
 /// `ready`, `no-model`, `not-running`, `key-missing`, `key-refused`,
-/// `unfinished`, `not-in-file` (its record is live and the Accounts file no
-/// longer holds it) and `unknown`, with `words` when there is something to say
-/// and `action` what the card's button does about it.
+/// `not-confirmed` (nobody confirmed where its calls go, or a change of it
+/// did not finish; story 5.5b), `unfinished`, `not-in-file` (its record is
+/// live and the Accounts file no longer holds it) and `unknown`, with
+/// `words` when there is something to say and `action` what the card's
+/// button does about it. `baseUrl` is the address its entry names, and
+/// `canChange` whether its provider or address can be changed here; beside
+/// `unfinished` it says that where its calls go can be confirmed again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -1021,6 +1038,8 @@ pub struct AccountCardDto {
     pub models: Vec<String>,
     pub used_by: Vec<AccountUseDto>,
     pub action: Option<String>,
+    pub base_url: Option<String>,
+    pub can_change: bool,
 }
 
 /// One place that names an Account, and what to do there before the
@@ -1122,12 +1141,106 @@ pub struct ReplaceKeyBody {
     pub key_looks_wrong_ok: Option<bool>,
 }
 
-/// Story 5.5a: the first call of an add, a remove or a key replacement was
-/// accepted: nothing was written, and the confirm token was sent on the
-/// asking session's socket. `sentence` is what the person confirms. An add
-/// and a replacement also say where the Account's calls go (`hostWords`), and
-/// an add which key it asks for (`key`: `new`,
-/// `same-as-stored`, `reused` or `none`). `finish` is there, and true, when
+/// Story 5.5b: `POST /api/v1/accounts/change`'s body: the Account, and the
+/// provider and address its calls go to from now on. With neither it is
+/// confirmed at the destination an unfinished change names, else at the one
+/// its entry names; with `noKey`, which types no key, always at the one its
+/// entry names. The second call repeats it with the confirm token, the
+/// typed id, an explicit yes and, when one is asked for, the new key. No
+/// `Debug`: it holds the key and the token.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ChangeAccountBody {
+    pub id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub base_url: Option<String>,
+    /// Confirms a server on this Mac that takes no key.
+    pub no_key: bool,
+    /// Whether the key is checked with the provider first (yes when absent).
+    /// The token confirms it too: both calls say the same.
+    #[serde(default)]
+    #[ts(optional)]
+    pub check_key: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub confirm_token: Option<String>,
+    /// The Account's id, typed by the person beside the token.
+    #[serde(default)]
+    #[ts(optional)]
+    pub typed_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub yes: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub key: Option<String>,
+    /// The person's yes to a key without its provider's usual beginning.
+    #[serde(default)]
+    #[ts(optional)]
+    pub key_looks_wrong_ok: Option<bool>,
+}
+
+/// Story 5.5b: `POST /api/v1/accounts/migrate`'s body: move the open
+/// project's old Accounts file to this Mac (`renames` for each id this Mac
+/// already holds elsewhere), or put it back from its backup (`rollback`).
+/// The second call repeats it with the confirm token, every id the first
+/// answer named in `typed`, in that order, and an explicit yes. It names no
+/// project: only the open one is ever moved. No `Debug`: it holds the token.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct MigrateAccountsBody {
+    pub renames: Vec<RenameAccountBody>,
+    pub rollback: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub confirm_token: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub typed_ids: Option<Vec<String>>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub yes: Option<bool>,
+}
+
+/// One Account of the old file under a new id.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct RenameAccountBody {
+    pub old: String,
+    pub new: String,
+}
+
+/// Story 5.5b: one Account of the old file and what moving it does.
+/// `outcome` is `present` (this Mac holds it already), `carried-over` (with
+/// the confirmation this project's record holds) or `unconfirmed` (no key is
+/// used until a person confirms it); `newId` the id it gets here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MigrateEntryDto {
+    pub id: String,
+    pub new_id: Option<String>,
+    pub destination: String,
+    pub outcome: String,
+    pub words: String,
+}
+
+/// Story 5.5a: the first call of an add, a remove, a key replacement, a
+/// change or a migrate was accepted: nothing was written, and the confirm
+/// token was sent on the asking session's socket. `sentence` is what the
+/// person confirms. An add, a replacement and a change also say where the
+/// Account's calls go (`hostWords`), an add which key it asks for (`key`:
+/// `new`, `same-as-stored`, `reused` or `none`), and a change (story 5.5b)
+/// where they went and will go (`from`, `to`) with `key` `new`, `kept` or
+/// `none`. A migrate lists what happens to each Account (`entries`) and what
+/// is typed to confirm it (`typed`). `finish` is there, and true, when
 /// a removal confirmed before is only ended: the token alone does it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -1145,10 +1258,22 @@ pub struct AccountIssuedDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub entries: Option<Vec<MigrateEntryDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub typed: Option<Vec<String>>,
 }
 
-/// Story 5.5a: an Account was added or removed, or its key replaced (story
-/// 5.21): what was done, its History
+/// Story 5.5a: an Account was added, removed, changed or moved here (5.5b),
+/// or its key replaced (story 5.21): what was done, its History
 /// entry, the models its server listed when the key was checked, and how
 /// that check ended (an HTTP status, `no_answer` or `skipped`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

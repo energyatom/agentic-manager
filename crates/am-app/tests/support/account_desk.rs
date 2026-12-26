@@ -1,8 +1,16 @@
 //! Story 5.5a: `accounts add` and `accounts remove` left the command line for
-//! the Account card in Models & Costs. The tests that set up or take away an
-//! Account with those words keep them: [`accounts`] here has the signature of
+//! the Account card in Models & Costs, and story 5.5b took `accounts migrate`
+//! and every form of `accounts change` but `--new-key` with them. The tests
+//! that use those words keep them: [`accounts`] here has the signature of
 //! `am_app::cli::accounts`, drives the public desk (`am_app::accounts::card`)
-//! for `add` and `remove`, and hands every other word list to the command.
+//! for them, and hands every other word list to the command.
+//!
+//! The card migrates the open project only, so `migrate --project <path>`
+//! opens it here as the one writer (`open_project_unchanged`) and gives the
+//! desk that store; `--as` is a rename of the ask. `--dry-run`, which no
+//! command has now, is the first call alone: what the card shows. The desk
+//! must honour the test-support hooks `fail_writer_at` and
+//! `before_backup_check` for the project's root, as the command did.
 //!
 //! It stands where the page and am-server's handler stand: it plans, shows
 //! the sentence on the test's fake terminal, reads the id (and `yes`), then
@@ -21,21 +29,25 @@
 #![allow(dead_code)]
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use am_app::accounts::EgressFactory;
-use am_app::accounts::card::{CardParts, KeyedEgressFactory, desk as card_desk};
+use am_app::accounts::card::{CardParts, KeyedEgressFactory, ProjectReads, desk as card_desk};
 use am_app::cli::AccountsContext;
-use am_app::runtime::Places;
+use am_app::runtime::{Places, open_project_unchanged};
 use am_domain::net::EgressDirectory;
+use am_domain::runtime::ProjectId;
 use am_domain::{
-    Actor, AuditSink, ProjectIdentity, SecretStore, SecretString, Terminal, TerminalError,
+    Actor, AuditSink, ProjectIdentity, RuntimeLayout, SecretStore, SecretString, Terminal,
+    TerminalError,
 };
 use am_server::{
-    AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, KeyStep, NewKey, RemoveAsk,
-    RemovePlanned,
+    AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, ChangeAsk, ChangeKey, KeyStep,
+    MigrateAsk, NewKey, RemoveAsk, RemovePlanned,
 };
+use am_store::Store;
 
 const WITHIN: Duration = Duration::from_secs(120);
 
@@ -64,17 +76,59 @@ pub fn desk(
     egress: EgressFactory,
     check_egress: KeyedEgressFactory,
 ) -> Arc<dyn AccountsDesk> {
+    desk_on(places, identity, secrets, egress, check_egress, None)
+}
+
+/// The desk over these parts, with `project` open.
+pub fn desk_on(
+    places: &Places,
+    identity: Arc<dyn ProjectIdentity>,
+    secrets: Arc<dyn SecretStore>,
+    egress: EgressFactory,
+    check_egress: KeyedEgressFactory,
+    project: Option<ProjectReads>,
+) -> Arc<dyn AccountsDesk> {
     card_desk(CardParts {
         places: places.clone(),
         identity,
         secrets,
         egress,
         check_egress,
-        project: None,
+        project,
     })
 }
 
+/// The open project as `agentic serve` hands it to the desk: its own store,
+/// through another handle on it. Nothing is told after a migrate.
+pub fn reads(
+    root: &Path,
+    layout: &RuntimeLayout,
+    project_id: &ProjectId,
+    store: &Store,
+) -> ProjectReads {
+    ProjectReads {
+        root: root.to_path_buf(),
+        layout: layout.clone(),
+        project_id: *project_id,
+        store: store.handle(),
+        writer: am_app::accounts::card::project_writer(root, store),
+        after_migrate: Arc::new(|| {}),
+    }
+}
+
 enum Words {
+    Change {
+        id: String,
+        provider: Option<String>,
+        base_url: Option<String>,
+        no_key: bool,
+    },
+    Migrate {
+        project: PathBuf,
+        renames: Vec<(String, String)>,
+        rollback: bool,
+        only_shown: bool,
+    },
     Add {
         id: String,
         provider: String,
@@ -88,10 +142,47 @@ enum Words {
     },
 }
 
-/// The words of `add` and `remove` the tests use; anything else (`--force`,
-/// a missing value) is `None` and goes to the command, which refuses it.
+/// The words of `migrate`: `--project` once, then what the ask holds.
+fn read_migrate(mut rest: &[String]) -> Option<Words> {
+    let (mut project, mut renames) = (None, Vec::new());
+    let (mut rollback, mut only_shown) = (false, false);
+    while let Some((flag, after)) = rest.split_first() {
+        rest = after;
+        match flag.as_str() {
+            "--rollback" => rollback = true,
+            "--dry-run" => only_shown = true,
+            "--project" | "--as" => {
+                let (value, after) = rest.split_first()?;
+                rest = after;
+                if flag == "--as" {
+                    let (old, new) = value.split_once('=')?;
+                    renames.push((old.to_string(), new.to_string()));
+                } else if project.replace(PathBuf::from(value)).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if rollback && (only_shown || !renames.is_empty()) {
+        return None;
+    }
+    Some(Words::Migrate {
+        project: project?,
+        renames,
+        rollback,
+        only_shown,
+    })
+}
+
+/// The words of `add`, `remove`, `change` and `migrate` the tests use;
+/// anything else (`--new-key`, `--force`, a missing value) is `None` and goes
+/// to the command, which does or refuses it.
 fn read(args: &[String]) -> Option<Words> {
     let (verb, rest) = args.split_first()?;
+    if verb == "migrate" {
+        return read_migrate(rest);
+    }
     let (id, mut rest) = rest.split_first()?;
     if id.starts_with("--") {
         return None;
@@ -120,6 +211,32 @@ fn read(args: &[String]) -> Option<Words> {
                 id,
                 provider: provider?,
                 name,
+                base_url,
+                no_key,
+            })
+        }
+        "change" => {
+            let (mut provider, mut base_url, mut no_key) = (None, None, false);
+            while let Some((flag, after)) = rest.split_first() {
+                rest = after;
+                if flag == "--no-key" {
+                    no_key = true;
+                    continue;
+                }
+                let slot = match flag.as_str() {
+                    "--provider" => &mut provider,
+                    "--base-url" => &mut base_url,
+                    _ => return None,
+                };
+                let (value, after) = rest.split_first()?;
+                rest = after;
+                if slot.replace(value.clone()).is_some() {
+                    return None;
+                }
+            }
+            Some(Words::Change {
+                id,
+                provider,
                 base_url,
                 no_key,
             })
@@ -177,8 +294,50 @@ pub async fn accounts(
         secrets,
         egress,
     } = ctx;
-    let desk = desk(&places, identity, secrets, egress, no_check());
+    // Kept open (and its lock held) until the command ends.
+    let opened = match &words {
+        Words::Migrate { project, .. } => {
+            match open_project_unchanged(&places, identity.as_ref(), project) {
+                Ok(opened) => Some(opened),
+                Err(refusal) => {
+                    writeln!(err, "agentic: {refusal}").unwrap();
+                    return 1;
+                }
+            }
+        }
+        _ => None,
+    };
+    let project = opened
+        .as_ref()
+        .map(|o| reads(&o.root, &o.layout, &o.project_id, &o.store));
+    let desk = desk_on(&places, identity, secrets, egress, no_check(), project);
     let done = match words {
+        Words::Change {
+            id,
+            provider,
+            base_url,
+            no_key,
+        } => {
+            let ask = || ChangeAsk {
+                id: id.clone(),
+                provider: provider.clone(),
+                base_url: base_url.clone(),
+                no_key,
+            };
+            change(desk.as_ref(), terminal.as_mut(), &id, ask).await
+        }
+        Words::Migrate {
+            renames,
+            rollback,
+            only_shown,
+            ..
+        } => {
+            let ask = || MigrateAsk {
+                renames: renames.clone(),
+                rollback,
+            };
+            migrate(desk.as_ref(), terminal.as_mut(), ask, only_shown)
+        }
         Words::Add {
             id,
             provider,
@@ -267,6 +426,82 @@ async fn add(
         done => done?,
     };
     Ok(told(done))
+}
+
+/// Where the calls went and will go, side by side, then the id, the yes and,
+/// when the plan asks for one, the new key.
+async fn change(
+    desk: &dyn AccountsDesk,
+    terminal: &mut dyn Terminal,
+    id: &str,
+    ask: impl Fn() -> ChangeAsk,
+) -> Result<String, Stop> {
+    let planned = desk.plan_change(ask())?;
+    terminal.show(&format!(
+        "{} -> {}\n{}\n{}",
+        planned.from, planned.to, planned.host_words, planned.sentence
+    ));
+    typed_id(terminal, id)?;
+    typed_yes(
+        terminal,
+        "Type yes to change it (any other answer changes nothing): ",
+    )?;
+    let key = match planned.key {
+        ChangeKey::New => {
+            terminal.show(&format!("New key for '{id}' (not shown): "));
+            Some(terminal.read_secret()?)
+        }
+        ChangeKey::Kept | ChangeKey::None => None,
+    };
+    let new_key = |looks_wrong_ok: bool| NewKey {
+        key: key
+            .as_ref()
+            .map(|k| SecretString::new(k.expose_secret().to_string())),
+        check: false,
+        looks_wrong_ok,
+    };
+    let done = match desk
+        .change(person(), ask(), planned.binding.clone(), new_key(false))
+        .await
+    {
+        Err(refusal) if refusal.kind == AccountRefusalKind::KeyLooksWrong => {
+            terminal.show(&format!("Warning: {}\n", refusal.words));
+            typed_yes(terminal, "Type yes to store it anyway: ")?;
+            desk.change(person(), ask(), planned.binding, new_key(true))
+                .await?
+        }
+        done => done?,
+    };
+    Ok(told(done))
+}
+
+/// One line for each entry, then every id the plan asks for, in its order.
+/// The yes beside them is the page's and the handler's.
+fn migrate(
+    desk: &dyn AccountsDesk,
+    terminal: &mut dyn Terminal,
+    ask: impl Fn() -> MigrateAsk,
+    only_shown: bool,
+) -> Result<String, Stop> {
+    let planned = desk.plan_migrate(ask())?;
+    terminal.show(&format!("{}\n", planned.sentence));
+    for entry in &planned.entries {
+        let new_id = entry.new_id.as_deref().unwrap_or(&entry.id);
+        terminal.show(&format!(
+            "'{}' as '{new_id}' at {}: {}. {}\n",
+            entry.id,
+            entry.destination,
+            entry.outcome.replace('-', " "),
+            entry.words
+        ));
+    }
+    if only_shown {
+        return Ok("nothing was written".into());
+    }
+    for id in &planned.typed {
+        typed_id(terminal, id)?;
+    }
+    Ok(told(desk.migrate(person(), ask(), planned.binding)?))
 }
 
 fn remove(

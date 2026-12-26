@@ -230,6 +230,10 @@ pub struct Locked {
     pub history: Arc<UserStore>,
     /// What settling interrupted writes did, as printed.
     pub lines: Vec<String>,
+    /// Of those, each key replacement confirmed in the terminal, as whole
+    /// sentences (DR-460; the owner, 2026-12-26): never finished silently,
+    /// so a refusal after the lock says them too.
+    pub finished: Vec<String>,
     /// The History entry ids settling completed (story 2.14: their notes
     /// are not a change made since a command's sentence).
     pub settled: Vec<String>,
@@ -252,13 +256,22 @@ impl Locked {
         let history = Arc::new(guard);
         let writer = am_config::ConfigWriter::for_user_accounts(places.user.dir(), history.clone())
             .map_err(|e| e.to_string())?;
+        // Read before they are settled: a History entry does not hold what
+        // its write recorded.
+        let pending = history.pending_intents().map_err(|e| e.to_string())?;
         let settled = writer
             .reconcile(am_domain::Actor::System {
                 component: "config-writer".into(),
             })
             .map_err(|e| e.to_string())?;
         let mut lines = Vec::new();
+        let mut finished = Vec::new();
         for entry in &settled.completed {
+            let cut = pending.iter().find(|p| p.id == entry.id);
+            if let Some(words) = cut.and_then(finished_in_terminal) {
+                finished.push(words);
+                continue;
+            }
             lines.push(format!(
                 "completed the interrupted write of {} (History entry {})",
                 entry.file, entry.id
@@ -281,14 +294,55 @@ impl Locked {
             writer,
             history,
             lines,
+            finished,
             settled: settled.completed.iter().map(|e| e.id.clone()).collect(),
         })
+    }
+
+    /// Everything settling did, a line each, for a terminal.
+    pub fn told(&self) -> impl Iterator<Item = &String> {
+        self.finished.iter().chain(&self.lines)
+    }
+
+    /// [`Locked::finished`] as sentences to add after others; empty when
+    /// there is none.
+    pub fn finished_words(&self) -> String {
+        self.finished.iter().map(|s| format!(" {s}.")).collect()
     }
 
     /// The file and its records, read again under the lock.
     pub fn standing(&self, places: &Places) -> Result<Standing, String> {
         Standing::under(places, self.history.as_ref())
     }
+}
+
+/// The owner's words (DR-460) when `cut` is the last write of a key
+/// replacement confirmed in the terminal (`accounts change <id> --new-key`),
+/// with the History entry it became; no key is in them. That command makes no
+/// new-key check and the card always records what its own said, so the record
+/// of a stored key with none is the terminal's.
+fn finished_in_terminal(cut: &PendingIntent) -> Option<String> {
+    let note = cut.intent.audit.iter().find(|n| {
+        let is = |key: &str, value: &str| n.args.get(key).is_some_and(|v| v == value);
+        is("kind", "account_added")
+            && is("key", "stored")
+            && is("confirmation", "typed_id_yes_new_key")
+            && !n.args.contains_key("key_check")
+    })?;
+    let zone = crate::accounts::probe::display_zone();
+    let at = cut.at.parse::<jiff::Timestamp>().map_or_else(
+        |_| cut.at.clone(),
+        |t| {
+            t.to_zoned_datetime(zone)
+                .strftime("%H:%M on %-d %b %Y")
+                .to_string()
+        },
+    );
+    Some(format!(
+        "Finished the key replacement for {} that you confirmed in the terminal at {at} (History entry {})",
+        shown(&note.target),
+        cut.id
+    ))
 }
 
 // ---------------------------------------------------------------- the scan

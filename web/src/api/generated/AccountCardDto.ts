@@ -5,8 +5,12 @@ import type { AccountUseDto } from "./AccountUseDto";
  * One Account card. `key` is the masked key only (never more than its last
  * four characters); `host` the host its calls go to; `state` one of
  * `ready`, `no-model`, `not-running`, `key-missing`, `key-refused`,
- * `unfinished`, `not-in-file` (its record is live and the Accounts file no
- * longer holds it) and `unknown`, with `words` when there is something to say
- * and `action` what the card's button does about it.
+ * `not-confirmed` (nobody confirmed where its calls go, or a change of it
+ * did not finish; story 5.5b), `unfinished`, `not-in-file` (its record is
+ * live and the Accounts file no longer holds it) and `unknown`, with
+ * `words` when there is something to say and `action` what the card's
+ * button does about it. `baseUrl` is the address its entry names, and
+ * `canChange` whether its provider or address can be changed here; beside
+ * `unfinished` it says that where its calls go can be confirmed again.
  */
-export type AccountCardDto = { id: string, provider: string, name: string, onThisMac: boolean, host: string, key: string | null, state: string, words: string | null, models: Array<string>, usedBy: Array<AccountUseDto>, action: string | null, };
+export type AccountCardDto = { id: string, provider: string, name: string, onThisMac: boolean, host: string, key: string | null, state: string, words: string | null, models: Array<string>, usedBy: Array<AccountUseDto>, action: string | null, baseUrl: string | null, canChange: boolean, };

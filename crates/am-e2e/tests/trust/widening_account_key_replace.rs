@@ -519,13 +519,29 @@ async fn no_account_without_a_live_confirmation_gets_a_new_key() {
         assert_eq!(refused["code"], "account-invalid", "{case}");
         let words = refused["message"].as_str().unwrap();
         assert!(words.contains(says), "{case}: {words}");
-        assert!(words.contains("agentic accounts change"), "{case}: {words}");
+        assert!(words.contains(CONFIRM_ACTION), "{case}: {words}");
         let sent = app.token(&mut me, Duration::from_millis(300)).await;
         assert!(sent.is_none(), "{case}: no token for it");
         assert_eq!(state(&env), before, "{case}: nothing written");
         assert!(app.store.calls().is_empty(), "{case}: no Keychain call");
         assert!(wire.transport.hops().is_empty(), "{case}: nothing sent");
         assert_eq!(stored(&keychain, ACCOUNT_A), held, "{case}");
+        // Last: the page reads the masked key of the other, confirmed Account.
+        let card = app.card_of(&me, ACCOUNT_A).await;
+        if case == "a write cut short" {
+            // Until the write is settled its record is live, so Confirm…
+            // would be refused and is not offered (story 5.5b, round 1).
+            let confirm = json!({ "id": ACCOUNT_A, "noKey": false });
+            let r = app.post(&me, CHANGE, &confirm).await;
+            assert_eq!(r.status, 400, "{case}: {}", r.body);
+            assert!(r.body.contains("already confirmed"), "{case}: {}", r.body);
+            assert_eq!(card["state"], "unknown", "{case}: {card}");
+            assert_eq!(card["action"], REPLACE_ACTION, "{case}: {card}");
+            assert_eq!(card["canChange"], true, "{case}: {card}");
+            continue;
+        }
+        assert_eq!(card["state"], "not-confirmed", "{case}: {card}");
+        assert_eq!(card["action"], CONFIRM_ACTION, "{case}: {card}");
     }
 }
 
@@ -742,8 +758,8 @@ async fn an_account_never_confirmed_here_is_not_confirmed_by_a_new_key() {
     let app = serve(&env, &keychain, &wire, None).await;
     let mut me = app.browser().await;
     let card = app.card_of(&me, ACCOUNT_A).await;
-    assert_ne!(card["state"], "ready", "{card}");
-    assert_eq!(card["action"], REPLACE_ACTION, "{card}");
+    assert_eq!(card["state"], "not-confirmed", "{card}");
+    assert_eq!(card["action"], CONFIRM_ACTION, "{card}");
     let before = state(&env);
     app.store.clear();
 
@@ -756,7 +772,7 @@ async fn an_account_never_confirmed_here_is_not_confirmed_by_a_new_key() {
         for part in [
             "has no confirmation on this Mac",
             "never confirms an Account",
-            "`agentic accounts change anthropic-canary`",
+            CONFIRM_ACTION,
             "The Account was not changed and no key was read or stored",
         ] {
             assert!(words.contains(part), "{part}: {words}");
@@ -798,11 +814,7 @@ async fn a_moved_destination_is_never_confirmed_by_a_new_key() {
     let refused = json_of(&r.body);
     assert_eq!(refused["code"], "account-invalid");
     let words = refused["message"].as_str().unwrap();
-    for part in [
-        "models.example",
-        "models2.example",
-        "agentic accounts change compat-canary",
-    ] {
+    for part in ["models.example", "models2.example", CONFIRM_ACTION] {
         assert!(words.contains(part), "{part}: {words}");
     }
     let sent = app.token(&mut me, Duration::from_millis(300)).await;

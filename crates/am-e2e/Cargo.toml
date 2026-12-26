@@ -1192,6 +1192,12 @@ path = "tests/trust/widening_reload_destinations.rs"
 name = "widening_accounts_change_move"
 path = "tests/trust/widening_accounts_change_move.rs"
 
+# Story 5.22 (AD-16): a project that still holds `models/accounts.yaml`
+# opens held, and Reload is not refused for that file.
+[[test]]
+name = "widening_hold_legacy_accounts"
+path = "tests/trust/widening_hold_legacy_accounts.rs"
+
 [[test]]
 name = "widening_hold_line"
 path = "tests/trust/widening_hold_line.rs"

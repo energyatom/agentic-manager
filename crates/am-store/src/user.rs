@@ -522,7 +522,7 @@ fn set_recovered(tx: &Transaction) -> Result<(), StoreError> {
         },
         "store.marked_recovered",
         "user store",
-        "created while this Mac's Accounts file or accounts migrate backups already existed: no project's confirmation is carried over",
+        "created while this Mac's Accounts file or a backup of a project's old one already existed: no project's confirmation is carried over",
         None,
         &at,
     )?;

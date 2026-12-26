@@ -15,8 +15,8 @@
 use std::io::Write;
 use std::path::Path;
 
-/// `agentic accounts change|list|test|migrate|probe|chips` (stories 2.1 and
-/// 2.13, AD-15); see [`crate::accounts`].
+/// `agentic accounts change|list|test|probe|chips` (story 2.1, AD-15); see
+/// [`crate::accounts`].
 pub use crate::accounts::{AccountsContext, accounts};
 /// `agentic gate [<item id>]` (epic 3 story 4); see [`crate::gate`].
 pub use crate::gate::{GateContext, gate};

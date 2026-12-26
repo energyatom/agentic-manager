@@ -194,14 +194,81 @@ pub fn check(
             "the record of what a person approved for this project cannot be read ({e}), so nothing it approves is used. {HOLD_FIX}. {not_done}"
         )
     })?;
-    check_reader(&reader, root, snapshot, &|| None, not_done)
+    check_reader(&reader, None, root, snapshot, &|| None, not_done)
+}
+
+/// Story 5.5b (AD-16): `files` without the project's old Accounts file, which
+/// holds the project by itself ([`Reloader::hold_now`]) and grants nothing.
+fn without_old_file(mut files: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    files.remove(am_config::LEGACY_ACCOUNTS_FILE);
+    files
+}
+
+/// Story 5.5b (DR-400): the widenings of `snapshot` over the `approved`
+/// files, told which Accounts' calls stay on this Mac: after, the confirmed
+/// keyless ones at a loopback address; before, those and any that a person
+/// approved at a loopback address and that is not there now: it goes
+/// elsewhere, or the project names it no more or it was removed. So what
+/// left it for an Account off this Mac is reported.
+///
+/// One still where it was approved, but not counted as on this Mac now (an
+/// edit of the Accounts file waits, a write is under way, or it has a key),
+/// is taken as here on both sides in a second look, for files leaving this
+/// Mac alone: a seat that left it is reported, one that stayed is not.
+fn held_widenings_here(
+    root: &Path,
+    approved: Option<&BTreeMap<String, Vec<u8>>>,
+    snapshot: &ConfigSnapshot,
+    patch: Patch,
+    places: &Places,
+    recorded: &Recorded,
+    now: &BTreeMap<String, ApprovedDestination>,
+) -> Vec<Widening> {
+    let after = crate::key_use::local_accounts(places);
+    let (mut before, mut stayed) = (after.clone(), after.clone());
+    let record = recorded.as_ref().ok().and_then(Option::as_ref);
+    for (id, was) in record.into_iter().flatten() {
+        if !is_loopback(&was.host) {
+            continue;
+        }
+        if now.get(id) == Some(was) {
+            stayed.insert(id.clone());
+        } else {
+            before.insert(id.clone());
+        }
+    }
+    let look = |before, after| {
+        let patch = patch.clone().with_local_accounts(before, after);
+        am_config::held_widenings_with(root, approved, snapshot, &patch)
+    };
+    let second = (stayed != after).then(|| {
+        let was_here = before.union(&stayed).cloned().collect();
+        look(was_here, stayed)
+    });
+    let mut found = look(before, after);
+    for w in second.into_iter().flatten() {
+        if w.kind == WideningKind::FolderToCloud && !found.contains(&w) {
+            found.push(w);
+        }
+    }
+    found
+}
+
+fn is_loopback(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// [`check`] reading the approved set through `reader` (a read connection
 /// of the project's store, as the server's pin check keeps one). `button`
 /// is asked only when it holds: the dialog's button ([`dialog_button`]).
+/// Without `places` every listed Account is taken as off this Mac.
 pub(crate) fn check_reader(
     reader: &am_store::Reader,
+    places: Option<&Places>,
     root: &Path,
     snapshot: &ConfigSnapshot,
     button: &dyn Fn() -> Option<String>,
@@ -221,16 +288,25 @@ pub(crate) fn check_reader(
         })?,
         None => BTreeMap::new(),
     };
-    let found = am_config::held_widenings_with(
-        root,
-        approved.as_ref().map(|s| &s.files),
-        snapshot,
-        &Patch::plain().with_last_owners(owners),
-    );
+    let patch = Patch::plain().with_last_owners(owners);
+    let first = approved.is_none();
+    let files = approved.map(|s| without_old_file(s.files));
+    let files = files.as_ref();
+    let found = match places {
+        Some(places) => {
+            let now = used_now(places, snapshot)
+                .into_iter()
+                .map(|(id, (d, _))| (id, d))
+                .collect();
+            let recorded = recorded_of(reader);
+            held_widenings_here(root, files, snapshot, patch, places, &recorded, &now)
+        }
+        None => am_config::held_widenings_with(root, files, snapshot, &patch),
+    };
     if found.is_empty() {
         return Ok(());
     }
-    Err(hold_words(approved.is_none(), &found, button(), not_done))
+    Err(hold_words(first, &found, button(), not_done))
 }
 
 /// Story 4.18b (PR 211 question 3): for each document id `current`
@@ -244,7 +320,7 @@ fn last_owners(
     current: &ConfigSnapshot,
 ) -> Result<BTreeMap<String, LastOwner>, String> {
     let owners_of = |files: &BTreeMap<String, Vec<u8>>| {
-        am_config::snapshot_of_files(root, files.clone())
+        am_config::snapshot_of_files(root, without_old_file(files.clone()))
             .ok()
             .and_then(|l| l.snapshot)
             .map(|s| am_config::document_owners(&s))
@@ -474,7 +550,7 @@ pub(crate) fn check_all(
         let history = StoreConfigHistory::new(store).ok()?;
         dialog_button(places, root, &reader, &history)
     };
-    check_reader(&reader, root, snapshot, &button, not_done)?;
+    check_reader(&reader, Some(places), root, snapshot, &button, not_done)?;
     check_destinations(&reader, places, snapshot, &button, not_done)
 }
 
@@ -521,8 +597,16 @@ fn failed(what: impl std::fmt::Display) -> ReloadRefusal {
 
 /// What one look at the files found.
 struct Looked {
+    /// What is loaded and compared: never the old Accounts file (story 5.5b).
     files: BTreeMap<String, Vec<u8>>,
-    /// `Ok(None)`: no approved set; `Err`: a set that cannot be trusted.
+    /// The bytes on disk, the old Accounts file's too, that an approval is
+    /// keyed to, so a move's own writes still advance it. An old file with a
+    /// secret-looking value is left out: no key reaches the store.
+    on_disk: BTreeMap<String, Vec<u8>>,
+    /// Whether the project still has its old Accounts file.
+    old_file: bool,
+    /// `Ok(None)`: no approved set; `Err`: a set that cannot be trusted. Its
+    /// `files` are without the old Accounts file, its `hash` as stored.
     approved: Result<Option<ApprovedGrantSet>, String>,
     /// The files no Reload has taken in since the app last wrote them.
     outside: Vec<String>,
@@ -604,9 +688,28 @@ impl View<'_> {
     }
 
     fn look(&self) -> Result<Looked, ReloadRefusal> {
-        let files = am_config::grant_files(self.root);
-        let approved = self.reader.approved_grant_set().map_err(|e| e.to_string());
-        let outside = am_config::outside_changes(self.root, self.history).map_err(failed)?;
+        let old = am_config::LEGACY_ACCOUNTS_FILE;
+        let mut on_disk = am_config::grant_files(self.root);
+        let old_file = std::fs::symlink_metadata(self.root.join(old)).is_ok();
+        if on_disk
+            .get(old)
+            .is_some_and(|bytes| !am_config::legacy_accounts(bytes).secret_lines.is_empty())
+        {
+            on_disk.remove(old);
+        }
+        let files = without_old_file(on_disk.clone());
+        let approved = self
+            .reader
+            .approved_grant_set()
+            .map(|set| {
+                set.map(|set| ApprovedGrantSet {
+                    files: without_old_file(set.files),
+                    ..set
+                })
+            })
+            .map_err(|e| e.to_string());
+        let mut outside = am_config::outside_changes(self.root, self.history).map_err(failed)?;
+        outside.retain(|file| file != old);
         let snapshot = match am_config::snapshot_of_files(self.root, files.clone()) {
             Ok(loaded) => match loaded.snapshot {
                 Some(s) => Ok(s),
@@ -632,6 +735,8 @@ impl View<'_> {
         let user = self.user_change()?;
         Ok(Looked {
             files,
+            on_disk,
+            old_file,
             approved,
             outside,
             snapshot,
@@ -698,11 +803,14 @@ impl View<'_> {
             Ok(Some(set)) => last_owners(self.reader, self.root, set, snap).unwrap_or_default(),
             _ => BTreeMap::new(),
         };
-        am_config::held_widenings_with(
+        held_widenings_here(
             self.root,
             looked.approved_files(),
             snap,
-            &Patch::plain().with_last_owners(owners),
+            Patch::plain().with_last_owners(owners),
+            self.places,
+            &looked.recorded,
+            &looked.now,
         )
     }
 
@@ -747,7 +855,7 @@ impl View<'_> {
 
     /// Every check of a Reload; its preview.
     fn preview(&self, looked: &Looked) -> Result<ReloadPreview, ReloadRefusal> {
-        let files_hash = am_store::hash_files(&looked.files);
+        let files_hash = am_store::hash_files(&looked.on_disk);
         let destinations = Self::destination_items(looked);
         if let Ok(Some(set)) = &looked.approved
             && set.hash == files_hash
@@ -925,7 +1033,7 @@ impl ConfigReloader for Reloader {
                 by.clone(),
                 GrantApproval {
                     reason,
-                    files: looked.files.clone(),
+                    files: looked.on_disk.clone(),
                     outside_edits,
                     widened: preview
                         .widenings
@@ -1018,6 +1126,11 @@ impl Reloader {
                         ),
                     ),
                     other => not_done(other.to_string()),
+                })
+                .map_err(|mut refusal| {
+                    // DR-460: a terminal confirmation the lock finished.
+                    refusal.words.push_str(&locked.finished_words());
+                    refusal
                 })?;
         }
         let reader = self.store.reader().map_err(failed)?;
@@ -1177,6 +1290,20 @@ impl Reloader {
                     }
                 }
             }
+        };
+        // Story 5.5b (AD-16): the old Accounts file holds the project by
+        // itself, and no confirmation lifts that; what else holds is said
+        // after it, as without it.
+        let (held, words) = if looked.old_file {
+            let old = format!(
+                "This project still has its old Accounts file, {}, and nothing in it runs until its Accounts are moved to this Mac: choose {} on {}.",
+                am_config::LEGACY_ACCOUNTS_FILE,
+                crate::key_use::MIGRATE,
+                crate::key_use::CARD
+            );
+            (true, if held { format!("{old}\n{words}") } else { old })
+        } else {
+            (held, words)
         };
         Ok(ConfigHoldDto {
             held,
