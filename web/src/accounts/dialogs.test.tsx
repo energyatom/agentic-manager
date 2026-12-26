@@ -31,6 +31,7 @@ const CARD: AccountCardDto = {
   action: "Replace key…",
   baseUrl: null,
   canChange: true,
+  builtIn: false,
 };
 /** Story 5.5b: the project has its old Accounts file, so Migrate… is there. */
 const OFFER = { words: "The old Accounts file is still here.", rollback: false };

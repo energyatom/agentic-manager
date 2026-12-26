@@ -35,6 +35,12 @@ const REPLACE: &str = "/api/v1/accounts/replace-key";
 const CHANGE: &str = "/api/v1/accounts/change";
 const MIGRATE: &str = "/api/v1/accounts/migrate";
 const LIST: &str = "/api/v1/accounts";
+
+/// Story 5.24.
+fn health(id: &str) -> String {
+    format!("{LIST}/{id}/health")
+}
+
 const CHANGE_SENTENCE: &str = "Changing the Account 'cloud' on this Mac, for every project.";
 const MIGRATE_SENTENCE: &str = "Moving this project's Accounts to this Mac.";
 const ROLLBACK_SENTENCE: &str = "Putting this project's old file back.";
@@ -169,6 +175,7 @@ impl AccountsDesk for Fake {
                     action: None,
                     base_url: None,
                     can_change: true,
+                    built_in: false,
                 }],
                 default_model: None,
                 prices_updated: None,
@@ -177,6 +184,33 @@ impl AccountsDesk for Fake {
                     words: "This project still has its old Accounts file.".into(),
                     rollback: false,
                 }),
+            })
+        })
+    }
+
+    fn card_health(&self, id: String) -> BoxFuture<Result<AccountCardDto, AccountRefusal>> {
+        self.note(format!("health {id}"));
+        let refuse = *self.refuse_plan.lock().unwrap();
+        Box::pin(async move {
+            if let Some(kind) = refuse {
+                return Err(refusal(kind));
+            }
+            Ok(AccountCardDto {
+                id,
+                provider: "openai-compatible".into(),
+                // A key pasted by hand into the file's `name`.
+                name: format!("Bench {KEY}"),
+                on_this_mac: true,
+                host: "127.0.0.1:8080".into(),
+                key: None,
+                state: "not-running".into(),
+                words: Some("Start it, then Check again.".into()),
+                models: Vec::new(),
+                used_by: Vec::new(),
+                action: Some("Check again".into()),
+                base_url: Some("http://127.0.0.1:8080/v1".into()),
+                can_change: true,
+                built_in: false,
             })
         })
     }
@@ -1860,12 +1894,71 @@ async fn the_cards_are_read_and_the_cli_never_gets_the_masked_key() {
     no_store(&r, "an unknown caller's read");
 }
 
+/// Story 5.24: the card of one Account once its server was asked. The desk
+/// is asked once for the id in the path, also when the id is a word that is
+/// a path of its own beside it.
+#[tokio::test]
+async fn one_cards_health_is_asked_of_the_desk_by_its_id() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    for id in ["bench", "add", "remove", "change", "local-ollama"] {
+        let r = send(s.port, "GET", &health(id), &session.headers, "").await;
+        assert_eq!(r.status, 200, "{id}: {}", r.body);
+        no_store(&r, id);
+        let card = r.json();
+        assert_eq!(card["id"], id);
+        assert_eq!(card["state"], "not-running");
+        assert_eq!(card["words"], "Start it, then Check again.");
+        assert_eq!(card["action"], "Check again");
+        assert_eq!(card["builtIn"], false, "{card}");
+        assert!(card["name"].as_str().unwrap().starts_with("Bench "));
+        assert!(!r.body.contains(KEY), "all is redacted: {}", r.body);
+        let calls = std::mem::take(&mut *s.fake.calls.lock().unwrap());
+        assert_eq!(calls, [format!("health {id}")]);
+    }
+}
+
+/// KEYED and GONE: the desk's words under the refusal's own status.
+#[tokio::test]
+async fn a_refused_health_keeps_the_desks_words() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    for (kind, status, code) in [
+        (AccountRefusalKind::NotFound, 404, "account-not-found"),
+        (AccountRefusalKind::Invalid, 400, "account-invalid"),
+        (AccountRefusalKind::Failed, 500, "account-failed"),
+    ] {
+        *s.fake.refuse_plan.lock().unwrap() = Some(kind);
+        let r = send(s.port, "GET", &health("bench"), &session.headers, "").await;
+        assert_eq!(r.status, status, "{code}: {}", r.body);
+        assert_eq!(r.code(), code);
+        assert_eq!(r.json()["message"], "Words from the desk.");
+        no_store(&r, code);
+    }
+}
+
+/// GUARD: the CLI token and a caller with no session are refused, and the
+/// desk, which would send a request, is not reached.
+#[tokio::test]
+async fn a_cards_health_is_for_the_window_only() {
+    let s = serve(true).await;
+    let r = send(s.port, "GET", &health("bench"), &s.cli(), "").await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.code(), "ui-class-only");
+    no_store(&r, "the CLI's");
+    let r = send(s.port, "GET", &health("bench"), &Vec::new(), "").await;
+    assert!([401, 403].contains(&r.status), "{}: {}", r.status, r.body);
+    no_store(&r, "an unknown caller's");
+    assert!(s.fake.calls.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn without_a_desk_every_route_says_so_in_words() {
     let s = serve(false).await;
     let session = s.session().await;
     for (method, path, body) in [
         ("GET", LIST, String::new()),
+        ("GET", "/api/v1/accounts/bench/health", String::new()),
         ("POST", ADD, add_body().to_string()),
         ("POST", REMOVE, remove_body().to_string()),
         ("POST", CHANGE, change_body().to_string()),

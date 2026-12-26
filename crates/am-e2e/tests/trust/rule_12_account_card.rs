@@ -20,7 +20,7 @@ mod server;
 use std::sync::Arc;
 
 use am_app::logging::{LOG_FILE, Logger};
-use am_domain::HttpMethod;
+use am_domain::{HttpMethod, SecretStore, SecretString};
 use am_testkit::FakeSecretStore;
 use am_testkit::leak_scan::{Needle, Scanner};
 use card::*;
@@ -29,7 +29,7 @@ use rule12::{
     ACCOUNT_A, ACCOUNT_C, COMPAT_URL, COMPAT_URL_2, KEY_A, KEY_C, Wire, assert_free_of,
     assert_no_file_holds, error, files_under, stored, wire,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 const KEYS: [&str; 2] = [KEY_A, KEY_C];
 const COMPAT_MODELS: &str = "https://models.example/v1/models";
@@ -408,6 +408,241 @@ async fn a_name_that_answers_a_private_address_gets_no_key() {
     assert!(r.body.contains("couldn't check this key"), "{}", r.body);
     assert!(wire.transport.hops().is_empty(), "nothing was sent");
     assert!(env.user_audit().contains(r#""key_check":"no_answer""#));
+}
+
+// ------------------------------------ a keyless server is asked (story 5.24)
+
+/// The confirmed address of the keyless Account `bench`, and the one URL it
+/// is asked at.
+const BENCH: &str = "http://127.0.0.1:8080/v1";
+const BENCH_MODELS: &str = "http://127.0.0.1:8080/v1/models";
+const BENCH_HEALTH: &str = "/api/v1/accounts/bench/health";
+/// What a server may answer to be repeated. Nobody's key.
+const ECHOED: &str = "c524-echoed-5b1d7e90a4";
+
+/// `bench` as an Account of each provider that needs no key. Ollama's address
+/// is the server's root, and both are asked at `BENCH_MODELS`.
+fn keyless_benches() -> [Value; 2] {
+    let root = json!({ "provider": "ollama", "baseUrl": "http://127.0.0.1:8080" });
+    let bench = with(compatible("bench", BENCH), json!({ "noKey": true }));
+    [bench.clone(), with(bench, root)]
+}
+
+/// The served app with `bench` added unchecked and a key under its id in the
+/// Keychain, which nothing may read. No Keychain call is counted yet.
+async fn with_bench(
+    env: &rule12::Env,
+    keychain: &Arc<FakeSecretStore>,
+    wire: &Wire,
+) -> (Card, Browser) {
+    let [bench, _] = keyless_benches();
+    with_this_bench(env, keychain, wire, &bench).await
+}
+
+async fn with_this_bench(
+    env: &rule12::Env,
+    keychain: &Arc<FakeSecretStore>,
+    wire: &Wire,
+    bench: &Value,
+) -> (Card, Browser) {
+    let app = serve(env, keychain, wire, None).await;
+    let mut me = app.browser().await;
+    let r = app
+        .confirm(&mut me, ADD, bench, json!({ "checkKey": false }))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    keychain
+        .set("bench", SecretString::new(KEY_C.to_string()))
+        .unwrap();
+    app.store.clear();
+    assert!(to_bench(wire).is_empty(), "an unchecked add asks nobody");
+    (app, me)
+}
+
+/// Every hop to `bench`'s port.
+fn to_bench(wire: &Wire) -> Vec<SeenHop> {
+    let mut hops = wire.transport.hops();
+    hops.retain(|h| h.addr.port() == 8080);
+    hops
+}
+
+/// The card `bench` has once its server was asked.
+async fn asked(app: &Card, me: &Browser) -> Value {
+    let r = app.get(me, BENCH_HEALTH).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    serde_json::from_str(&r.body).unwrap()
+}
+
+/// LIST and READY: reading the page sends the server nothing; asking for its
+/// card is one GET to the confirmed address with no credential and no
+/// Keychain call, and nothing is recorded.
+#[tokio::test]
+async fn a_keyless_server_is_asked_once_with_no_credential() {
+    for bench in keyless_benches() {
+        let env = rule12::env();
+        let keychain = FakeSecretStore::new();
+        let wire = wire();
+        wire.transport
+            .on(BENCH_MODELS, Reply::ok(r#"{"data":[{"id":"model-a"}]}"#));
+        let (app, me) = with_this_bench(&env, &keychain, &wire, &bench).await;
+        let before = env.user_audit();
+
+        let listed = app.card_of(&me, "bench").await;
+        assert_eq!(listed["state"], "checking");
+        assert_eq!(listed["provider"], bench["provider"]);
+        assert!(to_bench(&wire).is_empty(), "the list asks nobody");
+        let card = asked(&app, &me).await;
+
+        assert_eq!(card["state"], "ready", "{card}");
+        assert!(card["words"].is_null(), "{card}");
+        let hops = to_bench(&wire);
+        assert_eq!(hops.len(), 1, "one request");
+        assert_eq!(hops[0].method, HttpMethod::Get);
+        assert_eq!(hops[0].url, BENCH_MODELS);
+        assert!(hops[0].addr.ip().is_loopback());
+        assert!(!hops[0].carries_a_credential(), "{:?}", hops[0].headers);
+        assert!(hops[0].body.is_empty());
+        assert!(away(&wire).is_empty(), "nothing leaves this Mac");
+        assert_eq!(app.store.calls(), Vec::<String>::new(), "no Keychain call");
+        assert_eq!(env.user_audit(), before, "nothing recorded");
+        assert_free_of("every answer", &app.all_seen(), &KEYS);
+    }
+}
+
+/// REDIRECT: to another host, port or scheme it is not followed. That
+/// address gets nothing, its name is not looked up, and it is not shown.
+#[tokio::test]
+async fn a_keyless_servers_redirect_is_not_followed_or_repeated() {
+    let locations = [
+        format!("https://docs.example.org/{ECHOED}/models"),
+        format!("http://127.0.0.1:9999/{ECHOED}"),
+        format!("https://127.0.0.1:8080/{ECHOED}"),
+    ];
+    let cases = keyless_benches()
+        .into_iter()
+        .flat_map(|bench| locations.iter().map(move |to| (bench.clone(), to)));
+    for (bench, location) in cases {
+        let env = rule12::env();
+        let keychain = FakeSecretStore::new();
+        let wire = wire();
+        wire.transport
+            .on(BENCH_MODELS, Reply::redirect(307, location));
+        let (app, me) = with_this_bench(&env, &keychain, &wire, &bench).await;
+
+        let card = asked(&app, &me).await;
+
+        assert_eq!(card["state"], "unknown", "{location}: {card}");
+        let words = card["words"].as_str().unwrap_or_default();
+        assert!(words.contains("does not follow"), "{location}: {words}");
+        let hops = wire.transport.hops();
+        assert_eq!(hops.len(), 1, "{location} received nothing: {hops:?}");
+        assert_eq!(hops[0].url, BENCH_MODELS);
+        assert_eq!(wire.resolver.lookups("docs.example.org"), 0);
+        assert!(!app.all_seen().contains(ECHOED), "{location}");
+        assert!(!env.user_audit().contains(ECHOED), "{location}");
+        assert_eq!(app.store.calls(), Vec::<String>::new());
+    }
+}
+
+/// STATUS: the number is said, and what the body echoes is nowhere.
+#[tokio::test]
+async fn a_keyless_servers_error_body_is_nowhere() {
+    for status in [500, 401] {
+        let env = rule12::env();
+        let keychain = FakeSecretStore::new();
+        let wire = wire();
+        wire.transport
+            .on(BENCH_MODELS, error(status, &format!("no: {ECHOED}")));
+        let (app, me) = with_bench(&env, &keychain, &wire).await;
+
+        let card = asked(&app, &me).await;
+
+        assert_eq!(card["state"], "unknown", "{card}");
+        let words = card["words"].as_str().unwrap_or_default();
+        assert!(words.contains(&format!("HTTP {status}")), "{words}");
+        assert!(!app.all_seen().contains(ECHOED), "{status}");
+        for file in files_under(&env.home) {
+            let bytes = std::fs::read(&file).unwrap_or_default();
+            let held = bytes.windows(ECHOED.len()).any(|w| w == ECHOED.as_bytes());
+            assert!(!held, "{}", file.display());
+        }
+        assert_eq!(to_bench(&wire).len(), 1);
+        assert_eq!(app.store.calls(), Vec::<String>::new());
+    }
+}
+
+/// SILENT: a server that takes the request and says nothing, or stops in its
+/// body. The page's list comes meanwhile; its own card is not running after
+/// 3 s (some more here, for a slow machine).
+#[tokio::test]
+async fn a_silent_keyless_server_holds_up_no_other_card() {
+    let never = std::time::Duration::from_secs(3_600);
+    for silence in [Reply::late(never), Reply::stalling(&[b"{\"data\":["])] {
+        let env = rule12::env();
+        let keychain = FakeSecretStore::new();
+        let wire = wire();
+        wire.transport.on(BENCH_MODELS, silence);
+        let (app, me) = with_bench(&env, &keychain, &wire).await;
+        let started = std::time::Instant::now();
+
+        let own = async {
+            let card = asked(&app, &me).await;
+            (card, started.elapsed())
+        };
+        let list = async {
+            let card = app.card_of(&me, "bench").await;
+            (card, started.elapsed())
+        };
+        let ((own, after), (listed, first)) = tokio::join!(own, list);
+
+        assert_eq!(listed["state"], "checking", "{listed}");
+        assert!(first < after, "the list waited: {first:?}, {after:?}");
+        assert_eq!(own["state"], "not-running", "{own}");
+        assert!(after.as_millis() < 4_500, "{after:?}");
+        assert_eq!(app.store.calls(), Vec::<String>::new());
+    }
+}
+
+/// OWN_PORT: the Account's port has become the app's own since it was added.
+/// The app does not ask itself.
+#[tokio::test]
+async fn a_keyless_account_on_the_apps_own_port_is_not_asked() {
+    let env = rule12::env();
+    let keychain = FakeSecretStore::new();
+    let wire = wire();
+    let (app, me) = with_bench(&env, &keychain, &wire).await;
+    am_app::runtime::record_serving(&env.places.app_data, 8080).unwrap();
+
+    let card = asked(&app, &me).await;
+
+    am_app::runtime::clear_serving(&env.places.app_data);
+    assert_eq!(card["state"], "unknown", "{card}");
+    let words = card["words"].as_str().unwrap_or_default();
+    assert!(words.contains("port 8080"), "{words}");
+    assert!(to_bench(&wire).is_empty(), "nothing was sent");
+}
+
+/// KEYED: a keyed Account's health sends nothing and reads no key.
+#[tokio::test]
+async fn a_keyed_accounts_health_sends_nothing() {
+    let env = rule12::env();
+    let keychain = FakeSecretStore::new();
+    let wire = wire();
+    let app = serve(&env, &keychain, &wire, None).await;
+    let mut me = app.browser().await;
+    let key = json!({ "key": KEY_C, "checkKey": false });
+    let r = app
+        .confirm(&mut me, ADD, &compatible(ACCOUNT_C, COMPAT_URL), key)
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    app.store.clear();
+
+    let path = format!("{LIST}/{ACCOUNT_C}/health");
+    let r = app.get(&me, &path).await;
+
+    server::envelope(&r, 400, "account-invalid");
+    assert!(wire.transport.hops().is_empty(), "nothing was sent");
+    assert_eq!(app.store.calls(), Vec::<String>::new(), "no Keychain call");
 }
 
 /// The key is typed for one endpoint: another Account's key is never what

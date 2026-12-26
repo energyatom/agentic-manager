@@ -92,6 +92,7 @@ pub(crate) mod probe;
 mod probe_files;
 mod remove;
 mod replace_key;
+mod server_health;
 
 use crate::cli::{EXIT_ERRORS, EXIT_OK, EXIT_USAGE};
 use crate::key_use::{self, CARD, Refused};

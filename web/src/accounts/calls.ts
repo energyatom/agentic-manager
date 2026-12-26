@@ -22,6 +22,8 @@ export const REMOVE_PATH = "/api/v1/accounts/remove";
 export const REPLACE_PATH = "/api/v1/accounts/replace-key";
 export const CHANGE_PATH = "/api/v1/accounts/change";
 export const MIGRATE_PATH = "/api/v1/accounts/migrate";
+/** Story 5.24: the card of a keyless Account, once its server was asked. */
+export const healthPath = (id: string) => `/api/v1/accounts/${encodeURIComponent(id)}/health`;
 
 type Body = AddAccountBody | RemoveAccountBody | ReplaceKeyBody | ChangeAccountBody | MigrateAccountsBody;
 

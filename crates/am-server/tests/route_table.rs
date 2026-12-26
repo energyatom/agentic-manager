@@ -182,6 +182,15 @@ fn expected() -> Vec<RouteSpec> {
             RouteClass::UiClass,
             true,
         ),
+        // Story 5.24: one keyless Account's card once its server was asked
+        // for its models. A path of its own: `add` and `change` are Account
+        // ids too.
+        spec(
+            "GET",
+            "/api/v1/accounts/{id}/health",
+            RouteClass::UiClass,
+            false,
+        ),
         // Story 5.4: the seat's Model picker, its change (a widening pick
         // takes a second, confirmed call) and "Test this model". The read
         // asks local servers and shows Accounts, so it is UI class too.

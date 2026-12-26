@@ -5,7 +5,8 @@
 //!   (opening it, or Check again), then this Mac's Accounts from the user
 //!   file and its records. A key is read only to show its last four
 //!   characters, and no provider is called: that a key was refused is read
-//!   from the open project's journal.
+//!   from the open project's journal. A keyless server the person added is
+//!   asked only for its own card ([`super::server_health`], story 5.24).
 //! - [`super::add`], [`super::remove`], [`super::replace_key`] (story 5.21),
 //!   [`super::change_card`] and [`super::migrate`] (story 5.5b) plan and
 //!   commit the changes. A commit takes only a person's Actor.
@@ -24,6 +25,7 @@ use am_server::{
 };
 
 use super::*;
+use crate::key_use::Confirmed;
 
 /// Builds the key check's client over a directory, a key store and a sink
 /// for its blocks: for one request with one key, never the Keychain.
@@ -70,7 +72,7 @@ pub struct CardParts {
     pub secrets: Arc<dyn SecretStore>,
     /// The client that asks this Mac's local servers.
     pub egress: EgressFactory,
-    /// The client of the new-key check.
+    /// The client of the new-key check and of a keyless server's question.
     pub check_egress: KeyedEgressFactory,
     /// `None` when `agentic serve` has no project open.
     pub project: Option<ProjectReads>,
@@ -106,6 +108,12 @@ impl Desk {
         self.refused.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The open project's config as it is now; `None` when there is none.
+    pub(super) fn snapshot(&self) -> Option<ConfigSnapshot> {
+        let project = self.project.as_ref()?;
+        am_config::load(&project.root).ok()?.snapshot
+    }
+
     /// What *Migrate…* works with: no key store.
     fn migrate_site(&self) -> migrate::Site<'_> {
         migrate::Site {
@@ -133,6 +141,10 @@ impl AccountsDesk for CardDesk {
             })
             .await
         })
+    }
+
+    fn card_health(&self, id: String) -> BoxFuture<Result<AccountCardDto, AccountRefusal>> {
+        Box::pin(server_health::card_health(self.0.clone(), id))
     }
 
     fn plan_add(&self, ask: AddAsk) -> Result<AddPlanned, AccountRefusal> {
@@ -248,7 +260,7 @@ pub(super) fn no(kind: Kind, words: impl Into<String>) -> AccountRefusal {
 }
 
 /// `words` as a sentence of the page: a capital first, a full stop last.
-fn sentence_case(words: &str) -> String {
+pub(super) fn sentence_case(words: &str) -> String {
     let words = words
         .replace("run the command again", "try again")
         .replace("run this command again", "try again")
@@ -397,7 +409,9 @@ fn seat_names(root: &Path) -> BTreeMap<String, String> {
 
 // ----------------------------------------------------------------- the cards
 
-const CHECK_AGAIN: &str = "Check again";
+pub(super) const CHECK_AGAIN: &str = "Check again";
+/// Story 5.24: a keyless server that was not asked yet.
+const CHECKING: &str = "checking";
 /// Story 5.21: the button of every Account with a key to replace.
 pub(super) const REPLACE: &str = "Replace key…";
 
@@ -477,17 +491,14 @@ fn local_card(id: &str, endpoint: &Endpoint, health: &LocalHealth) -> AccountCar
         action: Some(CHECK_AGAIN.to_string()),
         base_url: None,
         can_change: false,
+        built_in: true,
     }
 }
 
 /// All of the page but the local servers' cards, which need no Account and
 /// stay when this Mac's Accounts cannot be read (RULE-20).
 fn read_page(desk: &Desk) -> AccountsDto {
-    let snapshot = desk
-        .project
-        .as_ref()
-        .and_then(|p| am_config::load(&p.root).ok())
-        .and_then(|l| l.snapshot);
+    let snapshot = desk.snapshot();
     let (cards, problem) = match account_cards(desk, snapshot.as_ref()) {
         Ok(cards) => (cards, None),
         Err(refused) => (Vec::new(), Some(refused.words)),
@@ -517,6 +528,67 @@ fn read_page(desk: &Desk) -> AccountsDto {
     }
 }
 
+fn failed(why: String) -> AccountRefusal {
+    no(Kind::Failed, why)
+}
+
+/// What the cards of the user file's Accounts are built from.
+pub(super) struct Filed {
+    standing: Standing,
+    unfinished: Vec<String>,
+    models: BTreeMap<String, BTreeSet<String>>,
+    outside: bool,
+}
+
+impl Filed {
+    pub(super) fn read(
+        places: &Places,
+        snapshot: Option<&ConfigSnapshot>,
+    ) -> Result<Filed, AccountRefusal> {
+        let standing = Standing::read(places).map_err(failed)?;
+        if let Some(problem) = &standing.file.problem {
+            return Err(failed(format!(
+                "{USER_ACCOUNTS_FILE} ({}) cannot be read as Accounts because {problem}",
+                places.user.accounts_file().display()
+            )));
+        }
+        Ok(Filed {
+            unfinished: key_use::unfinished_removals(places).map_err(failed)?,
+            models: project_models(snapshot),
+            outside: standing.outside_change(),
+            standing,
+        })
+    }
+
+    pub(super) fn account(&self, id: &str) -> Option<&Account> {
+        self.standing.file.accounts.iter().find(|a| a.id == id)
+    }
+
+    /// The card of `account` as far as its setup tells, with no Keychain
+    /// call and nothing sent. The confirmation comes with it when the
+    /// Account is in order: its key is still to be shown, or its server (a
+    /// `checking` card's) to be asked.
+    pub(super) fn card(
+        &self,
+        places: &Places,
+        account: &Account,
+    ) -> (AccountCardDto, Option<Confirmed>) {
+        let id = &account.id;
+        let (card, confirmed) = if self.unfinished.contains(id) {
+            (unfinished_card(id, Some(account)), None)
+        } else {
+            setup_card(places, account, self.outside)
+        };
+        let models = self.models.get(id).into_iter().flatten();
+        let card = AccountCardDto {
+            used_by: used_by(&crate::user::scan(places, id)),
+            models: models.cloned().collect(),
+            ..card
+        };
+        (card, confirmed)
+    }
+}
+
 /// The user file's Accounts in file order, then those that have left it: a
 /// removal that did not finish, and one whose record is still live (AD-15
 /// *Retirement*).
@@ -525,37 +597,23 @@ fn account_cards(
     snapshot: Option<&ConfigSnapshot>,
 ) -> Result<Vec<AccountCardDto>, AccountRefusal> {
     let places = &desk.places;
-    let failed = |why: String| no(Kind::Failed, why);
-    let standing = Standing::read(places).map_err(failed)?;
-    if let Some(problem) = &standing.file.problem {
-        return Err(failed(format!(
-            "{USER_ACCOUNTS_FILE} ({}) cannot be read as Accounts because {problem}",
-            places.user.accounts_file().display()
-        )));
-    }
-    let unfinished = key_use::unfinished_removals(places).map_err(failed)?;
-    let models = project_models(snapshot);
-    let outside = standing.outside_change();
-    let mut cards: Vec<AccountCardDto> = standing
+    let filed = Filed::read(places, snapshot)?;
+    let mut cards: Vec<AccountCardDto> = filed
+        .standing
         .file
         .accounts
         .iter()
-        .map(|account| {
-            let mut card = if unfinished.contains(&account.id) {
-                unfinished_card(&account.id, Some(account))
-            } else {
-                account_card(desk, account, outside)
-            };
-            card.used_by = used_by(&crate::user::scan(places, &account.id));
-            card.models = models
-                .get(&account.id)
-                .into_iter()
-                .flatten()
-                .cloned()
-                .collect();
-            card
+        .map(|account| match filed.card(places, account) {
+            (card, Some(at)) if at.key == KeyState::Stored => key_card(desk, account, &at, card),
+            (card, _) => card,
         })
         .collect();
+    let Filed {
+        standing,
+        unfinished,
+        outside,
+        ..
+    } = filed;
     cards.extend(
         unfinished
             .iter()
@@ -612,6 +670,7 @@ fn blank_card(id: &str, account: Option<&Account>) -> AccountCardDto {
             .and_then(|e| e.written().map(str::to_string))
             .filter(|url| !change::holds_a_key(url)),
         can_change: false,
+        built_in: false,
     }
 }
 
@@ -674,8 +733,8 @@ fn has_replaceable_key(account: &Account) -> bool {
 
 /// Whether the live record of `account` names the provider, endpoint and key
 /// state the file holds for it.
-fn confirmed_as_filed(desk: &Desk, account: &Account) -> bool {
-    let Ok((Some((live, _)), _)) = key_use::record_state(&desk.places, &account.id) else {
+fn confirmed_as_filed(places: &Places, account: &Account) -> bool {
+    let Ok((Some((live, _)), _)) = key_use::record_state(places, &account.id) else {
         return false;
     };
     endpoint_of(&account.provider, account.base_url.as_deref(), "base_url")
@@ -683,49 +742,59 @@ fn confirmed_as_filed(desk: &Desk, account: &Account) -> bool {
         && live.key_state() == am_config::key_state(account)
 }
 
-/// The card of an Account the file holds; `outside` while a hand edit of the
-/// file waits for a Reload.
-fn account_card(desk: &Desk, account: &Account, outside: bool) -> AccountCardDto {
+/// The card of an Account the file holds, as its setup alone tells it
+/// ([`Filed::card`]); `outside` while a hand edit of the file waits for a
+/// Reload.
+fn setup_card(
+    places: &Places,
+    account: &Account,
+    outside: bool,
+) -> (AccountCardDto, Option<Confirmed>) {
     let id = &account.id;
     let mut card = AccountCardDto {
         action: has_replaceable_key(account).then(|| REPLACE.to_string()),
         ..blank_card(id, Some(account))
     };
-    let confirmed = match key_use::check(&desk.places, id) {
-        Ok(confirmed) => confirmed,
+    match key_use::check(places, id) {
+        Ok(confirmed) => {
+            // Story 5.5b: a server Ollama runs elsewhere has no Change….
+            card.can_change = account.provider != OLLAMA_PROVIDER;
+            if confirmed.key == KeyState::None {
+                // Story 5.24: Ready only once its server was asked.
+                card.state = CHECKING.to_string();
+                card.action = Some(CHECK_AGAIN.to_string());
+            }
+            return (card, Some(confirmed));
+        }
         // Finished from the card's own button, or with the command.
         Err(Refused::KeyNotReplaced) => {
-            let why = match replace_key::begun_in_terminal(&desk.places, account) {
+            let why = match replace_key::begun_in_terminal(places, account) {
                 Some(begun) => format!("{begun} No"),
                 None => "A replacement of its key did not finish, so no".to_string(),
             };
             card.words = Some(format!(
                 "{why} key is used for this Account until you finish it: {REPLACE}, or {}, typing the new key again.",
-                key_use::confirm_with(&desk.places, id)
+                key_use::confirm_with(places, id)
             ));
-            return card;
         }
         // Its confirmation stands, and the hand edit is settled first:
         // nothing on the card would be accepted before that.
         Err(Refused::NotConfirmed(_))
             if outside
-                && key_use::record_state(&desk.places, id)
-                    .is_ok_and(|(live, _)| live.is_some()) =>
+                && key_use::record_state(places, id).is_ok_and(|(live, _)| live.is_some()) =>
         {
             card.words = Some(format!(
                 "No key is used for this Account now. {CHANGED_OUTSIDE}"
             ));
-            return card;
         }
         // Story 5.5b: the cut write was another Account's. This one stands
         // confirmed as the file holds it, so its Confirm… would be refused;
         // its Change… settles the write.
         Err(refused @ Refused::Interrupted)
-            if account.provider != OLLAMA_PROVIDER && confirmed_as_filed(desk, account) =>
+            if account.provider != OLLAMA_PROVIDER && confirmed_as_filed(places, account) =>
         {
             card.words = Some(sentence_case(&refused.words(id)));
             card.can_change = true;
-            return card;
         }
         // Story 5.5b: what the card's Confirm… confirms.
         Err(
@@ -738,19 +807,20 @@ fn account_card(desk: &Desk, account: &Account, outside: bool) -> AccountCardDto
             card.state = "not-confirmed".to_string();
             card.words = Some(sentence_case(&refused.words(id)));
             card.action = Some(key_use::CONFIRM.to_string());
-            return card;
         }
-        Err(refused) => {
-            card.words = Some(sentence_case(&refused.words(id)));
-            return card;
-        }
-    };
-    // Story 5.5b: a server Ollama runs elsewhere has no Change….
-    card.can_change = account.provider != OLLAMA_PROVIDER;
-    if confirmed.key == KeyState::None {
-        card.state = "ready".to_string();
-        return card;
+        Err(refused) => card.words = Some(sentence_case(&refused.words(id))),
     }
+    (card, None)
+}
+
+/// `card` of an Account `confirmed` with a key, once its key was looked at.
+fn key_card(
+    desk: &Desk,
+    account: &Account,
+    confirmed: &Confirmed,
+    mut card: AccountCardDto,
+) -> AccountCardDto {
+    let id = &account.id;
     match desk.secrets.get(id) {
         Ok(Some(key)) => card.key = Some(masked_key(&key)),
         Ok(None) => {
