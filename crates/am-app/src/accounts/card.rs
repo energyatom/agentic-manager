@@ -6,8 +6,9 @@
 //!   file and its records. A key is read only to show its last four
 //!   characters, and no provider is called: that a key was refused is read
 //!   from the open project's journal.
-//! - [`super::add`], [`super::remove`] and [`super::replace_key`] (story
-//!   5.21) plan and commit the three changes. A commit takes only a person's Actor.
+//! - [`super::add`], [`super::remove`], [`super::replace_key`] (story 5.21),
+//!   [`super::change_card`] and [`super::migrate`] (story 5.5b) plan and
+//!   commit the changes. A commit takes only a person's Actor.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,8 +18,9 @@ use am_api::{AccountCardDto, AccountDoneDto, AccountUseDto, AccountsDto};
 use am_config::{Account, ConfigSnapshot};
 use am_domain::{Actor, BoxFuture, RuntimeLayout};
 use am_server::{
-    AccountRefusal, AccountRefusalKind as Kind, AccountsDesk, AddAsk, AddPlanned, NewKey,
-    RemoveAsk, RemovePlanned, ReplaceAsk, ReplacePlanned,
+    AccountRefusal, AccountRefusalKind as Kind, AccountsDesk, AddAsk, AddPlanned, ChangeAsk,
+    ChangePlanned, MigrateAsk, MigratePlanned, NewKey, RemoveAsk, RemovePlanned, ReplaceAsk,
+    ReplacePlanned,
 };
 
 use super::*;
@@ -35,10 +37,30 @@ pub type KeyedEgressFactory = Arc<
         + Sync,
 >;
 
-/// The open project, as the cards read it.
+/// The open project, as the cards read it and *Migrate…* moves its old
+/// Accounts file (story 5.5b): `store` is serve's own, never a second one,
+/// `writer` ([`project_writer`]) is made once, when the desk is, and
+/// `after_migrate` has the project take in what a move wrote.
 pub struct ProjectReads {
     pub root: PathBuf,
     pub layout: RuntimeLayout,
+    pub project_id: am_domain::ProjectId,
+    pub store: am_store::Store,
+    pub writer: Result<Arc<am_config::ConfigWriter>, String>,
+    pub after_migrate: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// The config writer a migrate and a rollback of the project at `root` use,
+/// over serve's own `store`. Only for a process that starts: opening one
+/// removes the temp files of any write under way.
+pub fn project_writer(
+    root: &Path,
+    store: &am_store::Store,
+) -> Result<Arc<am_config::ConfigWriter>, String> {
+    let history = am_store::StoreConfigHistory::new(store).map_err(|e| e.to_string())?;
+    am_config::ConfigWriter::open(root, Arc::new(history))
+        .map(Arc::new)
+        .map_err(|e| write_words(&e))
 }
 
 /// What the desk works with.
@@ -82,6 +104,15 @@ impl Desk {
     /// there unchecked until one is checked and not refused.
     pub(super) fn refused(&self) -> MutexGuard<'_, HashSet<String>> {
         self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What *Migrate…* works with: no key store.
+    fn migrate_site(&self) -> migrate::Site<'_> {
+        migrate::Site {
+            places: &self.places,
+            identity: self.identity.as_ref(),
+            project: self.project.as_ref(),
+        }
     }
 }
 
@@ -154,6 +185,41 @@ impl AccountsDesk for CardDesk {
         key: NewKey,
     ) -> BoxFuture<Result<AccountDoneDto, AccountRefusal>> {
         Box::pin(replace_key::replace(self.0.clone(), by, ask, binding, key))
+    }
+
+    fn plan_change(&self, ask: ChangeAsk) -> Result<ChangePlanned, AccountRefusal> {
+        let plan = change_card::plan(&self.0, &ask)?;
+        Ok(ChangePlanned {
+            sentence: plan.sentence,
+            host_words: plan.host_words,
+            from: plan.from,
+            to: plan.to,
+            key: plan.key,
+            binding: plan.binding,
+        })
+    }
+
+    fn change(
+        &self,
+        by: Actor,
+        ask: ChangeAsk,
+        binding: String,
+        key: NewKey,
+    ) -> BoxFuture<Result<AccountDoneDto, AccountRefusal>> {
+        Box::pin(change_card::change(self.0.clone(), by, ask, binding, key))
+    }
+
+    fn plan_migrate(&self, ask: MigrateAsk) -> Result<MigratePlanned, AccountRefusal> {
+        migrate::plan(&self.0.migrate_site(), &ask)
+    }
+
+    fn migrate(
+        &self,
+        by: Actor,
+        ask: MigrateAsk,
+        binding: String,
+    ) -> Result<AccountDoneDto, AccountRefusal> {
+        migrate::migrate(&self.0.migrate_site(), &by, &ask, &binding)
     }
 }
 
@@ -388,6 +454,8 @@ fn local_card(id: &str, endpoint: &Endpoint, health: &LocalHealth) -> AccountCar
         models,
         used_by: Vec::new(),
         action: Some(CHECK_AGAIN.to_string()),
+        base_url: None,
+        can_change: false,
     }
 }
 
@@ -421,6 +489,10 @@ fn read_page(desk: &Desk) -> AccountsDto {
         prices_updated: snapshot.as_ref().and_then(|s| s.prices().updated.clone()),
         cards,
         problem,
+        migrate: desk
+            .project
+            .as_ref()
+            .and_then(|p| migrate::offer(&desk.places, p)),
     }
 }
 
@@ -442,6 +514,7 @@ fn account_cards(
     }
     let unfinished = key_use::unfinished_removals(places).map_err(failed)?;
     let models = project_models(snapshot);
+    let outside = standing.outside_change();
     let mut cards: Vec<AccountCardDto> = standing
         .file
         .accounts
@@ -450,7 +523,7 @@ fn account_cards(
             let mut card = if unfinished.contains(&account.id) {
                 unfinished_card(&account.id, Some(account))
             } else {
-                account_card(desk, account)
+                account_card(desk, account, outside)
             };
             card.used_by = used_by(&crate::user::scan(places, &account.id));
             card.models = models
@@ -468,7 +541,6 @@ fn account_cards(
             .filter(|id| !standing.file.has(id))
             .map(|id| unfinished_card(id, None)),
     );
-    let outside = standing.outside_change();
     for (id, live) in key_use::live_records(places).map_err(failed)? {
         if !standing.file.has(&id) && !unfinished.contains(&id) {
             let used_by = used_by(&crate::user::scan(places, &id));
@@ -506,7 +578,7 @@ fn blank_card(id: &str, account: Option<&Account>) -> AccountCardDto {
         name: account
             .and_then(|a| a.name.as_deref().map(crate::user::shown))
             .unwrap_or_else(|| id.to_string()),
-        on_this_mac: endpoint.is_some_and(|e| e.loopback),
+        on_this_mac: endpoint.as_ref().is_some_and(|e| e.loopback),
         host: account.map(host_of).unwrap_or_default(),
         key: None,
         state: "unknown".to_string(),
@@ -514,12 +586,21 @@ fn blank_card(id: &str, account: Option<&Account>) -> AccountCardDto {
         models: Vec::new(),
         used_by: Vec::new(),
         action: None,
+        // An address the secret check flags is never shown.
+        base_url: endpoint
+            .and_then(|e| e.written().map(str::to_string))
+            .filter(|url| !change::holds_a_key(url)),
+        can_change: false,
     }
 }
 
-/// A removal that was cut short: no key is used or shown for it.
+/// A removal that was cut short: no key is used or shown for it. A keyless
+/// Account on this Mac can be confirmed again instead (story 5.5b).
 fn unfinished_card(id: &str, account: Option<&Account>) -> AccountCardDto {
     AccountCardDto {
+        can_change: account.is_some_and(|a| {
+            am_config::key_state(a) == KeyState::None && key_use::confirm_instead(a).is_some()
+        }),
         state: "unfinished".to_string(),
         words: Some(
             "Removal unfinished. It was interrupted, and no key is used for this Account until it is finished."
@@ -530,12 +611,15 @@ fn unfinished_card(id: &str, account: Option<&Account>) -> AccountCardDto {
     }
 }
 
+/// What a card says while a hand edit of the file waits.
+const CHANGED_OUTSIDE: &str = "The file changed outside the app: choose Reload at the top of the page to accept that change, or put the file back as it was.";
+
 /// An Account the file lost with no removal of it confirmed (a hand edit):
 /// where its record says its calls went. The page's Remove is the whole flow,
 /// which refuses while the edit is `outside`, not taken in yet (DR-435).
 fn left_file_card(id: &str, live: &key_use::Destination, outside: bool) -> AccountCardDto {
     let next = if outside {
-        "The file changed outside the app: choose Reload at the top of the page to accept that change, or put the file back as it was."
+        CHANGED_OUTSIDE
     } else {
         "Remove it to end its record; a key it left in this Mac's Keychain goes too, unless you keep it."
     };
@@ -567,7 +651,20 @@ fn has_replaceable_key(account: &Account) -> bool {
     ) && am_config::key_state(account) == KeyState::Stored
 }
 
-fn account_card(desk: &Desk, account: &Account) -> AccountCardDto {
+/// Whether the live record of `account` names the provider, endpoint and key
+/// state the file holds for it.
+fn confirmed_as_filed(desk: &Desk, account: &Account) -> bool {
+    let Ok((Some((live, _)), _)) = key_use::record_state(&desk.places, &account.id) else {
+        return false;
+    };
+    endpoint_of(&account.provider, account.base_url.as_deref(), "base_url")
+        .is_ok_and(|at| live.names(&account.provider, &at))
+        && live.key_state() == am_config::key_state(account)
+}
+
+/// The card of an Account the file holds; `outside` while a hand edit of the
+/// file waits for a Reload.
+fn account_card(desk: &Desk, account: &Account, outside: bool) -> AccountCardDto {
     let id = &account.id;
     let mut card = AccountCardDto {
         action: has_replaceable_key(account).then(|| REPLACE.to_string()),
@@ -582,9 +679,44 @@ fn account_card(desk: &Desk, account: &Account) -> AccountCardDto {
                 None => "A replacement of its key did not finish, so no".to_string(),
             };
             card.words = Some(format!(
-                "{why} key is used for this Account until you finish it: {REPLACE}, or `{}` in a terminal, typing the new key again.",
-                key_use::change_command(&desk.places, id)
+                "{why} key is used for this Account until you finish it: {REPLACE}, or {}, typing the new key again.",
+                key_use::confirm_with(&desk.places, id)
             ));
+            return card;
+        }
+        // Its confirmation stands, and the hand edit is settled first:
+        // nothing on the card would be accepted before that.
+        Err(Refused::NotConfirmed(_))
+            if outside
+                && key_use::record_state(&desk.places, id)
+                    .is_ok_and(|(live, _)| live.is_some()) =>
+        {
+            card.words = Some(format!(
+                "No key is used for this Account now. {CHANGED_OUTSIDE}"
+            ));
+            return card;
+        }
+        // Story 5.5b: the cut write was another Account's. This one stands
+        // confirmed as the file holds it, so its Confirm… would be refused;
+        // its Change… settles the write.
+        Err(refused @ Refused::Interrupted)
+            if account.provider != OLLAMA_PROVIDER && confirmed_as_filed(desk, account) =>
+        {
+            card.words = Some(sentence_case(&refused.words(id)));
+            card.can_change = true;
+            return card;
+        }
+        // Story 5.5b: what the card's Confirm… confirms.
+        Err(
+            refused @ (Refused::Unconfirmed
+            | Refused::NotConfirmed(_)
+            | Refused::Interrupted
+            | Refused::KeyedWithoutLine
+            | Refused::KeylessWithLine),
+        ) if account.provider != OLLAMA_PROVIDER => {
+            card.state = "not-confirmed".to_string();
+            card.words = Some(sentence_case(&refused.words(id)));
+            card.action = Some(key_use::CONFIRM.to_string());
             return card;
         }
         Err(refused) => {
@@ -592,6 +724,8 @@ fn account_card(desk: &Desk, account: &Account) -> AccountCardDto {
             return card;
         }
     };
+    // Story 5.5b: a server Ollama runs elsewhere has no Change….
+    card.can_change = account.provider != OLLAMA_PROVIDER;
     if confirmed.key == KeyState::None {
         card.state = "ready".to_string();
         return card;

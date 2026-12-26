@@ -229,6 +229,13 @@ fn shipped() -> Vec<Route> {
             UiClass,
             crate::accounts::replace_key,
         ),
+        // Story 5.5b (AD-15 Change, Migrate while the project is open).
+        Route::change("/api/v1/accounts/change", UiClass, crate::accounts::change),
+        Route::change(
+            "/api/v1/accounts/migrate",
+            UiClass,
+            crate::accounts::migrate,
+        ),
         // Story 5.4 (AD-15, AD-31): the seat's Account › Model picker and
         // "Test this model". The read asks this Mac's local servers.
         Route::read("/api/v1/seats/{id}/models", UiClass, crate::models::models),

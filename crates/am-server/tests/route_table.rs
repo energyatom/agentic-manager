@@ -173,6 +173,15 @@ fn expected() -> Vec<RouteSpec> {
             RouteClass::UiClass,
             true,
         ),
+        // Story 5.5b (AD-15 *Change*, *Migrate*): a person changes or
+        // confirms an Account, or moves the open project's old file.
+        spec("POST", "/api/v1/accounts/change", RouteClass::UiClass, true),
+        spec(
+            "POST",
+            "/api/v1/accounts/migrate",
+            RouteClass::UiClass,
+            true,
+        ),
         // Story 5.4: the seat's Model picker, its change (a widening pick
         // takes a second, confirmed call) and "Test this model". The read
         // asks local servers and shows Accounts, so it is UI class too.

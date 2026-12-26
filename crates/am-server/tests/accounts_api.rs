@@ -10,11 +10,14 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use am_api::{AccountCardDto, AccountDoneDto, AccountUseDto, AccountsDto};
+use am_api::{
+    AccountCardDto, AccountDoneDto, AccountUseDto, AccountsDto, MigrateEntryDto, MigrateOfferDto,
+};
 use am_domain::{Actor, BoxFuture};
 use am_server::{
-    AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, AddPlanned, AppState, KeyStep,
-    NewKey, RemoveAsk, RemovePlanned, ReplaceAsk, ReplacePlanned, bind, router, serve_router,
+    AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, AddPlanned, AppState, ChangeAsk,
+    ChangeKey, ChangePlanned, KeyStep, MigrateAsk, MigratePlanned, NewKey, RemoveAsk,
+    RemovePlanned, ReplaceAsk, ReplacePlanned, bind, router, serve_router,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -28,7 +31,13 @@ const ADD: &str = "/api/v1/accounts/add";
 const REMOVE: &str = "/api/v1/accounts/remove";
 /// Story 5.21.
 const REPLACE: &str = "/api/v1/accounts/replace-key";
+/// Story 5.5b.
+const CHANGE: &str = "/api/v1/accounts/change";
+const MIGRATE: &str = "/api/v1/accounts/migrate";
 const LIST: &str = "/api/v1/accounts";
+const CHANGE_SENTENCE: &str = "Changing the Account 'cloud' on this Mac, for every project.";
+const MIGRATE_SENTENCE: &str = "Moving this project's Accounts to this Mac.";
+const ROLLBACK_SENTENCE: &str = "Putting this project's old file back.";
 const REPLACE_SENTENCE: &str = "Replacing the key of the Account 'cloud' on this Mac.";
 const ADD_SENTENCE: &str = "Adding the Account 'cloud' on this Mac, for every project.";
 const REMOVE_SENTENCE: &str = "Removing the Account 'cloud' from this Mac.";
@@ -90,9 +99,10 @@ impl Fake {
         self.calls.lock().unwrap().push(call);
     }
 
-    /// The commits (`add …`, `remove …`, `replace …`) that reached the desk.
+    /// The commits (`add …`, `remove …`, `replace …`, `change …`, `migrate …`)
+    /// that reached the desk.
     fn commits(&self) -> Vec<String> {
-        let commits = ["add ", "remove ", "replace "];
+        let commits = ["add ", "remove ", "replace ", "change ", "migrate "];
         self.calls
             .lock()
             .unwrap()
@@ -112,6 +122,28 @@ fn add_words(ask: &AddAsk) -> String {
         "{} {} {:?} {:?} no_key={}",
         ask.id, ask.provider, ask.name, ask.base_url, ask.no_key
     )
+}
+
+fn change_words(ask: &ChangeAsk) -> String {
+    format!(
+        "{} {:?} {:?} no_key={}",
+        ask.id, ask.provider, ask.base_url, ask.no_key
+    )
+}
+
+/// The file holds `cloud`, already on this Mac, and `spare`: a rename of
+/// `spare` adds the new id instead.
+fn migrate_words(ask: &MigrateAsk) -> String {
+    format!("{:?} rollback={}", ask.renames, ask.rollback)
+}
+
+/// The key a commit was handed, in words.
+fn key_words(key: &NewKey) -> &'static str {
+    match &key.key {
+        Some(k) if k.expose_secret() == KEY => "the key",
+        Some(_) => "another key",
+        None => "no key",
+    }
 }
 
 impl AccountsDesk for Fake {
@@ -135,12 +167,117 @@ impl AccountsDesk for Fake {
                         fix: "Change Scout's model, then remove".into(),
                     }],
                     action: None,
+                    base_url: None,
+                    can_change: true,
                 }],
                 default_model: None,
                 prices_updated: None,
                 problem: None,
+                migrate: Some(MigrateOfferDto {
+                    words: "This project still has its old Accounts file.".into(),
+                    rollback: false,
+                }),
             })
         })
+    }
+
+    fn plan_change(&self, ask: ChangeAsk) -> Result<ChangePlanned, AccountRefusal> {
+        let what = change_words(&ask);
+        self.note(format!("plan_change {what}"));
+        if let Some(kind) = *self.refuse_plan.lock().unwrap() {
+            return Err(refusal(kind));
+        }
+        Ok(ChangePlanned {
+            sentence: CHANGE_SENTENCE.into(),
+            host_words: "Calls will go to api.openai.com".into(),
+            from: "Anthropic · api.anthropic.com".into(),
+            to: "OpenAI · api.openai.com".into(),
+            key: if ask.no_key {
+                ChangeKey::None
+            } else if ask.base_url.is_some() {
+                ChangeKey::Kept
+            } else {
+                ChangeKey::New
+            },
+            binding: self.binding(&what),
+        })
+    }
+
+    fn change(
+        &self,
+        by: Actor,
+        ask: ChangeAsk,
+        binding: String,
+        key: NewKey,
+    ) -> BoxFuture<Result<AccountDoneDto, AccountRefusal>> {
+        let what = change_words(&ask);
+        let same = binding == self.binding(&what);
+        self.note(format!(
+            "change by {} {what} bound={same} with {} check={} looks_wrong_ok={}",
+            who(&by),
+            key_words(&key),
+            key.check,
+            key.looks_wrong_ok
+        ));
+        let refuse = *self.refuse_commit.lock().unwrap();
+        Box::pin(async move {
+            match refuse {
+                Some(kind) => Err(refusal(kind)),
+                None => Ok(done("The Account 'cloud' was changed.")),
+            }
+        })
+    }
+
+    fn plan_migrate(&self, ask: MigrateAsk) -> Result<MigratePlanned, AccountRefusal> {
+        let what = migrate_words(&ask);
+        self.note(format!("plan_migrate {what}"));
+        if let Some(kind) = *self.refuse_plan.lock().unwrap() {
+            return Err(refusal(kind));
+        }
+        if ask.rollback {
+            return Ok(MigratePlanned {
+                sentence: ROLLBACK_SENTENCE.into(),
+                entries: Vec::new(),
+                typed: vec!["rollback".into()],
+                binding: self.binding(&what),
+            });
+        }
+        let new_id = ask.renames.first().map(|(_, new)| new.clone());
+        let row = |id: &str, new_id: Option<String>, outcome: &str| MigrateEntryDto {
+            id: id.into(),
+            new_id,
+            destination: "Anthropic · api.anthropic.com".into(),
+            outcome: outcome.into(),
+            words: "Words for this entry.".into(),
+        };
+        Ok(MigratePlanned {
+            sentence: MIGRATE_SENTENCE.into(),
+            typed: vec![
+                "work".into(),
+                new_id.clone().unwrap_or_else(|| "spare".into()),
+            ],
+            entries: vec![
+                row("cloud", None, "present"),
+                row("work", None, "carried-over"),
+                row("spare", new_id, "unconfirmed"),
+            ],
+            binding: self.binding(&what),
+        })
+    }
+
+    fn migrate(
+        &self,
+        by: Actor,
+        ask: MigrateAsk,
+        binding: String,
+    ) -> Result<AccountDoneDto, AccountRefusal> {
+        let what = migrate_words(&ask);
+        let same = binding == self.binding(&what);
+        self.note(format!("migrate by {} {what} bound={same}", who(&by)));
+        match *self.refuse_commit.lock().unwrap() {
+            Some(kind) => Err(refusal(kind)),
+            None => Ok(done("The old file was moved.")),
+        }
     }
 
     fn plan_add(&self, ask: AddAsk) -> Result<AddPlanned, AccountRefusal> {
@@ -1203,6 +1340,458 @@ async fn a_refused_replacement_keeps_the_desks_words() {
     }
 }
 
+// ------------------------------------------ change or confirm (story 5.5b)
+
+/// Another provider, so a new key.
+fn change_body() -> Value {
+    json!({ "id": "cloud", "provider": "openai", "noKey": false })
+}
+
+/// What a person sends with the token to change `cloud`.
+fn change_with(token: &str) -> Value {
+    json!({ "confirmToken": token, "typedId": "cloud", "yes": true, "key": KEY })
+}
+
+/// Call 1 answers 202 with where the calls went and will go, and whether a
+/// new key is asked for, and not the token; call 2 hands the desk the owner,
+/// the same request, its binding and the key.
+#[tokio::test]
+async fn a_change_is_two_calls_and_shows_the_old_and_the_new_side_by_side() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+
+    let first = session.post(CHANGE, &change_body()).await;
+    assert_eq!(first.status, 202, "{}", first.body);
+    no_store(&first, "call 1");
+    let v = first.json();
+    assert_eq!(v["sentence"], CHANGE_SENTENCE);
+    assert_eq!(v["hostWords"], "Calls will go to api.openai.com");
+    assert_eq!(v["from"], "Anthropic · api.anthropic.com");
+    assert_eq!(v["to"], "OpenAI · api.openai.com");
+    assert_eq!(v["key"], "new");
+    assert!(v["expiresAt"].as_str().is_some(), "{v}");
+    let frame = socket.token(Duration::from_secs(5)).await.expect("a token");
+    let token = frame["token"].as_str().unwrap();
+    assert!(!first.body.contains(token), "it goes on the socket only");
+    assert!(s.fake.commits().is_empty(), "call 1 changes nothing");
+
+    let body = with(change_body(), change_with(token));
+    let second = session.post(CHANGE, &body).await;
+    assert_eq!(second.status, 200, "{}", second.body);
+    no_store(&second, "call 2");
+    assert_eq!(second.json()["words"], "The Account 'cloud' was changed.");
+    assert_eq!(second.json()["keyCheck"], "200");
+    assert!(!second.body.contains(KEY));
+    assert_eq!(
+        s.fake.commits(),
+        [
+            "change by owner/Owner cloud Some(\"openai\") None no_key=false bound=true with the key check=true looks_wrong_ok=false"
+        ]
+    );
+    assert_eq!(session.post(CHANGE, &body).await.status, 403, "one use");
+    assert_eq!(s.fake.commits().len(), 1);
+}
+
+/// A new address keeps the key, a keyless server has none, and a plain
+/// confirmation names neither provider nor address.
+#[tokio::test]
+async fn every_form_of_a_change_reaches_the_desk_as_sent() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    let sent = json!({ "typedId": "cloud", "yes": true });
+    for (body, key, want) in [
+        (
+            json!({ "id": "cloud", "provider": "openai-compatible", "baseUrl": "https://models.example/v2", "noKey": false }),
+            "kept",
+            "cloud Some(\"openai-compatible\") Some(\"https://models.example/v2\") no_key=false",
+        ),
+        (
+            json!({ "id": "cloud", "provider": "openai-compatible", "baseUrl": "http://127.0.0.1:8080/v1", "noKey": true }),
+            "none",
+            "cloud Some(\"openai-compatible\") Some(\"http://127.0.0.1:8080/v1\") no_key=true",
+        ),
+        (
+            json!({ "id": "cloud", "noKey": false }),
+            "new",
+            "cloud None None no_key=false",
+        ),
+    ] {
+        let first = session.post(CHANGE, &body).await;
+        assert_eq!(first.status, 202, "{want}: {}", first.body);
+        assert_eq!(first.json()["key"], key, "{want}");
+        let frame = socket.token(Duration::from_secs(5)).await.expect("a token");
+        let more = with(sent.clone(), json!({ "confirmToken": frame["token"] }));
+        let r = session.post(CHANGE, &with(body, more)).await;
+        assert_eq!(r.status, 200, "{want}: {}", r.body);
+        let last = s.fake.commits().pop().unwrap();
+        assert!(last.contains(&format!("{want} bound=true")), "{last}");
+        assert!(last.contains("with no key"), "{last}");
+    }
+}
+
+/// The choice about the check, the provider, the address and the key switch
+/// are what the token is for: with another one it is refused and used up.
+#[tokio::test]
+async fn a_changes_token_is_bound_to_all_that_was_asked() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    let skip = with(change_body(), json!({ "checkKey": false }));
+    let token = session.token_for(&mut socket, CHANGE, &skip).await;
+    let sure = with(change_with(&token), json!({ "keyLooksWrongOk": true }));
+    let r = session.post(CHANGE, &with(skip.clone(), sure)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let last = s.fake.commits().pop().unwrap();
+    assert!(last.ends_with("check=false looks_wrong_ok=true"), "{last}");
+
+    for other in [
+        json!({ "checkKey": false }),
+        json!({ "provider": "anthropic" }),
+        json!({ "baseUrl": "https://models.example/v1" }),
+        json!({ "noKey": true }),
+        json!({ "id": "other", "typedId": "other" }),
+    ] {
+        let token = session.token_for(&mut socket, CHANGE, &change_body()).await;
+        let whole = with(change_body(), change_with(&token));
+        for body in [with(whole.clone(), other.clone()), whole] {
+            let r = session.post(CHANGE, &body).await;
+            assert_eq!(r.status, 403, "{other}: {}", r.body);
+            assert_eq!(r.code(), "confirm-token-invalid", "{other}");
+        }
+    }
+    assert_eq!(s.fake.commits().len(), 1);
+}
+
+/// AD-15 Change: the id typed exactly and a yes, beside the token, which is
+/// used up either way.
+#[tokio::test]
+async fn a_change_needs_the_id_typed_exactly_and_a_yes() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    for wrong in [
+        json!({ "typedId": null }),
+        json!({ "typedId": "clou" }),
+        json!({ "typedId": "Cloud" }),
+        json!({ "yes": null }),
+        json!({ "yes": false }),
+    ] {
+        let token = session.token_for(&mut socket, CHANGE, &change_body()).await;
+        let whole = with(change_body(), change_with(&token));
+        let r = session
+            .post(CHANGE, &with(whole.clone(), wrong.clone()))
+            .await;
+        assert_eq!(r.status, 400, "{wrong}: {}", r.body);
+        assert!(!r.body.contains(KEY));
+        no_store(&r, "a wrong id or yes");
+        let r = session.post(CHANGE, &whole).await;
+        assert_eq!(r.status, 403, "{wrong}: used up: {}", r.body);
+    }
+    assert!(s.fake.commits().is_empty(), "{:?}", s.fake.commits());
+}
+
+// ------------------------------------------- move the old file (story 5.5b)
+
+fn migrate_body() -> Value {
+    json!({ "renames": [], "rollback": false })
+}
+
+fn renamed_body() -> Value {
+    json!({ "renames": [{ "old": "spare", "new": "spare-old" }], "rollback": false })
+}
+
+fn migrate_with(token: &str, ids: &[&str]) -> Value {
+    json!({ "confirmToken": token, "typedIds": ids, "yes": true })
+}
+
+/// Call 1 lists every entry and the ids to type; call 2 needs them all, in
+/// that order, and a yes.
+#[tokio::test]
+async fn a_migrate_is_two_calls_with_every_id_typed_in_order() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+
+    let first = session.post(MIGRATE, &renamed_body()).await;
+    assert_eq!(first.status, 202, "{}", first.body);
+    no_store(&first, "call 1");
+    let v = first.json();
+    assert_eq!(v["sentence"], MIGRATE_SENTENCE);
+    assert_eq!(v["typed"], json!(["work", "spare-old"]));
+    let rows = v["entries"].as_array().expect("a row for each entry");
+    let outcomes: Vec<&str> = rows
+        .iter()
+        .map(|r| r["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(outcomes, ["present", "carried-over", "unconfirmed"]);
+    assert_eq!(
+        rows[2],
+        json!({
+            "id": "spare",
+            "newId": "spare-old",
+            "destination": "Anthropic · api.anthropic.com",
+            "outcome": "unconfirmed",
+            "words": "Words for this entry.",
+        })
+    );
+    assert!(rows[0]["newId"].is_null(), "{}", rows[0]);
+    let frame = socket.token(Duration::from_secs(5)).await.expect("a token");
+    let token = frame["token"].as_str().unwrap();
+    assert!(!first.body.contains(token), "it goes on the socket only");
+    assert!(s.fake.commits().is_empty(), "call 1 moves nothing");
+
+    let body = with(renamed_body(), migrate_with(token, &["work", "spare-old"]));
+    let r = session.post(MIGRATE, &body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    no_store(&r, "call 2");
+    assert_eq!(r.json()["words"], "The old file was moved.");
+    assert_eq!(
+        s.fake.commits(),
+        ["migrate by owner/Owner [(\"spare\", \"spare-old\")] rollback=false bound=true"]
+    );
+    assert_eq!(session.post(MIGRATE, &body).await.status, 403, "one use");
+    assert_eq!(s.fake.commits().len(), 1);
+}
+
+/// Any id missing, wrong, extra or out of order, or no yes: 400, the token is
+/// used up and nothing reaches the desk.
+#[tokio::test]
+async fn a_migrate_needs_every_id_and_a_yes() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    for wrong in [
+        json!({ "typedIds": null }),
+        json!({ "typedIds": [] }),
+        json!({ "typedIds": ["work"] }),
+        json!({ "typedIds": ["spare", "work"] }),
+        json!({ "typedIds": ["work", "Spare"] }),
+        json!({ "typedIds": ["work", "spare", "cloud"] }),
+        json!({ "typedIds": ["rollback"] }),
+        json!({ "yes": null }),
+        json!({ "yes": false }),
+    ] {
+        let token = session
+            .token_for(&mut socket, MIGRATE, &migrate_body())
+            .await;
+        let whole = with(migrate_body(), migrate_with(&token, &["work", "spare"]));
+        let r = session
+            .post(MIGRATE, &with(whole.clone(), wrong.clone()))
+            .await;
+        assert_eq!(r.status, 400, "{wrong}: {}", r.body);
+        no_store(&r, "wrong ids or yes");
+        let r = session.post(MIGRATE, &whole).await;
+        assert_eq!(r.status, 403, "{wrong}: used up: {}", r.body);
+    }
+    assert!(s.fake.commits().is_empty(), "{:?}", s.fake.commits());
+}
+
+/// Putting the old file back asks for the word `rollback`, and is not what a
+/// migrate's token is for, nor the other way round.
+#[tokio::test]
+async fn a_rollback_is_typed_and_has_its_own_token() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    let back = json!({ "renames": [], "rollback": true });
+
+    let first = session.post(MIGRATE, &back).await;
+    assert_eq!(first.status, 202, "{}", first.body);
+    assert_eq!(first.json()["sentence"], ROLLBACK_SENTENCE);
+    assert_eq!(first.json()["typed"], json!(["rollback"]));
+    let frame = socket.token(Duration::from_secs(5)).await.expect("a token");
+    let token = frame["token"].as_str().unwrap();
+    let body = with(back.clone(), migrate_with(token, &["rollback"]));
+    assert_eq!(session.post(MIGRATE, &body).await.status, 200);
+    assert_eq!(
+        s.fake.commits(),
+        ["migrate by owner/Owner [] rollback=true bound=true"]
+    );
+
+    for (asked, sent, ids) in [
+        (&migrate_body(), &back, &["rollback"][..]),
+        (&back, &migrate_body(), &["work", "spare"]),
+        (&migrate_body(), &renamed_body(), &["work", "spare-old"]),
+    ] {
+        let token = session.token_for(&mut socket, MIGRATE, asked).await;
+        let body = with(sent.clone(), migrate_with(&token, ids));
+        let r = session.post(MIGRATE, &body).await;
+        assert_eq!(r.status, 403, "{asked}, {sent}: {}", r.body);
+        assert_eq!(r.code(), "confirm-token-invalid");
+    }
+    assert_eq!(s.fake.commits().len(), 1);
+}
+
+// ------------------------------------------------ both (story 5.5b)
+
+/// The two routes with a first body and what the person sends with a token.
+fn both() -> [(&'static str, Value, Value); 2] {
+    [
+        (CHANGE, change_body(), change_with("made-up")),
+        (
+            MIGRATE,
+            migrate_body(),
+            migrate_with("made-up", &["work", "spare"]),
+        ),
+    ]
+}
+
+/// Bodies that are not the command, a key on call 1 and a field that names a
+/// project: refused before the desk plans anything, nothing repeated.
+#[tokio::test]
+async fn a_change_or_migrate_that_cannot_be_read_is_refused_and_not_repeated() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    let mut bodies: Vec<(&str, String)> = Vec::new();
+    for (path, first, _) in both() {
+        bodies.push((path, String::new()));
+        bodies.push((path, "{}".into()));
+        for more in [
+            json!({ "apiKey": KEY }),
+            json!({ "project": "/tmp/elsewhere" }),
+            json!({ "projectId": "p-1" }),
+            json!({ "path": "/tmp/elsewhere" }),
+            json!({ "root": "/tmp/elsewhere" }),
+            json!({ "yes": KEY }),
+        ] {
+            bodies.push((path, with(first.clone(), more).to_string()));
+        }
+    }
+    bodies.push((
+        CHANGE,
+        with(change_body(), json!({ "key": KEY })).to_string(),
+    ));
+    bodies.push((
+        CHANGE,
+        with(change_body(), json!({ "key": [KEY] })).to_string(),
+    ));
+    bodies.push((
+        MIGRATE,
+        with(migrate_body(), json!({ "key": KEY })).to_string(),
+    ));
+    bodies.push((
+        MIGRATE,
+        json!({ "renames": [{ "old": "a", "new": "b", "key": KEY }], "rollback": false })
+            .to_string(),
+    ));
+    bodies.push((MIGRATE, format!(r#"{{"renames":[["{KEY}","b"]]"#)));
+    for (path, body) in &bodies {
+        let r = send(s.port, "POST", path, &session.headers, body).await;
+        assert_eq!(r.status, 400, "{path} {body}: {}", r.body);
+        assert!(!r.body.contains(KEY) && !r.head.contains(KEY));
+        assert!(!r.body.contains("elsewhere"), "{}", r.body);
+        no_store(&r, "a refused body");
+    }
+    assert!(socket.token(Duration::from_millis(300)).await.is_none());
+    assert!(s.fake.calls.lock().unwrap().is_empty());
+}
+
+/// No token, or one of another verb, another session, a changed state or
+/// nobody: no commit.
+#[tokio::test]
+async fn a_change_and_a_migrate_take_only_their_own_token() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    let other = s.session().await;
+    let mut other_socket = other.connect().await;
+    for (path, first, second) in both() {
+        let mut tokens = vec!["made-up".to_string()];
+        for (from, body) in [
+            (ADD, add_body()),
+            (REMOVE, remove_body()),
+            (REPLACE, replace_body()),
+            (CHANGE, change_body()),
+            (MIGRATE, migrate_body()),
+        ] {
+            if from != path {
+                tokens.push(session.token_for(&mut socket, from, &body).await);
+            }
+        }
+        tokens.push(other.token_for(&mut other_socket, path, &first).await);
+        let whole = with(first.clone(), second);
+        for token in &tokens {
+            let body = with(whole.clone(), json!({ "confirmToken": token }));
+            let r = session.post(path, &body).await;
+            assert_eq!(r.status, 403, "{path}: {}", r.body);
+            assert_eq!(r.code(), "confirm-token-invalid", "{path}");
+        }
+        let token = session.token_for(&mut socket, path, &first).await;
+        *s.fake.state.lock().unwrap() = format!("changed for {path}");
+        let body = with(whole, json!({ "confirmToken": token }));
+        let r = session.post(path, &body).await;
+        assert_eq!(r.status, 403, "{path}: changed since: {}", r.body);
+    }
+    assert!(s.fake.commits().is_empty(), "{:?}", s.fake.commits());
+}
+
+/// The CLI token, a session with no socket, and a server with no desk.
+#[tokio::test]
+async fn a_change_and_a_migrate_are_refused_to_the_cli_and_without_a_socket() {
+    let s = serve(true).await;
+    for (path, first, second) in both() {
+        for body in [first.clone(), with(first, second)] {
+            let r = send(s.port, "POST", path, &s.cli(), &body.to_string()).await;
+            assert_eq!(r.status, 403, "{path}: {}", r.body);
+            assert_eq!(r.code(), "ui-class-only", "{path}");
+            assert!(!r.body.contains(KEY));
+            no_store(&r, path);
+        }
+    }
+    assert!(s.fake.calls.lock().unwrap().is_empty());
+    let session = s.session().await;
+    for (path, first, _) in both() {
+        let r = session.post(path, &first).await;
+        assert_eq!(r.status, 409, "{path}: {}", r.body);
+        assert_eq!(r.code(), "websocket-required", "{path}");
+    }
+    assert!(s.fake.commits().is_empty());
+}
+
+/// The desk's refusals keep their words and status, of a plan and of a
+/// commit; a clash has its own code and carries its details.
+#[tokio::test]
+async fn a_refused_change_or_migrate_keeps_the_desks_words() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    let (nothing, stale) = (AccountRefusalKind::NotFound, AccountRefusalKind::Changed);
+    for (path, first, second) in both() {
+        for (kind, status, code) in [
+            (nothing, 404, "account-not-found"),
+            (AccountRefusalKind::Invalid, 400, "account-invalid"),
+            (AccountRefusalKind::Clash, 409, "account-clash"),
+        ] {
+            *s.fake.refuse_plan.lock().unwrap() = Some(kind);
+            let r = session.post(path, &first).await;
+            assert_eq!((r.status, r.code().as_str()), (status, code), "{path}");
+            assert_eq!(r.json()["message"], "Words from the desk.");
+            assert_eq!(r.json()["details"], json!({ "usedBy": ["scout"] }));
+            no_store(&r, code);
+        }
+        *s.fake.refuse_plan.lock().unwrap() = None;
+        for (kind, status, code) in [
+            (stale, 409, "account-changed"),
+            (AccountRefusalKind::Clash, 409, "account-clash"),
+            (AccountRefusalKind::KeyRefused, 422, "key-refused"),
+            (AccountRefusalKind::Failed, 500, "account-failed"),
+        ] {
+            let token = session.token_for(&mut socket, path, &first).await;
+            *s.fake.refuse_commit.lock().unwrap() = Some(kind);
+            let more = with(second.clone(), json!({ "confirmToken": token }));
+            let r = session.post(path, &with(first.clone(), more)).await;
+            *s.fake.refuse_commit.lock().unwrap() = None;
+            assert_eq!((r.status, r.code().as_str()), (status, code), "{path}");
+            assert_eq!(r.json()["message"], "Words from the desk.");
+            assert!(!r.body.contains(KEY));
+            no_store(&r, code);
+        }
+    }
+}
+
 // ------------------------------------------------------- who may ask, reads
 
 /// CLI_TOKEN: the CLI token is refused on both writes, with or without a
@@ -1252,6 +1841,14 @@ async fn the_cards_are_read_and_the_cli_never_gets_the_masked_key() {
     assert!(card["name"].as_str().unwrap().starts_with("Cloud "));
     assert!(!r.body.contains(KEY), "all else is redacted: {}", r.body);
     assert_eq!(card["usedBy"][0]["place"], "Scout");
+    // Story 5.5b: whether the card offers Change…, the address it holds, and
+    // the open project's old file.
+    assert_eq!(card["canChange"], true, "{card}");
+    assert!(card.get("baseUrl").is_some_and(Value::is_null), "{card}");
+    assert_eq!(
+        v["migrate"],
+        json!({ "words": "This project still has its old Accounts file.", "rollback": false })
+    );
 
     let r = send(s.port, "GET", LIST, &s.cli(), "").await;
     assert!([200, 403].contains(&r.status), "{}", r.body);
@@ -1271,6 +1868,8 @@ async fn without_a_desk_every_route_says_so_in_words() {
         ("GET", LIST, String::new()),
         ("POST", ADD, add_body().to_string()),
         ("POST", REMOVE, remove_body().to_string()),
+        ("POST", CHANGE, change_body().to_string()),
+        ("POST", MIGRATE, migrate_body().to_string()),
     ] {
         let r = send(s.port, method, path, &session.headers, &body).await;
         assert_eq!(r.status, 503, "{path}: {}", r.body);

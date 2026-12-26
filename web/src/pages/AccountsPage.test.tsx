@@ -28,6 +28,8 @@ const card = (over: Partial<AccountCardDto>): AccountCardDto => ({
   models: [],
   usedBy: [],
   action: null,
+  baseUrl: null,
+  canChange: false,
   ...over,
 });
 
@@ -57,7 +59,7 @@ function rig(options: {
   const api: Api = {
     get: async <T,>() => {
       state.reads += 1;
-      const data: AccountsDto = { cards: state.cards, defaultModel: null, pricesUpdated: null, problem: null, ...options.page };
+      const data: AccountsDto = { cards: state.cards, defaultModel: null, pricesUpdated: null, problem: null, migrate: null, ...options.page };
       return { ok: true, status: 200, data } as Answer<T>;
     },
     post: async <T,>(path: string, sent: unknown) => {
@@ -637,6 +639,219 @@ describe("replacing a key", () => {
     typeYes(dialog);
     expect(button(dialog).disabled).toBe(true);
     expect(posts).toHaveLength(1);
+  });
+});
+
+// Story 5.5b. The whole paths are web/e2e/{change-account,migrate-accounts}.spec.ts.
+describe("changing and confirming an Account", () => {
+  const router = (over: Partial<AccountCardDto> = {}) =>
+    card({ id: "router", name: "router", provider: "openai-compatible", baseUrl: "https://a.example/v1", canChange: true, ...over });
+  const field = (dialog: HTMLElement, name: string) => within(dialog).getByRole("textbox", { name }) as HTMLInputElement;
+  const fill = (dialog: HTMLElement, name: string, value: string) =>
+    fireEvent.change(field(dialog, name), { target: { value } });
+  const press = (dialog: HTMLElement, name: string) =>
+    act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name }));
+    });
+  const disabled = (dialog: HTMLElement, name: string) =>
+    (within(dialog).getByRole("button", { name }) as HTMLButtonElement).disabled;
+
+  it("offers Change… only where the server says so, and Confirm… beside an unfinished removal it may replace", async () => {
+    rig({ cards: [card({}), card({ id: "u", name: "u", state: "unfinished", action: "Finish removing", canChange: true })] });
+    await screen.findByRole("button", { name: "Confirm…" });
+    expect(screen.queryByRole("button", { name: "Change…" })).toBeNull();
+  });
+
+  it("shows both addresses and asks for no key when the address changes", async () => {
+    const { posts } = rig({
+      cards: [router()],
+      first: () => ({ sentence: "Changing router.", key: "kept", from: "a.example", to: "b.example" }),
+      confirmed: () => done("Changed router."),
+    });
+    const opener = await screen.findByRole("button", { name: "Change…" });
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = await screen.findByRole("dialog", { name: "Change router" });
+    expect(field(dialog, "Server URL").value).toBe("https://a.example/v1");
+    fill(dialog, "Server URL", "https://b.example/v1");
+    await press(dialog, "Continue");
+    expect(dialog.textContent).toContain("a.example");
+    expect(dialog.textContent).toContain("b.example");
+    expect(within(dialog).queryByLabelText("New key")).toBeNull();
+    fill(dialog, "Type router to confirm", "router");
+    expect(disabled(dialog, "Change"), "no yes").toBe(true);
+    fill(dialog, "Type yes to change it", "yes");
+    await press(dialog, "Change");
+    const body = { id: "router", provider: "openai-compatible", baseUrl: "https://b.example/v1", noKey: false, checkKey: true };
+    expect(posts.map((p) => [p.path, p.body])).toEqual([
+      ["/api/v1/accounts/change", body],
+      ["/api/v1/accounts/change", { ...body, confirmToken: TOKEN, typedId: "router", yes: true }],
+    ]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Change…" }));
+  });
+
+  it("takes a new key for another provider, empties it on a refusal and then keeps the check", async () => {
+    const { posts } = rig({
+      cards: [router()],
+      confirmed: () => refusal("key-refused", "That key was refused by Anthropic."),
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Change…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Change router" });
+    fireEvent.change(within(dialog).getByRole("combobox", { name: "Provider" }), { target: { value: "anthropic" } });
+    expect(within(dialog).queryByRole("textbox", { name: "Server URL" })).toBeNull();
+    await press(dialog, "Continue");
+    const key = within(dialog).getByLabelText("New key") as HTMLInputElement;
+    expect(key.type).toBe("password");
+    fireEvent.change(key, { target: { value: CANARY } });
+    fill(dialog, "Type router to confirm", "router");
+    fill(dialog, "Type yes to change it", "yes");
+    await press(dialog, "Change");
+    expect(posts[0]!.body).toEqual({ id: "router", provider: "anthropic", noKey: false, checkKey: true });
+    expect(posts[1]!.body.key).toBe(CANARY);
+    expect(within(dialog).getByRole("alert").textContent).toContain("That key was refused by Anthropic.");
+    expect((within(dialog).getByLabelText("New key") as HTMLInputElement).value).toBe("");
+    const check = within(dialog).getByRole("checkbox", { name: "Check the key with the provider" }) as HTMLInputElement;
+    expect([check.checked, check.disabled]).toEqual([true, true]);
+    expect(field(dialog, "Type yes to change it").value, "a new yes").toBe("");
+    expect(document.body.innerHTML).not.toContain(CANARY);
+  });
+
+  it("goes back to the first step, saying why, when the first call is refused", async () => {
+    rig({ cards: [router()], first: () => refusal("account-invalid", "Nothing would change.") });
+    fireEvent.click(await screen.findByRole("button", { name: "Change…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Change router" });
+    await press(dialog, "Continue");
+    expect(within(dialog).getByRole("alert").textContent).toBe("Nothing would change.");
+    expect(within(dialog).getByRole("button", { name: "Continue" })).toBeTruthy();
+  });
+
+  it("opens Confirm… at the sentence, and asks again for a server that needs no key", async () => {
+    const { posts } = rig({
+      cards: [router({ state: "not-confirmed", action: "Confirm…", canChange: false, onThisMac: true, key: null })],
+      first: (body) => ({ sentence: body.noKey === true ? "With no key." : "With a new key.", key: body.noKey === true ? "none" : "new" }),
+      confirmed: () => done("Confirmed router."),
+    });
+    expect((await screen.findByRole("list", { name: "Accounts" })).textContent).toContain("Not confirmed");
+    fireEvent.click(screen.getByRole("button", { name: "Confirm…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Confirm router" });
+    await waitFor(() => expect(dialog.textContent).toContain("With a new key."));
+    expect(within(dialog).getByLabelText("New key")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("checkbox", { name: "This server needs no key" }));
+    });
+    expect(dialog.textContent).toContain("With no key.");
+    expect(within(dialog).queryByLabelText("New key")).toBeNull();
+    fill(dialog, "Type router to confirm", "router");
+    fill(dialog, "Type yes to confirm it", "yes");
+    await press(dialog, "Confirm");
+    expect(posts.at(-1)!.body).toEqual({ id: "router", noKey: true, checkKey: true, confirmToken: TOKEN, typedId: "router", yes: true });
+  });
+});
+
+describe("moving the project's old Accounts file", () => {
+  const offer = (rollback: boolean) => ({ page: { migrate: { words: "The old file models/accounts.yaml waits.", rollback } } });
+  const entry = (id: string, newId: string | null) => ({ id, newId, destination: "api.anthropic.com", outcome: "unconfirmed", words: "Unconfirmed." });
+  const fill = (dialog: HTMLElement, name: string, value: string) =>
+    fireEvent.change(within(dialog).getByRole("textbox", { name }), { target: { value } });
+  const button = (dialog: HTMLElement, name: string) => within(dialog).getByRole("button", { name }) as HTMLButtonElement;
+
+  it("offers nothing when there is no old file and no backup", async () => {
+    rig({});
+    await screen.findByRole("list", { name: "Accounts" });
+    expect(screen.queryByRole("button", { name: "Migrate…" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Put the old file back…" })).toBeNull();
+  });
+
+  it("needs every id and a yes", async () => {
+    const { posts } = rig({
+      ...offer(false),
+      first: () => ({ sentence: "Moving two.", key: undefined, entries: [entry("a", null), entry("b", null)], typed: ["a", "b"] }),
+      confirmed: () => done("Moved."),
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Migrate…" }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(dialog.textContent).toContain("Moving two."));
+    fill(dialog, "Type a to confirm", "a");
+    fill(dialog, "Type yes to move it", "yes");
+    expect(button(dialog, "Migrate").disabled).toBe(true);
+    fill(dialog, "Type b to confirm", "b");
+    await act(async () => {
+      fireEvent.click(button(dialog, "Migrate"));
+    });
+    expect(posts.map((p) => [p.path, p.body])).toEqual([
+      ["/api/v1/accounts/migrate", { renames: [], rollback: false }],
+      ["/api/v1/accounts/migrate", { renames: [], rollback: false, confirmToken: TOKEN, typedIds: ["a", "b"], yes: true }],
+    ]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("asks for a new id on a clash, showing both destinations, and keeps it when it is refused", async () => {
+    const clash = refusal("account-clash", "Choose a new id.", { clashes: [{ id: "a", ours: "127.0.0.1:8080", theirs: "api.anthropic.com" }] });
+    const { posts } = rig({
+      ...offer(false),
+      first: (_, nth) =>
+        nth === 1
+          ? clash
+          : nth === 2
+            ? refusal("account-invalid", "That id is reserved.")
+            : { sentence: "Moving a.", key: undefined, entries: [entry("a", "a2")], typed: ["a2"] },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Migrate…" }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(dialog.textContent).toContain("127.0.0.1:8080"));
+    expect(dialog.textContent).toContain("api.anthropic.com");
+    expect(button(dialog, "Continue").disabled).toBe(true);
+    for (const id of ["ollama", "a2"]) {
+      fill(dialog, "New id for a", id);
+      await act(async () => {
+        fireEvent.click(button(dialog, "Continue"));
+      });
+      if (id === "ollama") expect(within(dialog).getByRole("alert").textContent).toBe("That id is reserved.");
+    }
+    expect(posts.at(-1)!.body).toEqual({ renames: [{ old: "a", new: "a2" }], rollback: false });
+    expect(within(dialog).getByRole("textbox", { name: "Type a2 to confirm" })).toBeTruthy();
+  });
+
+  it("goes on without a new id once the server says there is no clash any more", async () => {
+    const clash = refusal("account-clash", "Choose a new id.", { clashes: [{ id: "a", ours: "127.0.0.1:8080", theirs: "api.anthropic.com" }] });
+    const { posts } = rig({
+      ...offer(false),
+      first: (_, nth) =>
+        nth === 1
+          ? clash
+          : nth === 2
+            ? refusal("account-invalid", "'a' does not clash.")
+            : { sentence: "Moving a.", key: undefined, entries: [entry("a", null)], typed: ["a"] },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Migrate…" }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(dialog.textContent).toContain("127.0.0.1:8080"));
+    for (const id of ["a2", ""]) {
+      fill(dialog, "New id for a", id);
+      await act(async () => {
+        fireEvent.click(button(dialog, "Continue"));
+      });
+    }
+    expect(posts.at(-1)!.body).toEqual({ renames: [], rollback: false });
+    expect(dialog.textContent).toContain("Moving a.");
+  });
+
+  it("puts the old file back after the word and a yes", async () => {
+    const { posts } = rig({
+      ...offer(true),
+      first: () => ({ sentence: "Putting it back.", key: undefined, entries: [], typed: ["rollback"] }),
+      confirmed: () => done("Put back."),
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Put the old file back…" }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(dialog.textContent).toContain("Putting it back."));
+    fill(dialog, "Type rollback to confirm", "rollback");
+    fill(dialog, "Type yes to put it back", "yes");
+    await act(async () => {
+      fireEvent.click(button(dialog, "Put it back"));
+    });
+    expect(posts.at(-1)!.body).toEqual({ renames: [], rollback: true, confirmToken: TOKEN, typedIds: ["rollback"], yes: true });
   });
 });
 

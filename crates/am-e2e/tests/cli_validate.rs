@@ -346,7 +346,10 @@ fn the_legacy_accounts_fixture_fails_with_the_migrate_fix() {
     let (code, out, _) = validate(&["--template", path.to_str().unwrap()]);
     assert_eq!(code, 1, "{out}");
     has_finding_with_fix(&out, "models/accounts.yaml:1: ");
-    assert!(out.contains("agentic accounts migrate --project"), "{out}");
+    // Story 5.5b: the fix is on the Account card, no longer a command.
+    assert!(out.contains("Migrate"), "{out}");
+    assert!(out.contains("Models & Costs"), "{out}");
+    assert!(!out.contains("accounts migrate"), "{out}");
     assert!(out.contains("1 error"), "{out}");
 }
 

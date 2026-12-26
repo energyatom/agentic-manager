@@ -74,8 +74,9 @@ use axum::Router;
 use tokio::net::TcpListener;
 
 pub use accounts::{
-    AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, AddPlanned, KeyStep, NewKey,
-    RemoveAsk, RemovePlanned, ReplaceAsk, ReplacePlanned,
+    AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, AddPlanned, ChangeAsk, ChangeKey,
+    ChangePlanned, KeyStep, MigrateAsk, MigratePlanned, NewKey, RemoveAsk, RemovePlanned,
+    ReplaceAsk, ReplacePlanned,
 };
 pub use config_edit::{ConfigEditor, EditRefusal, EditRefusalKind};
 pub use events::{EventLog, watch_runs};

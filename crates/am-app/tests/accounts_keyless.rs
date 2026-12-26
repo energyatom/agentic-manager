@@ -10,8 +10,8 @@
 //!   answering, naming the Account and the address, and never reads as a
 //!   key problem or a cloud error;
 //! - Q2: `--no-key` takes `http://127.0.0.1:<port>` only;
-//! - Q5: a keyless `change` runs only on a terminal, with the typed id and
-//!   `yes`;
+//! - Q5: a keyless change needs the typed id and `yes` (on the card since
+//!   story 5.5b);
 //! - Q6: an Undo or a Restore that flips an Account's key state (either
 //!   way) is refused by the writer, writing nothing;
 //! - no Keychain call: a store that records every call sees no `get`,
@@ -62,6 +62,10 @@
 //!   change`, as 2.14's refusal of a move does.
 //!
 //! Written before the change.
+//!
+//! Story 5.5b (AD-15 *Retirement*): the words `change …` now drive the
+//! Account card's desk (`support/account_desk.rs`), and wherever a refusal
+//! named `agentic accounts change <id>` it names the card's `Confirm…`.
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
@@ -123,6 +127,9 @@ fn http_tools(id: &str, url: &str) -> String {
         "schema_version: 2\nmcp_servers:\n  - id: {id}\n    transport: http\n    url: {url}\n    version: 1.0.0\n    network: none\n    tools:\n      - name: list_notes\n        class: read\n"
     )
 }
+
+/// Story 5.5b: the card's button that confirms an Account.
+const CONFIRM: &str = "Confirm…";
 
 fn owner() -> Actor {
     Actor::Human {
@@ -348,15 +355,6 @@ impl Kit {
     /// An interactive terminal with `typed` ready at its prompts.
     fn typing(keychain: &Arc<FakeSecretStore>, typed: &[&str]) -> Kit {
         let kit = Kit::new(FakeTerminal::new(), keychain);
-        for line in typed {
-            kit.term.line(line);
-        }
-        kit
-    }
-
-    /// A pipe on stdin with `typed` ready (never read: refused first).
-    fn piped(keychain: &Arc<FakeSecretStore>, typed: &[&str]) -> Kit {
-        let kit = Kit::new(FakeTerminal::piped(), keychain);
         for line in typed {
             kit.term.line(line);
         }
@@ -1565,7 +1563,7 @@ async fn a_hand_edit_removing_secret_ref_from_a_keyed_remote_account_is_refused(
 
 /// Row 16: a keyless Account that an app write gave `secret_ref: llama`
 /// (with a key a removed Account left under the id) is refused before any
-/// Keychain read: `test` names `agentic accounts change llama`; the
+/// Keychain read: `test` names `llama` and the card's `Confirm…`; the
 /// directory answers no stamp; `list` says unconfirmed.
 #[tokio::test]
 async fn a_keyless_account_given_a_secret_ref_by_an_app_write_is_refused() {
@@ -1584,7 +1582,7 @@ async fn a_keyless_account_given_a_secret_ref_by_an_app_write_is_refused() {
     );
     assert!(wire.hops.is_empty(), "nothing sent: {:?}", wire.urls());
     assert!(
-        wire.sent.err.contains("agentic accounts change llama"),
+        wire.sent.err.contains(CONFIRM) && wire.sent.err.contains("llama"),
         "{}",
         wire.sent.all()
     );
@@ -1597,7 +1595,7 @@ async fn a_keyless_account_given_a_secret_ref_by_an_app_write_is_refused() {
 
     let (line, calls) = list_line(&env, &keychain, "llama").await;
     assert!(line.contains("unconfirmed"), "{line}");
-    assert!(line.contains("agentic accounts change llama"), "{line}");
+    assert!(line.contains(CONFIRM), "{line}");
     assert!(
         !line.contains(LEFTOVER_CANARY) && !line.contains("LEFT"),
         "{line}"
@@ -1742,40 +1740,17 @@ async fn a_keyless_address_change_stays_keyless_and_makes_no_keychain_call() {
     );
 }
 
-/// Owner addition Q5: a keyless change runs only on a terminal, with the
-/// typed name. From a pipe, an address change and a `--no-key`
-/// confirmation are refused before anything is read; on a terminal a wrong
-/// id, a missing `yes`, no answer in 2 minutes and Ctrl-C at the id each
-/// change nothing. No Keychain call in any of them.
+/// Owner addition Q5: a keyless change needs the typed name. A wrong id, a
+/// missing `yes`, no answer in 2 minutes and Ctrl-C at the id each change
+/// nothing. No Keychain call in any of them. (On the card since story 5.5b,
+/// so the pipe refusals went with the terminal.)
 #[tokio::test]
-async fn a_keyless_change_runs_only_on_a_terminal_with_the_typed_name() {
+async fn a_keyless_change_needs_the_typed_name_and_a_yes() {
     let env = env();
     let keychain = FakeSecretStore::with("spare", LEFTOVER_CANARY);
     add_keyless(&env, &keychain, "llama", LOOP).await;
     listed_loopback(&env, "spare");
     let before = env.state();
-
-    for args in [
-        vec!["change", "llama", "--base-url", LOOP_9090],
-        vec!["change", "spare", "--no-key"],
-    ] {
-        let kit = Kit::piped(&keychain, &[args[1], YES]);
-        let ran = kit.run(&env, &args).await;
-        assert_eq!(ran.code, 1, "{args:?}: {}", ran.all());
-        assert!(
-            ran.err.contains("interactive terminal"),
-            "{args:?}: {}",
-            ran.all()
-        );
-        assert!(
-            ran.err.contains("accounts change"),
-            "{args:?}: {}",
-            ran.all()
-        );
-        assert_eq!(kit.term.reads(), 0, "{args:?}");
-        assert!(kit.calls().is_empty(), "{args:?}: {:?}", kit.calls());
-        assert_eq!(env.state(), before, "{args:?}");
-    }
 
     for args in [
         vec!["change", "llama", "--base-url", LOOP_9090],
@@ -1981,7 +1956,11 @@ async fn no_key_is_refused_on_a_keyed_address_change_and_for_a_remote_endpoint()
         let kit = Kit::typing(&keychain, &[args[1], YES, NEW_CANARY]);
         let ran = kit.run(&env, &args).await;
         assert_eq!(ran.code, 1, "{args:?}: {}", ran.all());
-        assert!(ran.err.contains("--no-key"), "{args:?}: {}", ran.all());
+        assert!(
+            ran.err.to_lowercase().contains("no key"),
+            "{args:?}: {}",
+            ran.all()
+        );
         assert_eq!(kit.term.reads(), 0, "{args:?}: before any prompt");
         assert!(kit.calls().is_empty(), "{args:?}: {:?}", kit.calls());
         assert_eq!(env.state(), before, "{args:?}: nothing written");
@@ -2043,14 +2022,14 @@ async fn a_keyed_first_confirmation_writes_the_secret_ref_the_file_lacked() {
 /// Row 24 and owner addition Q6, through the commands: the History entry of
 /// a keyless confirmation (which removed `secret_ref`) and of a keyed one
 /// (which added it) can be neither undone nor restored past: the writer
-/// refuses, naming `agentic accounts change`, and writes nothing. Both
+/// refuses, naming the Account card, and writes nothing. Both
 /// directions of a key-state change; each Undo or Restore differs from the
 /// file only in that one Account's `secret_ref` line.
 #[tokio::test]
 async fn undo_or_restore_that_flips_a_key_state_is_refused() {
     type Act<'a> =
         Box<dyn Fn(&am_config::ConfigWriter) -> Result<HistoryEntry, am_config::WriteError> + 'a>;
-    /// Each act is refused naming `agentic accounts change`, and writes
+    /// Each act is refused naming the Account card, and writes
     /// nothing; one writer (one hold of the user lock) per act.
     fn refused(env: &Env, acts: Vec<(&str, Act<'_>)>) {
         for (what, act) in acts {
@@ -2059,7 +2038,8 @@ async fn undo_or_restore_that_flips_a_key_state_is_refused() {
             let result = act(&env.user_writer());
             let err = result.expect_err(what);
             assert!(
-                err.to_string().contains("agentic accounts change"),
+                err.to_string()
+                    .contains("the Account card in Models & Costs"),
                 "{what}: {err}"
             );
             assert_eq!(env.user_text(), text, "{what}: nothing written");
@@ -2172,9 +2152,9 @@ async fn refusal_forms(
 }
 
 /// K1 (C1, S1; matrix row 14): a keyed Account whose `secret_ref` an app
-/// write removed. Every form of the refusal names `agentic accounts change
-/// router` first (before the line it restores), still holds `secret_ref:
-/// router`, and gives no hand-edit advice.
+/// write removed. Every form of the refusal names the card's `Confirm…`
+/// first (before the line it restores), still holds `secret_ref: router`,
+/// and gives no hand-edit advice.
 #[tokio::test]
 async fn row_14s_words_name_change_first_and_give_no_hand_edit_advice() {
     let env = env();
@@ -2183,9 +2163,9 @@ async fn row_14s_words_name_change_first_and_give_no_hand_edit_advice() {
     env.app_write_secret_ref("router", false);
 
     for (what, words) in refusal_forms(&env, &keychain, "router").await {
-        let change = words.find("agentic accounts change router");
+        let change = words.find(CONFIRM);
         let line = words.find("secret_ref: router");
-        assert!(change.is_some(), "{what}: names change: {words}");
+        assert!(change.is_some(), "{what}: names Confirm…: {words}");
         assert!(
             line.is_some(),
             "{what}: holds `secret_ref: router`: {words}"
@@ -2196,8 +2176,8 @@ async fn row_14s_words_name_change_first_and_give_no_hand_edit_advice() {
 }
 
 /// K1 (C2, S1; matrix row 16): a keyless Account an app write gave
-/// `secret_ref: llama`. Every form of the refusal says that `agentic
-/// accounts change llama` confirms it keyless again (removing the line),
+/// `secret_ref: llama`. Every form of the refusal says that `Confirm…` on
+/// the card confirms it keyless again (removing the line),
 /// and that giving it a key means removing it and adding it again without
 /// `--no-key`; it no longer says that `change` confirms it with a key, and
 /// gives no hand-edit advice.
@@ -2210,7 +2190,8 @@ async fn row_16s_words_say_change_confirms_it_keyless_and_how_to_give_it_a_key()
 
     for (what, words) in refusal_forms(&env, &keychain, "llama").await {
         for part in [
-            "agentic accounts change llama",
+            CONFIRM,
+            "llama",
             "keyless",
             "Account card in Models & Costs",
             "remove",
@@ -2218,8 +2199,8 @@ async fn row_16s_words_say_change_confirms_it_keyless_and_how_to_give_it_a_key()
             assert!(words.contains(part), "{what}: says {part}: {words}");
         }
         assert!(
-            !words.contains("with a key: `agentic accounts change"),
-            "{what}: change never gives it a key: {words}"
+            !words.contains("accounts change"),
+            "{what}: no command does it: {words}"
         );
         assert_no_hand_edit_advice(&words, what);
         assert!(!words.contains(LEFTOVER_CANARY), "{what}: {words}");

@@ -63,6 +63,7 @@
 
 .account-dot[data-state="no-model"],
 .account-dot[data-state="unfinished"],
+.account-dot[data-state="not-confirmed"],
 .account-dot[data-state="not-in-file"] {
   background: var(--warn-dot);
 }
@@ -99,6 +100,7 @@
 
 .account-words[data-state="no-model"],
 .account-words[data-state="unfinished"],
+.account-words[data-state="not-confirmed"],
 .account-words[data-state="not-in-file"] {
   color: var(--warn);
 }
@@ -111,7 +113,13 @@
 .account-actions {
   display: flex;
   gap: var(--space-2);
+  flex-wrap: wrap;
   margin-top: auto;
+}
+
+/* The open project's old Accounts file (story 5.5b). */
+.account-offer {
+  margin-bottom: var(--space-3);
 }
 
 .account-check {

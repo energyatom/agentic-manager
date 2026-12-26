@@ -2550,21 +2550,26 @@ async fn add_refuses_a_base_url_outside_the_two_accepted_forms() {
     assert!(audit_line_of_kind(&env.audit(), "account_added").is_empty());
 }
 
-/// The usage text names the three providers and `--base-url` (of `change`),
-/// and neither retired verb nor its flags (story 5.5a); a `--base-url` with
-/// no value is bad usage (exit 2), not an unknown option.
+/// The usage text names no retired verb and none of their flags (stories
+/// 5.5a and 5.5b: a provider and an address are the card's); a `change` with
+/// `--base-url` is bad usage (exit 2) naming the card.
 #[tokio::test]
-async fn usage_names_the_three_providers_and_the_base_url() {
+async fn usage_names_no_retired_verb_or_flag() {
     let env = env();
     let root = env.usual(&[]);
     let kit = Kit::new(FakeTerminal::new());
 
     let ran = kit.run(&env, &root, &["frobnicate"]).await;
     assert_eq!(ran.code, 2, "{}", ran.all());
-    for word in ["anthropic", "openai", "openai-compatible", "--base-url"] {
-        assert!(ran.err.contains(word), "usage names {word}: {}", ran.err);
-    }
-    for retired in ["accounts add", "accounts remove", "--force", "--keep-key"] {
+    // Story 5.5b: a provider and an address are given on the Account card.
+    for retired in [
+        "accounts add",
+        "accounts remove",
+        "accounts migrate",
+        "--provider",
+        "--force",
+        "--keep-key",
+    ] {
         assert!(
             !ran.err.contains(retired),
             "usage names {retired}: {}",
@@ -2576,10 +2581,9 @@ async fn usage_names_the_three_providers_and_the_base_url() {
         .run(&env, &root, &["change", "cloud2", "--base-url"])
         .await;
     assert_eq!(ran.code, 2, "{}", ran.all());
-    assert!(ran.err.contains("usage: agentic accounts"), "{}", ran.err);
     assert!(
-        !ran.err.contains("unknown option"),
-        "`--base-url` is an option of `accounts change`: {}",
+        ran.err.contains("the Account card in Models & Costs"),
+        "{}",
         ran.err
     );
     assert_eq!(kit.term.reads(), 0);

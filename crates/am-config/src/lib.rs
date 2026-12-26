@@ -119,9 +119,9 @@ pub use writer::FailPoint;
 #[cfg(feature = "test-support")]
 pub use writer::create_project_from_template_with;
 pub use writer::{
-    ConfigCreate, ConfigEdit, ConfigIdentityAssign, ConfigWriter, EditOp, ReconcileReport, SAID,
-    WriteError, canonical_bytes, config_files, create_project_from_template, seed_project_id,
-    set_every_seat_model, set_seat_models, sha256_hex,
+    ConfigCreate, ConfigEdit, ConfigIdentityAssign, ConfigWriter, EditOp, LocalAccounts,
+    ReconcileReport, SAID, WriteError, canonical_bytes, config_files, create_project_from_template,
+    seed_project_id, set_every_seat_model, set_seat_models, sha256_hex,
 };
 
 use finding::Report;
@@ -822,15 +822,12 @@ impl Loader {
                 // Story 2.12 (AD-17): Accounts belong to this Mac. The old
                 // per-project file is an error and is never parsed, so
                 // nothing in it declares an Account or reaches a key.
-                let project = self.places.project.display().to_string();
                 self.report(&rel).error(
                     1,
                     format!(
                         "{LEGACY_ACCOUNTS_FILE} holds Accounts, which now live on this Mac (one list for every project), not in a project; this file is not read"
                     ),
-                    format!(
-                        "move them to this Mac's Accounts with `agentic accounts migrate --project {project}`, which removes this file"
-                    ),
+                    "open the project and move them to this Mac's Accounts with Migrate… on the Account card in Models & Costs, which removes this file",
                 );
                 continue;
             }

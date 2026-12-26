@@ -1,9 +1,9 @@
 //! Story 2.13 (AD-15 *Migrate*, AD-16, AD-17 *Old project files*): what
-//! `agentic accounts migrate` needs from the config files.
+//! *Migrate…* on the Account card (story 5.5b) needs from the config files.
 //!
 //! - [`ConfigMigration`] is the one command that moves a project's old
 //!   `models/accounts.yaml` out: its [`MigrationStep`]s rename an Account id
-//!   in this project's references (`--as <old>=<new>`) and remove that one
+//!   in this project's references (a new id, on a clash) and remove that one
 //!   file. [`crate::ConfigWriter::apply_migration`] applies every step or
 //!   none, for the owner only; removal is reachable only there, and only
 //!   for `models/accounts.yaml`.
@@ -47,7 +47,7 @@ pub enum MigrationStep {
     /// was shown), an empty set included. When given, the migration is
     /// refused with nothing written if the renames planned from disk would
     /// write any file outside it, or a file in it no longer holds its
-    /// bytes. `agentic accounts migrate` always gives it.
+    /// bytes. The card's *Migrate…* always gives it.
     Expects { files: BTreeMap<String, String> },
 }
 

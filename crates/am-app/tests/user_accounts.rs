@@ -780,9 +780,9 @@ async fn an_unreachable_project_is_named_and_refuses_a_remove() {
 }
 
 /// Child of the owner: a reachable project enables a stdio MCP server, so
-/// `change` is refused naming that project; `test` still runs. Story 5.5a:
-/// `add` and `remove` are the card's and are not refused over it
-/// (accounts_change.rs, accounts_cli.rs).
+/// `change --new-key` is refused naming that project; `test` still runs.
+/// Stories 5.5a and 5.5b: `add`, `remove` and every other `change` are the
+/// card's and are not refused over it (accounts_change.rs, accounts_cli.rs).
 #[tokio::test]
 async fn a_project_with_an_owner_child_refuses_change_but_not_test() {
     let env = env();
@@ -800,9 +800,7 @@ async fn a_project_with_an_owner_child_refuses_change_but_not_test() {
     let kit = Kit::with_secrets(FakeTerminal::new(), keychain.clone());
     kit.term.line("cloud");
     kit.term.line(CANARY);
-    let ran = kit
-        .run(&env, &["change", "cloud", "--provider", "openai"])
-        .await;
+    let ran = kit.run(&env, &["change", "cloud", "--new-key"]).await;
     assert_ne!(ran.code, 0, "{}", ran.all());
     assert!(ran.all().contains("stdio MCP server"), "{}", ran.all());
     assert!(
@@ -1169,9 +1167,10 @@ fn an_old_project_file_fails_validate_with_the_migrate_fix() {
         assert_eq!(code, 1, "{args:?}: {out}");
         assert!(out.contains("models/accounts.yaml:1:"), "{args:?}: {out}");
         assert!(
-            out.contains("agentic accounts migrate --project"),
+            out.contains("Migrate") && out.contains("the Account card in Models & Costs"),
             "{args:?}: {out}"
         );
+        assert!(!out.contains("accounts migrate"), "{args:?}: {out}");
     }
 }
 

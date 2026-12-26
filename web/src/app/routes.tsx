@@ -59,10 +59,11 @@ export const ROUTES: AppRoute[] = [
     path: "/models",
     label: "Models & Costs",
     // Read again after a Reload, and when a file changed or was put back.
-    render: ({ api, waiter, edits, outside }) => (
+    render: ({ api, waiter, edits, outside, refreshHold }) => (
       <AccountsPage
         api={api}
         waiter={waiter}
+        onHold={() => refreshHold()}
         revision={`${edits.getSnapshot().revision} ${outside?.files.join() ?? ""}`}
       />
     ),
