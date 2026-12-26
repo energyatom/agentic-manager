@@ -23,7 +23,7 @@ deferred:
     location: >-
       crates/am-app/src/gate.rs (go_on)
     severity: low
-source_seal: 4119e49b7bc943b32ff77ec487ce5f4a2dab0acb697d8fbe688b963df98e0481
+source_seal: f098e217928911554a7d4b9d272556b8256a9c437cf1e5c2ec0e310c09009e4d
 ---
 
 <intent-contract>
@@ -40,9 +40,8 @@ source_seal: 4119e49b7bc943b32ff77ec487ce5f4a2dab0acb697d8fbe688b963df98e0481
 
 Oneshot: about 50 lines of code, in `am-app` alone.
 
-- The answer loop never queues a Draft when golden-local asks, so the Drafts open at the gate neither ring nor stand before it. Items the run waits at are asked first, then a Failure or Proposal.
-- A Failure or Proposal holds no run. golden-local still asks about it, as story 57 does, but without the bell: the ticket rings only for an item the run waits at. The line that says there is no time limit is still shown.
-- A succeeded run with a Failure or Proposal left open exits 1 also when the owner skipped it. Until now only an ended wait did; a skip exited 0. The ticket says exit 1 "when anything other than a Draft still waits".
+- The answer loop never queues a Draft when golden-local asks, so the Drafts open at the gate neither ring nor stand before it.
+- Owner, 2026-12-26, on the PR's two open questions: golden-local does not ask about a Failure or Proposal either (they hold no run). When the run succeeded and one is open, it exits 1 and names it. So only items a run waits at are asked, and each rings. This replaces the first build, which asked about them without the bell.
 - "Still waits" is read over the whole scratch project, which holds only this golden run and what it started.
 - The register row DR-462 is closed already, by Sofia.
 
@@ -84,6 +83,25 @@ The plan was reopened on 2026-12-26: the owner decided that DR-480 is fixed in t
 error: test run failed
 ```
 
+### Red run, a Failure or Proposal is not asked
+
+The plan was reopened again on 2026-12-26 for the owner's answer. Before the change under `src/` (ids, paths and the Review's text cut):
+
+`CARGO_TARGET_DIR=~/cargo-target/s458 cargo nextest run -p am-app --test golden_local a_finished_run_with`
+
+```
+        FAIL [   0.683s] (1/2) am-app::golden_local a_finished_run_with_another_kind_of_item_open_exits_one_and_names_it
+    panicked at crates/am-app/tests/golden_local.rs:2935:5:
+    assertion `left == right` failed:
+    Failure item ...
+    golden-local waits for your answer with no time limit; Ctrl-C ends it.
+    Type d to dismiss it, or s to skip: Dismissed by You (Reviewer).
+      left: 2
+     right: 1
+     Summary [   0.833s] 2 tests run: 1 passed, 1 failed, 43 skipped
+error: test run failed
+```
+
 ## Review Triage Log
 
 ### 2026-12-26 — Review pass
@@ -111,13 +129,15 @@ error: test run failed
 ## Auto Run Result
 
 - Summary: golden-local never asks about a Draft. A succeeded run with only Drafts open exits 0 and names each with the command that dismisses it; any other open item exits 1 and is named. The bell rings only for an item a run waits at. `agentic gate` on its own is unchanged.
-- Files: `crates/am-app/src/gate.rs` (Drafts left out, held items first, the bell), `crates/am-app/src/golden_local.rs` (the endings), `crates/am-app/tests/golden_local.rs` (one new test, one rewritten, two changed), `docs/3.13-golden-local-checklist.md` (section 3).
+- Files: `crates/am-app/src/gate.rs` (only items a run waits at are asked, the bell), `crates/am-app/src/golden_local.rs` (the endings), `crates/am-app/tests/golden_local.rs` (one new test, one rewritten, two changed), `docs/3.13-golden-local-checklist.md` (section 3).
 - Review: one pass, 2 findings, both low: 1 patched, 1 deferred. Follow-up review recommended: false (patched: high 0, medium 0, low 1).
 - Verification: the three test files above and `gate_budget_ask`, all passed after the review fix; clippy passed on `am-app` before it. git's pre-commit runs `just check` on the commit.
 - DR-480 (added on the owner's decision): when an error came although the run succeeded and nothing but Drafts waits, golden-local lists the Drafts, says that the run succeeded and that the error is above, and still exits 1. One new test, `a_gate_error_after_a_succeeded_run_does_not_say_the_run_failed`. It covers the late interrupt without Drafts open, and simulates it without a real signal; the hand-off error has no test. One verify pass: 5 low findings, 2 patched, 1 deferred, 2 rejected.
+- Failures and Proposals (owner, 2026-12-26): golden-local no longer asks about them; a succeeded run with one open exits 1 and names it. `a_finished_run_with_another_kind_of_item_open_exits_one_and_names_it` was rewritten for it, with a Failure; no test has a Proposal open. All 107 tests of the four files pass, and clippy on `am-app`. No further review pass was run on this change.
 - Residual risk: no test uses a real terminal or model; the owner's next golden-local run is that check.
 
 ## Finishes
 
 - finished 2026-12-26T06:30:35Z, source 4b5e87327499
 - finished 2026-12-26T13:30:33Z, source 4119e49b7bc9
+- finished 2026-12-26T16:04:40Z, source f098e2179289

@@ -2911,55 +2911,42 @@ impl am_domain::Terminal for FailureBeside {
     }
 }
 
-/// Story 4.58: a succeeded run with an item other than a Draft still open
-/// exits 1 and names it, whether the owner ended the wait there or skipped
-/// it. That item is asked after the gate, with no bell: the run does not wait
-/// at it. Dismissed, golden-local ends well.
+/// Story 4.58 (owner, 2026-12-26): a succeeded run with an item other than a
+/// Draft still open exits 1 and names it, without asking about it: only the
+/// gate the run waits at is asked, and rings. The item stays open.
 #[tokio::test]
 async fn a_finished_run_with_another_kind_of_item_open_exits_one_and_names_it() {
-    for (what, answer) in [
-        ("the end of input", None),
-        ("skipped", Some("s")),
-        ("dismissed", Some("d")),
-    ] {
-        let env = env();
-        let term = FakeTerminal::new();
-        term.line("a");
-        if let Some(line) = answer {
-            term.line(line);
-        }
-        let mut ctx = env.on_fakes(&term, &Model::new());
-        ctx.terminal = Box::new(FailureBeside {
-            term: term.clone(),
-            scratch: env.scratch.clone(),
-            places: env.places.clone(),
-            done: false.into(),
-        });
+    let env = env();
+    let term = FakeTerminal::new();
+    term.line("a");
+    // Any later prompt would take this answer.
+    term.line("d");
+    let mut ctx = env.on_fakes(&term, &Model::new());
+    ctx.terminal = Box::new(FailureBeside {
+        term: term.clone(),
+        scratch: env.scratch.clone(),
+        places: env.places.clone(),
+        done: false.into(),
+    });
 
-        let ran = env.gated(ctx).await;
+    let ran = env.gated(ctx).await;
 
-        let shown = term.shown();
-        assert_eq!(term.reads(), 2, "{what}: {shown}");
-        let review = shown.find("Review item ").expect("the gate was asked");
-        let failure = shown.find("Failure item ").expect("the Failure was asked");
-        assert!(review < failure, "{what}: {shown}");
-        assert_eq!(bells(&term), 1, "{what}: {shown}");
-        no_limit(&term);
-        let open = env.open(&ran.scratch(), "failure");
-        if what == "dismissed" {
-            assert_eq!(ran.code, 0, "{}", ran.all());
-            assert!(open.is_empty(), "{open:?}");
-            continue;
-        }
-        assert_eq!(ran.code, 1, "{what}: {}", ran.all());
-        let last = ran.err.lines().last().unwrap_or_default();
-        let id = &open[0];
-        let words = format!("the run succeeded, and Failure item {id} still waits");
-        assert!(last.contains(&words), "{what}: {}", ran.all());
-        let command = format!("`agentic gate {id} --project ");
-        assert!(last.contains(&command), "{what}: {}", ran.all());
-        assert!(!ran.all().contains(FAILED), "{what}: {}", ran.all());
-    }
+    let shown = term.shown();
+    assert_eq!(term.reads(), 1, "{shown}");
+    assert!(shown.contains("Review item "), "{shown}");
+    assert!(!shown.contains("Failure item "), "{shown}");
+    assert_eq!(bells(&term), 1, "{shown}");
+    no_limit(&term);
+    let open = env.open(&ran.scratch(), "failure");
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    let last = ran.err.lines().last().unwrap_or_default();
+    let id = &open[0];
+    let words = format!("the run succeeded, and Failure item {id} still waits");
+    assert!(last.contains(&words), "{}", ran.all());
+    let command = format!("`agentic gate {id} --project ");
+    assert!(last.contains(&command), "{}", ran.all());
+    assert!(!ran.all().contains(FAILED), "{}", ran.all());
 }
 
 /// DR-480: an interrupt that arrives while the run's last step is working,

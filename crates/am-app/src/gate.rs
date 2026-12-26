@@ -102,9 +102,9 @@ const WAITS: &str = "golden-local waits for your answer with no time limit; Ctrl
 
 /// Story 4.57 (DR-451): how `agentic golden-local` asks, kept across its
 /// [`gate_by_ref`] calls. A session that has it reads every prompt with no
-/// time limit and shows [`WAITS`] once per item; it holds only a scratch
-/// copy, so nobody else waits for its lock. Story 4.58 (DR-462): it never
-/// asks about a Draft, and rings only for an item that [`holds_run`].
+/// time limit, and rings and shows [`WAITS`] once per item; it holds only a
+/// scratch copy, so nobody else waits for its lock. Story 4.58 (DR-462;
+/// owner, 2026-12-26): it asks only about an item that [`holds_run`].
 #[derive(Default)]
 pub(crate) struct Waiting {
     /// The items [`WAITS`] was shown for.
@@ -370,7 +370,6 @@ async fn session(
         err,
         code: EXIT_OK,
         current: String::new(),
-        held: false,
         watcher: &watcher,
     };
     gate.decide_all(only).await
@@ -695,8 +694,6 @@ struct Gate<'a> {
     code: i32,
     /// The item being shown, for the time-out line.
     current: String,
-    /// Story 4.58: whether a run waits at the item being shown.
-    held: bool,
     /// Story 3.11 review R2: the stop watcher, whose token every run this
     /// gate continues is driven under.
     watcher: &'a crate::stop_watch::Watcher,
@@ -765,7 +762,7 @@ impl Gate<'_> {
     }
 
     /// One typed line, within the idle limit (golden-local has none, and
-    /// rings before the first prompt of an item a run waits at); `Err` is the
+    /// rings before an item's first prompt); `Err` is the
     /// code the command ends with, after saying why. What was typed ahead of the prompt is
     /// dropped first (review R9), and only a line ended by Return answers
     /// (R11: a partial line then the end of input is `Closed`).
@@ -785,9 +782,7 @@ impl Gate<'_> {
         let limit = match self.waiting.as_deref_mut() {
             Some(waiting) => {
                 if waiting.told.insert(self.current.clone()) {
-                    if self.held {
-                        self.ctx.terminal.show(BELL);
-                    }
+                    self.ctx.terminal.show(BELL);
                     self.ctx.terminal.show(WAITS);
                 }
                 None
@@ -894,11 +889,9 @@ impl Gate<'_> {
         items.sort_by(|a, b| {
             (urgency(a.kind), &a.created_at).cmp(&(urgency(b.kind), &b.created_at))
         });
-        // Story 4.58: golden-local asks first where a run waits, and never
-        // about a Draft.
+        // Story 4.58: golden-local asks only where a run waits.
         if self.waiting.is_some() {
-            items.retain(|i| i.kind != InboxKind::Draft);
-            items.sort_by_key(|i| !holds_run(i.kind));
+            items.retain(|i| holds_run(i.kind));
         }
         Ok(items.into_iter().map(|i| i.id).collect())
     }
@@ -909,7 +902,8 @@ impl Gate<'_> {
         }
         let mut queue = self.open_items(only)?;
         if queue.is_empty() {
-            // golden-local's queue leaves out the Drafts, which may be open.
+            // golden-local's queue leaves out the items no run waits at,
+            // which may be open.
             if self.waiting.is_none() {
                 self.show("No Inbox item is open.\n");
             }
@@ -939,7 +933,6 @@ impl Gate<'_> {
         queue: &mut VecDeque<String>,
     ) -> Result<Next, String> {
         self.current = item.id.clone();
-        self.held = holds_run(item.kind);
         let run = reader
             .run(&item.run_id)
             .map_err(|e| e.to_string())?
