@@ -3,8 +3,9 @@
 //! `just release-check` can tell whether the commit about to be tagged was
 //! tried. It is one owner-only JSON file per commit,
 //! [`am_domain::AppDataLayout::golden_record`], and holds exactly: `sha`,
-//! `clean`, `model`, `run_id`, `result` (`pass` or `fail`) and `repairs`
-//! (per step). It never holds a key, a prompt, an answer or a path.
+//! `clean`, `template` (its path in this repository), `workflow`, `model`,
+//! `run_id`, `result` (`pass` or `fail`) and `repairs` (per step). It never
+//! holds a key, a prompt, an answer or a path of this Mac.
 //! `fixtures/golden-local/record.json` is the example both sides' tests read.
 
 use std::collections::BTreeMap;
@@ -72,6 +73,9 @@ pub(crate) struct Outcome<'a> {
     /// The state when it ended, if it could be read.
     pub end: Option<SourceState>,
     pub model: &'a str,
+    /// The template folder, resolved ([`in_repository`] shortens it).
+    pub template: &'a Path,
+    pub workflow: &'a str,
     pub run_id: &'a str,
     pub passed: bool,
 }
@@ -135,6 +139,17 @@ fn name(step: &am_store::StepRow) -> String {
     }
 }
 
+/// `template` by its path in this repository, so the record names no folder
+/// of this Mac.
+fn in_repository(template: &Path) -> Result<String, String> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .ok()
+        .and_then(|repo| Some(template.strip_prefix(repo).ok()?.to_str()?.to_string()))
+        .ok_or_else(|| "the template is not in this repository".to_string())
+}
+
 /// Writes the record of `outcome`, replacing an older one of that commit;
 /// the repairs are read from the run's journal at `state_db`.
 pub(crate) fn write(
@@ -146,6 +161,8 @@ pub(crate) fn write(
         .map_err(|e| format!("the run's repairs cannot be read: {e}"))?;
     let record = serde_json::json!({
         "sha": outcome.start.sha,
+        "template": in_repository(outcome.template)?,
+        "workflow": outcome.workflow,
         "clean": outcome.start.clean && outcome.end.as_ref() == Some(outcome.start),
         "model": outcome.model,
         "run_id": outcome.run_id,

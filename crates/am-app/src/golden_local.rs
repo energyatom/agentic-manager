@@ -95,8 +95,8 @@ const MAX_GATES: usize = 8;
 const USAGE: &str = "usage: agentic golden-local <template folder> <workflow> [--seed-rows <file>] [--record]  (run it in a terminal)";
 
 /// The option asking for the run's record (story 4.13). `just golden-local`
-/// alone passes it: the record does not name the workflow, so a run of
-/// another one must not leave a pass unasked.
+/// alone passes it. The record names its template and workflow; which one
+/// counts for a release is `release-check`'s to say.
 const RECORD_OPTION: &str = "--record";
 
 /// The option naming the seed file (story 4.21).
@@ -489,6 +489,8 @@ async fn golden_run(
                 start,
                 end: source().ok(),
                 model: if one_model { &model } else { &models },
+                template,
+                workflow,
                 run_id: &run_id,
                 passed,
             },

@@ -5,8 +5,8 @@
 //! Every check runs even after one failed, the quick ones first:
 //! 1. HEAD is `origin/main` as last pulled, and no tracked file is changed
 //!    (untracked files, such as `.claude/worktrees/`, do not count);
-//! 2. the owner's golden-local record of HEAD ([`RECORDS`]) is a pass on
-//!    [`MODEL`] from unchanged files, at most one repair per step;
+//! 2. the owner's golden-local record of HEAD ([`RECORDS`]) is a pass of
+//!    [`WORKFLOW`] of [`TEMPLATE`] on [`MODEL`] from unchanged files, at most one repair per step;
 //! 3. the deferred register's release mode at gate 4.13;
 //! 4. `just check`;
 //! 5. every test file of am-e2e's `tests/trust/` and `tests/engine/`, found
@@ -33,7 +33,13 @@ const MODEL: &str = "qwen3.5:9b";
 /// Where golden-local leaves its records, under HOME
 /// (`AppDataLayout::golden_records`; v0.1 is macOS only, AD-47).
 const RECORDS: &str = "Library/Application Support/agentic-manager/golden-local";
-const FIELDS: [&str; 6] = ["sha", "clean", "model", "run_id", "result", "repairs"];
+const FIELDS: [&str; 8] = [
+    "sha", "clean", "template", "workflow", "model", "run_id", "result", "repairs",
+];
+/// The one run that counts: this workflow of this template (owner,
+/// 2026-12-27); golden-local records any shipped template's workflow.
+const TEMPLATE: &str = "templates/samples/company-a";
+const WORKFLOW: &str = "f1";
 /// The owner's steps; the golden-local command is read from here, as its
 /// variables are named only by golden-local itself.
 const OWNER_CHECK: &str = "docs/owner-checks/4-13-v0-1-release.md";
@@ -213,7 +219,12 @@ fn tree(root: &Path, head: &str) -> Vec<String> {
             files
                 .lines()
                 .filter(|l| l.starts_with(|c: char| c == 'S' || c.is_ascii_lowercase()))
-                .map(|l| format!("tracked file hidden from git status: {}", &l[2..])),
+                .map(|l| {
+                    format!(
+                        "tracked file hidden from git status: {} (show it with `git update-index --no-assume-unchanged` or `--no-skip-worktree`)",
+                        &l[2..]
+                    )
+                }),
         ),
         Err(why) => found.push(why),
     }
@@ -350,6 +361,19 @@ fn record(head: &str) -> (Option<String>, Vec<String>) {
         Some(true) => None,
         Some(false) => Some("the record was made with changed tracked files".into()),
     });
+    match (words("template"), words("workflow")) {
+        (Some(TEMPLATE), Some(WORKFLOW)) => {}
+        (Some(template), Some(workflow)) => say(Some(format!(
+            "the record is of workflow {workflow} of {template}, not {WORKFLOW} of {TEMPLATE}"
+        ))),
+        (template, workflow) => {
+            for (field, value) in [("template", template), ("workflow", workflow)] {
+                if value.is_none() {
+                    say(odd(field));
+                }
+            }
+        }
+    }
     say(match words("model") {
         None => odd("model"),
         Some(MODEL) => None,

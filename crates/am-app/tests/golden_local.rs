@@ -3260,6 +3260,14 @@ async fn a_pass_leaves_an_owner_only_record_of_the_commit() {
     );
     assert_eq!(record["sha"], SHA);
     assert_eq!(record["clean"], true);
+    // The template by its path in the repository, never this Mac's.
+    let template = sample()
+        .strip_prefix(am_testkit::repo_root())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(record["template"], template);
+    assert_eq!(record["workflow"], flow());
     assert_eq!(record["model"], DEFAULT_MODEL);
     assert_eq!(record["result"], "pass");
     let root = ran.scratch();

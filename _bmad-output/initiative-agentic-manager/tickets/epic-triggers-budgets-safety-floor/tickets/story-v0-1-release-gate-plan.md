@@ -16,7 +16,7 @@ followup_review_recommended: false
 context: []
 warnings: []
 deferred: []
-source_seal: 13df9c256a3dfc07201bc9e5253cae199e7951672101ca1b0287ed72eb6a8f51
+source_seal: 5a2e392509dbcfd6f37c7bcb0c7874039676f7325851ed0c95626a3c9d30600d
 ---
 
 <intent-contract>
@@ -29,7 +29,7 @@ source_seal: 13df9c256a3dfc07201bc9e5253cae199e7951672101ca1b0287ed72eb6a8f51
 
 ## Boundaries & Constraints
 
-**Always:** release-check runs every check even after one failed; it reads the test directories, never a list; every check compares with HEAD of the repository it runs in; the record holds only sha, clean, model, run id, result and repairs per step.
+**Always:** release-check runs every check even after one failed; it reads the test directories, never a list; every check compares with HEAD of the repository it runs in; the record holds only sha, clean, template, workflow, model, run id, result and repairs per step.
 
 **Never:** release-check never runs golden-local, calls a model, opens the Keychain, uses the network itself, makes or pushes a tag, edits the register or takes any option. No agent runs golden-local. No workflow file, dependency, planning document or register edit. No test writes to the real `~/Library`. No department vocabulary in `crates/`.
 
@@ -41,7 +41,7 @@ source_seal: 13df9c256a3dfc07201bc9e5253cae199e7951672101ca1b0287ed72eb6a8f51
 | Untracked files | `.claude/worktrees/x` | still passes | none |
 | Tree | changed tracked file; HEAD off origin/main | exit 1, each named | next: `git switch main`, `git pull --ff-only` |
 | No record | no `<HEAD>.json` | exit 1; the newest other record's sha shown | next: golden-local step |
-| Bad record | other sha, not clean, other model, not a pass, 2 repairs on a step, no steps, mode not 600, a link, extra or missing field, not JSON | exit 1, each reason named, both shas shown | same |
+| Bad record | other sha, not clean, other template or workflow, other model, not a pass, 2 repairs on a step, no steps, mode not 600, a link, extra or missing field, not JSON | exit 1, each reason named, both shas shown | same |
 | Suites | failing test in a file of `tests/trust/` or `tests/engine/`, listed as a target or not | exit 1, directory and file named | none |
 | Gate or register | `just check` fails; `(assumed)` row; open must-close row due by 4.13 | exit 1, each row named | none |
 | Several | all of the above at once | all named, exit 1 | none |
@@ -82,7 +82,7 @@ source_seal: 13df9c256a3dfc07201bc9e5253cae199e7951672101ca1b0287ed72eb6a8f51
 ## Design Notes
 
 - **Options:** the root is the git repository of the working folder, so the gate needs no `--root` and has no test-only switch. The tests replace programs on PATH, never a check.
-- **Recording is asked for:** `golden-local --record`, passed by the `just` recipe alone. The record's fixed fields do not name the workflow, so a run of some other workflow must not leave a pass by accident.
+- **Recording is asked for:** `golden-local --record`, passed by the `just` recipe alone. The record names its template and workflow, and release-check takes only the sample's F1 (owner, 2026-12-27, on PR #309).
 - **Repairs per step:** summed over a step's attempts (branch and review steps apart). AD-36 already allows an attempt only one repair, so counting per attempt could never refuse.
 - **origin/main** is the local ref the owner's `git pull --ff-only` just updated; asking the server could open the Keychain through git's credential helper.
 - **Reviewer model:** when it differs, `model` names both, which the gate refuses.
@@ -149,6 +149,19 @@ FAIL [   0.176s] (1/1) am-e2e::rule_15_pairing_routes no_route_issues_or_shows_a
 Summary [   0.180s] 1 test run: 0 passed, 1 failed, 0 skipped
 ```
 
+The owner's changes on PR #309, before their source change (`cargo nextest run -p xtask -p am-app --test release_check --test golden_local --no-fail-fast`; the first failures printed):
+
+```text
+FAIL [   2.085s] (12/84) am-app::golden_local a_pass_leaves_an_owner_only_record_of_the_commit
+FAIL [   1.559s] (56/84) xtask::release_check a_good_commit_passes_and_the_tag_commands_come_next
+FAIL [   1.165s] (60/84) xtask::release_check a_record_that_does_not_prove_head_is_refused_with_its_reason
+FAIL [   0.986s] (66/84) xtask::release_check an_untracked_source_file_is_a_warning
+FAIL [   0.012s] (71/84) xtask::release_check the_shell_and_the_ui_carry_the_workspace_version
+FAIL [   1.445s] (75/84) xtask::release_check a_second_change_while_the_checks_run_is_named_too
+```
+
+`the_recipe_runs_the_workflow_the_gate_asks_for` is not among them: it only ties the recipe to the example record.
+
 ## Implementation Notes
 
 - The builder wrote the gate and the record itself; one subagent wrote the golden chain (tests and fixtures only). The workflow's two implementation subagents were not used.
@@ -156,9 +169,11 @@ Summary [   0.180s] 1 test run: 0 passed, 1 failed, 0 skipped
 - `just check` already runs the injection pack: its `test` recipe is `cargo nextest run` with no filter, `rule_08_injection_pack` is a listed target of a default member, and `trust_targets.rs` fails when a trust file has no target or the recipe gets a filter.
 - `f2-d1` is offered no table tool, so on a real model its seat could not read the rows it is told to summarise. The snapshot shows it as it is; for Sofia, not changed here.
 - DR-168's row is not edited here (the dispatch forbids register edits), though the ticket says this PR closes it. Until it is closed, release-check refuses.
-- `crates/am-desktop/tauri.conf.json` and `web/package.json` keep 0.0.1: neither is a Cargo version, and package files were out of bounds.
+- `crates/am-desktop/tauri.conf.json`, `web/package.json` and the project's own two entries in `web/package-lock.json` say 0.1.0 (owner, on PR #309: the version string only).
 
 ## Plan Change Log
+
+- 2026-12-27, owner's answers on PR #309, relayed by the coordinator: (1) repairs stay counted over all attempts of a step; (2) release-check accepts only a record of workflow `f1` of `templates/samples/company-a`, so the record carries `template` and `workflow`; (3) the version strings of the shell and the UI follow the workspace. DR-168 is closed by Sofia's docs PR after the merge.
 
 ## Review Triage Log
 
@@ -177,7 +192,7 @@ Summary [   0.180s] 1 test run: 0 passed, 1 failed, 0 skipped
 | Untracked source files are not mentioned | low | patch: a warning, as the ticket says untracked files do not fail it; test seen failing first |
 | Release note: "nothing passes a review gate without you" | low | patch: false for an AI review |
 | The sha is the checkout's, not the binary's | low | reject: the recipe builds just before; doc comment corrected |
-| `--record` works for any shipped workflow | low | reject: the owner fixed the record's fields, a sample's id may not be named in `crates/` (AD-23), and only the recipe passes the flag; disclosed |
+| `--record` works for any shipped workflow | low | rejected then; fixed after the owner's answer on PR #309: the record names both and release-check takes only the sample's F1 |
 | An existing records folder keeps its mode | low | reject: the file is 600, and every app folder behaves so |
 
 ### 2026-12-27 — Review pass (round 2, fresh reviewer)
@@ -192,7 +207,9 @@ Summary [   0.180s] 1 test run: 0 passed, 1 failed, 0 skipped
 | Next command for a file with no target would pass | low | patch: `just check`; test seen failing first |
 | Files marked assume-unchanged or skip-worktree count as clean | low | patch in release-check; test seen failing first |
 
-The round-2 fixes were verified by their tests, clippy and the commit gate; no third review was made.
+### 2026-12-27 — Verify-only pass (fresh reviewer: the round-2 fixes and the owner's changes on PR #309)
+
+3 findings, all low: a stale comment on `RECORD_OPTION` (patched); a hidden file's finding did not say how to clear it (patched); the record's own `clean` does not look for hidden files, so a file flagged, changed for the run, restored and unflagged is missed (accepted: it takes a deliberate flag and its undoing, and release-check looks itself).
 
 ## Auto Run Result
 
@@ -213,3 +230,4 @@ The round-2 fixes were verified by their tests, clippy and the commit gate; no t
 ## Finishes
 
 - finished 2026-12-26T21:17:22Z, source 13df9c256a3d
+- finished 2026-12-26T21:48:02Z, source 5a2e392509db

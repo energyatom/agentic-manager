@@ -314,6 +314,13 @@ fn a_record_that_does_not_prove_head_is_refused_with_its_reason() {
         ("sha", json!(other), "another commit"),
         ("clean", json!(false), "changed tracked files"),
         ("clean", json!("yes"), "`clean`"),
+        ("workflow", json!("f2"), "workflow f2 of"),
+        (
+            "template",
+            json!("fixtures/templates/one"),
+            "of fixtures/templates/one",
+        ),
+        ("workflow", json!(1), "`workflow`"),
         ("model", json!("qwen3.5:4b"), "qwen3.5:4b"),
         ("model", json!("qwen3.5:9b, reviewer x"), "reviewer x"),
         ("result", json!("fail"), "did not pass"),
@@ -351,7 +358,9 @@ fn a_record_that_does_not_prove_head_is_refused_with_its_reason() {
 
 #[test]
 fn a_record_with_a_field_missing_or_no_json_is_refused() {
-    for field in ["sha", "clean", "model", "run_id", "result", "repairs"] {
+    for field in [
+        "sha", "clean", "template", "workflow", "model", "run_id", "result", "repairs",
+    ] {
         let r = Repo::new();
         let mut record = r.good();
         record.as_object_mut().unwrap().remove(field);
@@ -755,6 +764,37 @@ fn the_workspace_version_is_0_1_0() {
         .and_then(|t| t.split("\n[").next())
         .unwrap();
     assert!(package.contains("\nversion = \"0.1.0\"\n"), "{package}");
+}
+
+/// Owner, 2026-12-27: the shell's and the UI's versions say the same.
+#[test]
+fn the_shell_and_the_ui_carry_the_workspace_version() {
+    let json = |file: &str| -> Value { serde_json::from_str(&read(file)).unwrap() };
+    let lock = json("web/package-lock.json");
+    for (what, version) in [
+        (
+            "shell",
+            &json("crates/am-desktop/tauri.conf.json")["version"],
+        ),
+        ("web/package.json", &json("web/package.json")["version"]),
+        ("web/package-lock.json", &lock["version"]),
+        ("the lock's own package", &lock["packages"][""]["version"]),
+    ] {
+        assert_eq!(version, "0.1.0", "{what}");
+    }
+}
+
+/// The workflow the gate asks for is the one the recipe runs.
+#[test]
+fn the_recipe_runs_the_workflow_the_gate_asks_for() {
+    let record: Value = serde_json::from_str(&read("fixtures/golden-local/record.json")).unwrap();
+    let run = format!(
+        " golden-local {} {} ",
+        record["template"].as_str().unwrap(),
+        record["workflow"].as_str().unwrap()
+    );
+    let justfile = read("justfile");
+    assert!(justfile.lines().any(|l| l.contains(&run)), "{run}");
 }
 
 /// The owner's six commands, in the ticket's order, each on its own line.
