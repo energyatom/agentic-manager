@@ -80,6 +80,18 @@ impl AppDataLayout {
         self.dir.join("mac-id")
     }
 
+    /// The folder of golden-local's records (story 4.13, AD-33), one
+    /// owner-only file per commit.
+    pub fn golden_records(&self) -> PathBuf {
+        self.dir.join("golden-local")
+    }
+
+    /// The record of golden-local on the commit `sha`; `cargo xtask
+    /// release-check` reads it.
+    pub fn golden_record(&self, sha: &str) -> PathBuf {
+        self.golden_records().join(format!("{sha}.json"))
+    }
+
     /// The folder where every running `agentic serve` records the port it
     /// listens on: one owner-only file per process, named by its process id
     /// (story 2.2, AD-12).

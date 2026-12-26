@@ -1,0 +1,17 @@
+{
+  "turns": [
+    {
+      "step": "update",
+      "text": "Row I-1005 is the one row in my share; it is complete, so I move it to processed.",
+      "usage": [700, 40],
+      "tool_calls": [
+        { "name": "table_write", "arguments": { "table": "table-t1", "row_id": "I-1005", "expected_version": 1, "data": { "status": "processed" } } }
+      ]
+    },
+    {
+      "step": "update",
+      "text": "I-1005 moved from new to processed: it says which contact detail to change.",
+      "usage": [760, 25]
+    }
+  ]
+}

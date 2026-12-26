@@ -52,6 +52,11 @@
 //! with only Drafts open exits 0, with a line for each that names the command
 //! that dismisses it; any other open item exits 1. The bell rings only for an
 //! item a run waits at.
+//!
+//! Story 4.13 (AD-33): `--record` leaves the owner-only record of the run
+//! that `just release-check` reads ([`crate::golden_record`]): a pass only
+//! when the command ends well after the run succeeded, a fail for any other
+//! ending of a run that was made. The latest run of a commit counts.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -61,6 +66,7 @@ use am_domain::{Clock, EgressClient, InboxKind, ProjectId, ProjectIdentity, Term
 use am_engine::limits::ExecLimits;
 
 use crate::cli::{EXIT_ERRORS, EXIT_OK, EXIT_USAGE};
+use crate::golden_record::{Outcome, SourceReader};
 use crate::providers::ProvidersFactory;
 use crate::raw_stream::FileRawStream;
 use crate::run::RunContext;
@@ -86,7 +92,12 @@ const RAW_OPTION: &str = "AGENTIC_GOLDEN_RAW_STREAM";
 /// run waits for a person.
 const MAX_GATES: usize = 8;
 
-const USAGE: &str = "usage: agentic golden-local <template folder> <workflow> [--seed-rows <file>]  (run it in a terminal)";
+const USAGE: &str = "usage: agentic golden-local <template folder> <workflow> [--seed-rows <file>] [--record]  (run it in a terminal)";
+
+/// The option asking for the run's record (story 4.13). `just golden-local`
+/// alone passes it. The record names its template and workflow; which one
+/// counts for a release is `release-check`'s to say.
+const RECORD_OPTION: &str = "--record";
 
 /// The option naming the seed file (story 4.21).
 const SEED_OPTION: &str = "--seed-rows";
@@ -110,6 +121,9 @@ pub struct GoldenContext {
     pub var: EnvVar,
     /// Where the scratch project is made; `None` is the OS temp dir.
     pub scratch_base: Option<PathBuf>,
+    /// The commit `--record` names and whether its tracked files are
+    /// unchanged; read only with that option.
+    pub source: SourceReader,
 }
 
 /// `agentic golden-local <template folder> <workflow>`. Exit 0 when the run
@@ -189,7 +203,13 @@ async fn golden_run(
         egress,
         var,
         scratch_base,
+        source,
     } = ctx;
+    // Story 4.13: `--record`, given last, asks for the run's record.
+    let (args, record) = match args {
+        [rest @ .., option] if option == RECORD_OPTION => (rest, true),
+        all => (all, false),
+    };
     let (template, workflow, seed) = match args {
         [template, workflow] => (template, workflow, None),
         [template, workflow, option, file]
@@ -290,6 +310,27 @@ async fn golden_run(
             return EXIT_ERRORS;
         }
     }
+    // Story 4.13: the commit is read before anything is made, so a run whose
+    // record could not name it never starts.
+    let start = match record.then(|| source()) {
+        None => None,
+        Some(Ok(state)) => {
+            if !state.clean {
+                let _ = writeln!(
+                    err,
+                    "agentic golden-local: warning: tracked files are changed, so `just release-check` will refuse this run's record; commit or undo them first if this run is for a release."
+                );
+            }
+            Some(state)
+        }
+        Some(Err(why)) => {
+            let _ = writeln!(
+                err,
+                "agentic golden-local: the commit for the record cannot be read: {why}. Nothing was made or sent."
+            );
+            return EXIT_ERRORS;
+        }
+    };
     let reviewer = reviewer_model.as_deref().map(|m| (reviewing.as_slice(), m));
     // Story 4.51: from here a Ctrl-C never ends the process with the scratch
     // project still known. The run and the gate watch for their own.
@@ -344,6 +385,7 @@ async fn golden_run(
     }
     drop(watcher);
     let layout = places.base.project(&id);
+    let user_places = places.clone();
     let raw = (var(RAW_OPTION).as_deref() == Some("1"))
         .then(|| Arc::new(FileRawStream::for_project(layout.clone(), id)));
     let sink = || {
@@ -360,6 +402,15 @@ async fn golden_run(
         limits: limits.clone(),
         raw_stream: sink(),
     };
+    if let Some(start) = &start
+        && let Err(why) = crate::golden_record::forget(&user_places, &start.sha)
+    {
+        let _ = writeln!(
+            err,
+            "agentic golden-local: an older record of this commit is in the way: {why}. No run was made."
+        );
+        return EXIT_ERRORS;
+    }
     let args = [workflow.clone(), "--project".into(), project.clone()];
     let mut code = crate::run::run_by_ref(&args, &run_ctx, out, err).await;
     // The terminal goes on to the gate; nothing else of the run context does.
@@ -409,7 +460,62 @@ async fn golden_run(
         None => model.clone(),
     };
     checklist(out, &root, &account, &models, seed.is_some());
-    if succeeded && let Some(drafts) = only_drafts(&layout) {
+    let drafts = succeeded.then(|| only_drafts(&layout)).flatten();
+    // Story 4.13: the record, a pass only for the one ending that is one.
+    if let Some(start) = &start
+        && let Some((run_id, ..)) = newest_run(&layout, workflow)
+    {
+        let one_model = reviewer_model.as_ref().is_none_or(|r| *r == model);
+        let mut passed = code == EXIT_OK && drafts.is_some();
+        if passed {
+            let unfinished = crate::golden_record::unfinished(&layout.state_db(), &run_id);
+            let why = match unfinished {
+                Ok(steps) if steps.is_empty() => None,
+                Ok(steps) => Some(format!("not every step succeeded: {}", steps.join(", "))),
+                Err(why) => Some(why),
+            };
+            if let Some(why) = why {
+                passed = false;
+                let _ = writeln!(
+                    err,
+                    "agentic golden-local: the run succeeded, but it is no pass for a release: {why}"
+                );
+            }
+        }
+        let written = crate::golden_record::write(
+            &user_places,
+            &layout.state_db(),
+            &Outcome {
+                start,
+                end: source().ok(),
+                model: if one_model { &model } else { &models },
+                template,
+                workflow,
+                run_id: &run_id,
+                passed,
+            },
+        );
+        match written {
+            Ok(path) => {
+                let _ = writeln!(
+                    out,
+                    "agentic golden-local: record ({}): {}",
+                    if passed { "pass" } else { "fail" },
+                    path.display()
+                );
+            }
+            Err(why) => {
+                let _ = writeln!(
+                    err,
+                    "agentic golden-local: the run's record was not written, so `just release-check` cannot see this run: {why}"
+                );
+                if passed {
+                    return EXIT_ERRORS;
+                }
+            }
+        }
+    }
+    if let Some(drafts) = drafts {
         for draft in drafts {
             let _ = writeln!(
                 out,

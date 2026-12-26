@@ -325,8 +325,8 @@ fn the_command_and_the_recipes_exist() {
     let just = read("justfile");
     assert_eq!(
         recipe(&just, "golden"),
-        vec!["cargo nextest run -p am-e2e --test golden_so_far".to_string()],
-        "`just golden` runs the one test"
+        vec!["cargo nextest run -p am-e2e --test golden_so_far --test golden_chain".to_string()],
+        "`just golden` runs the golden flow and, from story 4.13, the chain"
     );
     let local = recipe(&just, "golden-local").join("\n");
     let s = sample();
@@ -342,6 +342,12 @@ fn the_command_and_the_recipes_exist() {
         local.contains("--seed-rows fixtures/golden-local/rows.json"),
         "`just golden-local` passes the seed rows: {local}"
     );
+    // Story 4.13: only this recipe asks for the release gate's record.
+    assert!(
+        local.ends_with(" --record"),
+        "it asks for a record: {local}"
+    );
+    assert_eq!(just.matches("--record").count(), 1);
     let coverage = recipe(&just, "coverage").join("\n");
     assert!(coverage.contains("llvm-cov"), "{coverage}");
     let check = just.lines().find(|l| l.starts_with("check:")).unwrap();

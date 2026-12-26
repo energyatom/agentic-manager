@@ -544,6 +544,7 @@ async fn golden_local(args: &[String]) -> i32 {
         limits: am_engine::limits::ExecLimits::new(),
         var: Arc::new(|name| std::env::var(name).ok()),
         scratch_base: None,
+        source: am_app::golden_record::built_from(),
     };
     am_app::cli::golden_local(args, ctx, &mut std::io::stdout(), &mut std::io::stderr()).await
 }

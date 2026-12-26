@@ -1,0 +1,20 @@
+{
+  "turns": [
+    {
+      "step": "update",
+      "text": "Rows I-1001, I-1002, I-2001 and I-2002 are in my share; each is complete, so I move them to processed.",
+      "usage": [700, 80],
+      "tool_calls": [
+        { "name": "table_write", "arguments": { "table": "table-t1", "row_id": "I-1001", "expected_version": 1, "data": { "status": "processed" } } },
+        { "name": "table_write", "arguments": { "table": "table-t1", "row_id": "I-1002", "expected_version": 1, "data": { "status": "processed" } } },
+        { "name": "table_write", "arguments": { "table": "table-t1", "row_id": "I-2001", "expected_version": 1, "data": { "status": "processed" } } },
+        { "name": "table_write", "arguments": { "table": "table-t1", "row_id": "I-2002", "expected_version": 1, "data": { "status": "processed" } } }
+      ]
+    },
+    {
+      "step": "update",
+      "text": "I-1001, I-1002, I-2001 and I-2002 moved from new to processed: each names its request in full.",
+      "usage": [820, 40]
+    }
+  ]
+}

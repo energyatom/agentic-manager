@@ -1,0 +1,20 @@
+{
+  "turns": [
+    {
+      "step": "update",
+      "text": "Rows I-1003, I-1004, I-2003 and I-2004 are in my share; I-1004 repeats an earlier item, so I dismiss it and process the others.",
+      "usage": [700, 85],
+      "tool_calls": [
+        { "name": "table_write", "arguments": { "table": "table-t1", "row_id": "I-1003", "expected_version": 1, "data": { "status": "processed" } } },
+        { "name": "table_write", "arguments": { "table": "table-t1", "row_id": "I-1004", "expected_version": 1, "data": { "status": "dismissed" } } },
+        { "name": "table_write", "arguments": { "table": "table-t1", "row_id": "I-2003", "expected_version": 1, "data": { "status": "processed" } } },
+        { "name": "table_write", "arguments": { "table": "table-t1", "row_id": "I-2004", "expected_version": 1, "data": { "status": "processed" } } }
+      ]
+    },
+    {
+      "step": "update",
+      "text": "I-1003, I-2003 and I-2004 moved from new to processed; I-1004 moved from new to dismissed, because it repeats an earlier item.",
+      "usage": [830, 45]
+    }
+  ]
+}

@@ -116,6 +116,7 @@ impl Env {
             egress: ollama_up() as Arc<dyn EgressClient>,
             var: Arc::new(|_: &str| None),
             scratch_base: Some(self.scratch.clone()),
+            source: Arc::new(|| Err("this test asks for no record".into())),
         };
         let args = vec![template.to_string_lossy().into_owned(), flow()];
         let (mut out, mut err) = (Vec::new(), Vec::new());
