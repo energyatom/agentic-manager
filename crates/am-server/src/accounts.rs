@@ -5,6 +5,9 @@
 //!
 //! - `GET /api/v1/accounts` (UI class: the masked key is for the window
 //!   only): the cards.
+//! - `GET /api/v1/accounts/{id}/health` (UI class; story 5.24): the card of
+//!   one keyless Account once its server was asked for its models. Its own
+//!   path, because `add`, `remove` and `change` are Account ids too.
 //! - `POST /api/v1/accounts/add`, `/remove`, `/replace-key`, `/change` and
 //!   `/migrate` (UI class; the
 //!   guard refuses the CLI token, 403 `ui-class-only`). Call 1 names the Account and what
@@ -30,13 +33,14 @@
 //! writes: only these UI-class handlers call them, with the person.
 
 use am_api::{
-    AccountDoneDto, AccountIssuedDto, AccountsDto, AddAccountBody, ChangeAccountBody,
-    ConfirmIssuedDto, MigrateAccountsBody, MigrateEntryDto, RemoveAccountBody, ReplaceKeyBody,
+    AccountCardDto, AccountDoneDto, AccountIssuedDto, AccountsDto, AddAccountBody,
+    ChangeAccountBody, ConfirmIssuedDto, MigrateAccountsBody, MigrateEntryDto, RemoveAccountBody,
+    ReplaceKeyBody,
 };
 use am_domain::{Actor, BoxFuture, SecretString};
 use axum::Extension;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 
@@ -255,8 +259,13 @@ pub struct AccountRefusal {
 /// refuse any actor but a person, and anything whose `binding` is not what
 /// the same plan gives now.
 pub trait AccountsDesk: Send + Sync {
-    /// The page's cards. The only call that asks this Mac's local servers.
+    /// The page's cards. It asks LM Studio and Ollama, and no server the
+    /// person added: such a card is `checking`.
     fn cards(&self) -> BoxFuture<Result<AccountsDto, AccountRefusal>>;
+    /// Story 5.24: the card of the keyless Account `id` once its server was
+    /// asked for its models, with no Keychain call. An Account with a key is
+    /// refused, and one that is not in order keeps its card, both unasked.
+    fn card_health(&self, id: String) -> BoxFuture<Result<AccountCardDto, AccountRefusal>>;
     fn plan_add(&self, ask: AddAsk) -> Result<AddPlanned, AccountRefusal>;
     fn add(
         &self,
@@ -394,6 +403,18 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
             }
             envelope::json(StatusCode::OK, &page)
         }
+        Err(r) => refused(r),
+    }
+}
+
+/// `GET /api/v1/accounts/{id}/health` (story 5.24). Its card has no key, so
+/// all of it is redacted.
+pub(crate) async fn health(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(desk) = state.accounts_desk() else {
+        return no_desk();
+    };
+    match desk.card_health(id).await {
+        Ok(card) => redacted::json(StatusCode::OK, &card),
         Err(r) => refused(r),
     }
 }

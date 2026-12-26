@@ -416,39 +416,190 @@ test.describe("a local server with no model loaded", () => {
   });
 });
 
+// Story 5.24 (DR-433): a keyless Account's card says Ready only once its
+// server answered with a model. An address with no answer in the file is a
+// refused connection.
+test.describe("a keyless Account's server", () => {
+  test.use({ answers: {} });
+
+  const HEALTH = "**/api/v1/accounts/bench/health";
+  const serving: Answers = { [LOCAL]: { status: 200, body: '{"data":[{"id":"model-a"}]}' } };
+  const nav = (page: Page, name: string) =>
+    page.getByRole("navigation", { name: "Main" }).getByRole("link", { name }).click();
+  const checkAgain = (page: Page) => card(page, "bench").getByRole("button", { name: "Check again" });
+
+  /** `bench`, keyless on this Mac, added whether or not its server runs. */
+  async function addBench(page: Page) {
+    const dialog = await describe(page, "bench", "OpenAI-compatible", "http://127.0.0.1:8080/v1");
+    await dialog.getByRole("checkbox", { name: "This server needs no key" }).check();
+    await dialog.getByRole("button", { name: "Continue" }).click();
+    await typeId(dialog, "bench");
+    await dialog.getByRole("button", { name: "Add", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(card(page, "bench")).toBeVisible();
+  }
+
+  /** Every text `bench`'s card has had since this was called. */
+  async function watchBench(page: Page) {
+    await page.evaluate(() => {
+      const seen: string[] = [];
+      Object.assign(window, { benchTexts: seen });
+      new MutationObserver(() => {
+        for (const item of document.querySelectorAll(".account-card")) {
+          const text = item.textContent ?? "";
+          if (text.includes("bench")) seen.push(text);
+        }
+      }).observe(document.body, { subtree: true, childList: true, characterData: true });
+    });
+    return () => page.evaluate(() => (window as unknown as { benchTexts: string[] }).benchTexts);
+  }
+
+  test("is asked once when the page opens, and never on a timer", async ({ page, served }) => {
+    served.answer(serving);
+    await openAccounts(page, served.origin, served.pairingCode);
+    await addBench(page);
+    await expect(card(page, "bench")).toContainText("Ready");
+    await nav(page, "Settings");
+    await expect(page.getByRole("list", { name: "History" })).toBeVisible();
+    const before = requests(served.log(), LOCAL).length;
+
+    await nav(page, "Models & Costs");
+    await expect(card(page, "bench")).toContainText("Ready");
+    expect(requests(served.log(), LOCAL)).toHaveLength(before + 1);
+    await page.waitForTimeout(1500);
+    expect(requests(served.log(), LOCAL), "nobody pressed anything").toHaveLength(before + 1);
+  });
+
+  test("that is stopped is never Ready, and Check again by keyboard alone picks it up", async ({ page, served }) => {
+    await openAccounts(page, served.origin, served.pairingCode);
+    await addBench(page);
+    await nav(page, "Settings");
+    await expect(page.getByRole("list", { name: "History" })).toBeVisible();
+    const texts = await watchBench(page);
+    await nav(page, "Models & Costs");
+    const bench = card(page, "bench");
+    await expect(bench).toContainText("Not running");
+    await expect(bench).toContainText(
+      "The server at 127.0.0.1:8080 is not answering on this Mac. Start it, then Check again.",
+    );
+    const had = await texts();
+    expect(had.length).toBeGreaterThan(0);
+    expect(had.filter((text) => text.includes("Ready"))).toEqual([]);
+    await expect(bench.getByRole("button", { name: "Remove" })).toBeVisible();
+
+    // The answer is held, to see the card meanwhile.
+    let asks = 0;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await page.route(HEALTH, async (route) => {
+      asks += 1;
+      await held;
+      await route.continue();
+    });
+    served.answer(serving);
+    const studio = requests(served.log(), LM_STUDIO).length;
+    await tabTo(page, checkAgain(page));
+    await page.keyboard.press("Enter");
+    await expect(bench).toContainText("Checking…");
+    await expect(bench).not.toContainText("Not running");
+    await expect(checkAgain(page)).toBeFocused();
+    await page.keyboard.press("Enter");
+    release();
+    await expect(bench).toContainText("Ready");
+    await expect(bench).not.toContainText("is not answering");
+    await expect(checkAgain(page)).toBeFocused();
+    expect(asks, "a press while it is asked sends nothing").toBe(1);
+    expect(requests(served.log(), LM_STUDIO), "that server only").toHaveLength(studio);
+  });
+
+  test("with no model says so, and what to do", async ({ page, served }) => {
+    served.answer({ [LOCAL]: { status: 200, body: '{"data":[]}' } });
+    await openAccounts(page, served.origin, served.pairingCode);
+    await addBench(page);
+    await expect(card(page, "bench")).toContainText("No model");
+    await expect(card(page, "bench")).toContainText(
+      "The server at 127.0.0.1:8080 is running, but it lists no model. Load one there, then Check again.",
+    );
+    await expect(card(page, "bench")).not.toContainText("Ready");
+  });
+
+  test("need not run for its Account to be removed", async ({ page, served }) => {
+    await openAccounts(page, served.origin, served.pairingCode);
+    await addBench(page);
+    await expect(card(page, "bench")).toContainText("Not running");
+    await card(page, "bench").getByRole("button", { name: "Remove" }).click();
+    const dialog = removeDialog(page, "bench");
+    // A yes typed before the sentence is there is emptied when it comes.
+    await expect(dialog).toContainText("Removing the Account 'bench'");
+    await typeId(dialog, "bench");
+    await dialog.getByRole("textbox", { name: "Type yes to remove it" }).fill("yes");
+    await dialog.getByRole("button", { name: "Remove", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(card(page, "bench")).toHaveCount(0);
+  });
+
+  test("that is slow to answer holds up no other card, and can be removed meanwhile", async ({ page, served }) => {
+    served.answer({ ...accepted, ...serving });
+    await openAccounts(page, served.origin, served.pairingCode);
+    await addCloud(page);
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await page.route(HEALTH, async (route) => {
+      await held;
+      await route.continue();
+    });
+    await addBench(page);
+    await expect(card(page, "bench")).toContainText("Checking…");
+    await expect(card(page, "cloud")).toContainText("Ready");
+    await expect(card(page, "LM Studio")).toContainText("Not running");
+    await expect(card(page, "bench")).toContainText("Checking…");
+    await expect(card(page, "bench").getByRole("button", { name: "Remove" })).toBeEnabled();
+    release();
+    await expect(card(page, "bench")).toContainText("Ready");
+  });
+
+  test("its Not running card is axe clean in light and dark", async ({ page, served }) => {
+    await openAccounts(page, served.origin, served.pairingCode);
+    await addBench(page);
+    await expect(card(page, "bench")).toContainText("Not running");
+    await axeClean(page, "not running");
+  });
+});
+
+/** Tab until `target` has focus: it is in the order, and nothing traps it. */
+async function tabTo(page: Page, target: Locator) {
+  for (let i = 0; i < 40; i += 1) {
+    if (await target.evaluate((element) => element === document.activeElement)) return;
+    await page.keyboard.press("Tab");
+  }
+  await expect(target).toBeFocused();
+}
+
 test("adding and removing need no mouse, and focus returns to where each was opened from", async ({ page, served }) => {
   await openAccounts(page, served.origin, served.pairingCode);
-  /** Tab until `target` has focus: it is in the order, and nothing traps it. */
-  const tabTo = async (target: Locator) => {
-    for (let i = 0; i < 40; i += 1) {
-      if (await target.evaluate((element) => element === document.activeElement)) return;
-      await page.keyboard.press("Tab");
-    }
-    await expect(target).toBeFocused();
-  };
 
-  await tabTo(addButton(page));
+  await tabTo(page, addButton(page));
   await page.keyboard.press("Enter");
   const add = addDialog(page);
   await expect(add).toBeVisible();
-  await tabTo(add.getByRole("combobox", { name: "Provider" }));
+  await tabTo(page, add.getByRole("combobox", { name: "Provider" }));
   await page.keyboard.type("Anthropic");
-  await tabTo(add.getByRole("textbox", { name: "Id" }));
+  await tabTo(page, add.getByRole("textbox", { name: "Id" }));
   await page.keyboard.type("cloud");
-  await tabTo(add.getByRole("button", { name: "Continue" }));
+  await tabTo(page, add.getByRole("button", { name: "Continue" }));
   await page.keyboard.press("Enter");
   await expect(keyField(add)).toBeVisible();
-  await tabTo(keyField(add));
+  await tabTo(page, keyField(add));
   await page.keyboard.type(CANARY);
-  await tabTo(add.getByRole("textbox", { name: "Type cloud to confirm" }));
+  await tabTo(page, add.getByRole("textbox", { name: "Type cloud to confirm" }));
   await page.keyboard.type("cloud");
-  await tabTo(add.getByRole("button", { name: "Add", exact: true }));
+  await tabTo(page, add.getByRole("button", { name: "Add", exact: true }));
   await page.keyboard.press("Enter");
   await expect(add).toBeHidden();
   await expect(addButton(page)).toBeFocused();
 
   const open = card(page, "cloud").getByRole("button", { name: "Remove" });
-  await tabTo(open);
+  await tabTo(page, open);
   await page.keyboard.press("Enter");
   const remove = removeDialog(page, "cloud");
   await expect(remove).toBeVisible();
@@ -468,11 +619,11 @@ test("adding and removing need no mouse, and focus returns to where each was ope
   await page.keyboard.press("Enter");
   // A yes typed before the sentence is there is emptied when it comes.
   await expect(remove).toContainText("The key will be deleted from this Mac's Keychain");
-  await tabTo(remove.getByRole("textbox", { name: "Type cloud to confirm" }));
+  await tabTo(page, remove.getByRole("textbox", { name: "Type cloud to confirm" }));
   await page.keyboard.type("cloud");
-  await tabTo(remove.getByRole("textbox", { name: "Type yes to remove it" }));
+  await tabTo(page, remove.getByRole("textbox", { name: "Type yes to remove it" }));
   await page.keyboard.type("yes");
-  await tabTo(remove.getByRole("button", { name: "Remove", exact: true }));
+  await tabTo(page, remove.getByRole("button", { name: "Remove", exact: true }));
   await page.keyboard.press("Enter");
   await expect(remove).toBeHidden();
   await expect(card(page, "cloud")).toHaveCount(0);
