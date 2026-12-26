@@ -147,6 +147,10 @@ name = "rule_15_pairing"
 path = "tests/trust/rule_15_pairing.rs"
 
 [[test]]
+name = "rule_15_pairing_routes"
+path = "tests/trust/rule_15_pairing_routes.rs"
+
+[[test]]
 name = "rule_15_cli_token"
 path = "tests/trust/rule_15_cli_token.rs"
 
@@ -487,6 +491,13 @@ path = "tests/trust/rule_15_inbox_question.rs"
 [[test]]
 name = "golden_so_far"
 path = "tests/golden/golden_so_far.rs"
+
+# Story 4.13: the weekly fire, the drop-folder rows (through a labelled test
+# stand-in until epic 12 loads tables), the trigger chain to the golden flow's
+# gate under its caps, and the loop variant.
+[[test]]
+name = "golden_chain"
+path = "tests/golden/golden_chain.rs"
 
 # Story 2.5: RULE-12, keys never leave the keychain (AD-17). A
 # `SecretString` cannot be printed, serialised or cloned; the

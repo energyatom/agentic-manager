@@ -16,7 +16,8 @@
 //! Story 5.1 adds `gen-types` (AD-14: the UI's types from am-api through
 //! ts-rs, with `--check` for CI's drift check).
 //! Later stories add `bundle-services`. Every check is
-//! offline; `just check` runs them.
+//! offline; `just check` runs them. Story 4.13 adds `release-check`, the
+//! owner's v0.1.0 release gate, which runs `just check` and is not in it.
 #![forbid(unsafe_code)]
 
 mod denylist;
@@ -25,6 +26,7 @@ mod fixed_hosts;
 mod forbid;
 mod gen_types;
 mod register;
+mod release_check;
 mod runtime_paths;
 mod seam_guard;
 mod shipped;
@@ -47,7 +49,8 @@ const USAGE: &str = "usage: cargo xtask <task> [options]
   gen-types    [--check] [--root <dir>] [--exported <dir>] [--generated <dir>]
                                                     ts-rs types of am-api into web/src/api/generated (AD-14); --check: fail on drift
   register     [--root <dir>] [--register <file>] [--tickets <dir>] [--release --gate <epic>.<id>]
-                                                    deferred register checked against the ticket tree; --release: the gate's refusals";
+                                                    deferred register checked against the ticket tree; --release: the gate's refusals
+  release-check                                     whether HEAD may be tagged v0.1.0 (story 4.13); takes no option";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -116,6 +119,7 @@ fn main() -> ExitCode {
                 release,
             })
         }
+        "release-check" => release_check::run(),
         other => {
             eprintln!("xtask: unknown task `{other}`\n{USAGE}");
             return ExitCode::from(2);
@@ -149,6 +153,8 @@ fn flags(task: &str) -> Option<&'static [&'static str]> {
         "check-forbid" | "runtime-paths" | "fixed-hosts" | "seam-guard" => &["--root"],
         "register" => &["--root", "--register", "--tickets", "--release", "--gate"],
         "sign-helpers" => &["--release", "--identity"],
+        // Story 4.13: the release gate has nothing to switch off.
+        "release-check" => &[],
         "gen-types" => &["--check", "--root", "--exported", "--generated"],
         _ => return None,
     })

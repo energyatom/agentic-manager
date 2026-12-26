@@ -274,8 +274,9 @@ smoke-local:
 
 # Story 3.13: the golden run alone: the sample's real F1 on FakeLlm, its
 # snapshot and its three variants (`just check` runs it too, with every test).
+# Story 4.13: and the sample's whole weekly chain into F1, with its loop.
 golden:
-    cargo nextest run -p am-e2e --test golden_so_far
+    cargo nextest run -p am-e2e --test golden_so_far --test golden_chain
 
 # Story 3.13: the owner's golden run of the sample's F1 on a real local model
 # (Ollama, qwen3.5:4b by default), in a scratch copy of the sample made
@@ -284,10 +285,19 @@ golden:
 # docs/3.13-golden-local-checklist.md for its variables and checklist.
 # Story 4.21: the scratch copy's table is seeded with the labelled test rows
 # of fixtures/golden-local/rows.json (tainted, Import), never the sample.
+# Story 4.13: the run leaves the owner-only record of this commit that the
+# release gate below reads.
 golden-local:
     cargo build -q -p am-app --bin agentic --bin agentic-extract
     if [ "$(uname -s)" = "Darwin" ]; then cargo xtask sign-helpers; fi
-    "$CARGO_TARGET_DIR/debug/agentic" golden-local templates/samples/company-a f1 --seed-rows fixtures/golden-local/rows.json
+    "$CARGO_TARGET_DIR/debug/agentic" golden-local templates/samples/company-a f1 --seed-rows fixtures/golden-local/rows.json --record
+
+# Story 4.13 (AD-33): whether HEAD may be tagged v0.1.0, run by the owner. It
+# runs the gate, every trust and engine test file by directory and the
+# register's release mode, and reads the record of the owner's own run on a
+# real model; it takes no option. See docs/owner-checks/4-13-v0-1-release.md.
+release-check:
+    cargo xtask release-check
 
 # Story 3.13 (DR-112): line coverage of the tests, the gate CI's Linux job
 # applies (80% of the lines of am-engine and am-store). Needs cargo-llvm-cov

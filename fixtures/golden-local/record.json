@@ -1,0 +1,12 @@
+{
+  "sha": "4130000000000000000000000000000000000abc",
+  "clean": true,
+  "model": "qwen3.5:9b",
+  "run_id": "019ab000-0000-7000-8000-000000000000",
+  "result": "pass",
+  "repairs": {
+    "first": 0,
+    "second/one": 1,
+    "second.review": 0
+  }
+}

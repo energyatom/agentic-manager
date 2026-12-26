@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "am-domain"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "jiff 1.0.0",
  "serde",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "am-extract"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "am-domain",
  "base64",

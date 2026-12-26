@@ -23,7 +23,10 @@
 //!     egress: Arc<dyn EgressClient>,        // the preflight's local discovery
 //!     var: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
 //!     scratch_base: Option<PathBuf>,        // None = the OS temp dir
+//!     source: SourceReader,                 // story 4.13: the commit and its tracked files
 //! }
+//! // Story 4.13: `--record` leaves AppDataLayout::golden_record(sha), mode 600
+//! am_app::golden_record::{SourceReader, SourceState { sha, clean }, repo_state(&Path)}
 //! am_app::cli::golden_local(args: &[String], ctx, out, err) -> i32   // async
 //!     // prints `agentic golden-local: scratch project: <path>`
 //! am_app::raw_stream::FileRawStream::for_project(layout: RuntimeLayout, project: ProjectId)
@@ -59,6 +62,7 @@ use am_app::cli::{
     GoldenContext, RunContext, fixed, fixed_with_discovery, golden_local, seed_test_rows,
     wired_providers,
 };
+use am_app::golden_record::{SourceReader, SourceState, repo_state};
 use am_app::runtime::Places;
 use am_config::ModelRef;
 use am_domain::net::EgressDirectory;
@@ -93,7 +97,34 @@ const HEADER_CANARY: &str = "canary-golden-header-7c2a-HDRK";
 /// The only tools golden-local offers the model (plan, Boundaries).
 const OFFERABLE: [&str; 2] = ["table_write", "write_document"];
 
+/// Story 4.13: the commit the fakes say golden-local runs from.
+const SHA: &str = "4130000000000000000000000000000000000abc";
+
 type Vars = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// A repository that stays at `sha`, its tracked files `clean` or not.
+fn source_at(sha: &str, clean: bool) -> SourceReader {
+    sources(vec![Ok((sha, clean))])
+}
+
+/// A repository whose reads answer `states` in turn, the last one for good.
+fn sources(states: Vec<Result<(&str, bool), &str>>) -> SourceReader {
+    let states: Vec<Result<SourceState, String>> = states
+        .into_iter()
+        .map(|s| {
+            s.map(|(sha, clean)| SourceState {
+                sha: sha.to_string(),
+                clean,
+            })
+            .map_err(str::to_string)
+        })
+        .collect();
+    let read = AtomicUsize::new(0);
+    Arc::new(move || {
+        let n = read.fetch_add(1, Ordering::SeqCst);
+        states[n.min(states.len() - 1)].clone()
+    })
+}
 
 fn vars(pairs: &[(&str, &str)]) -> Vars {
     let pairs: Vec<(String, String)> = pairs
@@ -261,18 +292,12 @@ impl Env {
             egress,
             var,
             scratch_base: Some(self.scratch.clone()),
+            source: source_at(SHA, true),
         }
     }
 
     async fn golden(&self, ctx: GoldenContext) -> Ran {
-        let args = vec![sample().to_string_lossy().into_owned(), flow()];
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = golden_local(&args, ctx, &mut out, &mut err).await;
-        Ran {
-            code,
-            out: String::from_utf8(out).unwrap(),
-            err: String::from_utf8(err).unwrap(),
-        }
+        self.golden_with::<&str>(ctx, &[]).await
     }
 
     fn layout(&self, root: &Path) -> RuntimeLayout {
@@ -472,6 +497,10 @@ impl Env {
     /// the stray-tag capture, every later one a clean thinking reply; every
     /// call carries the header canary.
     async fn wired(&self, var: Vars) -> (Ran, Arc<FakeEgress>) {
+        self.wired_with(var, &[]).await
+    }
+
+    async fn wired_with(&self, var: Vars, options: &[&str]) -> (Ran, Arc<FakeEgress>) {
         let odd = FakeEgress::new();
         odd.replay_as_native(OLLAMA_CHAT, LEAK);
         let clean = FakeEgress::new();
@@ -496,7 +525,7 @@ impl Env {
             ollama_up("ollama/tags.json"),
             var,
         );
-        (self.golden(ctx).await, odd)
+        (self.golden_with(ctx, options).await, odd)
     }
 
     /// Every file under the scratch project's raw-stream folder.
@@ -1585,9 +1614,9 @@ fn sample_table() -> String {
 impl Env {
     /// golden-local on the sample's flow with `extra` arguments after the
     /// two.
-    async fn golden_with(&self, ctx: GoldenContext, extra: &[String]) -> Ran {
+    async fn golden_with<S: AsRef<str>>(&self, ctx: GoldenContext, extra: &[S]) -> Ran {
         let mut args = vec![sample().to_string_lossy().into_owned(), flow()];
-        args.extend(extra.iter().cloned());
+        args.extend(extra.iter().map(|s| s.as_ref().to_string()));
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = golden_local(&args, ctx, &mut out, &mut err).await;
         Ran {
@@ -3130,6 +3159,463 @@ impl Model {
             asked: Mutex::new(Vec::new()),
         })
     }
+}
+
+// ------------------------------------------------------------------ story 4.13: the record
+
+const RECORD: &str = "--record";
+/// Put in the model's words and in the environment; never in the record.
+const CONTENT_CANARY: &str = "canary-golden-words-4d13";
+const KEY_CANARY: &str = "sk-canary-golden-4130-KEYK";
+
+impl Env {
+    fn record_path(&self, sha: &str) -> PathBuf {
+        self.places
+            .app_data
+            .join(format!("golden-local/{sha}.json"))
+    }
+
+    fn record(&self, sha: &str) -> serde_json::Value {
+        let path = self.record_path(sha);
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// golden-local `--record` on fakes, from `source`.
+    async fn recorded(&self, model: &Arc<Model>, term: &FakeTerminal, source: SourceReader) -> Ran {
+        let mut ctx = self.on_fakes(term, model);
+        ctx.source = source;
+        self.golden_with(ctx, &[RECORD]).await
+    }
+}
+
+impl Model {
+    /// The work succeeds; the reviews answer `reviews` in turn.
+    fn reviewing(reviews: &[&str]) -> Arc<Model> {
+        Arc::new(Model {
+            work: FakeLlm::new(
+                (0..40)
+                    .map(|_| ScriptedTurn::text(CONTENT_CANARY).usage(400, 20))
+                    .collect(),
+            ),
+            review: FakeLlm::new(
+                reviews
+                    .iter()
+                    .map(|r| ScriptedTurn::text(*r).usage(300, 8))
+                    .collect(),
+            ),
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+const APPROVES: &str = "{\"verdict\":\"approve\"}";
+const RETURNS: &str = "{\"verdict\":\"return\",\"note\":\"Shorter, please.\"}";
+
+/// A pass leaves one record, named by the commit: mode 600 in a folder of
+/// mode 700, with the fields of the shared example and no other, and nothing
+/// the model said, no key and no path.
+#[tokio::test]
+async fn a_pass_leaves_an_owner_only_record_of_the_commit() {
+    let env = env();
+    let model = Model::reviewing(&[APPROVES]);
+    let mut ctx = env.on_fakes(&env.owner_at_the_gate(), &model);
+    ctx.var = vars(&[
+        (MODEL_VAR, DEFAULT_MODEL),
+        ("ANTHROPIC_API_KEY", KEY_CANARY),
+    ]);
+
+    let ran = env.golden_with(ctx, &[RECORD]).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let path = env.record_path(SHA);
+    assert!(
+        ran.out.contains(&path.display().to_string()),
+        "it says where: {}",
+        ran.out
+    );
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+    assert_eq!(made(path.parent().unwrap()), vec![path.clone()]);
+
+    let record = env.record(SHA);
+    let example: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(am_testkit::fixture("golden-local/record.json")).unwrap(),
+    )
+    .unwrap();
+    let shape =
+        |v: &serde_json::Value| -> Vec<(String, std::mem::Discriminant<serde_json::Value>)> {
+            v.as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), std::mem::discriminant(v)))
+                .collect()
+        };
+    assert_eq!(
+        shape(&record),
+        shape(&example),
+        "the listed fields: {record}"
+    );
+    assert_eq!(record["sha"], SHA);
+    assert_eq!(record["clean"], true);
+    assert_eq!(record["model"], DEFAULT_MODEL);
+    assert_eq!(record["result"], "pass");
+    let root = ran.scratch();
+    let run = env.journaled(&root);
+    assert_eq!(record["run_id"], run.id.as_str());
+
+    // Every step that called a model, each branch apart, with no repair.
+    let reader = Reader::open(&env.layout(&root).state_db()).unwrap();
+    let called: BTreeSet<String> = reader
+        .steps(&run.id)
+        .unwrap()
+        .into_iter()
+        .filter(|s| !reader.calls_for_step(&s.id).unwrap().is_empty())
+        .map(|s| match s.branch_key {
+            Some(b) => format!("{}/{b}", s.step_key),
+            None => s.step_key,
+        })
+        .collect();
+    let repairs = record["repairs"].as_object().unwrap();
+    assert_eq!(repairs.keys().cloned().collect::<BTreeSet<_>>(), called);
+    assert!(called.len() > 5, "{called:?}");
+    assert!(repairs.values().all(|n| *n == 0), "{record}");
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    let scratch = root.display().to_string();
+    for absent in [CONTENT_CANARY, KEY_CANARY, "sk-", scratch.as_str()] {
+        assert!(!text.contains(absent), "{absent}: {text}");
+    }
+}
+
+/// The key a call carries (put in its header as am-net puts one) is not in
+/// the record of a run on the binary's own wiring.
+#[tokio::test]
+async fn the_record_of_a_wired_run_holds_no_key() {
+    let env = env();
+    let (ran, _) = env.wired_with(vars(&[]), &[RECORD]).await;
+    let text = std::fs::read_to_string(env.record_path(SHA))
+        .unwrap_or_else(|e| panic!("{e}: {}", ran.all()));
+    assert!(!text.contains(HEADER_CANARY), "{text}");
+    assert!(!text.contains("authorization"), "{text}");
+}
+
+/// Repairs are counted per step over its attempts: an unclear review
+/// repaired once is 1; the same step repaired again in its next attempt is 2.
+#[tokio::test]
+async fn repairs_are_counted_per_step_over_its_attempts() {
+    for (reviews, wanted) in [
+        (&["Hm.", APPROVES][..], 1),
+        (&["Hm.", RETURNS, "Hm.", APPROVES], 2),
+    ] {
+        let env = env();
+        let ran = env
+            .recorded(
+                &Model::reviewing(reviews),
+                &env.owner_at_the_gate(),
+                source_at(SHA, true),
+            )
+            .await;
+        assert_eq!(ran.code, 0, "{}", ran.all());
+        let record = env.record(SHA);
+        let repaired: Vec<(&String, &serde_json::Value)> = record["repairs"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, n)| **n != 0)
+            .collect();
+        assert_eq!(repaired.len(), 1, "{record}");
+        assert!(repaired[0].0.ends_with(".review"), "{record}");
+        assert_eq!(*repaired[0].1, wanted, "{record}");
+    }
+}
+
+/// A run that failed, that the owner left waiting or that waits at an
+/// escalated Review (exit 0) is not a pass, and its record replaces an older
+/// pass of the same commit.
+#[tokio::test]
+async fn a_run_that_did_not_pass_replaces_an_older_pass() {
+    let skipping = FakeTerminal::new();
+    for _ in 0..200 {
+        skipping.line("s");
+    }
+    for (what, model, term, code) in [
+        ("failed", Model::failing(), FakeTerminal::new(), 1),
+        ("left waiting", Model::new(), FakeTerminal::new(), 1),
+        ("escalated", Model::returning(), skipping, 0),
+    ] {
+        let env = env();
+        let ran = env
+            .recorded(
+                &Model::new(),
+                &env.owner_at_the_gate(),
+                source_at(SHA, true),
+            )
+            .await;
+        assert_eq!(ran.code, 0, "{}", ran.all());
+        assert_eq!(env.record(SHA)["result"], "pass");
+
+        let ran = env.recorded(&model, &term, source_at(SHA, true)).await;
+
+        assert_eq!(ran.code, code, "{what}: {}", ran.all());
+        assert_eq!(env.record(SHA)["result"], "fail", "{what}");
+    }
+}
+
+/// Review round 2: a review whose reply was still unclear after its one
+/// repair never gave a valid answer, also when a later one approved.
+#[tokio::test]
+async fn a_review_unclear_after_its_repair_is_not_a_pass() {
+    let env = env();
+    let ran = env
+        .recorded(
+            &Model::reviewing(&["Hm.", "Hm.", APPROVES]),
+            &env.owner_at_the_gate(),
+            source_at(SHA, true),
+        )
+        .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(env.record(SHA)["result"], "fail", "{}", ran.all());
+    assert!(ran.err.contains(".review (no valid answer"), "{}", ran.err);
+}
+
+/// Review round 1: an older pass is gone from the moment a new run starts,
+/// so a run that dies before it can write its record leaves none.
+#[tokio::test]
+async fn an_older_pass_is_gone_while_a_new_run_goes_on() {
+    let env = env();
+    let ran = env
+        .recorded(
+            &Model::new(),
+            &env.owner_at_the_gate(),
+            source_at(SHA, true),
+        )
+        .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let path = env.record_path(SHA);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let source: SourceReader = {
+        let (path, seen) = (path.clone(), seen.clone());
+        // Read as golden-local starts, and after the run before its record.
+        Arc::new(move || {
+            seen.lock().unwrap().push(path.exists());
+            Ok(SourceState {
+                sha: SHA.into(),
+                clean: true,
+            })
+        })
+    };
+    let ran = env
+        .recorded(&Model::new(), &env.owner_at_the_gate(), source)
+        .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(*seen.lock().unwrap(), [true, false]);
+    assert!(path.exists());
+}
+
+/// Review round 1: a run that succeeded past a failed branch (the owner went
+/// on with the finished ones) is not a pass: not every step gave a valid
+/// answer. golden-local ends as before and names the branch.
+#[tokio::test]
+async fn a_run_that_went_on_past_a_failed_branch_is_not_a_pass() {
+    let env = env();
+    let mut work = vec![
+        ScriptedTurn::text("Done.").usage(400, 20),
+        ScriptedTurn::fail(ProviderError::Http {
+            status: 400,
+            body: "bad request".into(),
+            retry_after_ms: None,
+        }),
+    ];
+    work.extend((0..10).map(|_| ScriptedTurn::text("Done.").usage(400, 20)));
+    let model = Arc::new(Model {
+        work: FakeLlm::new(work),
+        review: FakeLlm::new(vec![ScriptedTurn::text(APPROVES).usage(300, 8)]),
+        asked: Mutex::new(Vec::new()),
+    });
+    let term = FakeTerminal::new();
+    for line in ["answer", "continue_with_finished", ""] {
+        term.line(line);
+    }
+    // The Owner's gate after it: approve, and the Review's id typed back.
+    let (later, scratch, places) = (term.clone(), env.scratch.clone(), env.places.clone());
+    term.line_and("a", move || {
+        let root = scratch_project(&scratch).unwrap();
+        let db = places.base.project(&project_id(&root)).state_db();
+        let open = Reader::open(&db).unwrap().open_items().unwrap();
+        let review = open.iter().find(|i| i.kind.as_str() == "review").unwrap();
+        later.line(&review.id);
+    });
+
+    let ran = env.recorded(&model, &term, source_at(SHA, true)).await;
+
+    let said = format!("{}\n{}", ran.all(), term.shown());
+    assert_eq!(ran.code, 0, "{said}");
+    assert_eq!(env.journaled(&ran.scratch()).status, "succeeded", "{said}");
+    assert_eq!(env.record(SHA)["result"], "fail", "{said}");
+    assert!(
+        ran.err.contains("not every step succeeded") && ran.err.contains("(failed)"),
+        "{}",
+        ran.err
+    );
+}
+
+/// The record says `clean` only when the tracked files were as committed,
+/// at one commit, from the start to the end; a start that is not clean is
+/// said at once.
+#[tokio::test]
+async fn a_changed_tree_or_a_moved_commit_is_not_clean() {
+    let other = "9990000000000000000000000000000000000abc";
+    for (what, source) in [
+        (
+            "at the start",
+            sources(vec![Ok((SHA, false)), Ok((SHA, true))]),
+        ),
+        (
+            "at the end",
+            sources(vec![Ok((SHA, true)), Ok((SHA, false))]),
+        ),
+        (
+            "a moved HEAD",
+            sources(vec![Ok((SHA, true)), Ok((other, true))]),
+        ),
+        ("unreadable", sources(vec![Ok((SHA, true)), Err("no git")])),
+    ] {
+        let env = env();
+        let ran = env
+            .recorded(&Model::new(), &env.owner_at_the_gate(), source)
+            .await;
+        assert_eq!(ran.code, 0, "{what}: {}", ran.all());
+        assert_eq!(env.record(SHA)["clean"], false, "{what}");
+        assert!(!env.record_path(other).exists(), "{what}");
+        assert_eq!(
+            ran.err.contains("release-check` will refuse"),
+            what == "at the start",
+            "{what}: {}",
+            ran.err
+        );
+    }
+}
+
+/// With a reviewer's model of its own, the record names both models.
+#[tokio::test]
+async fn a_reviewer_model_is_named_in_the_record() {
+    let env = env();
+    let model = Model::new();
+    let mut ctx = env.on_fakes(&env.owner_at_the_gate(), &model);
+    ctx.egress = ollama_up("ollama/tags.json");
+    ctx.var = vars(&[(REVIEWER_VAR, DEFAULT_MODEL)]);
+    let ran = env.golden_with(ctx, &[RECORD]).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(env.record(SHA)["model"], DEFAULT_MODEL, "one model, once");
+
+    let ctx = env.context(
+        &env.owner_at_the_gate(),
+        fixed(model.providers()),
+        ollama_up("ollama/tags.json"),
+        vars(&[(REVIEWER_VAR, BIG_MODEL)]),
+    );
+    let ran = env.golden_with(ctx, &[RECORD]).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let named = env.record(SHA)["model"].as_str().unwrap().to_string();
+    assert!(
+        named.contains(DEFAULT_MODEL) && named.contains(BIG_MODEL),
+        "{named}"
+    );
+}
+
+/// Without `--record` nothing is written; with it and no readable commit,
+/// nothing is made or sent; an option given twice is refused.
+#[tokio::test]
+async fn a_record_is_only_written_when_asked_for_and_possible() {
+    let env = env();
+    let model = Model::new();
+    let ran = env
+        .golden(env.on_fakes(&env.owner_at_the_gate(), &model))
+        .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(!env.places.app_data.join("golden-local").exists());
+
+    let env = self::env();
+    let model = Model::new();
+    let ran = env
+        .recorded(
+            &model,
+            &env.owner_at_the_gate(),
+            sources(vec![Err("no commit here")]),
+        )
+        .await;
+    assert_ne!(ran.code, 0);
+    assert!(ran.err.contains("no commit here"), "{}", ran.err);
+    assert!(made(&env.scratch).is_empty(), "{:?}", made(&env.scratch));
+    assert_eq!(model.calls(), 0);
+
+    let ctx = env.on_fakes(&env.owner_at_the_gate(), &model);
+    let ran = env.golden_with(ctx, &[RECORD, RECORD]).await;
+    assert_eq!(ran.code, 2, "{}", ran.all());
+    assert_eq!(model.calls(), 0);
+}
+
+/// A pass whose record cannot be written is said and exits 1: the release
+/// gate would not see it.
+#[tokio::test]
+async fn a_pass_with_no_record_written_is_an_error() {
+    let env = env();
+    let records = env.places.app_data.join("golden-local");
+    std::fs::create_dir_all(&records).unwrap();
+    // Nothing can be made in it.
+    std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let ran = env
+        .recorded(
+            &Model::new(),
+            &env.owner_at_the_gate(),
+            source_at(SHA, true),
+        )
+        .await;
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(ran.err.contains("record was not written"), "{}", ran.err);
+}
+
+/// The real reader: HEAD's sha, clean with an untracked file, not clean with
+/// a changed or a staged tracked file, and an error outside a repository.
+#[test]
+fn the_source_is_read_from_git() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(repo_state(dir.path()).is_err(), "no repository");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.path().join("a"), "1").unwrap();
+    git(&["add", "a"]);
+    git(&["commit", "-q", "-m", "c"]);
+    let sha = git(&["rev-parse", "HEAD"]);
+    std::fs::write(dir.path().join("untracked"), "1").unwrap();
+    let state = repo_state(dir.path()).unwrap();
+    assert_eq!((state.sha, state.clean), (sha.clone(), true));
+    std::fs::write(dir.path().join("a"), "2").unwrap();
+    assert!(!repo_state(dir.path()).unwrap().clean);
+    git(&["add", "a"]);
+    let state = repo_state(dir.path()).unwrap();
+    assert_eq!((state.sha, state.clean), (sha, false));
 }
 
 /// A real Ctrl-C (SIGINT, macOS, as the stop watcher), in a process of its

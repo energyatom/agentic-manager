@@ -43,6 +43,7 @@ pub mod exec_clean;
 pub mod extract;
 pub mod gate;
 pub mod golden_local;
+pub mod golden_record;
 pub mod grant_hold;
 pub mod identity;
 pub mod import_apply;

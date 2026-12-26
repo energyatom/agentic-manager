@@ -84,6 +84,28 @@ fn golden_targets_listed() {
     );
 }
 
+/// Story 4.13: no trust or engine test is `#[ignore]`d, outright or by a
+/// `cfg_attr`: the release gate runs the files, and nextest would leave such
+/// a test out without a word.
+#[test]
+fn no_trust_or_engine_test_is_ignored() {
+    let mut dirs = ["trust", "engine"]
+        .map(|d| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(d))
+        .to_vec();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let mut found = skipping_attributes(&std::fs::read_to_string(&path).unwrap());
+                found.retain(|a| a.contains("ignore"));
+                assert!(found.is_empty(), "{}: {found:?}", path.display());
+            }
+        }
+    }
+}
+
 /// The block of the `[[test]]` target named `name`, up to the next table.
 fn target_block(manifest: &str, name: &str) -> Option<String> {
     manifest

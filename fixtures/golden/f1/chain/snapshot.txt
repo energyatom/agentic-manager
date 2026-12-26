@@ -1,0 +1,60 @@
+# golden_chain (epic 4 story 13): what the sample's weekly chain leaves, written by hand before the
+# first full run and never by the test (it writes its actual lines under CARGO_TARGET_TMPDIR).
+# Lines starting with # and blank lines are not compared.
+#
+# Monday 09:00 in Asia/Kolkata (03:30Z) f2-update fires as a scheduled run; its completion starts
+# f2-d1, whose completion starts f1. One chain, depths 1, 2 and 3 of company.yaml's max_chain_depth 3
+# (the first run's chain row is the root, which holds no limit of its own).
+#
+# Caps: each workflow has per_run 250 and scheduled_per_run 150; a run that no person started runs
+# under the lower, INR 150 (AD-9). Every seat's model is on this Mac, so nothing is spent.
+#
+# Table T1: the nine rows of the two dropped CSV files, tainted at rest as an import's rows are. The
+# four seats each write only their share (the item_id's last digit): eight rows processed, one
+# dismissed. The rows taint the first run's steps, and through the chain every later step (AD-10).
+#
+# f1 is as in ../snapshot.txt's tainted-row variant: one return by the review, then the Owner's gate,
+# answered with `agentic gate`. Its scripts write no row.
+
+run 1: workflow f2-update, origin scheduled, status succeeded
+run 1: chain depth 1 limit - taint 0 of f2-update
+run 1: cap INR 150, spent 0 in 7 calls, breaches 0
+run 1: step update attempt 1 branch d2-e1 succeeded taint 1, offered [table_write], used [table_write succeeded, table_write succeeded, table_write succeeded, table_write succeeded], rows 4 tainted 4
+run 1: step update attempt 1 branch d2-e2 succeeded taint 1, offered [table_write], used [table_write succeeded, table_write succeeded, table_write succeeded, table_write succeeded], rows 4 tainted 4
+run 1: step update attempt 1 branch d2-e3 succeeded taint 1, offered [table_write], used [table_write succeeded], rows 1 tainted 1
+run 1: step update attempt 1 branch d2-e4 succeeded taint 1, offered [table_write], used [], rows 0 tainted 0
+run 1: item (none)
+
+run 2: workflow f2-d1, origin triggered, status succeeded
+run 2: chain depth 2 limit 3 taint 1 of f2-update > f2-d1
+run 2: cap INR 150, spent 0 in 1 calls, breaches 0
+run 2: step summarise attempt 1 branch - succeeded taint 1, offered [write_document], used [], rows 0 tainted 0
+run 2: item draft open step summarise taint 1
+
+run 3: workflow f1, origin triggered, status succeeded
+run 3: chain depth 3 limit 3 taint 1 of f2-update > f2-d1 > f1
+run 3: cap INR 150, spent 0 in 9 calls, breaches 0
+run 3: step produce attempt 1 branch - succeeded taint 1, offered [table_write, write_document], used [], rows 0 tainted 0
+run 3: step branches attempt 1 branch d1-e1 succeeded taint 1, offered [], used [], rows 0 tainted 0
+run 3: step branches attempt 1 branch d1-e2 succeeded taint 1, offered [], used [], rows 0 tainted 0
+run 3: step branches attempt 1 branch d1-e3 succeeded taint 1, offered [], used [], rows 0 tainted 0
+run 3: step consolidate attempt 1 branch - succeeded taint 1, offered [write_document], used [], rows 0 tainted 0
+run 3: step report attempt 1 branch - looped_back taint 1, offered [write_document], used [], rows 0 tainted 0
+run 3: step report.review attempt 1 branch - succeeded taint 1, offered [], used [], rows 0 tainted 0
+run 3: step report attempt 2 branch - succeeded taint 1, offered [write_document], used [], rows 0 tainted 0
+run 3: step report.review attempt 2 branch - succeeded taint 1, offered [], used [], rows 0 tainted 0
+run 3: step approve attempt 1 branch - succeeded taint 1, offered [], used [], rows 0 tainted 0
+run 3: item draft open step produce taint 1
+run 3: item draft open step consolidate taint 1
+run 3: item draft open step report taint 1
+run 3: item review resolved step approve taint 1
+
+table table-t1: rows 9, tainted 9, dismissed 1, processed 8
+
+# The loop variant: fixtures/overlays/sample-loop's extra trigger (f2-update on f1's completion) given
+# to the loop directly. f1's completion is refused: the same three runs, one Failure item, no fourth.
+variant loop: run of f2-update succeeded
+variant loop: run of f2-d1 succeeded
+variant loop: run of f1 succeeded
+variant loop: item failure open on the run of f1 taint 1: Trigger refused
+variant loop: refused cycle

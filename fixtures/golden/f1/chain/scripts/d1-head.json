@@ -1,0 +1,9 @@
+{
+  "turns": [
+    {
+      "step": "summarise",
+      "text": "This week eight items of Table T1 moved from new to processed and one was dismissed, because it repeats an earlier item.",
+      "usage": [600, 45]
+    }
+  ]
+}
