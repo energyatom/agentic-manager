@@ -27,8 +27,8 @@ use am_domain::{
     Actor, AuditNote, AuditSink, EgressClient, SecretError, SecretStore, SecretString, Taint, Usage,
 };
 use am_server::{
-    AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, AddPlanned, KeyStep, NewKey,
-    RemoveAsk, RemovePlanned,
+    AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, AddPlanned, ChangeAsk, ChangeKey,
+    KeyStep, MigrateAsk, NewKey, RemoveAsk, RemovePlanned,
 };
 use am_store::user::{UserReader, UserStore};
 use am_store::{
@@ -38,6 +38,12 @@ use am_testkit::{FakeEgress, FakeProjectIdentity, FakeResponse, FakeSecretStore}
 
 const KEY: &str = "sk-ant-api03-c55aCard-0123456789abcdef-KEYA";
 const EARLIER: &str = "sk-ant-api03-c55aEarlier-9876543210fedc-KEYB";
+/// Story 5.5b: a new key of an OpenAI or compatible Account.
+const OTHER: &str = "sk-c55bOther-5a5a5a5a5a5a5a5a5a5a5a5a-KEYC";
+const OPENAI_MODELS: &str = "https://api.openai.com/v1/models";
+const MOVED: &str = "https://models.example/v2";
+const CONFIRM: &str = "Confirm…";
+const LEGACY_FILE: &str = "models/accounts.yaml";
 const ANTHROPIC_MODELS: &str = "https://api.anthropic.com/v1/models";
 const ROUTER: &str = "https://openrouter.ai/api/v1";
 const LOOP: &str = "http://127.0.0.1:8080/v1";
@@ -296,6 +302,11 @@ impl Env {
     }
 }
 
+/// The open project as serve hands it to the desk.
+fn reads(root: &std::path::Path, open: &Opened) -> ProjectReads {
+    account_desk::reads(root, &open.layout, &open.project_id, &open.store)
+}
+
 /// Everything a refusal tells the person.
 fn told(r: AccountRefusal) -> String {
     let details = r.details.map(|d| d.to_string()).unwrap_or_default();
@@ -373,7 +384,7 @@ fn card<'a>(all: &'a AccountsDto, id: &str) -> &'a AccountCardDto {
 
 /// Neither the key nor its last four characters.
 fn no_canary(what: &str, text: &str) {
-    for key in [KEY, EARLIER] {
+    for key in [KEY, EARLIER, OTHER] {
         assert!(!text.contains(key), "{what} holds a key");
         assert!(!text.contains(&key[key.len() - 4..]), "{what}: a part");
     }
@@ -1638,10 +1649,7 @@ async fn opening_the_page_calls_no_cloud_provider() {
     env.cloud().await;
     let root = env.project("p", &[("alpha.md", seat("Alpha", "cloud"))]);
     let open = env.open(&root);
-    let desk = env.desk_in(Some(ProjectReads {
-        root,
-        layout: open.layout.clone(),
-    }));
+    let desk = env.desk_in(Some(reads(&root, &open)));
     assert!(env.egress.requests().is_empty(), "only when it is opened");
 
     let all = cards(&desk).await;
@@ -1684,10 +1692,7 @@ async fn the_default_model_and_the_prices_day_show_for_the_open_project() {
         .unwrap();
     let root = env.project("p", &[("alpha.md", seat("Alpha", "cloud"))]);
     let open = env.open(&root);
-    let desk = env.desk_in(Some(ProjectReads {
-        root: root.clone(),
-        layout: open.layout.clone(),
-    }));
+    let desk = env.desk_in(Some(reads(&root, &open)));
     let shown = |all: &AccountsDto| (all.default_model.clone(), all.prices_updated.clone());
 
     assert_eq!(shown(&cards(&desk).await), (None, None), "it has neither");
@@ -1858,10 +1863,7 @@ async fn a_401_in_the_journal_turns_the_card_red_without_a_call() {
     journal_call(&open.store, "cloud", Some(401));
     env.cloud().await;
     std::thread::sleep(Duration::from_millis(5));
-    let desk = env.desk_in(Some(ProjectReads {
-        root,
-        layout: open.layout.clone(),
-    }));
+    let desk = env.desk_in(Some(reads(&root, &open)));
     let state = |all: &AccountsDto| card(all, "cloud").state.clone();
 
     assert_eq!(
@@ -1898,4 +1900,1081 @@ async fn a_401_in_the_journal_turns_the_card_red_without_a_call() {
         "ready",
         "a later call was served"
     );
+}
+
+// -------------------------------------------- change or confirm (story 5.5b)
+
+fn change_to(id: &str, provider: Option<&str>, url: Option<&str>, no_key: bool) -> ChangeAsk {
+    ChangeAsk {
+        id: id.into(),
+        provider: provider.map(str::to_string),
+        base_url: url.map(str::to_string),
+        no_key,
+    }
+}
+
+/// `cloud`, moved to OpenAI.
+fn to_openai() -> ChangeAsk {
+    change_to("cloud", Some("openai"), None, false)
+}
+
+/// Confirmed again at the destination it has (or was left moving to).
+fn confirm(id: &str) -> ChangeAsk {
+    change_to(id, None, None, false)
+}
+
+fn router() -> AddAsk {
+    compatible("router", ROUTER, false)
+}
+
+fn router_moved() -> ChangeAsk {
+    change_to("router", None, Some(MOVED), false)
+}
+
+/// Plans and commits a change, as the page does.
+async fn change(
+    desk: &Arc<dyn AccountsDesk>,
+    ask: impl Fn() -> ChangeAsk,
+    key: NewKey,
+) -> Result<AccountDoneDto, String> {
+    let planned = desk.plan_change(ask()).map_err(told)?;
+    desk.change(person(), ask(), planned.binding, key)
+        .await
+        .map_err(told)
+}
+
+/// Every Keychain call but whether an entry exists.
+fn touched(env: &Env) -> Vec<String> {
+    let mut calls = env.calls();
+    calls.retain(|c| !c.starts_with("exists:"));
+    calls
+}
+
+/// `entry` put in the Accounts file by hand and taken in: listed, with no
+/// confirmation. An Account must be in the file already.
+fn unconfirmed(env: &Env, entry: &str) {
+    edited_by_hand(env, &format!("{}{entry}", env.text()));
+    env.calls();
+}
+
+const SPARE: &str = "  - id: spare\n    provider: anthropic\n    secret_ref: spare\n";
+
+/// Address change: the old and the new side by side, what uses it and the
+/// project that could not be checked (which refuses nothing); the key and
+/// its state stay; `account_changed` with how it was confirmed; no Keychain
+/// call and no request, before or after.
+#[tokio::test]
+async fn an_address_change_keeps_the_key_and_calls_nobody() {
+    let env = env();
+    env.add(router, unchecked(OTHER)).await.unwrap();
+    let used = env.project("p", &[("alpha.md", seat("Alpha", "router"))]);
+    let unreachable = away(&env, "away", false);
+    let before = env.state();
+    env.calls();
+    let desk = env.desk();
+
+    let planned = desk.plan_change(router_moved()).map_err(told).unwrap();
+
+    assert!(matches!(planned.key, ChangeKey::Kept));
+    assert!(planned.from.contains("openrouter.ai"), "{}", planned.from);
+    assert!(planned.to.contains("models.example"), "{}", planned.to);
+    assert!(
+        planned.host_words.contains("models.example"),
+        "{}",
+        planned.host_words
+    );
+    let used = used.display().to_string();
+    for part in [used.as_str(), "alpha.md", &unreachable, "not checked"] {
+        assert!(
+            planned.sentence.contains(part),
+            "{part}: {}",
+            planned.sentence
+        );
+    }
+    assert_eq!(planned.binding.len(), 64);
+    assert_eq!(env.state(), before, "planning writes nothing");
+    assert!(env.calls().is_empty(), "and makes no Keychain call");
+
+    let done = desk
+        .change(person(), router_moved(), planned.binding, no_key(true))
+        .await
+        .map_err(told)
+        .unwrap();
+
+    assert_eq!(done.id, "router");
+    assert!(env.calls().is_empty(), "no Keychain call");
+    assert!(env.checks.lock().unwrap().is_empty(), "no check is made");
+    assert!(env.check.requests().is_empty() && env.egress.requests().is_empty());
+    assert_eq!(env.stored("router").as_deref(), Some(OTHER));
+    assert!(env.text().contains(MOVED), "{}", env.text());
+    assert!(env.text().contains("secret_ref: router"), "{}", env.text());
+    assert_eq!(env.history(), before.1 + 1);
+    let changed = env.notes("account_changed", "", "router");
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    for part in [
+        r#""confirmation":"typed_id_yes""#,
+        r#""old_host":"openrouter.ai""#,
+        r#""new_host":"models.example""#,
+        r#""key":"stored""#,
+    ] {
+        assert!(changed[0].contains(part), "{part}: {}", changed[0]);
+    }
+    assert!(env.notes("account_removed", "", "router").is_empty());
+    assert!(am_app::key_use::check(&env.places, "router").is_ok());
+}
+
+/// Provider change: the new key is checked at the new host alone; then the
+/// old record ends, the entry is deleted and set (never read), and the file
+/// and the new record commit with what the check answered.
+#[tokio::test]
+async fn a_provider_change_checks_the_new_key_at_the_new_host() {
+    let env = env();
+    env.cloud().await;
+    env.check
+        .respond("api.openai.com", FakeResponse::json(200, r#"{"data":[]}"#));
+    let before = env.state();
+    let desk = env.desk();
+
+    let planned = desk.plan_change(to_openai()).map_err(told).unwrap();
+    assert!(matches!(planned.key, ChangeKey::New));
+    assert!(planned.from.contains("api.anthropic.com"));
+    assert!(planned.to.contains("api.openai.com"));
+    assert_eq!(env.state(), before);
+    assert!(env.calls().is_empty(), "planning makes no Keychain call");
+    assert!(env.check.requests().is_empty(), "and calls nobody");
+
+    let done = desk
+        .change(person(), to_openai(), planned.binding, checked(OTHER))
+        .await
+        .map_err(told)
+        .unwrap();
+
+    assert_eq!(done.key_check.as_deref(), Some("200"));
+    no_canary("the answer", &done.words);
+    let seen = env.check.requests();
+    assert_eq!(seen.len(), 1, "one request");
+    assert!(seen[0].method == HttpMethod::Get && seen[0].url.starts_with(OPENAI_MODELS));
+    assert_eq!(touched(&env), ["delete:cloud", "set:cloud"]);
+    assert_eq!(env.stored("cloud").as_deref(), Some(OTHER));
+    assert_eq!(
+        env.notes("account_removed", "provider_change", "cloud")
+            .len(),
+        1
+    );
+    assert_eq!(env.notes("account_key_set", "", "cloud").len(), 1);
+    let added = env.notes("account_added", "", "cloud");
+    assert_eq!(added.len(), 2, "{added:?}");
+    for part in [
+        r#""provider":"openai""#,
+        r#""host":"api.openai.com""#,
+        r#""confirmation":"typed_id_yes_new_key""#,
+        r#""key_check":"200""#,
+    ] {
+        assert!(added[1].contains(part), "{part}: {}", added[1]);
+    }
+    no_canary("the audit", &env.audit());
+    no_canary("the file", &env.text());
+    let read = env.checks.lock().unwrap()[0].secrets.get("cloud").unwrap();
+    assert!(read.is_some(), "the check reads the typed key from memory");
+    let all = cards(&env.desk()).await;
+    assert_eq!(card(&all, "cloud").host, "api.openai.com");
+    assert_eq!(card(&all, "cloud").state, "ready");
+}
+
+/// Provider change refused by the new host: nothing is written, the old key
+/// and record stay and still work, the echo is not shown, and the check
+/// cannot be skipped afterwards.
+#[tokio::test]
+async fn a_new_key_the_new_provider_refuses_changes_nothing() {
+    for status in [401, 403] {
+        let env = env();
+        env.cloud().await;
+        let echo = format!(r#"{{"error":{{"message":"wrong key {OTHER}"}}}}"#);
+        env.check
+            .respond("api.openai.com", FakeResponse::json(status, &echo));
+        let before = env.state();
+        let desk = env.desk();
+
+        let planned = desk.plan_change(to_openai()).map_err(told).unwrap();
+        let refused = desk
+            .change(person(), to_openai(), planned.binding, checked(OTHER))
+            .await
+            .expect_err("refused");
+        assert!(
+            refused.kind == AccountRefusalKind::KeyRefused,
+            "{refused:?}"
+        );
+        no_canary("the refusal", &told(refused));
+        let skipped = change(&desk, to_openai, unchecked(OTHER)).await;
+        no_canary("the second refusal", &skipped.expect_err("not skipped now"));
+
+        assert_eq!(env.state(), before, "{status}");
+        assert!(touched(&env).is_empty(), "{status}: no Keychain call");
+        assert_eq!(env.stored("cloud").as_deref(), Some(KEY));
+        assert!(am_app::key_use::check(&env.places, "cloud").is_ok());
+        assert_eq!(env.check.requests().len(), 1);
+    }
+}
+
+/// Other check failure: 500 or no answer proves nothing, so the change is
+/// saved and says so; a check skipped beforehand sends nothing.
+#[tokio::test]
+async fn a_check_that_proves_nothing_still_changes_the_account() {
+    for (status, recorded) in [(Some(500), "500"), (None, "no_answer")] {
+        let env = env();
+        env.cloud().await;
+        if let Some(status) = status {
+            env.check.respond(
+                "api.openai.com",
+                FakeResponse::json(status, r#"{"error":{"message":"canary body"}}"#),
+            );
+        }
+        let done = change(&env.desk(), to_openai, checked(OTHER))
+            .await
+            .unwrap();
+        assert!(done.words.contains(UNPROVEN), "{}", done.words);
+        assert!(!done.words.contains("canary body"), "{}", done.words);
+        assert_eq!(done.key_check.as_deref(), Some(recorded));
+        assert_eq!(env.stored("cloud").as_deref(), Some(OTHER));
+        let added = env.notes("account_added", "", "cloud");
+        assert!(added[1].contains(&format!(r#""key_check":"{recorded}""#)));
+    }
+
+    let env = env();
+    env.cloud().await;
+    let done = change(&env.desk(), to_openai, unchecked(OTHER))
+        .await
+        .unwrap();
+    assert_eq!(done.key_check.as_deref(), Some("skipped"));
+    assert!(env.checks.lock().unwrap().is_empty(), "no client is built");
+}
+
+/// First confirmation: the card says it is not confirmed and offers
+/// Confirm…, nothing reads its key, Replace key refuses naming Confirm…,
+/// and confirming takes a new key.
+#[tokio::test]
+async fn a_first_confirmation_is_offered_and_takes_a_new_key() {
+    let env = env();
+    env.add(|| compatible("llama", LOOP, true), no_key(false))
+        .await
+        .unwrap();
+    env.hold("spare", EARLIER);
+    unconfirmed(&env, SPARE);
+    let before = env.state();
+
+    let all = cards(&env.desk()).await;
+    let c = card(&all, "spare");
+    assert_eq!(c.state, "not-confirmed");
+    assert_eq!(c.action.as_deref(), Some(CONFIRM));
+    assert!(!c.can_change, "it is confirmed first");
+    assert!(!touched(&env).iter().any(|c| c == "get:spare"));
+    assert!(am_app::key_use::check(&env.places, "spare").is_err());
+    let refused = env
+        .desk()
+        .plan_replace(am_server::ReplaceAsk { id: "spare".into() })
+        .err()
+        .expect("nothing was confirmed");
+    let words = told(refused);
+    assert!(words.contains(CONFIRM), "{words}");
+    assert!(!words.contains("agentic accounts"), "{words}");
+    assert_eq!(env.state(), before);
+    env.calls();
+
+    env.check
+        .respond(ANTHROPIC_MODELS, FakeResponse::json(200, r#"{"data":[]}"#));
+    let desk = env.desk();
+    let planned = desk.plan_change(confirm("spare")).map_err(told).unwrap();
+    assert!(matches!(planned.key, ChangeKey::New));
+    assert!(planned.to.contains("api.anthropic.com"), "{}", planned.to);
+    // A key is asked for: with none, nothing is confirmed.
+    let refused = desk
+        .change(
+            person(),
+            confirm("spare"),
+            planned.binding.clone(),
+            no_key(true),
+        )
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(env.state(), before);
+    desk.change(person(), confirm("spare"), planned.binding, checked(KEY))
+        .await
+        .map_err(told)
+        .unwrap();
+
+    assert_eq!(touched(&env), ["delete:spare", "set:spare"]);
+    assert_eq!(env.stored("spare").as_deref(), Some(KEY));
+    let all = cards(&env.desk()).await;
+    let c = card(&all, "spare");
+    assert_eq!((c.state.as_str(), c.can_change), ("ready", true));
+}
+
+/// Keyless loopback confirmation: no key is asked, no Keychain call and no
+/// request is made; for an endpoint off this Mac it is refused.
+#[tokio::test]
+async fn a_server_on_this_mac_is_confirmed_with_no_key() {
+    let env = env();
+    env.cloud().await;
+    unconfirmed(
+        &env,
+        &format!("{SPARE}  - id: mine\n    provider: openai-compatible\n    base_url: {LOOP}\n"),
+    );
+    let before = env.state();
+    let mine = || change_to("mine", None, None, true);
+
+    for ask in [
+        change_to("spare", None, None, true),
+        change_to("mine", Some("openai-compatible"), Some(MOVED), true),
+        change_to("cloud", Some("openai-compatible"), Some(MOVED), true),
+    ] {
+        assert!(env.desk().plan_change(ask).is_err(), "not on this Mac");
+    }
+    assert_eq!(env.state(), before);
+
+    let desk = env.desk();
+    let planned = desk.plan_change(mine()).map_err(told).unwrap();
+    assert!(matches!(planned.key, ChangeKey::None));
+    desk.change(person(), mine(), planned.binding, no_key(true))
+        .await
+        .map_err(told)
+        .unwrap();
+
+    assert!(env.calls().is_empty(), "no Keychain call");
+    assert!(env.checks.lock().unwrap().is_empty());
+    assert!(env.egress.requests().is_empty(), "no request");
+    let added = env.notes("account_added", "", "mine");
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert!(added[0].contains(r#""key":"none""#), "{}", added[0]);
+    assert!(am_app::key_use::check(&env.places, "mine").is_ok());
+}
+
+/// Interrupted change: cut after the old record ended and the key was
+/// deleted. The card says it did not finish, no key is used, and doing it
+/// again, naming no destination, finishes at the one it was going to.
+#[tokio::test]
+async fn an_interrupted_change_says_so_and_finishes_where_it_was_going() {
+    let env = env();
+    env.cloud().await;
+    let desk = env.desk();
+    let planned = desk.plan_change(to_openai()).map_err(told).unwrap();
+    *env.secrets.die_after_delete.lock().unwrap() = true;
+    let cut = tokio::spawn(desk.change(person(), to_openai(), planned.binding, unchecked(OTHER)));
+    assert!(!matches!(cut.await, Ok(Ok(_))), "it was cut");
+    assert_eq!(env.stored("cloud"), None);
+    env.calls();
+
+    let all = cards(&env.desk()).await;
+    let c = card(&all, "cloud");
+    assert_eq!(c.state, "not-confirmed");
+    assert_eq!(c.action.as_deref(), Some(CONFIRM));
+    let words = c.words.as_deref().unwrap_or_default().to_lowercase();
+    assert!(
+        words.contains("unfinished") || words.contains("did not finish"),
+        "{words}"
+    );
+    assert!(am_app::key_use::check(&env.places, "cloud").is_err());
+
+    let desk = env.desk();
+    let planned = desk.plan_change(confirm("cloud")).map_err(told).unwrap();
+    assert!(planned.to.contains("api.openai.com"), "{}", planned.to);
+    assert!(matches!(planned.key, ChangeKey::New));
+    desk.change(
+        person(),
+        confirm("cloud"),
+        planned.binding,
+        unchecked(OTHER),
+    )
+    .await
+    .map_err(told)
+    .unwrap();
+    let calls = env.calls();
+    assert!(!calls.iter().any(|c| c.starts_with("get:")), "{calls:?}");
+    let all = cards(&env.desk()).await;
+    let c = card(&all, "cloud");
+    assert_eq!(
+        (c.state.as_str(), c.host.as_str()),
+        ("ready", "api.openai.com")
+    );
+    assert_eq!(env.stored("cloud").as_deref(), Some(OTHER));
+}
+
+/// Review round 1: another Account's write was cut before its History entry
+/// was recorded. An Account whose live record names what the file holds is
+/// not asked to confirm again (that always answers "already confirmed"): its
+/// card says why no key is used and offers Change…, which settles the write.
+/// The Account the write was about has no such record and gets Confirm….
+#[tokio::test]
+async fn a_cut_write_of_another_account_leaves_a_confirmed_one_its_change() {
+    let elsewhere = "http://127.0.0.1:8181/v1";
+    for id in ["cloud", "llama"] {
+        let env = env();
+        env.cloud().await;
+        env.add(|| compatible("llama", LOOP, true), no_key(false))
+            .await
+            .unwrap();
+        let olla = || AddAsk {
+            provider: "ollama".into(),
+            ..compatible("olla", "http://127.0.0.1:11500", false)
+        };
+        env.add(olla, no_key(false)).await.unwrap();
+        let dir = env.places.user.dir();
+        am_app::runtime::testing::fail_writer_at(dir, Some(am_config::FailPoint::AfterRename));
+        let cut = env.add(router, unchecked(EARLIER)).await;
+        am_app::runtime::testing::fail_writer_at(dir, None);
+        assert!(cut.is_err() && env.has("router"), "cut after the file");
+
+        let all = cards(&env.desk()).await;
+        for (id, action) in [("cloud", Some("Replace key…")), ("llama", None)] {
+            let c = card(&all, id);
+            assert_eq!((c.state.as_str(), c.can_change), ("unknown", true), "{id}");
+            assert_eq!(c.action.as_deref(), action, "{id}");
+            let words = c.words.as_deref().unwrap_or_default();
+            assert!(words.contains("was interrupted"), "{id}: {words}");
+        }
+        let c = card(&all, "olla");
+        assert_eq!((c.state.as_str(), c.can_change), ("unknown", false));
+        let c = card(&all, "router");
+        assert_eq!(c.state, "not-confirmed");
+        assert_eq!(c.action.as_deref(), Some(CONFIRM));
+        assert!(env.desk().plan_change(confirm(id)).is_err(), "nothing to");
+
+        if id == "cloud" {
+            change(&env.desk(), to_openai, unchecked(OTHER)).await
+        } else {
+            let moved = || change_to("llama", None, Some(elsewhere), false);
+            change(&env.desk(), moved, no_key(false)).await
+        }
+        .unwrap();
+
+        let all = cards(&env.desk()).await;
+        for id in ["cloud", "llama"] {
+            let c = card(&all, id);
+            assert_eq!((c.state.as_str(), &c.words), ("ready", &None), "{id}");
+        }
+    }
+}
+
+/// Changed since shown: the file, what uses the Account, its record or the
+/// request differ: "start again", nothing written, no key sent or stored.
+#[tokio::test]
+async fn a_change_planned_on_an_older_state_is_refused() {
+    for what in ["file", "uses", "record", "request", "never planned"] {
+        let env = env();
+        env.cloud().await;
+        let mut ask = to_openai();
+        let mut binding = env
+            .desk()
+            .plan_change(to_openai())
+            .map_err(told)
+            .unwrap()
+            .binding;
+        match what {
+            "file" => {
+                env.add(router, unchecked(EARLIER)).await.unwrap();
+            }
+            "uses" => {
+                env.project("p", &[("alpha.md", seat("Alpha", "cloud"))]);
+            }
+            "record" => {
+                let ask = || am_server::ReplaceAsk { id: "cloud".into() };
+                let desk = env.desk();
+                let planned = desk.plan_replace(ask()).map_err(told).unwrap();
+                desk.replace_key(person(), ask(), planned.binding, unchecked(EARLIER))
+                    .await
+                    .map_err(told)
+                    .unwrap();
+            }
+            "request" => {
+                ask = change_to("cloud", Some("openai-compatible"), Some(MOVED), false);
+            }
+            _ => binding = "0".repeat(64),
+        }
+        let before = env.state();
+        let held = env.stored("cloud");
+        env.calls();
+
+        let refused = env
+            .desk()
+            .change(person(), ask, binding, checked(OTHER))
+            .await
+            .expect_err(what);
+
+        assert!(
+            refused.kind == AccountRefusalKind::Changed,
+            "{what}: {refused:?}"
+        );
+        let words = told(refused);
+        assert!(words.contains("again"), "{what}: {words}");
+        no_canary("the refusal", &words);
+        assert_eq!(env.state(), before, "{what}");
+        assert_eq!(env.stored("cloud"), held, "{what}");
+        assert!(touched(&env).is_empty(), "{what}: no Keychain call");
+        assert!(env.check.requests().is_empty(), "{what}: no key was sent");
+    }
+}
+
+/// Only a person changes, confirms or migrates: no engine and no Assistant.
+#[tokio::test]
+async fn only_a_person_changes_or_migrates() {
+    let env = env();
+    env.add(router, unchecked(EARLIER)).await.unwrap();
+    let root = old_project(&env, "p", OLD);
+    let open = env.open(&root);
+    let desk = env.desk_in(Some(reads(&root, &open)));
+    let before = env.state();
+    env.calls();
+    for by in [
+        Actor::System {
+            component: "engine".into(),
+        },
+        Actor::Assistant {
+            proposal: uuid::Uuid::now_v7(),
+        },
+    ] {
+        let planned = desk.plan_change(router_moved()).map_err(told).unwrap();
+        let refused = desk
+            .change(by.clone(), router_moved(), planned.binding, no_key(true))
+            .await
+            .expect_err("refused");
+        assert!(refused.words.starts_with("Only a person"), "{refused:?}");
+        let planned = desk.plan_migrate(plain()).map_err(told).unwrap();
+        let refused = desk
+            .migrate(by, plain(), planned.binding)
+            .expect_err("refused");
+        assert!(refused.words.starts_with("Only a person"), "{refused:?}");
+    }
+    assert!(env.calls().is_empty(), "no Keychain call");
+    assert_eq!(env.state(), before);
+    assert!(root.join(LEGACY_FILE).exists());
+}
+
+/// What the page needs to offer Change…: a confirmed model Account has it,
+/// with the address it holds; a local server's card never does.
+#[tokio::test]
+async fn the_card_says_what_can_be_changed_and_its_address() {
+    let env = env();
+    env.cloud().await;
+    env.add(router, unchecked(EARLIER)).await.unwrap();
+    let all = cards(&env.desk()).await;
+    for (id, can_change, url) in [
+        ("cloud", true, None),
+        ("router", true, Some(ROUTER)),
+        ("local-lmstudio", false, None),
+        ("local-ollama", false, None),
+    ] {
+        let c = card(&all, id);
+        assert_eq!(c.can_change, can_change, "{id}");
+        if can_change {
+            assert_eq!(c.base_url.as_deref(), url, "{id}");
+        }
+    }
+    assert!(all.migrate.is_none(), "no project is open");
+}
+
+/// Neither an enabled MCP server nor a Source that renders pages, in the
+/// open project or another, refuses a change on the card.
+#[tokio::test]
+async fn an_mcp_server_or_a_rendering_source_refuses_no_change() {
+    let env = env();
+    env.add(router, unchecked(EARLIER)).await.unwrap();
+    let mut roots = Vec::new();
+    for name in ["here", "there"] {
+        let root = env.project(name, &[("alpha.md", seat("Alpha", "router"))]);
+        std::fs::create_dir_all(root.join("sources")).unwrap();
+        std::fs::write(
+            root.join("sources/site.yaml"),
+            "schema_version: 1\ntype: http-reader\nowner_seat: alpha\nrender: true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("tools.yaml"),
+            "schema_version: 2\nmcp_servers:\n  - id: notes\n    transport: stdio\n    command: example-notes-server\n    version: 1.0.0\n    network: none\n    tools:\n      - name: list_notes\n        class: read\n",
+        )
+        .unwrap();
+        roots.push(root);
+    }
+    let root = roots[0].clone();
+    let open = env.open(&root);
+    let desk = env.desk_in(Some(reads(&root, &open)));
+    change(&desk, router_moved, no_key(true)).await.unwrap();
+    assert!(env.text().contains(MOVED));
+}
+
+// ---------------------------------- what is on this Mac (DR-400, story 5.5b)
+
+/// Of the listed Accounts, only a confirmed one with no key at an address of
+/// this Mac is on it; a file that cannot be read gives none.
+#[tokio::test]
+async fn only_a_confirmed_keyless_server_counts_as_on_this_mac() {
+    let env = env();
+    assert!(am_app::key_use::local_accounts(&env.places).is_empty());
+    env.cloud().await;
+    env.add(router, unchecked(EARLIER)).await.unwrap();
+    env.add(|| compatible("llama", LOOP, true), no_key(false))
+        .await
+        .unwrap();
+    let keyed = || compatible("keyed", "http://127.0.0.1:9090/v1", false);
+    env.add(keyed, unchecked(EARLIER)).await.unwrap();
+    unconfirmed(
+        &env,
+        "  - id: mine\n    provider: openai-compatible\n    base_url: http://127.0.0.1:9191/v1\n",
+    );
+
+    let on_this_mac = am_app::key_use::local_accounts(&env.places);
+    assert_eq!(on_this_mac.iter().collect::<Vec<_>>(), ["llama"]);
+    assert!(env.calls().is_empty(), "no Keychain call");
+
+    // Its address edited by hand: what was confirmed is another one.
+    let text = env.text();
+    std::fs::write(
+        env.places.user.accounts_file(),
+        text.replace(LOOP, "http://127.0.0.1:8181/v1"),
+    )
+    .unwrap();
+    assert!(am_app::key_use::local_accounts(&env.places).is_empty());
+    std::fs::write(env.places.user.accounts_file(), "accounts: [").unwrap();
+    assert!(am_app::key_use::local_accounts(&env.places).is_empty());
+}
+
+// ------------------------------------------- migrate, project open (5.5b)
+
+/// An old project file with one Account, which no record confirms.
+const OLD: &str = "schema_version: 2\naccounts:\n  - id: cloud\n    provider: anthropic\n    name: Old one\n    secret_ref: cloud\n";
+/// The same id somewhere else.
+const OLD_ELSEWHERE: &str = "schema_version: 2\naccounts:\n  - id: cloud\n    provider: openai-compatible\n    base_url: https://old-host.example/v1\n    secret_ref: cloud\n";
+
+/// A project that still holds `old` and whose seat names `cloud`.
+fn old_project(env: &Env, name: &str, old: &str) -> PathBuf {
+    let root = env.dir.path().join("projects").join(name);
+    std::fs::create_dir_all(root.join("models")).unwrap();
+    std::fs::write(root.join(LEGACY_FILE), old).unwrap();
+    env.project(name, &[("alpha.md", seat("Alpha", "cloud"))])
+}
+
+fn plain() -> MigrateAsk {
+    MigrateAsk {
+        renames: Vec::new(),
+        rollback: false,
+    }
+}
+
+fn rollback() -> MigrateAsk {
+    MigrateAsk {
+        renames: Vec::new(),
+        rollback: true,
+    }
+}
+
+fn renamed(new: &str) -> MigrateAsk {
+    MigrateAsk {
+        renames: vec![("cloud".into(), new.into())],
+        rollback: false,
+    }
+}
+
+/// Plans and commits a migrate or a rollback, as the page does.
+fn migrate(
+    desk: &Arc<dyn AccountsDesk>,
+    ask: impl Fn() -> MigrateAsk,
+) -> Result<AccountDoneDto, String> {
+    let planned = desk.plan_migrate(ask()).map_err(told)?;
+    desk.migrate(person(), ask(), planned.binding).map_err(told)
+}
+
+/// The project's backups on this Mac, by name.
+fn backups(env: &Env, open: &Opened) -> Vec<PathBuf> {
+    let dir = env.places.user.accounts_migrate_backups(&open.project_id);
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+    out.sort();
+    out
+}
+
+/// Migrate with the project open, then the way back: the card offers it, the
+/// first call shows every entry and writes nothing, the second moves them
+/// over the store serve holds, backs the file up, removes it and has the
+/// project looked at again; the file comes back byte for byte. No Keychain
+/// call anywhere.
+#[tokio::test]
+async fn the_open_projects_old_file_is_moved_and_put_back() {
+    let env = env();
+    env.add(router, unchecked(EARLIER)).await.unwrap();
+    env.hold("cloud", KEY);
+    let root = old_project(&env, "p", OLD);
+    let open = env.open(&root);
+    let looked = Arc::new(Mutex::new(0));
+    let mut project = reads(&root, &open);
+    let count = looked.clone();
+    project.after_migrate = Arc::new(move || *count.lock().unwrap() += 1);
+    let desk = env.desk_in(Some(project));
+    let before = env.state();
+    env.calls();
+
+    let offer = cards(&desk).await.migrate.expect("it still has the file");
+    assert!(!offer.rollback);
+    assert!(offer.words.contains(LEGACY_FILE), "{}", offer.words);
+    let planned = desk.plan_migrate(plain()).map_err(told).unwrap();
+    assert_eq!(planned.typed, ["cloud"]);
+    assert_eq!(planned.entries.len(), 1);
+    let entry = &planned.entries[0];
+    assert_eq!((entry.id.as_str(), &entry.new_id), ("cloud", &None));
+    assert_eq!(entry.outcome, "unconfirmed");
+    assert!(entry.destination.contains("api.anthropic.com"), "{entry:?}");
+    assert!(entry.words.contains(CONFIRM), "{}", entry.words);
+    assert_eq!(env.state(), before, "planning writes nothing");
+    assert!(root.join(LEGACY_FILE).exists() && backups(&env, &open).is_empty());
+
+    desk.migrate(person(), plain(), planned.binding)
+        .map_err(told)
+        .unwrap();
+
+    assert!(env.has("cloud") && env.has("router"));
+    assert!(!root.join(LEGACY_FILE).exists());
+    assert!(backups(&env, &open).len() >= 2, "the file and its manifest");
+    assert_eq!(*looked.lock().unwrap(), 1, "the hold is checked again");
+    assert_eq!(env.notes("account_listed", "", "cloud").len(), 1);
+    assert!(env.notes("account_added", "", "cloud").is_empty());
+    assert!(am_store::lock_is_held(&open.layout), "it stays open");
+    let all = cards(&desk).await;
+    assert_eq!(card(&all, "cloud").state, "not-confirmed");
+    assert!(all.migrate.expect("the way back").rollback);
+    let again = migrate(&desk, plain).unwrap_err();
+    assert!(again.to_lowercase().contains("nothing to move"), "{again}");
+
+    let planned = desk.plan_migrate(rollback()).map_err(told).unwrap();
+    assert_eq!(planned.typed, ["rollback"]);
+    assert!(!root.join(LEGACY_FILE).exists(), "only planned");
+    desk.migrate(person(), rollback(), planned.binding)
+        .map_err(told)
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(root.join(LEGACY_FILE)).unwrap(),
+        OLD
+    );
+    assert_eq!(*looked.lock().unwrap(), 2);
+    assert!(!cards(&desk).await.migrate.expect("again").rollback);
+    let calls = touched(&env);
+    assert!(
+        !calls.iter().any(|c| c.ends_with(":cloud")),
+        "no key is touched: {calls:?}"
+    );
+    assert_eq!(env.stored("cloud").as_deref(), Some(KEY));
+    assert!(env.check.requests().is_empty());
+}
+
+/// A crash between this Mac's list and the project's write: the file is
+/// still there, and a second run finds the Account present and finishes.
+#[tokio::test]
+async fn a_second_migrate_finishes_one_that_was_cut() {
+    let env = env();
+    let root = old_project(&env, "p", OLD);
+    let open = env.open(&root);
+    let desk = env.desk_in(Some(reads(&root, &open)));
+    let point = Some(am_config::FailPoint::BeforeRename);
+    am_app::runtime::testing::fail_writer_at(&root, point);
+    let cut = migrate(&desk, plain);
+    am_app::runtime::testing::fail_writer_at(&root, None);
+    assert!(cut.is_err());
+    assert!(env.has("cloud") && root.join(LEGACY_FILE).exists());
+
+    let planned = desk.plan_migrate(plain()).map_err(told).unwrap();
+    assert_eq!(planned.entries[0].outcome, "present");
+    assert!(planned.typed.is_empty(), "nothing new is added");
+    desk.migrate(person(), plain(), planned.binding)
+        .map_err(told)
+        .unwrap();
+    assert!(!root.join(LEGACY_FILE).exists());
+    assert_eq!(env.notes("account_listed", "", "cloud").len(), 1);
+    assert!(env.calls().is_empty(), "no Keychain call");
+}
+
+/// Review round 1 (AD-16): the outside-change banner looks past the old file,
+/// which only Migrate settles. Alone it is no change to take in; another
+/// file's edit beside it shows with its Reload, which lets Migrate go on; an
+/// error in another file still reads as one. No line of the old file is shown.
+#[tokio::test]
+async fn the_banner_offers_reload_beside_the_old_file() {
+    let env = env();
+    env.cloud().await;
+    let root = env.project("p", &[("alpha.md", seat("Alpha", "cloud"))]);
+    let open = env.open(&root);
+    let editor = am_app::config_edit::editor_on_this_mac(&env.places, &root, &open.store);
+    let desk = env.desk_in(Some(reads(&root, &open)));
+    // Migrate waits for a Reload only of a file the app has written.
+    let sheet = editor.seat("alpha").unwrap().expect("a sheet");
+    editor
+        .edit(person(), "alpha", "goal", "Mine.", &sheet.sha256)
+        .unwrap_or_else(|r| panic!("{}", r.words));
+    let written = std::fs::read_to_string(root.join("seats/alpha.md")).unwrap();
+
+    // The old file, put there since the editor was made.
+    std::fs::create_dir_all(root.join("models")).unwrap();
+    std::fs::write(root.join(LEGACY_FILE), format!("{OLD}# canary-of-old\n")).unwrap();
+    let outside = editor.outside().unwrap();
+    assert_eq!(outside.state, "clean", "{}", outside.words);
+    assert!(outside.files.is_empty() && outside.diff.is_none() && outside.problems.is_empty());
+
+    let alpha = root.join("seats/alpha.md");
+    let edited = format!("{written}More.\n");
+    std::fs::write(&alpha, edited.replace("name: Alpha", "name: [Alpha")).unwrap();
+    let outside = editor.outside().unwrap();
+    assert_eq!(outside.state, "invalid");
+    assert!(!outside.problems.is_empty());
+    for p in &outside.problems {
+        assert_eq!(p.file, "seats/alpha.md", "{}", p.message);
+    }
+
+    std::fs::write(&alpha, edited).unwrap();
+    let outside = editor.outside().unwrap();
+    assert_eq!(outside.state, "changed", "{}", outside.words);
+    assert_eq!(outside.files, ["seats/alpha.md"]);
+    let diff = outside.diff.expect("the seat's lines").text;
+    assert!(diff.contains("+More."), "{diff}");
+    assert!(
+        !diff.contains("canary") && !diff.contains("Old one"),
+        "{diff}"
+    );
+    let waits = told(desk.plan_migrate(plain()).err().expect("it waits"));
+    assert!(waits.contains("choose Reload"), "{waits}");
+
+    let store = Arc::new(open.store.handle());
+    let reloader = am_app::grant_hold::reloader(&env.places, &root, store, &open.project_id);
+    let shown = reloader.check().unwrap_or_else(|r| panic!("{}", r.words));
+    reloader
+        .reload(person(), &shown.files_hash, &shown.widenings, &[])
+        .unwrap_or_else(|r| panic!("{}", r.words));
+    assert_eq!(editor.outside().unwrap().state, "clean", "taken in");
+    migrate(&desk, plain).unwrap();
+    assert!(!root.join(LEGACY_FILE).exists());
+    assert_eq!(editor.outside().unwrap().state, "clean", "moved");
+}
+
+/// The Accounts file edited by hand shows beside the old file too.
+#[tokio::test]
+async fn the_banner_names_this_macs_accounts_file_beside_the_old_file() {
+    let env = env();
+    env.cloud().await;
+    let root = old_project(&env, "p", OLD);
+    let open = env.open(&root);
+    let editor = am_app::config_edit::editor_on_this_mac(&env.places, &root, &open.store);
+    let text = format!("{}# by hand\n", env.text());
+    std::fs::write(env.places.user.accounts_file(), text).unwrap();
+
+    let outside = editor.outside().unwrap();
+
+    assert_eq!(outside.state, "changed", "{}", outside.words);
+    assert_eq!(outside.files, ["accounts.yaml"]);
+}
+
+/// Review round 1 (AD-15): a migrate and a rollback write with the writer the
+/// process holds, so a temp file of a seat save under way stays.
+#[tokio::test]
+async fn a_migrate_and_a_rollback_leave_a_save_under_way_alone() {
+    let env = env();
+    let root = old_project(&env, "p", OLD);
+    let open = env.open(&root);
+    let desk = env.desk_in(Some(reads(&root, &open)));
+    let under_way = root.join("seats/.alpha.md.am-tmp");
+    std::fs::write(&under_way, "half").unwrap();
+
+    migrate(&desk, plain).unwrap();
+    assert!(under_way.exists(), "after the migrate");
+    std::fs::write(&under_way, "half").unwrap();
+    migrate(&desk, rollback).unwrap();
+    assert!(under_way.exists(), "after the rollback");
+}
+
+/// Review round 1: a move or a rollback that fails after it changed the
+/// project's files has the project looked at again too, or the hold's notice
+/// would stay as it was.
+#[tokio::test]
+async fn a_migrate_that_fails_after_its_write_still_has_the_hold_checked() {
+    let env = env();
+    let root = old_project(&env, "p", OLD);
+    let open = env.open(&root);
+    for ask in [plain, rollback] {
+        let looked = Arc::new(Mutex::new(0));
+        let mut project = reads(&root, &open);
+        let count = looked.clone();
+        project.after_migrate = Arc::new(move || *count.lock().unwrap() += 1);
+        let desk = env.desk_in(Some(project));
+        let there = root.join(LEGACY_FILE).exists();
+        let point = Some(am_config::FailPoint::AfterRename);
+        am_app::runtime::testing::fail_writer_at(&root, point);
+        let cut = migrate(&desk, ask);
+        am_app::runtime::testing::fail_writer_at(&root, None);
+        assert!(cut.is_err(), "{:?}", cut.map(|d| d.words));
+        assert_ne!(root.join(LEGACY_FILE).exists(), there, "it was written");
+        assert_eq!(*looked.lock().unwrap(), 1, "there before: {there}");
+    }
+}
+
+/// Review round 1 (AD-15): a rollback's token binds the backup and its
+/// manifest, also a line of the manifest nothing else checks.
+#[tokio::test]
+async fn a_rollback_planned_on_another_manifest_is_refused() {
+    let env = env();
+    let root = old_project(&env, "p", OLD);
+    let open = env.open(&root);
+    let desk = env.desk_in(Some(reads(&root, &open)));
+    migrate(&desk, plain).unwrap();
+    let binding = desk.plan_migrate(rollback()).map_err(told).unwrap().binding;
+    let manifest = backups(&env, &open)
+        .into_iter()
+        .find(|p| p.to_string_lossy().ends_with(".manifest.yaml"))
+        .expect("a manifest");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("created_at: 2"), "{text}");
+    std::fs::write(&manifest, text.replace("created_at: 2", "created_at: 3")).unwrap();
+    let before = env.state();
+
+    let refused = desk
+        .migrate(person(), rollback(), binding)
+        .expect_err("the manifest changed");
+
+    assert!(refused.kind == AccountRefusalKind::Changed, "{refused:?}");
+    assert!(!root.join(LEGACY_FILE).exists(), "nothing is put back");
+    assert_eq!(env.state(), before);
+}
+
+/// Id clash: this Mac has the id at another host. Nothing is written, both
+/// destinations are given, a bad, reserved or used new id is refused, and a
+/// good one moves the Account under it and renames it in the project.
+#[tokio::test]
+async fn a_clash_gives_both_destinations_and_takes_a_new_id() {
+    let env = env();
+    env.cloud().await;
+    env.add(router, unchecked(EARLIER)).await.unwrap();
+    let root = old_project(&env, "p", OLD_ELSEWHERE);
+    let open = env.open(&root);
+    let desk = env.desk_in(Some(reads(&root, &open)));
+    let before = env.state();
+    env.calls();
+
+    let refused = desk.plan_migrate(plain()).err().expect("a clash");
+    assert!(refused.kind == AccountRefusalKind::Clash, "{refused:?}");
+    let details = refused.details.clone().expect("both destinations");
+    let clashes = details["clashes"].as_array().expect("a list");
+    assert_eq!(clashes.len(), 1, "{details}");
+    assert_eq!(clashes[0]["id"], "cloud");
+    let ours = clashes[0]["ours"].as_str().unwrap();
+    let theirs = clashes[0]["theirs"].as_str().unwrap();
+    assert!(ours.contains("api.anthropic.com"), "this Mac's: {ours}");
+    assert!(theirs.contains("old-host.example"), "the file's: {theirs}");
+
+    for bad in ["", "Not An Id", "local-ollama", "cloud", "router"] {
+        let refused = desk.plan_migrate(renamed(bad));
+        assert!(refused.is_err(), "{bad:?} is no new id");
+    }
+    assert_eq!(env.state(), before);
+    assert!(root.join(LEGACY_FILE).exists());
+
+    let planned = desk
+        .plan_migrate(renamed("cloud-old"))
+        .map_err(told)
+        .unwrap();
+    assert_eq!(planned.typed, ["cloud-old"]);
+    assert_eq!(planned.entries[0].id, "cloud");
+    assert_eq!(planned.entries[0].new_id.as_deref(), Some("cloud-old"));
+    desk.migrate(person(), renamed("cloud-old"), planned.binding)
+        .map_err(told)
+        .unwrap();
+    assert!(env.has("cloud") && env.has("cloud-old"));
+    let alpha = std::fs::read_to_string(root.join("seats/alpha.md")).unwrap();
+    assert!(alpha.contains("account: cloud-old"), "{alpha}");
+    assert!(!root.join(LEGACY_FILE).exists());
+    assert!(env.calls().is_empty(), "no Keychain call");
+}
+
+/// Changed since shown: this Mac's list, the old file, a file the rename
+/// rewrites, the request or the backup: nothing written, "start again".
+#[tokio::test]
+async fn a_migrate_planned_on_an_older_state_is_refused() {
+    for what in ["list", "old file", "renamed file", "request", "backup"] {
+        let env = env();
+        // A new id is only for a clash.
+        let old = if what == "renamed file" {
+            env.cloud().await;
+            OLD_ELSEWHERE
+        } else {
+            OLD
+        };
+        let root = old_project(&env, "p", old);
+        let open = env.open(&root);
+        let desk = env.desk_in(Some(reads(&root, &open)));
+        let asked = || match what {
+            "backup" => rollback(),
+            "renamed file" => renamed("cloud-old"),
+            _ => plain(),
+        };
+        if what == "backup" {
+            migrate(&desk, plain).unwrap();
+        }
+        let binding = desk.plan_migrate(asked()).map_err(told).unwrap().binding;
+        let mut ask = asked();
+        match what {
+            "list" => {
+                env.add(router, unchecked(EARLIER)).await.unwrap();
+            }
+            "old file" => {
+                std::fs::write(root.join(LEGACY_FILE), format!("{OLD}# changed\n")).unwrap();
+            }
+            "renamed file" => {
+                let more = format!("{}More.\n", seat("Alpha", "cloud"));
+                std::fs::write(root.join("seats/alpha.md"), more).unwrap();
+            }
+            "request" => ask = renamed("cloud-old"),
+            _ => {
+                for file in backups(&env, &open) {
+                    if file.extension().is_some_and(|e| e == "yaml") {
+                        std::fs::write(file, format!("{OLD}# changed\n")).unwrap();
+                    }
+                }
+            }
+        }
+        let before = env.state();
+        let there = std::fs::read(root.join(LEGACY_FILE)).ok();
+        env.calls();
+
+        let refused = desk.migrate(person(), ask, binding).expect_err(what);
+
+        let words = told(refused);
+        // A backup that no longer fits its record is no backup.
+        if what != "backup" {
+            assert!(words.contains("again"), "{what}: {words}");
+        }
+        assert_eq!(env.state(), before, "{what}");
+        assert_eq!(std::fs::read(root.join(LEGACY_FILE)).ok(), there, "{what}");
+        assert!(env.calls().is_empty(), "{what}: no Keychain call");
+    }
+}
+
+/// Rollback with the backup gone, or none ever made; and with no project
+/// open there is nothing to move either way.
+#[tokio::test]
+async fn there_is_no_way_back_without_the_backup_and_none_without_a_project() {
+    let env = env();
+    let root = old_project(&env, "p", OLD);
+    let open = env.open(&root);
+    let desk = env.desk_in(Some(reads(&root, &open)));
+    assert!(
+        desk.plan_migrate(rollback()).is_err(),
+        "the file is still there"
+    );
+    migrate(&desk, plain).unwrap();
+    for file in backups(&env, &open) {
+        std::fs::remove_file(file).unwrap();
+    }
+    assert!(desk.plan_migrate(rollback()).is_err(), "no backup");
+    assert!(cards(&desk).await.migrate.is_none(), "so none is offered");
+    assert!(!root.join(LEGACY_FILE).exists());
+
+    let before = env.state();
+    for ask in [plain(), rollback()] {
+        assert!(env.desk().plan_migrate(ask).is_err(), "no project is open");
+    }
+    assert_eq!(env.state(), before);
 }

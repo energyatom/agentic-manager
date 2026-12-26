@@ -442,7 +442,7 @@ pub(super) async fn add(
 
     blocking(move || {
         let key = key.filter(|_| plan.key == KeyStep::New);
-        let done = commit(&desk, &ask, &plan, key, &key_check)?;
+        let done = card::telling(|told| commit(&desk, &ask, &plan, key, &key_check, told))?;
         Ok(AccountDoneDto {
             id: ask.id,
             words: match said {
@@ -465,10 +465,11 @@ fn commit(
     plan: &Plan,
     new_key: Option<SecretString>,
     key_check: &str,
+    told: &mut String,
 ) -> Result<(String, String), AccountRefusal> {
     let (id, provider, endpoint) = (&ask.id, &ask.provider, &plan.target.endpoint);
     let (places, no_key) = (&desk.places, plan.target.no_key);
-    let locked = card::lock(places, NOT_ADDED_NOR_STORED)?;
+    let locked = card::lock(places, NOT_ADDED_NOR_STORED, told)?;
     let now = read(places, ask, &plan.target).map_err(again)?;
     if !plan.reads.still(&now, id) {
         return Err(changed(&now.scan));

@@ -10,6 +10,8 @@ import type { AccountIssuedDto } from "../api/generated/AccountIssuedDto";
 import type { AccountUseDto } from "../api/generated/AccountUseDto";
 import type { AddAccountBody } from "../api/generated/AddAccountBody";
 import type { ApiError } from "../api/generated/ApiError";
+import type { ChangeAccountBody } from "../api/generated/ChangeAccountBody";
+import type { MigrateAccountsBody } from "../api/generated/MigrateAccountsBody";
 import type { RemoveAccountBody } from "../api/generated/RemoveAccountBody";
 import type { ReplaceKeyBody } from "../api/generated/ReplaceKeyBody";
 import { TOKEN_WAIT_MS, type TokenWaiter } from "../confirm/confirm";
@@ -18,8 +20,10 @@ export const ACCOUNTS_PATH = "/api/v1/accounts";
 export const ADD_PATH = "/api/v1/accounts/add";
 export const REMOVE_PATH = "/api/v1/accounts/remove";
 export const REPLACE_PATH = "/api/v1/accounts/replace-key";
+export const CHANGE_PATH = "/api/v1/accounts/change";
+export const MIGRATE_PATH = "/api/v1/accounts/migrate";
 
-type Body = AddAccountBody | RemoveAccountBody | ReplaceKeyBody;
+type Body = AddAccountBody | RemoveAccountBody | ReplaceKeyBody | ChangeAccountBody | MigrateAccountsBody;
 
 export type Asked = { kind: "asked"; issued: AccountIssuedDto } | { kind: "refused"; error: ApiError };
 
@@ -67,7 +71,13 @@ const NEARLY_OVER_MS = 5_000;
 
 /** Whether both say the same to the person. */
 export const same = (a: AccountIssuedDto, b: AccountIssuedDto) =>
-  a.sentence === b.sentence && a.hostWords === b.hostWords && a.key === b.key && a.finish === b.finish;
+  a.sentence === b.sentence &&
+  a.hostWords === b.hostWords &&
+  a.key === b.key &&
+  a.finish === b.finish &&
+  a.from === b.from &&
+  a.to === b.to &&
+  JSON.stringify([a.entries, a.typed]) === JSON.stringify([b.entries, b.typed]);
 
 /**
  * Call 2 for what `shown` said, with what only it carries. A token that ran
@@ -83,7 +93,7 @@ export async function confirm(
   path: string,
   body: Body,
   shown: AccountIssuedDto,
-  extra: Partial<AddAccountBody & RemoveAccountBody & ReplaceKeyBody>,
+  extra: Partial<AddAccountBody & RemoveAccountBody & ReplaceKeyBody & ChangeAccountBody & MigrateAccountsBody>,
   closed: AbortSignal,
 ): Promise<Sent> {
   let issued = shown;
@@ -113,6 +123,19 @@ export const CHANGED = "Something changed since this was shown. Read it again be
 
 export function errorWords(error: ApiError): string {
   return error.fix ? `${error.message} ${error.fix}` : error.message;
+}
+
+/** An id this Mac has at another destination than the old file's. */
+export interface Clash {
+  id: string;
+  ours: string;
+  theirs: string;
+}
+
+/** The ids a refused migrate needs a new one for. */
+export function clashesIn(error: ApiError): Clash[] {
+  const { clashes } = (error.details ?? {}) as { clashes?: Clash[] };
+  return Array.isArray(clashes) ? clashes : [];
 }
 
 /** The places a refusal says name the Account. */

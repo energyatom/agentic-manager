@@ -207,9 +207,20 @@ function seedDestinationSeats(project: string): void {
   );
 }
 
-/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `thirty-seats`, `sheet-seats`, `account-seats`, `model-seats` or `destination-seats`. */
+/** `old-accounts-seats` (story 5.5b): `account-seats` that still holds its own Accounts file, with `cloud` in it. */
+const OLD_ACCOUNTS_SEATS = "old-accounts-seats";
+export const OLD_ACCOUNTS =
+  "schema_version: 2\naccounts:\n  - id: cloud\n    provider: anthropic\n    name: Cloud account\n    secret_ref: cloud\n";
+
+function seedOldAccountsSeats(project: string): void {
+  seedAccountSeats(project);
+  mkdirSync(join(project, "models"), { recursive: true });
+  writeFileSync(join(project, "models", "accounts.yaml"), OLD_ACCOUNTS);
+}
+
+/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `thirty-seats`, `sheet-seats`, `account-seats`, `model-seats`, `destination-seats` or `old-accounts-seats`. */
 function projectSource(fixture: string): string {
-  if ([THIRTY, SHEET, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
+  if ([THIRTY, SHEET, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS, OLD_ACCOUNTS_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
   return fixture.includes("/") ? join(ROOT, fixture) : join(ROOT, "fixtures/projects", fixture);
 }
 
@@ -223,6 +234,7 @@ async function start(fixture: string, answers: Answers | null): Promise<{ served
   if (fixture === ACCOUNT_SEATS) seedAccountSeats(project);
   if (fixture === MODEL_SEATS) seedModelSeats(project);
   if (fixture === DESTINATION_SEATS) seedDestinationSeats(project);
+  if (fixture === OLD_ACCOUNTS_SEATS) seedOldAccountsSeats(project);
   const home = join(scratch, "home");
   const dataHome = join(home, "data");
   const answersFile = join(scratch, "answers.json");

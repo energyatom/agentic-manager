@@ -38,6 +38,11 @@
 //!   row refuses while a reachable project names the Account.
 //!
 //! Written before the command exists.
+//!
+//! Story 5.5b (AD-15 *Retirement*): but for `change <id> --new-key` the
+//! command is gone, and these words drive the Account card's desk
+//! (`support/account_desk.rs`) by the same rules. What sent a person to
+//! `agentic accounts change <id>` now names the card's `Confirm…`.
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
@@ -83,6 +88,24 @@ const PROVIDER_URL: &str = "https://router.example/v1";
 const LOOPBACK_URL: &str = "http://127.0.0.1:8080/v1";
 const LOOPBACK_OTHER_PORT: &str = "http://127.0.0.1:9090/v1";
 const YES: &str = "yes";
+/// Story 5.5b: the card's button that confirms an Account, and where the
+/// card is.
+const CONFIRM: &str = "Confirm…";
+const CARD: &str = "the Account card in Models & Costs";
+
+/// `words` send the person to the card to confirm `id`, and name no form of
+/// the command that is gone.
+fn names_confirm(words: &str, id: &str) -> bool {
+    let only_new_key = words.split("accounts change").skip(1).all(|after| {
+        let flag = after.split_whitespace().nth(1);
+        flag.is_some_and(|word| word.starts_with("--new-key"))
+    });
+    words.contains(CONFIRM)
+        && words.contains(id)
+        && only_new_key
+        && !words.contains("--provider")
+        && !words.contains("--base-url")
+}
 
 const COMPANY: &str = "schema_version: 2\nname: Example\ntimezone: UTC\ncurrency: EUR\nteams:\n  - id: core\n    name: Core team\n";
 
@@ -1014,11 +1037,7 @@ async fn a_crash_after_the_removal_leaves_the_account_refused_until_changed_agai
 
     let sent = test_on_wire(&env, &keychain, "cloud", &[]).await;
     assert_eq!(sent.code, 1, "{}", sent.all);
-    assert!(
-        sent.all.contains("agentic accounts change cloud"),
-        "{}",
-        sent.all
-    );
+    assert!(names_confirm(&sent.all, "cloud"), "{}", sent.all);
     assert_eq!(
         (sent.gets, sent.hops.len()),
         (0, 0),
@@ -1026,7 +1045,7 @@ async fn a_crash_after_the_removal_leaves_the_account_refused_until_changed_agai
     );
     let line = list_line(&env, &keychain, "cloud").await;
     assert!(line.contains("unconfirmed"), "{line}");
-    assert!(line.contains("agentic accounts change cloud"), "{line}");
+    assert!(names_confirm(&line, "cloud"), "{line}");
 
     let again = Kit::typing(&keychain, &["cloud", YES, NEW_CANARY]);
     let ran = again.run(&env, &args).await;
@@ -1187,11 +1206,7 @@ async fn an_account_whose_record_a_remove_ended_is_confirmed_by_change() {
     }
     let sent = test_on_wire(&env, &keychain, "cloud", &[]).await;
     assert_eq!(sent.code, 1, "{}", sent.all);
-    assert!(
-        sent.all.contains("agentic accounts change cloud"),
-        "{}",
-        sent.all
-    );
+    assert!(names_confirm(&sent.all, "cloud"), "{}", sent.all);
 
     let kit = Kit::typing(&keychain, &["cloud", YES, ROTATED]);
     let ran = kit.run(&env, &["change", "cloud"]).await;
@@ -1465,7 +1480,7 @@ async fn a_hand_edit_is_refused_by_test_and_by_change() {
 }
 
 /// Undo: Undo of a provider change's History entry is refused by the
-/// writer, naming `accounts change` (the old key is gone), and writes
+/// writer, naming the Account card (the old key is gone), and writes
 /// nothing; Undo of a name edit still applies.
 #[tokio::test]
 async fn undo_of_a_provider_change_is_refused_and_of_a_name_edit_applies() {
@@ -1491,13 +1506,13 @@ async fn undo_of_a_provider_change_is_refused_and_of_a_name_edit_applies() {
     let text = env.user_text();
 
     let err = env.user_writer().undo_any(owner(), &change.id).unwrap_err();
-    assert!(err.to_string().contains("accounts change"), "{err}");
+    assert!(err.to_string().contains(CARD), "{err}");
     assert_eq!(env.user_text(), text, "nothing written");
     let err = env
         .user_writer()
         .restore_any(owner(), &env.history()[0].id)
         .unwrap_err();
-    assert!(err.to_string().contains("accounts change"), "{err}");
+    assert!(err.to_string().contains(CARD), "{err}");
     assert_eq!(env.user_text(), text);
 
     let named = env
@@ -1611,17 +1626,24 @@ async fn a_refused_provider_or_address_is_never_echoed() {
     }
 }
 
-/// Usage: `change` is in the usage text, takes one id, and no `--force`.
+/// Usage (story 5.5b): of `change` only `<id> --new-key` is in it, and it
+/// takes one id and no `--force`.
 #[tokio::test]
-async fn change_is_in_the_usage_and_takes_no_force() {
+async fn only_new_key_is_in_the_usage_and_takes_no_force() {
     let env = env();
     let keychain = FakeSecretStore::new();
     let kit = Kit::new(FakeTerminal::new(), &keychain);
     let ran = kit.run(&env, &["nonsense"]).await;
     assert_eq!(ran.code, 2);
     assert!(
-        ran.err.contains("agentic accounts change <id>"),
+        ran.err.contains("agentic accounts change <id> --new-key"),
         "{}",
+        ran.err
+    );
+    assert_eq!(
+        ran.err.matches("accounts change").count(),
+        1,
+        "no other form: {}",
         ran.err
     );
     for args in [
@@ -1638,11 +1660,11 @@ async fn change_is_in_the_usage_and_takes_no_force() {
 
 /// Loopback-HTTP MCP: a reachable project enables a `transport: http` MCP
 /// server on this Mac (`http://127.0.0.1:<port>`, `https://localhost`,
-/// `https://[::1]`): `change` is refused before any prompt, naming the
-/// project and the server, with nothing written and no Keychain call;
-/// `test` still runs. Story 5.5a: the refusal stays with the command line;
-/// an add and a remove on the card, which has the session and the token,
-/// are made.
+/// `https://[::1]`): `change --new-key` is refused before any prompt, naming
+/// the project and the server, with nothing written and no Keychain call;
+/// `test` still runs. Stories 5.5a and 5.5b: the refusal stays with the
+/// command line; an add, a change and a remove on the card, which has the
+/// session and the token, are made.
 #[tokio::test]
 async fn a_loopback_http_mcp_server_refuses_the_account_commands() {
     for url in [
@@ -1662,9 +1684,7 @@ async fn a_loopback_http_mcp_server_refuses_the_account_commands() {
         );
         let before = env.state();
         let kit = Kit::typing(&keychain, &["cloud", YES, NEW_CANARY]);
-        let ran = kit
-            .run(&env, &["change", "cloud", "--provider", "openai"])
-            .await;
+        let ran = kit.run(&env, &NEW_KEY).await;
         assert_eq!(ran.code, 1, "{url}: {}", ran.all());
         assert!(
             ran.err.contains(&child.display().to_string()),
@@ -1683,6 +1703,11 @@ async fn a_loopback_http_mcp_server_refuses_the_account_commands() {
         assert_eq!(sent.code, 0, "{url}: test still runs: {}", sent.all);
 
         add(&env, &keychain, "cloud2", "anthropic", None, ROTATED).await;
+        let kit = Kit::typing(&keychain, &["cloud", YES, NEW_CANARY]);
+        let ran = kit
+            .run(&env, &["change", "cloud", "--provider", "openai"])
+            .await;
+        assert_eq!(ran.code, 0, "{url}: on the card: {}", ran.all());
         let kit = Kit::typing(&keychain, &["cloud", YES]);
         let ran = kit.run(&env, &["remove", "cloud"]).await;
         assert_eq!(ran.code, 0, "{url}: {}", ran.all());
@@ -1731,7 +1756,7 @@ async fn a_remote_http_mcp_server_refuses_no_account_command() {
 
 /// Not interactive: a pipe on stdin is refused in words naming the
 /// terminal rule before anything is read or written, with no Keychain
-/// call.
+/// call (since story 5.5b on `--new-key`, the form that is left).
 #[tokio::test]
 async fn change_from_a_pipe_is_refused_before_anything_is_read() {
     let env = env();
@@ -1743,13 +1768,11 @@ async fn change_from_a_pipe_is_refused_before_anything_is_read() {
     kit.term.line("cloud");
     kit.term.line(YES);
     kit.term.line(NEW_CANARY);
-    let ran = kit
-        .run(&env, &["change", "cloud", "--provider", "openai"])
-        .await;
+    let ran = kit.run(&env, &NEW_KEY).await;
 
     assert_eq!(ran.code, 1, "{}", ran.all());
     assert!(ran.err.contains("interactive terminal"), "{}", ran.all());
-    assert!(ran.err.contains("accounts change"), "{}", ran.all());
+    assert!(ran.err.contains("--new-key"), "{}", ran.all());
     assert_eq!(kit.term.reads(), 0);
     assert!(kit.calls().is_empty());
     assert_eq!(env.state(), before);
@@ -1819,8 +1842,6 @@ async fn a_reconciled_write_whose_record_never_committed_gets_only_the_record() 
 }
 
 // ============================================ review fixes (2026-11-23)
-
-const PROVIDER_FLAGS: &str = "--provider openai-compatible --base-url https://router.example/v1";
 
 /// The provider change of `cloud` to openai-compatible at router.example.
 const TO_ROUTER: [&str; 6] = [
@@ -1944,9 +1965,10 @@ async fn a_recorded_account_added_is_never_a_confirmation() {
 /// Adversarial 1: a provider change cloud P (anthropic) to Q
 /// (openai-compatible at router.example) replaces the Keychain entry, then
 /// the file write fails before the rename. The refusal, `list` and `test`
-/// name the exact flags (`--provider Q --base-url R`); `change cloud` with
-/// no flags then defaults to Q at R, its sentence says the entry already
-/// holds a key typed for Q, and it never confirms P.
+/// name Confirm… on the card (story 5.5b; the flags before it); a
+/// confirmation that names no destination then defaults to Q at R, its
+/// sentence says the entry already holds a key typed for Q, and it never
+/// confirms P.
 #[tokio::test]
 async fn an_interrupted_provider_change_finishes_at_its_new_destination() {
     let env = env();
@@ -1959,20 +1981,16 @@ async fn an_interrupted_provider_change_finishes_at_its_new_destination() {
     am_app::runtime::testing::fail_writer_at(&app_data, None);
 
     assert_eq!(ran.code, 1, "{}", ran.all());
-    assert!(
-        ran.err.contains(PROVIDER_FLAGS),
-        "the exact flags: {}",
-        ran.err
-    );
+    assert!(names_confirm(&ran.err, "cloud"), "{}", ran.err);
     // Quick 6 (as far as it is reachable here): the key was replaced, and
     // the words say so.
     assert!(!ran.err.contains("no key was stored"), "{}", ran.err);
     assert_eq!(kit.key("cloud").as_deref(), Some(NEW_CANARY));
     let line = list_line(&env, &keychain, "cloud").await;
-    assert!(line.contains(PROVIDER_FLAGS), "{line}");
+    assert!(names_confirm(&line, "cloud"), "{line}");
     let sent = test_on_wire(&env, &keychain, "cloud", &[]).await;
     assert_eq!(sent.code, 1, "{}", sent.all);
-    assert!(sent.all.contains(PROVIDER_FLAGS), "{}", sent.all);
+    assert!(names_confirm(&sent.all, "cloud"), "{}", sent.all);
     assert_eq!((sent.gets, sent.hops.len()), (0, 0));
 
     let again = Kit::typing(&keychain, &["cloud", YES, NEW_CANARY]);
@@ -2047,11 +2065,11 @@ async fn a_failed_delete_leaves_the_held_key_named_for_its_old_destination() {
 
 /// Adversarial 5: an http MCP server reaching this Mac by any form the
 /// loader accepts (unspecified addresses, IPv4-mapped, another 127/8
-/// address, `localhost.` and `*.localhost`) makes `change` refuse, naming
-/// the server, with nothing written. (On `add` until story 5.5a took it off
-/// the command line.)
+/// address, `localhost.` and `*.localhost`) makes `change --new-key` refuse,
+/// naming the server, with nothing written. (On `add`, then on every
+/// `change`, until stories 5.5a and 5.5b took them off the command line.)
 #[tokio::test]
-async fn every_form_of_a_loopback_http_mcp_server_refuses_change() {
+async fn every_form_of_a_loopback_http_mcp_server_refuses_new_key() {
     for url in [
         "https://0.0.0.0/mcp",
         "https://[::]/mcp",
@@ -2072,9 +2090,7 @@ async fn every_form_of_a_loopback_http_mcp_server_refuses_change() {
         cloud(&env, &keychain).await;
         let before = env.state();
         let kit = Kit::typing(&keychain, &["cloud", YES, NEW_CANARY]);
-        let ran = kit
-            .run(&env, &["change", "cloud", "--provider", "openai"])
-            .await;
+        let ran = kit.run(&env, &NEW_KEY).await;
         assert_eq!(ran.code, 1, "{url}: {}", ran.all());
         assert!(ran.err.contains("loop-notes"), "{url}: {}", ran.all());
         assert!(
@@ -2643,6 +2659,192 @@ async fn an_interrupted_first_confirmation_names_new_key() {
     }
 }
 
+/// `router` and the unconfirmed `spare`, whose confirmation in the terminal
+/// was cut in its last write: the id, `yes` and the key typed, the key
+/// stored, the record pending.
+async fn spare_cut_in_the_terminal() -> (Env, Arc<FakeSecretStore>) {
+    let env = env();
+    let keychain = FakeSecretStore::with("spare", CANARY);
+    router(&env, &keychain).await;
+    listed_unconfirmed(&env, "spare");
+    let point = Some(am_config::FailPoint::AfterRename);
+    am_app::runtime::testing::fail_writer_at(&env.app_data(), point);
+    let cut = Kit::typing(&keychain, &["spare", YES, ROTATED]);
+    let ran = cut.run(&env, &["change", "spare", "--new-key"]).await;
+    am_app::runtime::testing::fail_writer_at(&env.app_data(), None);
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert_eq!(cut.key("spare").as_deref(), Some(ROTATED), "stored");
+    assert!(records_of(&env.audit(), "account_added", "spare").is_empty());
+    (env, keychain)
+}
+
+/// The one pending write: its id, and the owner's words (DR-460) for `id`
+/// with the time it was confirmed, in the zone the person reads.
+fn pending_finish(env: &Env, id: &str) -> (String, String) {
+    am_app::runtime::testing::display_zone(Some("Asia/Kolkata"));
+    let zone = jiff::tz::TimeZone::get("Asia/Kolkata").unwrap();
+    let reader = UserReader::open(&env.places.user).unwrap();
+    let pending = reader.config_intents().unwrap();
+    assert_eq!(pending.len(), 1, "one write waits");
+    let at: jiff::Timestamp = pending[0].at.parse().unwrap();
+    let at = at.to_zoned_datetime(zone);
+    let words = format!(
+        "Finished the key replacement for {id} that you confirmed in the terminal at {}",
+        at.strftime("%H:%M on %-d %b %Y")
+    );
+    (pending[0].id.clone(), words)
+}
+
+/// Story 5.22, DR-460 (owner, 2026-12-26): a confirmation in the terminal
+/// whose last write was cut is finished by whatever next takes this Mac's
+/// Accounts lock, but never silently. That command or card says so once, also
+/// when it is about another Account and when it is itself refused; the cut
+/// write is one History entry, by the person who confirmed it; no key is named.
+#[tokio::test]
+async fn a_confirmation_cut_in_its_last_write_is_finished_and_said_by_the_next_lock() {
+    let new_key: &[&str] = &["change", "router", "--new-key"];
+    let settlers: [(&str, &[&str], &[&str], i32); 7] = [
+        (
+            "another Account's command",
+            new_key,
+            &["router", YES, SECOND_ROTATED],
+            0,
+        ),
+        (
+            "another Account's card",
+            &["change", "router", "--base-url", NEW_REMOTE_URL],
+            &["router", YES],
+            0,
+        ),
+        (
+            "its own command",
+            &["change", "spare", "--new-key"],
+            &["spare", YES, SECOND_ROTATED],
+            0,
+        ),
+        (
+            "its own card",
+            &["change", "spare"],
+            &["spare", YES, SECOND_ROTATED],
+            0,
+        ),
+        // These are cut in their own last write, so they are refused.
+        (
+            "another Account's command, refused",
+            new_key,
+            &["router", YES, SECOND_ROTATED],
+            1,
+        ),
+        (
+            "another Account's card, refused",
+            &["change", "router", "--base-url", NEW_REMOTE_URL],
+            &["router", YES],
+            1,
+        ),
+        (
+            "another Account's card with a new key, refused",
+            &["change", "router", "--provider", "anthropic"],
+            &["router", YES, SECOND_ROTATED],
+            1,
+        ),
+    ];
+    for (what, args, typed, code) in settlers {
+        let (env, keychain) = spare_cut_in_the_terminal().await;
+        let sent = test_on_wire(&env, &keychain, "spare", &[]).await;
+        assert!(sent.code == 1 && sent.gets == 0, "{what}: {}", sent.all);
+        let (entry, words) = pending_finish(&env, "spare");
+        assert!(env.history().iter().all(|e| e.id != entry), "{what}");
+
+        let cut = (code != 0).then_some(am_config::FailPoint::AfterRename);
+        am_app::runtime::testing::fail_writer_at(&env.app_data(), cut);
+        let ran = Kit::typing(&keychain, typed).run(&env, args).await;
+        am_app::runtime::testing::fail_writer_at(&env.app_data(), None);
+
+        assert_eq!(ran.code, code, "{what}: {}", ran.all());
+        let said = ran.all();
+        assert_eq!(said.matches(&words).count(), 1, "{what}: {words}: {said}");
+        for key in [CANARY, ROUTER_CANARY, ROTATED, SECOND_ROTATED] {
+            let end = &key[key.len() - 4..];
+            assert!(!said.contains(end), "{what}: names no key: {said}");
+        }
+        let history = env.history();
+        let of_it: Vec<_> = history.iter().filter(|e| e.id == entry).collect();
+        assert_eq!(of_it.len(), 1, "{what}: one History entry");
+        assert_eq!(of_it[0].actor, owner(), "{what}");
+        assert!(said.contains(&entry), "{what}: names the entry: {said}");
+        let added = records_of(&env.audit(), "account_added", "spare");
+        assert!(
+            has(&added[0], "confirmation", "typed_id_yes_new_key"),
+            "{what}: {added:?}"
+        );
+
+        let next = Kit::typing(&keychain, &["third", CANARY]);
+        let add = ["add", "third", "--provider", "anthropic"];
+        let ran = next.run(&env, &add).await;
+        assert_eq!(ran.code, 0, "{what}: {}", ran.all());
+        assert!(!ran.all().contains(&words), "{what}: said once");
+        // A command cut in the terminal is itself said by the next one.
+        assert_eq!(
+            ran.all()
+                .contains("Finished the key replacement for router"),
+            what == "another Account's command, refused",
+            "{what}: {}",
+            ran.all()
+        );
+        // No key is used while any write is cut, so only now for them all.
+        let sent = test_on_wire(&env, &keychain, "spare", &[]).await;
+        assert_eq!(sent.code, 0, "{what}: {}", sent.all);
+    }
+}
+
+/// DR-460: `projects forget` takes the same lock, so it says so too.
+#[tokio::test]
+async fn projects_forget_says_that_it_finished_a_cut_confirmation() {
+    let (env, _keychain) = spare_cut_in_the_terminal().await;
+    let root = env.naming("gone", "router");
+    std::fs::rename(&root, root.with_extension("aside")).unwrap();
+    let (entry, words) = pending_finish(&env, "spare");
+    let term = FakeTerminal::new();
+    term.line(YES);
+    let ctx = am_app::cli::ProjectsContext {
+        places: env.places.clone(),
+        identity: not_mounted::identity(),
+        terminal: Box::new(term),
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    let code = am_app::cli::projects(&["forget".to_string()], ctx, &mut out, &mut err);
+
+    let said = String::from_utf8([out, err].concat()).unwrap();
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(said.matches(&words).count(), 1, "{words}: {said}");
+    assert_eq!(env.history().iter().filter(|e| e.id == entry).count(), 1);
+}
+
+/// DR-460: only a confirmation in the terminal is said to be one. A key
+/// replaced on the card and cut in the same place is finished as before.
+#[tokio::test]
+async fn a_change_cut_on_the_card_is_never_said_to_be_the_terminals() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    cloud(&env, &keychain).await;
+    router(&env, &keychain).await;
+    let point = Some(am_config::FailPoint::AfterRename);
+    am_app::runtime::testing::fail_writer_at(&env.app_data(), point);
+    let cut = Kit::typing(&keychain, &["cloud", YES, NEW_CANARY]);
+    let ran = cut.run(&env, &TO_ROUTER).await;
+    am_app::runtime::testing::fail_writer_at(&env.app_data(), None);
+    assert_eq!(ran.code, 1, "{}", ran.all());
+
+    let other = Kit::typing(&keychain, &["router", YES, ROTATED]);
+    let ran = other.run(&env, &["change", "router", "--new-key"]).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let said = ran.all();
+    assert!(said.contains("completed the interrupted write"), "{said}");
+    assert!(!said.contains("in the terminal"), "{said}");
+}
+
 /// Row 6: the file names another provider, host, port or key state than the
 /// live record.
 #[tokio::test]
@@ -2683,8 +2885,8 @@ async fn a_moved_destination_is_never_confirmed_by_new_key() {
             "{what}: what was confirmed: {err}"
         );
         assert!(
-            err.contains("`agentic accounts change llama`"),
-            "{what}: the destination change: {err}"
+            names_confirm(&err, "llama"),
+            "{what}: the way out is on the card: {err}"
         );
     }
 
@@ -2715,7 +2917,7 @@ async fn a_moved_destination_is_never_confirmed_by_new_key() {
         Stored,
     );
     let err = refused_before_any_prompt(&env, &keychain, "llama", "a key").await;
-    assert!(err.contains("`agentic accounts change llama`"), "{err}");
+    assert!(names_confirm(&err, "llama"), "{err}");
 }
 
 /// Row 6, as it really arises: an address change whose file write landed
@@ -2736,7 +2938,7 @@ async fn an_unsettled_address_change_is_never_confirmed_by_new_key() {
     assert_eq!(ran.code, 1, "{}", ran.all());
     assert!(env.user_text().unwrap().contains(NEW_REMOTE_URL));
     let err = refused_before_any_prompt(&env, &keychain, "router", "unsettled").await;
-    assert!(err.contains("`agentic accounts change router`"), "{err}");
+    assert!(names_confirm(&err, "router"), "{err}");
 }
 
 /// Row 7: a provider change interrupted before and after its
@@ -2763,14 +2965,11 @@ async fn new_key_never_finishes_a_provider_change() {
         let at = format!("noted: {noted}");
         let err = refused_before_any_prompt(&env, &keychain, "cloud", &at).await;
         assert!(err.contains("router.example"), "{at}: {err}");
-        assert!(err.contains("agentic accounts change cloud"), "{at}: {err}");
+        assert!(names_confirm(&err, "cloud"), "{at}: {err}");
         let line = list_line(&env, &keychain, "cloud").await;
         assert!(!line.contains("--new-key"), "{at}: {line}");
-        if noted {
-            assert!(err.contains(PROVIDER_FLAGS), "{at}: {err}");
-            assert!(line.contains(PROVIDER_FLAGS), "{at}: {line}");
-        }
-        // Its own flags still finish it.
+        assert!(names_confirm(&line, "cloud"), "{at}: {line}");
+        // The same change still finishes it.
         let again = Kit::typing(&keychain, &["cloud", YES, NEW_CANARY]);
         let ran = again.run(&env, &TO_ROUTER).await;
         assert_eq!(ran.code, 0, "{at}: {}", ran.all());
@@ -2953,7 +3152,7 @@ async fn undo_of_a_key_replacement_is_refused() {
     let entry = env.history().pop().unwrap();
     let before = env.state();
     let err = env.user_writer().undo_any(owner(), &entry.id).unwrap_err();
-    assert!(err.to_string().contains("accounts change"), "{err}");
+    assert!(err.to_string().contains(CARD), "{err}");
     assert_eq!(env.state(), before, "nothing written");
 }
 

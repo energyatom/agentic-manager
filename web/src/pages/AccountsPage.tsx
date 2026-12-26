@@ -7,6 +7,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AddDialog } from "../accounts/AddDialog";
 import { ACCOUNTS_PATH, errorWords } from "../accounts/calls";
+import { ChangeDialog } from "../accounts/ChangeDialog";
+import { MigrateDialog } from "../accounts/MigrateDialog";
 import { RemoveDialog } from "../accounts/RemoveDialog";
 import { ReplaceDialog } from "../accounts/ReplaceDialog";
 import type { Api } from "../api/client";
@@ -20,6 +22,7 @@ import "../confirm/confirm.css";
 /** The card's buttons, as the server names them (`AccountCardDto.action`). */
 const CHECK_AGAIN = "Check again";
 const FINISH = "Finish removing";
+const CONFIRM = "Confirm…";
 
 const STATE_WORDS: Record<string, string> = {
   ready: "Ready",
@@ -27,14 +30,28 @@ const STATE_WORDS: Record<string, string> = {
   "not-running": "Not running",
   "key-missing": "Key missing",
   "key-refused": "Key refused",
+  "not-confirmed": "Not confirmed",
   unfinished: "Removal unfinished",
   "not-in-file": "Not in the Accounts file",
   unknown: "Not known",
 };
 
-type Open = { kind: "add" } | { kind: "remove" | "replace"; card: AccountCardDto };
+type Open =
+  | { kind: "add" }
+  | { kind: "remove" | "replace" | "change" | "confirm"; card: AccountCardDto }
+  | { kind: "migrate"; rollback: boolean };
 
-function AccountCard({ card, onAction, onRemove }: { card: AccountCardDto; onAction(): void; onRemove(): void }) {
+interface AccountCardProps {
+  card: AccountCardDto;
+  onAction(): void;
+  onChange(): void;
+  onRemove(): void;
+}
+
+/** A card whose removal is unfinished is confirmed again, not moved (5.5b). */
+const confirmsAgain = (card: AccountCardDto) => card.action === FINISH;
+
+function AccountCard({ card, onAction, onChange, onRemove }: AccountCardProps) {
   // A server this Mac runs is not in the Accounts file: nothing to remove.
   const removable = card.action !== CHECK_AGAIN && card.action !== FINISH;
   return (
@@ -67,6 +84,11 @@ function AccountCard({ card, onAction, onRemove }: { card: AccountCardDto; onAct
             {card.action}
           </button>
         )}
+        {card.canChange && (
+          <button type="button" className="button-secondary" onClick={onChange}>
+            {confirmsAgain(card) ? CONFIRM : "Change…"}
+          </button>
+        )}
         {removable && (
           <button type="button" className="button-secondary" onClick={onRemove}>
             Remove
@@ -77,8 +99,16 @@ function AccountCard({ card, onAction, onRemove }: { card: AccountCardDto; onAct
   );
 }
 
-/** The cards are read again when `revision` moves: the config did. */
-export function AccountsPage({ api, waiter, revision = "" }: { api: Api; waiter: TokenWaiter; revision?: string }) {
+export interface AccountsPageProps {
+  api: Api;
+  waiter: TokenWaiter;
+  /** The cards are read again when it moves: the config did. */
+  revision?: string;
+  /** Something here may hold the project, or end a hold (story 5.5b). */
+  onHold?(): void;
+}
+
+export function AccountsPage({ api, waiter, revision = "", onHold }: AccountsPageProps) {
   const [page, setPage] = useState<AccountsDto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState("");
@@ -116,26 +146,31 @@ export function AccountsPage({ api, waiter, revision = "" }: { api: Api; waiter:
   const close = useCallback(() => setOpen(null), []);
   /** `from` is the dialog that asked: another one opened since stays. */
   const done = (from: Open) => (answer: AccountDoneDto) => {
-    // After a replacement the card's button is still there, and gets it.
-    if (showing.current === from && from.kind !== "replace") toAdd.current = true;
+    // After these the button that was pressed is still there, and gets it.
+    const stays = from.kind === "replace" || from.kind === "change";
+    if (showing.current === from && !stays) toAdd.current = true;
     setOpen((now) => (now === from ? null : now));
     setNote(answer.models.length > 0 ? `${answer.words} Models: ${answer.models.join(", ")}.` : answer.words);
     void read();
+    onHold?.();
   };
   /** One cut short changed the card. The page says why once `from` is closed. */
   const refused = (from: Open) => (words: string) => {
     if (showing.current !== from) setNote(words);
     void read();
+    onHold?.();
   };
 
+  const start = (next: Open) => {
+    setNote("");
+    setOpen(next);
+  };
   const act = (card: AccountCardDto) => {
     if (card.action === CHECK_AGAIN) void read();
     else if (card.action === FINISH) setOpen({ kind: "remove", card });
-    else {
-      setNote("");
-      setOpen({ kind: "replace", card });
-    }
+    else start({ kind: card.action === CONFIRM ? "confirm" : "replace", card });
   };
+  const offer = page?.migrate ?? null;
 
   return (
     <section aria-labelledby="models-title">
@@ -166,6 +201,20 @@ export function AccountsPage({ api, waiter, revision = "" }: { api: Api; waiter:
           {error}
         </p>
       )}
+      {offer !== null && (
+        <div className="account-card account-offer">
+          <p className="account-words">{offer.words}</p>
+          <div className="account-actions">
+            <button
+              type="button"
+              className="button-secondary"
+              onClick={() => start({ kind: "migrate", rollback: offer.rollback })}
+            >
+              {offer.rollback ? "Put the old file back…" : "Migrate…"}
+            </button>
+          </div>
+        </div>
+      )}
       {page === null && error === null && <p className="hold-note">Reading this Mac's Accounts…</p>}
       {page !== null && (
         <ul className="accounts-list" aria-labelledby="accounts-heading">
@@ -174,10 +223,8 @@ export function AccountsPage({ api, waiter, revision = "" }: { api: Api; waiter:
               key={card.id}
               card={card}
               onAction={() => act(card)}
-              onRemove={() => {
-                setNote("");
-                setOpen({ kind: "remove", card });
-              }}
+              onChange={() => start({ kind: confirmsAgain(card) ? "confirm" : "change", card })}
+              onRemove={() => start({ kind: "remove", card })}
             />
           ))}
         </ul>
@@ -195,6 +242,27 @@ export function AccountsPage({ api, waiter, revision = "" }: { api: Api; waiter:
           api={api}
           waiter={waiter}
           card={open.card}
+          onClose={close}
+          onDone={done(open)}
+          onRefused={refused(open)}
+        />
+      )}
+      {(open?.kind === "change" || open?.kind === "confirm") && (
+        <ChangeDialog
+          api={api}
+          waiter={waiter}
+          card={open.card}
+          confirmOnly={open.kind === "confirm"}
+          onClose={close}
+          onDone={done(open)}
+          onRefused={refused(open)}
+        />
+      )}
+      {open?.kind === "migrate" && (
+        <MigrateDialog
+          api={api}
+          waiter={waiter}
+          rollback={open.rollback}
           onClose={close}
           onDone={done(open)}
           onRefused={refused(open)}

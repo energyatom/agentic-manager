@@ -19,7 +19,7 @@
 //!   <id>`"; a known id of the wrong kind stays an Error; the reserved ids
 //!   always resolve.
 //! - An old `models/accounts.yaml` in a project is an Error at that file,
-//!   line 1, with the fix `agentic accounts migrate --project <path>`; it is
+//!   line 1, with the fix Migrate… on the Account card (story 5.5b); it is
 //!   not parsed as Accounts, in project and template mode alike.
 //! - Fixtures carry their Accounts in `fixtures/accounts/<variant>.yaml`;
 //!   `fixtures/projects/legacy-accounts/` is the one old-format project.
@@ -42,6 +42,9 @@ use am_domain::capability::AccountKind;
 use am_domain::{Actor, ConfigHistory, HistoryKind};
 use am_testkit::InMemoryConfigHistory;
 use common::{accounts_fixture, copy_of, edit, errors, findings, findings_with, fixture, write};
+
+/// Where an Account is changed, confirmed and migrated (story 5.5b).
+const CARD: &str = "the Account card in Models & Costs";
 
 fn owner() -> Actor {
     Actor::Human {
@@ -231,9 +234,9 @@ fn the_secret_ref_fix_never_tells_a_keyed_account_to_drop_the_line() {
     let f = at_line(&found, USER_ACCOUNTS_FILE, 5, "secret_ref");
     assert_eq!(f.severity, Severity::Error);
     assert!(f.fix.contains("secret_ref: cloud"), "{f:?}");
-    // DR-196: a keyless Account's way back is `change`, not that line.
+    // DR-196: a keyless Account's way back is the card, not that line.
     assert!(
-        f.fix.contains("keyless") && f.fix.contains("agentic accounts change cloud"),
+        f.fix.contains("keyless") && f.fix.contains(CARD) && f.fix.contains("cloud"),
         "{f:?}"
     );
     assert!(
@@ -762,9 +765,10 @@ fn an_old_project_accounts_file_is_an_error_with_the_migrate_fix() {
         let f = common::at(&loaded.findings, LEGACY_ACCOUNTS_FILE, 1, "");
         assert_eq!(f.severity, Severity::Error, "{mode}: {f:?}");
         assert!(
-            f.fix.contains("agentic accounts migrate --project"),
+            f.fix.contains("Migrate") && f.fix.contains(CARD),
             "{mode}: {f:?}"
         );
+        assert!(!f.fix.contains("accounts migrate"), "{mode}: {f:?}");
         assert!(
             loaded.snapshot.is_none(),
             "{mode}: an error gives no snapshot"
@@ -936,7 +940,7 @@ fn the_secret_value_fix_names_this_macs_accounts_not_the_old_project_file() {
 
 /// Story 2.14 (AD-15 *Change*, *Every path*): in user mode the writer
 /// refuses an Undo or a Restore of a user-file entry that would change any
-/// Account's provider or endpoint, naming `agentic accounts change`, and
+/// Account's provider or endpoint, naming the Account card, and
 /// writes and records nothing; an Undo or Restore that changes only a name
 /// still applies. A project writer is untouched by this rule.
 #[test]
@@ -984,7 +988,7 @@ fn undo_or_restore_that_moves_an_account_is_refused_naming_change() {
     // Undo of the address change, while it is the latest entry.
     let at_move = std::fs::read(&path).unwrap();
     let err = common::confirmed::undo(&w, owner(), &moved.id).unwrap_err();
-    assert!(err.to_string().contains("agentic accounts change"), "{err}");
+    assert!(err.to_string().contains(CARD), "{err}");
     assert_eq!(std::fs::read(&path).unwrap(), at_move, "nothing written");
     assert_eq!(history.entries(None).unwrap().len(), 2);
 
@@ -1011,14 +1015,14 @@ fn undo_or_restore_that_moves_an_account_is_refused_naming_change() {
 
     // Undo of the provider change.
     let err = common::confirmed::undo(&w, owner(), &reprovided.id).unwrap_err();
-    assert!(err.to_string().contains("agentic accounts change"), "{err}");
+    assert!(err.to_string().contains(CARD), "{err}");
     assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing written");
     assert_eq!(history.entries(None).unwrap().len(), entries);
     assert!(history.pending_intents().unwrap().is_empty());
 
     // Restore of the create (its after-bytes name the first endpoint).
     let err = common::confirmed::restore(&w, owner(), &created.id).unwrap_err();
-    assert!(err.to_string().contains("agentic accounts change"), "{err}");
+    assert!(err.to_string().contains(CARD), "{err}");
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(history.entries(None).unwrap().len(), entries);
 

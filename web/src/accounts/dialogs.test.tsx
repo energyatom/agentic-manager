@@ -29,7 +29,11 @@ const CARD: AccountCardDto = {
   models: [],
   usedBy: [],
   action: "Replace key…",
+  baseUrl: null,
+  canChange: true,
 };
+/** Story 5.5b: the project has its old Accounts file, so Migrate… is there. */
+const OFFER = { words: "The old Accounts file is still here.", rollback: false };
 
 type Body = Record<string, unknown>;
 
@@ -38,7 +42,11 @@ function rig() {
   const calls: Array<{ path: string; body: Body; answer(answer: Answer<unknown>): void }> = [];
   const api: Api = {
     get: async <T,>() =>
-      ({ ok: true, status: 200, data: { cards: [CARD], defaultModel: null, pricesUpdated: null, problem: null } }) as Answer<T>,
+      ({
+        ok: true,
+        status: 200,
+        data: { cards: [CARD], defaultModel: null, pricesUpdated: null, problem: null, migrate: OFFER },
+      }) as Answer<T>,
     post: <T,>(path: string, body: unknown) =>
       new Promise<Answer<T>>((resolve) =>
         calls.push({ path, body: { ...(body as Body) }, answer: resolve as (answer: Answer<unknown>) => void }),
@@ -126,6 +134,28 @@ const KINDS: Kind[] = [
       type(dialog, "Type cloud to confirm", "cloud");
       type(dialog, "Type yes to replace it", "yes");
       await press(dialog, "Replace key");
+    },
+  },
+  {
+    name: "Change",
+    open: async () => {
+      const dialog = await opened("Change…", "Change cloud");
+      await press(dialog, "Continue");
+      return dialog;
+    },
+    confirm: async (dialog) => {
+      type(dialog, "New key", CANARY);
+      type(dialog, "Type cloud to confirm", "cloud");
+      type(dialog, "Type yes to change it", "yes");
+      await press(dialog, "Change");
+    },
+  },
+  {
+    name: "Migrate",
+    open: () => opened("Migrate…", "Move the old Accounts file to this Mac"),
+    confirm: async (dialog) => {
+      type(dialog, "Type yes to move it", "yes");
+      await press(dialog, "Migrate");
     },
   },
 ];

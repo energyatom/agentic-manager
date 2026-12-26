@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use am_app::accounts::card::{CardParts, KeyedEgressFactory, ProjectReads, desk};
+use am_app::runtime::Opened;
 use am_domain::net::EgressDirectory;
 use am_domain::{AuditSink, Clock, EgressClient, SecretStore};
 use am_server::{AppState, bind, router, serve_router};
@@ -25,6 +26,12 @@ pub const ADD: &str = "/api/v1/accounts/add";
 pub const REMOVE: &str = "/api/v1/accounts/remove";
 /// Story 5.21: replace an Account's key from its card.
 pub const REPLACE: &str = "/api/v1/accounts/replace-key";
+/// Story 5.5b: change or confirm an Account, and move the open project's old
+/// file, from the card.
+pub const CHANGE: &str = "/api/v1/accounts/change";
+pub const MIGRATE: &str = "/api/v1/accounts/migrate";
+/// The button that confirms an Account, as the card names it.
+pub const CONFIRM_ACTION: &str = "Confirm…";
 /// The button that opens the replacement, as the card names it.
 pub const REPLACE_ACTION: &str = "Replace key…";
 /// The one request of an Anthropic key check, without its query.
@@ -50,6 +57,19 @@ pub fn check_on(wire: &Wire) -> KeyedEgressFactory {
             )) as Arc<dyn EgressClient>
         },
     )
+}
+
+/// `env`'s project, open as `opened`, as `agentic serve` hands it to the
+/// desk: serve's own store (story 5.5b).
+pub fn reads(env: &Env, opened: &Opened) -> ProjectReads {
+    ProjectReads {
+        root: env.root.clone(),
+        layout: opened.layout.clone(),
+        project_id: opened.project_id,
+        store: opened.store.handle(),
+        writer: am_app::accounts::card::project_writer(&env.root, &opened.store),
+        after_migrate: Arc::new(|| {}),
+    }
 }
 
 /// The served app with the desk on `env`'s HOME.
@@ -262,6 +282,30 @@ pub fn removal(id: &str) -> Value {
 /// Story 5.21: the first call of a key replacement; the key is checked.
 pub fn replacement(id: &str) -> Value {
     json!({ "id": id, "checkKey": true })
+}
+
+/// Story 5.5b: the first call of a move to another provider or address.
+pub fn change_to(id: &str, provider: &str, url: Option<&str>) -> Value {
+    let mut body = json!({ "id": id, "provider": provider, "noKey": false });
+    if let Some(url) = url {
+        body["baseUrl"] = json!(url);
+    }
+    body
+}
+
+/// The first call that moves the open project's old file, with these ids
+/// named anew, or puts it back.
+pub fn migration(renames: &[(&str, &str)], rollback: bool) -> Value {
+    let renames: Vec<Value> = renames
+        .iter()
+        .map(|(old, new)| json!({ "old": old, "new": new }))
+        .collect();
+    json!({ "renames": renames, "rollback": rollback })
+}
+
+/// What a person sends with the token to migrate: every id, and a yes.
+pub fn typed_ids(ids: &[&str]) -> Value {
+    json!({ "typedIds": ids, "yes": true })
 }
 
 /// What a person sends with the token to replace the key of `id`.

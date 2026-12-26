@@ -19,7 +19,6 @@ mod server;
 
 use std::sync::Arc;
 
-use am_app::accounts::card::ProjectReads;
 use am_app::logging::{LOG_FILE, Logger};
 use am_domain::HttpMethod;
 use am_testkit::FakeSecretStore;
@@ -27,8 +26,8 @@ use am_testkit::leak_scan::{Needle, Scanner};
 use card::*;
 use net::{Reply, SeenHop};
 use rule12::{
-    ACCOUNT_A, ACCOUNT_C, COMPAT_URL, KEY_A, KEY_C, Wire, assert_free_of, assert_no_file_holds,
-    error, files_under, stored, wire,
+    ACCOUNT_A, ACCOUNT_C, COMPAT_URL, COMPAT_URL_2, KEY_A, KEY_C, Wire, assert_free_of,
+    assert_no_file_holds, error, files_under, stored, wire,
 };
 use serde_json::json;
 
@@ -78,16 +77,7 @@ async fn a_key_typed_on_the_card_is_in_nothing_but_the_keychain() {
     logger.open_file(&opened.layout).unwrap();
     let _default = tracing::subscriber::set_default(logger.clone());
     tracing::info!("the log is open");
-    let app = serve(
-        &env,
-        &keychain,
-        &wire,
-        Some(ProjectReads {
-            root: env.root.clone(),
-            layout: opened.layout.clone(),
-        }),
-    )
-    .await;
+    let app = serve(&env, &keychain, &wire, Some(reads(&env, &opened))).await;
     let mut me = app.browser().await;
 
     // Refused, with the key echoed in the body.
@@ -171,6 +161,141 @@ async fn a_key_typed_on_the_card_is_in_nothing_but_the_keychain() {
         );
     }
     assert!(!files_under(&env.home).is_empty());
+}
+
+/// Story 5.5b, CHANGE and MIGRATE and the scan: a key kept through an address
+/// change, a new one typed for another provider (refused with both keys
+/// echoed, then taken), the open project's old file moved and put back. The
+/// new key goes to the new host alone, the old one nowhere; no canary is in
+/// anything sent to a client or written anywhere.
+#[tokio::test]
+async fn a_change_and_a_migrate_put_no_key_anywhere_but_the_keychain() {
+    const NEW_KEY: &str = "c55bplainN-1a2b3c4d5e6f70819203a4b5c6d7e8f9";
+    const KEYS: [&str; 3] = [KEY_A, KEY_C, NEW_KEY];
+    const MODELS_2: &str = "https://models2.example/v1/models";
+    const OLD_FILE: &str = "models/accounts.yaml";
+    const OLD: &str = "schema_version: 2\naccounts:\n  - id: cloud\n    provider: anthropic\n    secret_ref: cloud\n";
+    let env = rule12::env();
+    std::fs::create_dir_all(env.root.join("models")).unwrap();
+    std::fs::write(env.root.join(OLD_FILE), OLD).unwrap();
+    let keychain = FakeSecretStore::new();
+    let wire = wire();
+    let opened = env.open();
+    let logger = Logger::new(Box::new(Sink));
+    logger.open_file(&opened.layout).unwrap();
+    let _default = tracing::subscriber::set_default(logger.clone());
+    tracing::info!("the log is open");
+    let app = serve(&env, &keychain, &wire, Some(reads(&env, &opened))).await;
+    let mut me = app.browser().await;
+    for (ask, key) in [
+        (anthropic(ACCOUNT_A), KEY_A),
+        (compatible(ACCOUNT_C, COMPAT_URL), KEY_C),
+    ] {
+        let key = json!({ "key": key, "checkKey": false });
+        assert_eq!(app.confirm(&mut me, ADD, &ask, key).await.status, 200);
+    }
+    app.store.clear();
+
+    // Another address: the key stays, unread, and nobody is called.
+    let moved = json!({ "id": ACCOUNT_C, "baseUrl": COMPAT_URL_2, "noKey": false });
+    let r = app.confirm(&mut me, CHANGE, &moved, typed(ACCOUNT_C)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(app.store.calls().is_empty(), "{:?}", app.store.calls());
+    assert!(away(&wire).is_empty(), "no request");
+    assert_eq!(stored(&keychain, ACCOUNT_C).as_deref(), Some(KEY_C));
+
+    // Another provider: refused first, with both keys echoed.
+    let to = change_to(ACCOUNT_A, "openai-compatible", Some(COMPAT_URL_2));
+    let new_key = || {
+        with(
+            typed(ACCOUNT_A),
+            json!({ "key": NEW_KEY, "checkKey": true }),
+        )
+    };
+    let before = env.user_text();
+    wire.transport.on(
+        MODELS_2,
+        error(401, &format!("invalid key {NEW_KEY}; also {KEY_A}")),
+    );
+    let r = app.confirm(&mut me, CHANGE, &to, new_key()).await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert_eq!(env.user_text(), before, "nothing is written");
+    assert!(app.store.calls().is_empty(), "{:?}", app.store.calls());
+    assert_eq!(stored(&keychain, ACCOUNT_A).as_deref(), Some(KEY_A));
+
+    wire.transport.on(MODELS_2, Reply::ok(r#"{"data":[]}"#));
+    let r = app.confirm(&mut me, CHANGE, &to, new_key()).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(stored(&keychain, ACCOUNT_A).as_deref(), Some(NEW_KEY));
+    assert_eq!(app.store.count("get"), 0, "{:?}", app.store.calls());
+    assert_eq!(app.store.count("delete"), 1);
+    assert_eq!(app.store.count("set"), 1);
+    let hops = away(&wire);
+    assert_eq!(hops.len(), 2, "one request each time");
+    for hop in &hops {
+        assert_eq!(hop.method, HttpMethod::Get);
+        assert_eq!(hop.url.split('?').next(), Some(MODELS_2));
+        let sent: Vec<String> = hop.headers.iter().map(|(_, v)| v.clone()).collect();
+        assert!(sent.iter().any(|v| v.contains(NEW_KEY)));
+        assert_free_of("the headers", &sent.join("\n"), &[KEY_A, KEY_C]);
+        assert_free_of("the URL", &hop.url, &KEYS);
+        assert!(hop.body.is_empty());
+    }
+
+    // Bodies that are refused as they are read, and the CLI token.
+    for (path, bad) in [
+        (CHANGE, with(to.clone(), json!({ "key": NEW_KEY }))),
+        (CHANGE, with(to.clone(), json!({ "key": [NEW_KEY] }))),
+        (CHANGE, with(to.clone(), json!({ "apiKey": NEW_KEY }))),
+        (CHANGE, with(to.clone(), json!({ "id": NEW_KEY }))),
+        (MIGRATE, json!({ "renames": NEW_KEY, "rollback": false })),
+        (
+            MIGRATE,
+            with(migration(&[], false), json!({ "key": NEW_KEY })),
+        ),
+        (MIGRATE, migration(&[("cloud", NEW_KEY)], false)),
+    ] {
+        let r = app.post(&me, path, &bad).await;
+        assert!((400..500).contains(&r.status), "{path}: {}", r.status);
+    }
+    app.store.clear();
+    for (path, body) in [(CHANGE, to), (MIGRATE, migration(&[], false))] {
+        let r = app.cli(path, &body).await;
+        assert_eq!(r.status, 403, "{path}: {}", r.body);
+        assert!(r.body.contains("ui-class-only"), "{}", r.body);
+    }
+
+    // The old file, moved and put back.
+    for (rollback, ids) in [(false, ["cloud"]), (true, ["rollback"])] {
+        let ask = migration(&[], rollback);
+        let r = app.confirm(&mut me, MIGRATE, &ask, typed_ids(&ids)).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(env.root.join(OLD_FILE).exists(), rollback);
+    }
+    assert_eq!(
+        std::fs::read_to_string(env.root.join(OLD_FILE)).unwrap(),
+        OLD
+    );
+    assert!(app.store.calls().is_empty(), "{:?}", app.store.calls());
+    assert_eq!(away(&wire).len(), 2, "and nobody was called");
+    assert_eq!(app.get(&me, LIST).await.status, 200);
+
+    assert_free_of("what the browser was sent", &app.all_seen(), &KEYS);
+    assert_free_of("the user store", &env.user_audit(), &KEYS);
+    for root in env.scan_roots() {
+        assert_no_file_holds(&root, &KEYS);
+    }
+    let report = Scanner::new(KEYS.iter().map(|k| Needle::new(k)).collect())
+        .scan_paths(&env.scan_roots())
+        .expect("the scan reads every file");
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+    assert!(
+        report
+            .files
+            .iter()
+            .any(|f| f.file_name().is_some_and(|n| n == LOG_FILE)),
+        "the log was read by the scan"
+    );
 }
 
 /// The check is one GET, to the confirmed endpoint, with the key in its

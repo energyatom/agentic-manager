@@ -1,9 +1,12 @@
 //! Models & Costs › Accounts (epic 5 story 5, '5.5a'; AD-12, AD-15, AD-17):
-//! the cards, adding and removing an Account, and replacing its key (5.21).
+//! the cards, adding and removing an Account, replacing its key (5.21),
+//! changing or confirming where its calls go and moving the open project's
+//! old Accounts file here (5.5b).
 //!
 //! - `GET /api/v1/accounts` (UI class: the masked key is for the window
 //!   only): the cards.
-//! - `POST /api/v1/accounts/add`, `/remove` and `/replace-key` (UI class; the
+//! - `POST /api/v1/accounts/add`, `/remove`, `/replace-key`, `/change` and
+//!   `/migrate` (UI class; the
 //!   guard refuses the CLI token, 403 `ui-class-only`). Call 1 names the Account and what
 //!   to do; am-app's [`AccountsDesk`] plans it and writes nothing. The
 //!   answer is 202 with the sentence to confirm, and a single-use confirm
@@ -12,22 +15,23 @@
 //!   planned again, and the token is taken only for the same request, the
 //!   same sentence and the same state read (the desk's binding); anything
 //!   else is 403 `confirm-token-invalid`, nothing done, the token used up.
-//! - A key is accepted only with a token. It is text only in [`add`] and
-//!   [`replace_key`], which make it a `SecretString` before anything else; no
-//!   answer holds it, and a body that cannot be read is refused without the
-//!   reader's own words.
-//! - All three also need the Account's id typed, and a removal and a
-//!   replacement an explicit yes, checked after the token is taken and before
-//!   the desk is asked. A removal a person confirmed before it was cut short,
+//! - A key is accepted only with a token. It is text only in [`add`],
+//!   [`replace_key`] and [`change`], which make it a `SecretString` before
+//!   anything else; no answer holds it, and a body that cannot be read is
+//!   refused without the reader's own words. [`migrate`] takes none.
+//! - Each also needs the Account's id typed (a migrate every id it adds, in
+//!   order), and all but an add an explicit yes, checked after the token is
+//!   taken and before the desk is asked. A removal a person confirmed before it was cut short,
 //!   whose Account has left the file, takes the token alone. The token of an
-//!   add or a replacement is bound to whether the key is checked.
+//!   add, a replacement or a change is bound to whether the key is checked.
+//! - A migrate acts on the open project; a body that names one is refused.
 //!
 //! No engine, Assistant, Proposal, import or CLI path reaches the desk's
 //! writes: only these UI-class handlers call them, with the person.
 
 use am_api::{
-    AccountDoneDto, AccountIssuedDto, AccountsDto, AddAccountBody, RemoveAccountBody,
-    ReplaceKeyBody,
+    AccountDoneDto, AccountIssuedDto, AccountsDto, AddAccountBody, ChangeAccountBody,
+    ConfirmIssuedDto, MigrateAccountsBody, MigrateEntryDto, RemoveAccountBody, ReplaceKeyBody,
 };
 use am_domain::{Actor, BoxFuture, SecretString};
 use axum::Extension;
@@ -127,6 +131,69 @@ pub struct ReplacePlanned {
     pub binding: String,
 }
 
+/// The Account a person asks to change or confirm, and where its calls go
+/// from now on (story 5.5b). With neither provider nor address it is
+/// confirmed where an unfinished change, else its entry, sends them; with
+/// `no_key`, which types no key, always where its entry does. It holds no
+/// key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeAsk {
+    pub id: String,
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+    pub no_key: bool,
+}
+
+/// What a change does about the Account's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKey {
+    /// A new key is typed, and the stored one deleted.
+    New,
+    /// The stored key stays, unread.
+    Kept,
+    /// The server needs no key.
+    None,
+}
+
+impl ChangeKey {
+    fn word(self) -> &'static str {
+        match self {
+            ChangeKey::New => "new",
+            ChangeKey::Kept => "kept",
+            ChangeKey::None => "none",
+        }
+    }
+}
+
+/// What a change would do; `from` and `to` are the two destinations side by
+/// side, `binding` as [`AddPlanned`]'s.
+pub struct ChangePlanned {
+    pub sentence: String,
+    pub host_words: String,
+    pub from: String,
+    pub to: String,
+    pub key: ChangeKey,
+    pub binding: String,
+}
+
+/// Moving the open project's old Accounts file to this Mac (story 5.5b):
+/// the new id (second) of each Account (first) whose id this Mac holds at
+/// another destination; or, with `rollback`, putting the file back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrateAsk {
+    pub renames: Vec<(String, String)>,
+    pub rollback: bool,
+}
+
+/// What a migrate would do: each Account of the file, and what the person
+/// types to confirm it, in order. `binding` as [`AddPlanned`]'s.
+pub struct MigratePlanned {
+    pub sentence: String,
+    pub entries: Vec<MigrateEntryDto>,
+    pub typed: Vec<String>,
+    pub binding: String,
+}
+
 /// Why the desk refused, as the routes answer it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountRefusalKind {
@@ -139,6 +206,9 @@ pub enum AccountRefusalKind {
     Invalid,
     /// What was read changed since the person was shown it.
     Changed,
+    /// This Mac holds an id of the old file at another destination: a new id
+    /// is asked for (`details`: each id with both destinations).
+    Clash,
     /// The key cannot be a key (empty, spaces, quotes, hidden characters).
     KeyShape,
     /// The key lacks its provider's usual beginning.
@@ -159,6 +229,7 @@ impl AccountRefusalKind {
             AccountRefusalKind::NotFound => (StatusCode::NOT_FOUND, "account-not-found"),
             AccountRefusalKind::Invalid => (StatusCode::BAD_REQUEST, "account-invalid"),
             AccountRefusalKind::Changed => (StatusCode::CONFLICT, "account-changed"),
+            AccountRefusalKind::Clash => (StatusCode::CONFLICT, "account-clash"),
             AccountRefusalKind::KeyShape => (StatusCode::UNPROCESSABLE_ENTITY, "key-not-usable"),
             AccountRefusalKind::KeyLooksWrong => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "key-looks-wrong")
@@ -180,7 +251,7 @@ pub struct AccountRefusal {
     pub details: Option<serde_json::Value>,
 }
 
-/// am-app's Accounts desk (AD-15): plans write nothing; the three changes
+/// am-app's Accounts desk (AD-15): plans write nothing; the changes
 /// refuse any actor but a person, and anything whose `binding` is not what
 /// the same plan gives now.
 pub trait AccountsDesk: Send + Sync {
@@ -211,6 +282,40 @@ pub trait AccountsDesk: Send + Sync {
         binding: String,
         key: NewKey,
     ) -> BoxFuture<Result<AccountDoneDto, AccountRefusal>>;
+    /// Story 5.5b (AD-15 *Change*): makes no Keychain call and sends nothing.
+    fn plan_change(&self, ask: ChangeAsk) -> Result<ChangePlanned, AccountRefusal>;
+    fn change(
+        &self,
+        by: Actor,
+        ask: ChangeAsk,
+        binding: String,
+        key: NewKey,
+    ) -> BoxFuture<Result<AccountDoneDto, AccountRefusal>>;
+    /// Story 5.5b (AD-15 *Migrate while the project is open*): neither call
+    /// touches the Keychain.
+    fn plan_migrate(&self, ask: MigrateAsk) -> Result<MigratePlanned, AccountRefusal>;
+    fn migrate(
+        &self,
+        by: Actor,
+        ask: MigrateAsk,
+        binding: String,
+    ) -> Result<AccountDoneDto, AccountRefusal>;
+}
+
+/// The 202 of a first call that says only `sentence`.
+fn issued_dto(issued: ConfirmIssuedDto, sentence: String) -> AccountIssuedDto {
+    AccountIssuedDto {
+        request_id: issued.request_id,
+        expires_at: issued.expires_at,
+        sentence,
+        finish: None,
+        host_words: None,
+        key: None,
+        from: None,
+        to: None,
+        entries: None,
+        typed: None,
+    }
 }
 
 /// The person who confirms: the owner at the app's window (AD-15).
@@ -357,12 +462,9 @@ pub(crate) async fn add(
             Some(i) => redacted::json(
                 StatusCode::ACCEPTED,
                 &AccountIssuedDto {
-                    request_id: i.request_id,
-                    expires_at: i.expires_at,
-                    sentence: planned.sentence,
                     host_words: Some(planned.host_words),
                     key: Some(planned.key.word().to_string()),
-                    finish: None,
+                    ..issued_dto(i, planned.sentence)
                 },
             ),
             None => envelope::websocket_required_for("Adding an Account"),
@@ -441,12 +543,8 @@ pub(crate) async fn remove(
             Some(i) => redacted::json(
                 StatusCode::ACCEPTED,
                 &AccountIssuedDto {
-                    request_id: i.request_id,
-                    expires_at: i.expires_at,
-                    sentence,
-                    host_words: None,
-                    key: None,
                     finish: finish.then_some(true),
+                    ..issued_dto(i, sentence)
                 },
             ),
             None => envelope::websocket_required_for("Removing an Account"),
@@ -522,12 +620,8 @@ pub(crate) async fn replace_key(
             Some(i) => redacted::json(
                 StatusCode::ACCEPTED,
                 &AccountIssuedDto {
-                    request_id: i.request_id,
-                    expires_at: i.expires_at,
-                    sentence: planned.sentence,
                     host_words: Some(planned.host_words),
-                    key: None,
-                    finish: None,
+                    ..issued_dto(i, planned.sentence)
                 },
             ),
             None => envelope::websocket_required_for("Replacing a key"),
@@ -549,6 +643,177 @@ pub(crate) async fn replace_key(
     // In a task of its own: a window closed now does not cut it in two.
     let work = desk.replace_key(owner(), ask, planned.binding, new_key);
     match tokio::spawn(work).await {
+        Ok(result) => done(result),
+        Err(_) => envelope::internal(),
+    }
+}
+
+/// `POST /api/v1/accounts/change` (story 5.5b): the guard has checked the
+/// session, its CSRF value and the Origin.
+pub(crate) async fn change(
+    State(state): State<AppState>,
+    authed: Option<Extension<Authed>>,
+    body: Bytes,
+) -> Response {
+    let Ok(mut body) = serde_json::from_slice::<ChangeAccountBody>(&body) else {
+        crate::guard::burn_in(&state, &body);
+        return envelope::bad_request(
+            "The body must be JSON {\"id\", \"noKey\"} with an optional \"provider\", \"baseUrl\" and \"checkKey\"; the second call adds \"confirmToken\", \"typedId\", \"yes\" and, when one is asked for, \"key\".",
+        );
+    };
+    let key = body.key.take().map(SecretString::new);
+    let token = body.confirm_token;
+    let Some(sid) = session(authed) else {
+        burn(&state, &token);
+        return envelope::session_required();
+    };
+    let Some(desk) = state.accounts_desk() else {
+        burn(&state, &token);
+        return no_desk();
+    };
+    if token.is_none() && key.is_some() {
+        return envelope::bad_request(
+            "A key is taken only with the confirmation, on the second call. It was dropped; nothing was written.",
+        );
+    }
+    let ask = ChangeAsk {
+        id: body.id,
+        provider: body.provider,
+        base_url: body.base_url,
+        no_key: body.no_key,
+    };
+    let (planner, asked) = (desk.clone(), ask.clone());
+    let planned = match tokio::task::spawn_blocking(move || planner.plan_change(asked)).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(r)) => return refused_plan(&state, &token, r),
+        Err(_) => {
+            burn(&state, &token);
+            return envelope::internal();
+        }
+    };
+    let check = body.check_key.unwrap_or(true);
+    let decision = format!(
+        "change#{}#check={check}#{}#{}#{}#{}#{}",
+        planned.binding,
+        planned.key.word(),
+        planned.from,
+        planned.to,
+        planned.host_words,
+        planned.sentence
+    );
+    let req = crate::confirm::Request {
+        sid: &sid,
+        item_id: ITEM,
+        decision: &decision,
+        amount: 0,
+    };
+    let Some(token) = token else {
+        let issued = state.confirm().issue(&req, state.now());
+        return match issued {
+            Some(i) => redacted::json(
+                StatusCode::ACCEPTED,
+                &AccountIssuedDto {
+                    host_words: Some(planned.host_words),
+                    key: Some(planned.key.word().to_string()),
+                    from: Some(planned.from),
+                    to: Some(planned.to),
+                    ..issued_dto(i, planned.sentence)
+                },
+            ),
+            None => envelope::websocket_required_for("Changing an Account"),
+        };
+    };
+    if !state.confirm().take(&token, &req, state.now()) {
+        return token_invalid();
+    }
+    if body.typed_id.as_deref() != Some(ask.id.as_str()) || body.yes != Some(true) {
+        return envelope::bad_request(
+            "An Account is changed only with its id typed exactly and a yes. The confirmation is used up and any key was dropped; nothing was changed.",
+        );
+    }
+    let new_key = NewKey {
+        key,
+        check,
+        looks_wrong_ok: body.key_looks_wrong_ok.unwrap_or(false),
+    };
+    // In a task of its own: a window closed now does not cut it in two.
+    let work = desk.change(owner(), ask, planned.binding, new_key);
+    match tokio::spawn(work).await {
+        Ok(result) => done(result),
+        Err(_) => envelope::internal(),
+    }
+}
+
+/// `POST /api/v1/accounts/migrate` (story 5.5b): the guard has checked the
+/// session, its CSRF value and the Origin. The project is the open one.
+pub(crate) async fn migrate(
+    State(state): State<AppState>,
+    authed: Option<Extension<Authed>>,
+    body: Bytes,
+) -> Response {
+    let Ok(body) = serde_json::from_slice::<MigrateAccountsBody>(&body) else {
+        crate::guard::burn_in(&state, &body);
+        return envelope::bad_request(
+            "The body must be JSON {\"renames\": [{\"old\", \"new\"}], \"rollback\"} and names no project; the second call adds \"confirmToken\", \"typedIds\" and \"yes\".",
+        );
+    };
+    let token = body.confirm_token;
+    let Some(sid) = session(authed) else {
+        burn(&state, &token);
+        return envelope::session_required();
+    };
+    let Some(desk) = state.accounts_desk() else {
+        burn(&state, &token);
+        return no_desk();
+    };
+    let ask = MigrateAsk {
+        renames: body.renames.into_iter().map(|r| (r.old, r.new)).collect(),
+        rollback: body.rollback,
+    };
+    let (planner, asked) = (desk.clone(), ask.clone());
+    let planned = match tokio::task::spawn_blocking(move || planner.plan_migrate(asked)).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(r)) => return refused_plan(&state, &token, r),
+        Err(_) => {
+            burn(&state, &token);
+            return envelope::internal();
+        }
+    };
+    let decision = format!(
+        "migrate#rollback={}#{}#{:?}#{}",
+        ask.rollback, planned.binding, planned.typed, planned.sentence
+    );
+    let req = crate::confirm::Request {
+        sid: &sid,
+        item_id: ITEM,
+        decision: &decision,
+        amount: 0,
+    };
+    let Some(token) = token else {
+        let issued = state.confirm().issue(&req, state.now());
+        return match issued {
+            Some(i) => redacted::json(
+                StatusCode::ACCEPTED,
+                &AccountIssuedDto {
+                    entries: Some(planned.entries),
+                    typed: Some(planned.typed),
+                    ..issued_dto(i, planned.sentence)
+                },
+            ),
+            None => envelope::websocket_required_for("Moving a project's Accounts"),
+        };
+    };
+    if !state.confirm().take(&token, &req, state.now()) {
+        return token_invalid();
+    }
+    if body.typed_ids.as_ref() != Some(&planned.typed) || body.yes != Some(true) {
+        return envelope::bad_request(
+            "This is done only with everything it asks for typed exactly, in order, and a yes. The confirmation is used up; nothing was written.",
+        );
+    }
+    // A blocking task is never cut short by a window closed meanwhile.
+    let work = move || desk.migrate(owner(), ask, planned.binding);
+    match tokio::task::spawn_blocking(work).await {
         Ok(result) => done(result),
         Err(_) => envelope::internal(),
     }

@@ -204,13 +204,32 @@ pub async fn serve(args: &[String], parts: ServeParts) -> i32 {
             secrets: secrets.clone(),
             egress: Arc::new(move |directory, audit| make(directory, keychain.clone(), audit)),
             check_egress: make_egress.clone(),
-            project: opened
-                .as_ref()
-                .zip(project.as_ref())
-                .map(|(o, p)| card::ProjectReads {
+            project: opened.as_ref().zip(project.as_ref()).map(|(o, p)| {
+                // Story 5.5b (AD-15 *Migrate while the project is open*):
+                // after a move, a fresh hold decides the Inbox notice, as
+                // after a Reload; every start reads the config afresh.
+                let store = Arc::new(o.store.handle());
+                let reloader = crate::grant_hold::reloader(
+                    &places,
+                    &canonical(p),
+                    store.clone(),
+                    &o.project_id,
+                );
+                card::ProjectReads {
                     root: canonical(p),
                     layout: o.layout.clone(),
-                }),
+                    project_id: o.project_id,
+                    store: o.store.handle(),
+                    writer: card::project_writer(&canonical(p), &o.store),
+                    after_migrate: Arc::new(move || {
+                        crate::grant_hold::settle_hold_notice(
+                            reloader.as_ref(),
+                            &store,
+                            crate::runtime::owner(),
+                        );
+                    }),
+                }
+            }),
         })
     };
     // Story 4.14 (AD-13, AD-47): `agentic open` asks this server to open
