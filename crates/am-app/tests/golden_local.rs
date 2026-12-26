@@ -2608,8 +2608,8 @@ async fn golden_locals_gate_waits_without_a_limit_and_rings_once_per_opened_gate
 }
 
 /// On the sample's own flow, whose gate also asks for the item's id typed
-/// back, no prompt has a limit; the bell rings once for each item asked (the
-/// Review, then the run's Drafts), and not again for the typed id.
+/// back, no prompt has a limit; the bell rings once, for the Review, not again
+/// for the typed id, and never for the run's Drafts (story 4.58).
 #[tokio::test]
 async fn the_samples_gate_has_no_limit_on_the_typed_id_either() {
     let env = env();
@@ -2627,7 +2627,7 @@ async fn the_samples_gate_has_no_limit_on_the_typed_id_either() {
     no_limit(&term);
     let drafts = env.open(&ran.scratch(), "draft").len();
     assert!(drafts > 0, "the run wrote documents");
-    assert_eq!(bells(&term), 1 + drafts, "{}", term.shown());
+    assert_eq!(bells(&term), 1, "{}", term.shown());
 }
 
 /// Ctrl-C at the prompt, Ctrl-C after the answer and before it is written,
@@ -2727,11 +2727,11 @@ async fn a_page_pause_has_no_limit_and_rings_as_the_first_prompt() {
 
 /// Ctrl-C at an escalated Review item also exits 1 with the waiting words,
 /// not with those of an item skipped until the answer loop ended. After the
-/// Review was skipped, Ctrl-C at a Draft still names the Review: the run
-/// waits at that one.
+/// Review was skipped, the open Drafts are not asked (story 4.58): the Review
+/// is asked again, and Ctrl-C there names it.
 #[tokio::test]
 async fn ctrl_c_names_the_review_the_run_waits_at() {
-    for (what, skipped) in [("at the Review", false), ("at a Draft", true)] {
+    for (what, skipped) in [("at the first ask", false), ("after a skip", true)] {
         let env = env();
         let model = if skipped {
             Model::new()
@@ -2755,41 +2755,211 @@ async fn ctrl_c_names_the_review_the_run_waits_at() {
         );
         assert!(!said.contains(FAILED), "{what}: {said}");
         assert!(!said.contains("answer loop"), "{what}: {said}");
+        let root = ran.scratch();
+        assert_eq!(term.reads(), 1 + usize::from(skipped), "{what}");
+        assert_eq!(bells(&term), 1, "{what}: {}", term.shown());
+        assert!(!env.open(&root, "draft").is_empty(), "setup: {what}");
+        assert!(!term.shown().contains("Draft item "), "{what}");
     }
 }
 
-/// The wait ended at a Draft, once the answered gate let the run finish: the
-/// exit code stays 1, and the last line says the run succeeded and which
-/// item still waits.
+/// Story 4.58 (DR-462): once the answered gate let the run finish with only
+/// Drafts open, golden-local ends well with no further prompt: exit 0, the
+/// checklist, then one line for each Draft with the command that dismisses
+/// it. The Drafts open at the gate were not asked before it, rang nothing and
+/// are unchanged. `agentic gate` on its own still shows them, and the named
+/// command dismisses its Draft.
 #[tokio::test]
-async fn a_wait_ended_at_a_draft_of_a_finished_run_says_the_run_succeeded() {
+async fn a_finished_run_with_only_drafts_open_ends_well_and_names_each() {
     let env = env();
     let model = Model::new();
     let term = FakeTerminal::new();
     let later = term.clone();
     let (scratch, places) = (env.scratch.clone(), env.places.clone());
+    let at_the_gate = Arc::new(Mutex::new(Vec::new()));
+    let seen = at_the_gate.clone();
     term.line_and("a", move || {
         let root = scratch_project(&scratch).unwrap();
         let db = places.base.project(&project_id(&root)).state_db();
-        let items = Reader::open(&db).unwrap().open_items().unwrap();
+        let mut items = Reader::open(&db).unwrap().open_items().unwrap();
         let review = items.iter().find(|i| i.kind.as_str() == "review").unwrap();
-        // Then the end of input, at the first Draft.
+        // Any later prompt meets the end of input.
         later.line(&review.id);
+        items.retain(|i| i.kind.as_str() == "draft");
+        *seen.lock().unwrap() = items;
     });
 
     let ran = env.golden(env.on_fakes(&term, &model)).await;
 
-    assert_eq!(ran.code, 1, "{}", ran.all());
-    let root = ran.scratch();
-    let last = ran.err.lines().last().unwrap_or_default();
-    assert!(last.contains("the run succeeded"), "{}", ran.all());
-    assert!(
-        env.open(&root, "draft").iter().any(|id| last
-            .contains(&format!("Draft item {id} still waits for you"))
-            && last.contains(&format!("`agentic gate {id} --project "))),
-        "{last}"
-    );
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(term.reads(), 2, "the choice and the id: {}", term.shown());
+    assert_eq!(bells(&term), 1, "{}", term.shown());
+    assert!(!term.shown().contains("Draft item "), "{}", term.shown());
     assert!(!ran.all().contains(FAILED), "{}", ran.all());
+    let root = ran.scratch();
+    let reader = Reader::open(&env.layout(&root).state_db()).unwrap();
+    let before = at_the_gate.lock().unwrap().clone();
+    assert!(!before.is_empty(), "setup: a Draft was open at the gate");
+    for draft in before {
+        assert_eq!(reader.inbox_item(&draft.id).unwrap(), Some(draft));
+    }
+    let drafts = env.open(&root, "draft");
+    let (_, end) = ran.out.split_once("owner's checklist").unwrap();
+    let mut commands = Vec::new();
+    for id in &drafts {
+        let lines: Vec<&str> = end.lines().filter(|l| l.contains(id.as_str())).collect();
+        assert_eq!(lines.len(), 1, "one line for {id}: {end}");
+        let command = lines[0]
+            .split('`')
+            .find_map(|c| c.strip_prefix("agentic gate "))
+            .unwrap_or_else(|| panic!("no command: {}", lines[0]));
+        assert!(lines[0].contains("Draft item "), "{}", lines[0]);
+        assert_eq!(command, format!("{id} --project {}", root.display()));
+        commands.push(command);
+    }
+
+    let looking = FakeTerminal::new();
+    for _ in &drafts {
+        looking.line("s");
+    }
+    let project = ["--project".to_string(), root.display().to_string()];
+    let shown = env.plain_gate(&project, &looking, &model).await;
+    assert_eq!(shown.code, 0, "{}", shown.all());
+    for id in &drafts {
+        assert!(looking.shown().contains(&format!("Draft item {id}")));
+    }
+    assert_eq!(env.open(&root, "draft"), drafts);
+
+    let args: Vec<String> = commands[0].split(' ').map(str::to_string).collect();
+    let dismissing = FakeTerminal::new();
+    dismissing.line("d");
+    let dismissed = env.plain_gate(&args, &dismissing, &model).await;
+    assert_eq!(dismissed.code, 0, "{}", dismissed.all());
+    assert_eq!(env.open(&root, "draft"), drafts[1..]);
+}
+
+/// The owner's terminal, on which another run of the scratch project fails
+/// just before golden-local opens its gate, so a Failure item is open beside
+/// the gate's Review.
+struct FailureBeside {
+    term: FakeTerminal,
+    scratch: PathBuf,
+    places: Places,
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl FailureBeside {
+    /// `agentic run relay` on a model that fails, once a Review is open and
+    /// nobody holds the project.
+    fn fail_a_run(&self) {
+        let Some(root) = scratch_project(&self.scratch) else {
+            return;
+        };
+        let db = self.places.base.project(&project_id(&root)).state_db();
+        let waits = Reader::open(&db)
+            .and_then(|r| r.open_items())
+            .is_ok_and(|items| items.iter().any(|i| i.kind.as_str() == "review"));
+        if !waits || self.done.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let ctx = RunContext {
+            places: self.places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            terminal: Box::new(FakeTerminal::new()),
+            providers: fixed(Model::failing().providers()),
+            clock: am_testkit::FakeClock::at(CLOCK),
+            limits: am_engine::limits::ExecLimits::new(),
+            raw_stream: None,
+        };
+        let args = [
+            "relay".to_string(),
+            "--project".to_string(),
+            root.display().to_string(),
+        ];
+        std::thread::spawn(move || {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(run(&args, ctx, &mut out, &mut err))
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+impl am_domain::Terminal for FailureBeside {
+    fn interactive(&self) -> bool {
+        self.fail_a_run();
+        self.term.interactive()
+    }
+    fn show(&mut self, text: &str) {
+        self.term.show(text)
+    }
+    fn read_line(
+        &mut self,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<String, am_domain::TerminalError> {
+        self.term.read_line(timeout)
+    }
+    fn discard_typed_ahead(&mut self) {
+        self.term.discard_typed_ahead()
+    }
+    fn read_secret(&mut self) -> Result<am_domain::SecretString, am_domain::TerminalError> {
+        self.term.read_secret()
+    }
+    fn interrupted(&mut self) -> bool {
+        self.term.interrupted()
+    }
+}
+
+/// Story 4.58: a succeeded run with an item other than a Draft still open
+/// exits 1 and names it, whether the owner ended the wait there or skipped
+/// it. That item is asked after the gate, with no bell: the run does not wait
+/// at it. Dismissed, golden-local ends well.
+#[tokio::test]
+async fn a_finished_run_with_another_kind_of_item_open_exits_one_and_names_it() {
+    for (what, answer) in [
+        ("the end of input", None),
+        ("skipped", Some("s")),
+        ("dismissed", Some("d")),
+    ] {
+        let env = env();
+        let term = FakeTerminal::new();
+        term.line("a");
+        if let Some(line) = answer {
+            term.line(line);
+        }
+        let mut ctx = env.on_fakes(&term, &Model::new());
+        ctx.terminal = Box::new(FailureBeside {
+            term: term.clone(),
+            scratch: env.scratch.clone(),
+            places: env.places.clone(),
+            done: false.into(),
+        });
+
+        let ran = env.gated(ctx).await;
+
+        let shown = term.shown();
+        assert_eq!(term.reads(), 2, "{what}: {shown}");
+        let review = shown.find("Review item ").expect("the gate was asked");
+        let failure = shown.find("Failure item ").expect("the Failure was asked");
+        assert!(review < failure, "{what}: {shown}");
+        assert_eq!(bells(&term), 1, "{what}: {shown}");
+        no_limit(&term);
+        let open = env.open(&ran.scratch(), "failure");
+        if what == "dismissed" {
+            assert_eq!(ran.code, 0, "{}", ran.all());
+            assert!(open.is_empty(), "{open:?}");
+            continue;
+        }
+        assert_eq!(ran.code, 1, "{what}: {}", ran.all());
+        let last = ran.err.lines().last().unwrap_or_default();
+        let id = &open[0];
+        let words = format!("the run succeeded, and Failure item {id} still waits");
+        assert!(last.contains(&words), "{what}: {}", ran.all());
+        let command = format!("`agentic gate {id} --project ");
+        assert!(last.contains(&command), "{what}: {}", ran.all());
+        assert!(!ran.all().contains(FAILED), "{what}: {}", ran.all());
+    }
 }
 
 /// A run that failed, at a model step or by the owner's reject, keeps
