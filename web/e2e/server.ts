@@ -224,7 +224,14 @@ function projectSource(fixture: string): string {
   return fixture.includes("/") ? join(ROOT, fixture) : join(ROOT, "fixtures/projects", fixture);
 }
 
-async function start(fixture: string, answers: Answers | null): Promise<{ served: Served; stop: () => void }> {
+/** How long a server may take to exit after SIGTERM before it is killed and the test fails. */
+const STOP_LIMIT_MS = 10_000;
+
+/** Starts a server; `stop` ends it and deletes its scratch folder. Tests use the `served` fixture; only `server-stop.spec.ts` calls this. */
+export async function start(
+  fixture: string,
+  answers: Answers | null,
+): Promise<{ served: Served; stop: (limitMs?: number) => Promise<void> }> {
   const program = answers === null ? binary() : testBinary();
   const scratch = mkdtempSync(join(tmpdir(), "am-e2e-"));
   const project = join(scratch, "project");
@@ -284,14 +291,28 @@ async function start(fixture: string, answers: Answers | null): Promise<{ served
     child.stderr?.on("data", look);
     child.on("exit", (status) => fail(new Error(`agentic serve exited (${status}):\n${seen}`)));
   });
-  const stop = () => {
+  // Story 5.32: the server may write in its folder until it has exited, so the
+  // folder is deleted only then.
+  const stop = async (limitMs = STOP_LIMIT_MS) => {
     child.removeAllListeners("exit");
-    child.kill("SIGTERM");
+    let killed = false;
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((done) => child.once("exit", done));
+      const limit = setTimeout(() => {
+        killed = child.kill("SIGKILL");
+      }, limitMs);
+      child.kill("SIGTERM");
+      await exited;
+      clearTimeout(limit);
+    }
     rmSync(scratch, { recursive: true, force: true });
+    if (killed) {
+      throw new Error(`${program} (process ${child.pid}) did not stop within ${limitMs} ms of SIGTERM and was killed:\n${seen}`);
+    }
   };
   // A plain `agentic` named by mistake would use the real Keychain.
   if (answers !== null && !seen.includes(E2E_MARKER)) {
-    stop();
+    await stop();
     throw new Error(`${program} is not the test server agentic-e2e: it did not print its marker line`);
   }
   return { served: { ...ready, project, home, cliToken, answer, log }, stop };
@@ -305,7 +326,7 @@ export const test = base.extend<{ project: string; answers: Answers | null; serv
     try {
       await use(served);
     } finally {
-      stop();
+      await stop();
     }
   },
 });
