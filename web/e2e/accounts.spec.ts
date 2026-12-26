@@ -12,10 +12,10 @@
 // journal), a removal cut short (REMOVE_UNFINISHED, a crash) and a project
 // whose folder or disk is away (REMOVE_UNREACHABLE and REMOVE_UNMOUNTED, a
 // second known project).
-import AxeBuilder from "@axe-core/playwright";
 import type { Locator, Page, Response } from "@playwright/test";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { axeFor } from "./axe";
 import { type Answers, expect, test } from "./server";
 
 /** Shaped like a key, and nobody's. Its last four are all that may be shown. */
@@ -75,7 +75,7 @@ async function addCloud(page: Page) {
 async function axeClean(page: Page, what: string, scope?: string) {
   for (const scheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: scheme });
-    const axe = new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]);
+    const axe = (await axeFor(page)).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]);
     const seen = await (scope === undefined ? axe : axe.include(scope)).analyze();
     expect(
       seen.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(" | ")}`),

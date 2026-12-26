@@ -339,6 +339,7 @@ AssertionError: expected 'benchOn this MacNot knownCalls go to …' to contain '
 - `accounts.css` did not change: Checking… and Not running use the neutral dot that was there.
 - One red-run browser test gained a wait: the Remove test typed `yes` before the removal sentence had come, and the dialog empties that on purpose. Its assertions are the same.
 - After round 1, "after each read, ask every `checking` card" became: only the read of a page open or of a change made on the page asks. A read because the configuration moved, or by Check again on a built-in card, keeps the answers there are.
+- CI run 51928538310 failed one test of 408: Firefox crashed (`frame.evaluate: Page crashed`) under axe in this story's new Not running test. The error is DR-432's (Mozilla bug 2090055). `accounts.spec.ts` still called axe directly (DR-438); it now uses `web/e2e/axe.ts`, with every check kept. No source changed.
 
 ## Review Triage Log
 
