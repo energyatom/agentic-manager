@@ -646,6 +646,18 @@ after = [51, "3.4", "3.13"]
 hitl = false
 risk = "low"
 
+# 2026-12-26 owner decision (register DR-462; summary in Notes): builds after 5.22 and 5.16, before or beside 5.24, because it touches only am-app's golden-local files. It does not block the gate (13).
+[[entry]]
+id = 58
+type = "story"
+title = "golden-local ends well when only Drafts wait, and rings only for your gate"
+description = "(Owner, 2026-12-26; register DR-462.) After the owner answers F1's gate and the run succeeds, golden-local still asks about each Draft the run left, rings the bell for each, and exits 1 when the owner stops there, although nothing failed. After this story golden-local exits 0 when the run succeeded and only Drafts wait: it does not hold the terminal for them. It prints its checklist and one line for each waiting Draft, with the `agentic gate <id> --project <scratch>` command that dismisses it, and writes nothing to those items. The bell rings only for an item the run itself waits at: the owner's gate, a gate that opens again after a return, or a page pause; never for a Draft. While the run still waits at such an item, that item is asked first and a Draft never stands before it. Everything else of story 57 stays: no time limit at the gate, one bell for each opened gate, and exit 1 with its words when Ctrl-C or the end of input ends the wait at the gate, when the run failed or was rejected, or when anything other than a Draft still waits. `agentic gate` on its own still shows Drafts and does not change. Where to start: the answer loop in `crates/am-app/src/golden_local.rs` and `gate_by_ref` in `crates/am-app/src/gate.rs`, with `ended_wait` for the last words. The story stays inside am-app, and `docs/3.13-golden-local-checklist.md` says the new ending."
+verify = "Written first, failing, with FakeLlm, FakeClock and FakeTerminal only: F1's gate approved and its run succeeded with Drafts open: golden-local exits 0 with no further prompt, prints the checklist and names each Draft with its command, and every Draft is still open and unchanged; the bell was sent exactly once in that run, for the gate; a gate that opens again after a return rings again; a Draft that is open while the run waits at the gate is not asked before the gate and rings nothing; the named command then dismisses the Draft; a succeeded run with no Draft exits 0 as today; Ctrl-C and the end of input at the gate still exit 1 with story 57's words; a failed run, a rejected gate and a succeeded run with another kind of item open keep today's words and exit 1; `agentic gate` on its own still shows Drafts, with `gate_cli.rs` unchanged. The existing test `a_wait_ended_at_a_draft_of_a_finished_run_says_the_run_succeeded` changes from exit 1 to exit 0, and the pull request names every existing assertion it changes. No agent runs golden-local itself, and no test uses a real model, key or Keychain. The owner's next golden-local run is the check on a real model."
+covers = ["R13"]
+after = [57]
+hitl = false
+risk = "low"
+
 [[entry]]
 id = 13
 type = "story"
