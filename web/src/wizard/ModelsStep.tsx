@@ -227,10 +227,10 @@ export function ModelsStep({ api, waiter, builtIn, onStatus }: ModelsStepProps) 
   const shown = (cards ?? []).filter((card) => !absent(card));
   const noServer = cards !== null && !ready && !shown.some((card) => card.onThisMac);
   const lead = !ready
-    ? "One working model is all you need. A free one on this Mac will do: everything else is built in and free."
+    ? "One working model is all you need to start. A free one on this Mac will do."
     : shown.some((card) => works(card) && card.onThisMac)
-      ? "We found a model server on this Mac. That is all you need: everything else is built in and free."
-      : "You have a working model. That is all you need: everything else is built in and free.";
+      ? "We found a model server on this Mac. That is all you need to start."
+      : "You have a working model. That is all you need to start.";
 
   return (
     <>

@@ -74,7 +74,7 @@ fn wizard() -> Value {
         "timezone": "Europe/Berlin",
         "currency": "EUR",
         "currencies": ["EUR", "USD"],
-        "builtIn": [{ "name": "Web search", "provider": "Example provider", "state": "ready" }],
+        "builtIn": [{ "name": "Example tool", "provider": "Example provider", "state": "ready" }],
     })
 }
 

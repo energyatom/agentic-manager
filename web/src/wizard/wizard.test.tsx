@@ -27,7 +27,7 @@ const FACTS: WizardDto = {
   timezone: "Europe/Berlin",
   currency: "EUR",
   currencies: ["EUR", "USD"],
-  builtIn: [{ name: "Web search", provider: "Local search", state: "starting" }],
+  builtIn: [{ name: "Example tool", provider: "Example provider", state: "starting" }],
 };
 const card = (over: Partial<AccountCardDto>): AccountCardDto => ({
   id: "local-lmstudio",

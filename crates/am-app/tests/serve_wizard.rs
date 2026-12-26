@@ -348,6 +348,13 @@ fn an_empty_folder_is_served_with_the_wizard_at_step_one() {
             "{wizard}"
         );
     }
+    // Owner, 2026-12-26 (PR 294): not listed before it is built (12.18).
+    for answer in [&wizard, &status] {
+        let words = answer.to_string().to_lowercase();
+        for absent in ["web search", "local search", "searxng"] {
+            assert!(!words.contains(absent), "{absent}: {answer}");
+        }
+    }
 
     assert_eq!(names(&root), vec![OPEN_MARKER]);
     let text = std::fs::read_to_string(open_marker(&root)).unwrap();

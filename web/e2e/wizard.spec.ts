@@ -84,10 +84,15 @@ async function toModels(page: Page, served: Served): Promise<string> {
   return csrf;
 }
 
-/** Nothing on the page names a terminal, a command or the program. */
+/** Not shown or promised before it is built (12.18; owner, 2026-12-26, PR 294). */
+const NOT_BUILT = ["web search", "local search", "searxng", "everything else"];
+
+/** Nothing on the page names a terminal, a command, the program or {@link NOT_BUILT}. */
 async function plainWords(page: Page) {
   const text = (await page.locator("body").innerText()).toLowerCase();
-  for (const word of ["terminal", "command", "agentic "]) expect(text, `the page says "${word}"`).not.toContain(word);
+  for (const word of ["terminal", "command", "agentic ", ...NOT_BUILT]) {
+    expect(text, `the page says "${word}"`).not.toContain(word);
+  }
 }
 
 async function axeClean(page: Page, what: string) {
@@ -266,10 +271,8 @@ test("LM Studio with a model is enough: its card, the built-in list and no key f
   await expect(next(page)).toBeEnabled();
 
   await expect(page.getByText("Built in, no key needed")).toBeVisible();
-  const search = page.getByRole("listitem").filter({ hasText: "Local search (SearXNG)" });
-  await expect(search).toContainText("Web search");
-  await expect(search).toContainText(/ready/i);
-  await expect(page.locator("body")).toContainText("Folder access");
+  const folders = page.getByRole("listitem").filter({ hasText: "Folder access" });
+  await expect(folders).toContainText(/ready/i);
 
   const later = page.getByRole("button", { name: /Add a key later/ });
   await expect(later).toHaveAttribute("aria-expanded", "false");
@@ -430,6 +433,8 @@ test.describe("an accepted key", () => {
     await dialog.getByRole("button", { name: "Add", exact: true }).click();
     await expect(dialog).toBeHidden();
     await expect(next(page)).toBeEnabled();
+    await expect(page.getByText("You have a working model.")).toBeVisible();
+    await plainWords(page);
     await expect(page.locator("body")).not.toContainText(CANARY);
     expect(keychainSets(served)).toEqual(["keychain set cloud"]);
     await next(page).click();

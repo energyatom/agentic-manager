@@ -28,7 +28,7 @@ context:
 warnings:
   - oversized
 deferred: []
-source_seal: 8e4a37a842c06eb5baf9187038f78f7bc042d2536609db3b9a90b89f2627ba88
+source_seal: 31ef3fae066a91d00d19e967031be2ebdc8d4c3b3d8b1daf48cdd07d4d046370
 ---
 
 <intent-contract>
@@ -192,6 +192,30 @@ error: could not compile `am-app` (test "wizard_create") due to 6 previous error
 - `a_create_cut_short_after_the_file_is_finished_by_the_next_open` (this story's) expected `config.created` by the owner. A create the next open finishes is audited `config.reconciled` by the config writer (AD-16, `config_history.rs`). It now expects that entry and the owner's `config.intent_opened`; the shipped audit is unchanged.
 - `web/src/styles/contrast.test.ts` (older) refuses any `https://` in the page's source. The ticket and EXPERIENCE ask for the two download links, so it now allows those two exact addresses, once each, in `ModelsStep.tsx` alone. Flagged in the PR.
 
+### Red run, reopened for the owner's answer on PR 294 (2026-12-26; tests changed, no `src/` change yet)
+
+The owner: Local search must not show "Ready" before it is built. It is omitted until story 12.18, which is simpler than a new state. The step's sentence "everything else is built in and free" goes too, since it still promised search.
+
+`cargo nextest run -p am-app --test serve_wizard an_empty_folder_is_served_with_the_wizard_at_step_one`:
+
+```text
+FAIL [   1.574s] (1/1) am-app::serve_wizard an_empty_folder_is_served_with_the_wizard_at_step_one
+panicked at crates/am-app/tests/serve_wizard.rs:355:13:
+web search: {"builtIn":[{"name":"Web search","provider":"Local search (SearXNG) · free, no key","state":"ready"}, …
+Summary [   1.577s] 1 test run: 0 passed, 1 failed, 9 skipped
+```
+
+`AM_E2E_CHANNEL=chrome npx playwright test wizard -g "LM Studio with a model is enough"`:
+
+```text
+✘ e2e/wizard.spec.ts:261:1 › LM Studio with a model is enough: its card, the built-in list and no key field
+Error: expect(locator).not.toContainText(expected) failed
+Expected pattern: not /web search|local search|searxng|everything else/i
+1 failed
+```
+
+After the review the browser check moved into the spec's shared `plainWords`, so every step 2 state is checked, a cloud Account's included.
+
 ## Plan Change Log
 
 ## Review Triage Log
@@ -234,9 +258,15 @@ serve_wizard the_company_is_made_in_the_same_session_and_a_restart_goes_on_from_
 Summary: 27 tests run: 22 passed, 5 failed
 ```
 
+### 2026-12-26 — Verify-only review of the PR 294 change
+- verdicts: 2 findings — high 0, medium 0, low 2, false 0, maybe-false 0
+- findings:
+  - `[low]` `[patch]` only one of the step's three sentences was checked — the check moved into `plainWords`, and the cloud Account test calls it.
+  - `[low]` `[patch]` an older note in this plan sat under the new red-run heading — moved above it.
+
 ## Design Notes
 
-- **Local search status.** Its runtime is epic 12's and is not built. The ticket's verify asks for "ready", so one function in am-app gives each built-in's state and says `ready`; story 12.18 replaces the Local search line with the real status. Owner decision to flag in the PR.
+- **Local search status (owner, 2026-12-26, PR 294).** Its runtime is epic 12's and is not built, so it is not listed, against the ticket's verify ("shows Local search as ready"); story 12.18 adds it with its real status. Browse & read pages, Crawl and Folder access are not built either (epic 12) and are still listed as ready: an open owner decision in the PR.
 - **Card words.** Some server words on a card name the CLI, so the wizard shows its own sentence for each state, never `words`.
 - **Failure after the file is placed.** When `company.yaml` stands with our id but History did not commit, the runtime folder is kept: the next open reconciles the intent and its baseline (AD-16). Only a folder with no completed History and no placed file is removed.
 - **Interrupted create.** `PreOpen::create` sets `testing::writer_fail_point(&root)` on its writer, as `open_project_unchanged` does. When `open_project`'s reconcile completes a person's `create` of `company.yaml` and the store holds no wizard step, it completes step 1 as that entry's actor, so the wizard resumes at step 2.
@@ -255,7 +285,7 @@ Summary: 27 tests run: 22 passed, 5 failed
 - **Files:** am-store (migration 0054, `wizard.rs`), am-config (`new_company.rs`), am-api (status and wizard types), am-server (`wizard.rs`, the pre-open guard, `open_project`), am-app (`locale.rs`, `opener.rs`, `runtime/pre_open.rs`, `serve.rs`), am-e2e (region settings of the test server), `web/src/wizard/`, `App.tsx`, one width token.
 - **Review:** two rounds, 10 findings: 9 patched (6 medium, 3 low), 0 deferred, 1 rejected (no Back button on step 2; reason in the log). Round 2 patched no `high`, so no further round is recommended.
 - **Verified before the commit:** Playwright, all 106; vitest 24 of 24 in `web/src/wizard`; the Rust tests of every file the review fixes touched; clippy clean before the round 2 fixes. The commit gate (`just check`) runs the whole set.
-- **Residual risks:** Local search is shown as ready before it is built (epic 12). The Add Account dialog's own errors can still name `agentic serve`; its files belong to another story. One browser test timed out once on a busy machine and passed after.
+- **Residual risks:** "Browse & read pages · Crawl" and "Folder access" are shown as ready before they are built (epic 12; open owner decision). The Add Account dialog's own errors can still name `agentic serve`; its files belong to another story. One browser test timed out once on a busy machine and passed after.
 
 ## Verification
 
@@ -278,3 +308,4 @@ Summary: 27 tests run: 22 passed, 5 failed
 ## Finishes
 
 - finished 2026-12-26T00:38:14Z, source 8e4a37a842c0
+- finished 2026-12-26T05:29:40Z, source 31ef3fae066a

@@ -60,10 +60,10 @@ fn lock(folder: &Mutex<Folder>) -> MutexGuard<'_, Folder> {
 
 /// What every seat may be given without a key (RULE-20). Every one is
 /// `ready`: nothing here can be starting before the bundled services are
-/// supervised (epic 12).
+/// supervised (epic 12). Web search is left out until story 12.18 builds
+/// Local search (owner, 2026-12-26).
 fn built_in() -> Vec<BuiltInDto> {
     [
-        ("Web search", "Local search (SearXNG) · free, no key"),
         ("Browse & read pages", "Crawl"),
         ("Folder access", "your models read the files"),
     ]
