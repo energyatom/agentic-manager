@@ -92,19 +92,23 @@ const GATE_USAGE: &str = "usage: agentic gate [<item id>] [--project <folder>]  
 /// hold the project's lock. golden-local's prompts have none ([`Waiting`]).
 const IDLE: Duration = Duration::from_secs(600);
 
-/// Story 4.57: the terminal bell and the line golden-local shows just before
-/// a gate's first prompt. The bell is the app's own: model text is shown
-/// with its control characters escaped.
-const WAITS: &str = "\u{7}golden-local waits for your answer with no time limit; Ctrl-C ends it.\n";
+/// Story 4.57: the terminal bell golden-local rings just before a gate's
+/// first prompt. It is the app's own: model text is shown with its control
+/// characters escaped.
+const BELL: &str = "\u{7}";
+
+/// Story 4.57: the line golden-local shows before an item's first prompt.
+const WAITS: &str = "golden-local waits for your answer with no time limit; Ctrl-C ends it.\n";
 
 /// Story 4.57 (DR-451): how `agentic golden-local` asks, kept across its
 /// [`gate_by_ref`] calls. A session that has it reads every prompt with no
-/// time limit and shows [`WAITS`] once per item; it holds only a scratch
-/// copy, so nobody else waits for its lock.
+/// time limit, and rings and shows [`WAITS`] once per item; it holds only a
+/// scratch copy, so nobody else waits for its lock. Story 4.58 (DR-462;
+/// owner, 2026-12-26): it asks only about an item that [`holds_run`].
 #[derive(Default)]
 pub(crate) struct Waiting {
-    /// The items the bell rang for.
-    rung: BTreeSet<String>,
+    /// The items [`WAITS`] was shown for.
+    told: BTreeSet<String>,
     /// The item whose wait was ended with nothing written.
     pub(crate) ended_at: Option<String>,
 }
@@ -535,6 +539,14 @@ fn urgency(kind: InboxKind) -> u8 {
     }
 }
 
+/// Whether a run waits at an open item of `kind`.
+pub(crate) fn holds_run(kind: InboxKind) -> bool {
+    !matches!(
+        kind,
+        InboxKind::Draft | InboxKind::Failure | InboxKind::Proposal
+    )
+}
+
 /// Story 4.3: a Budget ask's words on where its cap is raised: once in the
 /// app, or in the config file and key of the breach's scope.
 fn raise_words(reader: &Reader, item: &InboxItemRow, run: &RunRow) -> Result<String, String> {
@@ -750,8 +762,8 @@ impl Gate<'_> {
     }
 
     /// One typed line, within the idle limit (golden-local has none, and
-    /// rings before an item's first prompt); `Err` is the code the command
-    /// ends with, after saying why. What was typed ahead of the prompt is
+    /// rings before an item's first prompt); `Err` is the
+    /// code the command ends with, after saying why. What was typed ahead of the prompt is
     /// dropped first (review R9), and only a line ended by Return answers
     /// (R11: a partial line then the end of input is `Closed`).
     fn ask_once(&mut self, prompt: &str) -> Result<String, i32> {
@@ -769,7 +781,8 @@ impl Gate<'_> {
         self.ctx.terminal.discard_typed_ahead();
         let limit = match self.waiting.as_deref_mut() {
             Some(waiting) => {
-                if waiting.rung.insert(self.current.clone()) {
+                if waiting.told.insert(self.current.clone()) {
+                    self.ctx.terminal.show(BELL);
                     self.ctx.terminal.show(WAITS);
                 }
                 None
@@ -876,6 +889,10 @@ impl Gate<'_> {
         items.sort_by(|a, b| {
             (urgency(a.kind), &a.created_at).cmp(&(urgency(b.kind), &b.created_at))
         });
+        // Story 4.58: golden-local asks only where a run waits.
+        if self.waiting.is_some() {
+            items.retain(|i| holds_run(i.kind));
+        }
         Ok(items.into_iter().map(|i| i.id).collect())
     }
 
@@ -885,7 +902,11 @@ impl Gate<'_> {
         }
         let mut queue = self.open_items(only)?;
         if queue.is_empty() {
-            self.show("No Inbox item is open.\n");
+            // golden-local's queue leaves out the items no run waits at,
+            // which may be open.
+            if self.waiting.is_none() {
+                self.show("No Inbox item is open.\n");
+            }
             return Ok(EXIT_OK);
         }
         while let Some(id) = queue.pop_front() {
