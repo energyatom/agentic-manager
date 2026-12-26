@@ -387,8 +387,8 @@ async fn golden_run(
         let args = ["--project".to_string(), project.clone()];
         code = crate::gate::gate_by_ref(&args, &mut gate_ctx, &mut waiting, out, err).await;
     }
-    let finished = code == EXIT_OK
-        && newest_run(&layout, workflow).is_some_and(|(_, status, _)| status == "succeeded");
+    let succeeded =
+        newest_run(&layout, workflow).is_some_and(|(_, status, _)| status == "succeeded");
     if let Some(raw) = &raw {
         for path in raw.written() {
             let _ = writeln!(
@@ -409,7 +409,7 @@ async fn golden_run(
         None => model.clone(),
     };
     checklist(out, &root, &account, &models, seed.is_some());
-    if finished && let Some(drafts) = only_drafts(&layout) {
+    if succeeded && let Some(drafts) = only_drafts(&layout) {
         for draft in drafts {
             let _ = writeln!(
                 out,
@@ -418,7 +418,17 @@ async fn golden_run(
                 gate_command(&draft.id, &root)
             );
         }
-        return EXIT_OK;
+        if code == EXIT_OK {
+            return EXIT_OK;
+        }
+        // DR-480: the error (a late Ctrl-C, or one while hand-offs were
+        // delivered) is printed already; the run itself has not failed.
+        let _ = writeln!(
+            err,
+            "agentic golden-local: the run succeeded, but golden-local ended with the error above; `agentic status --project {}` shows the run.",
+            root.display()
+        );
+        return EXIT_ERRORS;
     }
     // Story 4.26 (AD-42 *Escalation to a person*): a run that waits at the
     // owner's Review item has not failed; it says so, and how to answer it.

@@ -2962,6 +2962,126 @@ async fn a_finished_run_with_another_kind_of_item_open_exits_one_and_names_it() 
     }
 }
 
+/// DR-480: an interrupt that arrives while the run's last step is working,
+/// and does not stop it. The step's model answers only once the gate has seen
+/// the interrupt.
+#[cfg(target_os = "macos")]
+mod late_interrupt {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Default)]
+    struct Signal {
+        calls: AtomicUsize,
+        sent: AtomicBool,
+        seen: tokio::sync::Notify,
+    }
+
+    struct LastStep {
+        model: Arc<Model>,
+        signal: Arc<Signal>,
+    }
+
+    impl LlmProvider for LastStep {
+        fn reports_off_this_mac(&self, _model: &str) -> bool {
+            false
+        }
+        fn account_id(&self) -> String {
+            OLLAMA.into()
+        }
+        fn capabilities(&self, _model: &str) -> ModelCapabilities {
+            ModelCapabilities::default()
+        }
+        fn check_file_parts(&self, _request: &ChatRequest) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn stream(
+            &self,
+            request: ChatRequest,
+            cancel: Arc<dyn CancelSignal>,
+            sink: Arc<dyn EventSink>,
+        ) -> BoxFuture<Result<ChatOutcome, ProviderError>> {
+            let answer = self.model.stream(request, cancel, sink);
+            // The first call is the step before the gate, the second the one
+            // after it; the interrupt is seen only once.
+            if self.signal.calls.fetch_add(1, Ordering::SeqCst) != 1 {
+                return answer;
+            }
+            let signal = self.signal.clone();
+            Box::pin(async move {
+                signal.sent.store(true, Ordering::SeqCst);
+                signal.seen.notified().await;
+                answer.await
+            })
+        }
+    }
+
+    struct Interrupted {
+        term: FakeTerminal,
+        signal: Arc<Signal>,
+    }
+
+    impl am_domain::Terminal for Interrupted {
+        fn interactive(&self) -> bool {
+            self.term.interactive()
+        }
+        fn show(&mut self, text: &str) {
+            self.term.show(text)
+        }
+        fn read_line(
+            &mut self,
+            timeout: Option<std::time::Duration>,
+        ) -> Result<String, am_domain::TerminalError> {
+            self.term.read_line(timeout)
+        }
+        fn discard_typed_ahead(&mut self) {
+            self.term.discard_typed_ahead()
+        }
+        fn read_secret(&mut self) -> Result<am_domain::SecretString, am_domain::TerminalError> {
+            self.term.read_secret()
+        }
+        fn interrupted(&mut self) -> bool {
+            let now = self.signal.sent.swap(false, Ordering::SeqCst);
+            if now {
+                self.signal.seen.notify_one();
+            }
+            now
+        }
+        /// Left to the stop watcher, which was asked for no stop.
+        fn interrupt_was_terminate(&self) -> bool {
+            true
+        }
+    }
+
+    /// The gate ends with an error although the run succeeded: golden-local
+    /// still exits 1, and says that the run succeeded.
+    #[tokio::test]
+    async fn a_gate_error_after_a_succeeded_run_does_not_say_the_run_failed() {
+        let env = env();
+        let signal = Arc::new(Signal::default());
+        let term = FakeTerminal::new();
+        term.line("a");
+        let provider = Arc::new(LastStep {
+            model: Model::new(),
+            signal: signal.clone(),
+        });
+        let providers: am_app::cli::Providers =
+            Arc::new(move |_m: &ModelRef| Ok(provider.clone() as Arc<dyn LlmProvider>));
+        let mut ctx = env.on_fakes(&term, &Model::new());
+        ctx.providers = fixed(providers);
+        ctx.terminal = Box::new(Interrupted { term, signal });
+
+        let ran = env.gated(ctx).await;
+
+        assert_eq!(env.journaled(&ran.scratch()).status, "succeeded");
+        assert!(ran.err.contains("interrupted"), "setup: {}", ran.err);
+        assert_eq!(ran.code, 1, "{}", ran.all());
+        assert!(!ran.all().contains(FAILED), "{}", ran.all());
+        let last = ran.err.lines().last().unwrap_or_default();
+        assert!(last.contains("the run succeeded, but "), "{}", ran.all());
+    }
+}
+
 /// A run that failed, at a model step or by the owner's reject, keeps
 /// today's words and exit 1; so does a gate that was only skipped, which
 /// rings once although golden-local asks it again.

@@ -17,13 +17,13 @@ context: []
 warnings: []
 deferred:
   - summary: >-
-      When the gate session itself ends with an error although the run succeeded, golden-local exits 1 and says that the run did not succeed, and lists no Draft.
+      After a Ctrl-C that came too late to stop the run, the gate says "interrupted: the run of the decision was stopped" although the run succeeded.
     evidence: |-
-      A Ctrl-C that arrives while the last step finishes, or a hand-off that is not delivered, sets the gate's exit code to 1 for a run that is recorded as succeeded. The gate prints its own error first; only golden-local's last line is wrong.
+      The gate prints that line without looking at the run's status. golden-local's last line after it is right (DR-480, fixed here); `agentic gate` on its own prints the same line.
     location: >-
-      crates/am-app/src/gate.rs (go_on); crates/am-app/src/golden_local.rs (still_waits)
+      crates/am-app/src/gate.rs (go_on)
     severity: low
-source_seal: 4b5e873274991fb02120881d414aa1c7d2ba03815d78a36f711d853b4aa0da11
+source_seal: 4119e49b7bc943b32ff77ec487ce5f4a2dab0acb697d8fbe688b963df98e0481
 ---
 
 <intent-contract>
@@ -68,6 +68,22 @@ error: test run failed
 
 A first run of the same command failed the same four tests, the first of them for a mistake of its own (its scripted Ctrl-C was taken before the approve was written), so that case ends the input instead, and the run was repeated as above.
 
+### Red run, DR-480
+
+The plan was reopened on 2026-12-26: the owner decided that DR-480 is fixed in this PR. Before the change under `src/` (paths cut):
+
+`CARGO_TARGET_DIR=~/cargo-target/s458 cargo nextest run -p am-app --test golden_local a_gate_error_after`
+
+```
+        FAIL [   2.592s] (1/1) am-app::golden_local late_interrupt::a_gate_error_after_a_succeeded_run_does_not_say_the_run_failed
+    panicked at crates/am-app/tests/golden_local.rs:3078:9:
+    run 01a2b284-90d7-7111-b4f0-926a6252c886 succeeded
+    agentic: gate: interrupted: the run of the decision was stopped
+    agentic golden-local: the run did not succeed; `agentic status --project ...` shows why, and `agentic gate --project ...` decides anything that waits.
+     Summary [   2.593s] 1 test run: 0 passed, 1 failed, 44 skipped
+error: test run failed
+```
+
 ## Review Triage Log
 
 ### 2026-12-26 — Review pass
@@ -75,6 +91,16 @@ A first run of the same command failed the same four tests, the first of them fo
 - findings:
   - `[low]` `[defer]` A succeeded run whose gate session ended with an error (a Ctrl-C while the last step finishes, a hand-off not delivered) exits 1 and says the run did not succeed — real, and rare. The exit code 1 reports the gate's own error, which is printed. The wrong last line for the late Ctrl-C is from before this story. Named in the PR body.
   - `[low]` `[patch]` golden-local could print "No Inbox item is open." while Drafts are open (a Budget ask left stopped keeps the run waiting, so the loop asks again) — golden-local no longer prints that line; `agentic gate` still does. No test covers it.
+
+### 2026-12-26 — Verify pass on the DR-480 fix (the first finding above, now fixed)
+- verdicts: 5 findings — high 0, medium 0, low 5, false 0, maybe-false 0
+- findings:
+  - `[low]` `[defer]` After a late Ctrl-C the gate's own line says the run was stopped, although it succeeded — older than this story, and `agentic gate` prints it too.
+  - `[low]` `[patch]` The checklist promised exit 1 for any hand-off that was not delivered; a single failed delivery is only logged — reworded.
+  - `[low]` `[patch]` The checklist did not say that an open item other than a Draft is named instead — reworded.
+  - `[low]` `[reject]` A hand-off run stopped from outside, in a workflow with no gate, leaves no error line above the last line — F1 has a gate; the words about the run are still true.
+  - `[low]` `[reject]` When the open items cannot be read right after the run's status was, the old words remain — very unlikely, and older than this fix.
+- The new test could also hang if the last step ever made a second model call; now only that step's first call waits.
 
 ## Verification
 
@@ -88,8 +114,10 @@ A first run of the same command failed the same four tests, the first of them fo
 - Files: `crates/am-app/src/gate.rs` (Drafts left out, held items first, the bell), `crates/am-app/src/golden_local.rs` (the endings), `crates/am-app/tests/golden_local.rs` (one new test, one rewritten, two changed), `docs/3.13-golden-local-checklist.md` (section 3).
 - Review: one pass, 2 findings, both low: 1 patched, 1 deferred. Follow-up review recommended: false (patched: high 0, medium 0, low 1).
 - Verification: the three test files above and `gate_budget_ask`, all passed after the review fix; clippy passed on `am-app` before it. git's pre-commit runs `just check` on the commit.
+- DR-480 (added on the owner's decision): when an error came although the run succeeded and nothing but Drafts waits, golden-local lists the Drafts, says that the run succeeded and that the error is above, and still exits 1. One new test, `a_gate_error_after_a_succeeded_run_does_not_say_the_run_failed`. It covers the late interrupt without Drafts open, and simulates it without a real signal; the hand-off error has no test. One verify pass: 5 low findings, 2 patched, 1 deferred, 2 rejected.
 - Residual risk: no test uses a real terminal or model; the owner's next golden-local run is that check.
 
 ## Finishes
 
 - finished 2026-12-26T06:30:35Z, source 4b5e87327499
+- finished 2026-12-26T13:30:33Z, source 4119e49b7bc9
