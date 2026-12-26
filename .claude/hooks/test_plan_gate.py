@@ -4,9 +4,7 @@
 # it was reopened. Each test commits through the real pre-commit in a scratch
 # linked worktree, with a fake `just`.
 # Run: python3 .claude/hooks/test_plan_gate.py
-import hashlib
 import os
-import select
 import shutil
 import subprocess
 import sys
@@ -355,53 +353,6 @@ class PlanGate(unittest.TestCase):
         self.write(PLAN, plan(status="dropped"))
         self.change_source()
         self.assert_refused(self.commit(), "dropped")
-
-    # Story 5.32 (DR-475): `git commit` may start git's automatic maintenance,
-    # which goes on in the background, writing under `objects`, after the
-    # commit has returned; tearDown then fails with "Directory not empty:
-    # 'objects'". Here there is work for it (three loose objects in the folder
-    # git samples, with gc.auto at 1) and git's own pre-auto-gc hook holds it
-    # open, writing, so any that a commit starts meets tearDown.
-    def test_a_commit_leaves_no_background_work_for_teardown_to_meet(self):
-        objects = os.path.join(self.main, ".git", "objects")
-        writing = os.path.join(self.main, "writing")
-        self.write(".githooks/pre-auto-gc", """#!/bin/sh
-end=$(($(date +%%s) + 3))
-while [ "$(date +%%s)" -lt "$end" ]; do
-    : > '%s'
-    n=0
-    while [ "$n" -lt 100 ]; do
-        : > '%s'/held-"$n"
-        n=$((n + 1))
-    done
-done
-""" % (writing, objects), self.main)
-        os.chmod(os.path.join(self.main, ".githooks", "pre-auto-gc"), 0o755)
-        for key, value in (("maintenance.strategy", "none"), ("maintenance.gc.enabled", "true"), ("gc.auto", "1")):
-            self.git("config", key, value, cwd=self.main)
-        blobs = (b"%d\n" % n for n in range(10**6))
-        sampled = (b for b in blobs if hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest().startswith("17"))
-        for _ in range(3):
-            subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.main, env=self.env, check=True,
-                           input=next(sampled), stdout=subprocess.PIPE)
-        self.write("docs/note.md", "changed\n")
-        self.git("add", "-A", cwd=self.wt)
-        # Everything the commit starts inherits the pipe's write end, so the
-        # read end is at its end only once no such process is left.
-        left, held = os.pipe()
-        self.assert_ok(subprocess.run(["git", "commit", "-q", "-m", "m"], cwd=self.wt, env=self.env, pass_fds=(held,),
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True))
-        os.close(held)
-        # git may have run the hook before the commit returned too. If a
-        # process is left, let it get as far as writing, then leave the
-        # folder to tearDown.
-        started = os.path.exists(writing)
-        if started:
-            os.remove(writing)
-        while not os.path.exists(writing) and not select.select([left], [], [], 0.01)[0]:
-            pass
-        os.close(left)
-        self.assertFalse(started or os.path.exists(writing), "the commit started git's automatic maintenance")
 
 
 if __name__ == "__main__":

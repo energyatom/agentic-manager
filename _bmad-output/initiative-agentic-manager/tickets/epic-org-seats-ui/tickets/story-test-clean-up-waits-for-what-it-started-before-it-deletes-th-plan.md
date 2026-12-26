@@ -3,7 +3,7 @@ title: 'Test clean-up waits for what it started before it deletes the folder'
 type: bugfix
 ticket: 32
 created: '2026-12-26'
-status: in-progress
+status: built
 baseline_revision: 'e9573cca6c34278ff2cdc4397b94a6c00c1e7e6a'
 route: oneshot
 route_source: auto
@@ -19,6 +19,7 @@ warnings:
   - "multiple-goals: two registered faults (DR-467, DR-475) of the same kind, in one ticket by the owner's decision."
   - "WebKit, Firefox and Edge are not installed on the builder's Mac, so those browsers run only in CI."
 deferred: []
+source_seal: 232bdf2a619948d469a41db43ed0750df1511ef797879b6c874558b62e195a45
 ---
 
 <intent-contract>
@@ -33,7 +34,7 @@ deferred: []
 
 ## Implementation Notes
 
-Oneshot: about 25 changed lines in one helper and a few in one hook test; the rest is tests. No file under a `src/` folder and no file of the commit gate changes.
+Oneshot: about 25 changed lines in one helper; the rest is one new spec. No file under a `src/` folder and no file of the commit gate changes.
 
 ### Red run
 
@@ -63,7 +64,9 @@ Test 3 (already exited) passes before the fix too: it guards against a wait that
 **Item 2.** An agent cannot run an edited hook test (DR-372), so each try is a commit attempt with the new test and no fix.
 
 - Try 1, 2026-12-26: **not red**. The gate passed (5078 of 5078, `test_plan_gate.py` 29 of 29) and the commit landed (ddb5998). The test waited only while git's `maintenance.lock` was there, so a pass does not say whether the commit started background work.
-- Try 2: the same test, waiting on a pipe that every process the commit starts inherits.
+- Try 2, 2026-12-27: **not red**. The same test, waiting on a pipe whose end-of-file means no process that inherited it is left. The gate passed again (5078 of 5078, 29 of 29; commit 0e7651b).
+
+So item 2 has no red run, and its test is taken out (a test that never failed proves nothing). `test_plan_gate.py` is unchanged from main.
 
 ### Item 1, after the fix
 
@@ -72,11 +75,16 @@ Test 3 (already exited) passes before the fix too: it guards against a wait that
 - Playwright's own Chromium, WebKit, Firefox and Edge are not installed at the pinned version and may not be downloaded, so the 20 repeats on four browsers were not run. CI runs each test once on each.
 - The limit is 10 s, inside Playwright's 60 s test limit.
 
-### Item 2, the cause so far
+### Item 2: cause not shown, DR-475 stays open
 
-Read in git's own documentation, not traced: `maintenance.auto` (default true) makes some commands start `git maintenance run --auto` after their work, and `maintenance.autoDetach` (default true) lets it go on in the background. The planned fix is `maintenance.auto false` in the test repo's own config. An attempt to trace git's maintenance in a scratch repo was refused by the commit hook (it set `GIT_TRACE2`) and was not tried another way.
+- **Read in git's documentation:** `maintenance.auto` (default true) makes some commands start `git maintenance run --auto` after their work, and `maintenance.autoDetach` (default true) lets it go on in the background. That could explain the fault; it is not shown to.
+- **Tried:** the test set `maintenance.strategy none`, `maintenance.gc.enabled true` and `gc.auto 1` in its repo, put three loose objects in `objects/17`, and installed a `pre-auto-gc` hook that writes in `objects` for 3 s. Then it committed. The hook touches a marker file, and the test failed if the marker was there when the commit returned or appeared during the wait after it.
+- **What each green run rules out:** both, the hook running during the commit. Try 2 alone, the hook running afterwards in any process that still held the pipe; try 1's wait ended with git's lock, so it could have missed that.
+- **What that does and does not say:** in try 2 this setup held no background `gc` open. Why is not known: the commit may have started no maintenance, or maintenance may have found no `gc` work. Git's default `geometric` strategy, which the runs that failed used, was not tried, so the suspected cause is neither shown nor ruled out.
+- **Next step for whoever takes DR-475:** trace one commit in a scratch repo with `GIT_TRACE2`. The commit hook refuses that to an agent, so it is the owner's to run.
+- `maintenance.auto false` was not added: without a cause it would be a guess.
 
-The other hook tests that make a repo the same way (`test_check_before_commit.py`, `test_check_cargo_target.py`, `test_ref_gate.py`) were read and commit with the same defaults. They are not changed: the builder's brief keeps the other hook files for the owner, and the owner's pending ref-gate patch edits `test_ref_gate.py`.
+The other hook tests that make a repo the same way (`test_check_before_commit.py`, `test_check_cargo_target.py`, `test_ref_gate.py`) were read, and commit with the same defaults. They are left for the owner (manager, 2026-12-26).
 
 ## Plan Change Log
 
@@ -95,6 +103,22 @@ The other hook tests that make a repo the same way (`test_check_before_commit.py
   - `[low]` `[reject]` A wrong program that also ignores SIGTERM gives only the did-not-stop error — true, but that error names the program and its output; needs two faults at once and more code to join the messages.
   - `[false]` `[reject]` The register is not updated — the builder may not edit it; the manager and Sofia do.
 
+Settled since (manager, 2026-12-26): CI is the proof for the four browsers, and the sibling hook tests are the owner's. The findings about item 2's test fell away with the test.
+
+### 2026-12-27 — Review pass 2 (quick, the last)
+- verdicts: 2 findings — high 0, medium 0, low 2, false 0, maybe-false 0
+- findings:
+  - `[low]` `[patch]` A comment in `server-stop.spec.ts` gave the wrong reason the already-exited test would fail — corrected.
+  - `[low]` `[patch]` The plan claimed more for item 2's first try than it showed — now says what each try rules out.
+
+## Auto Run Result
+
+- **Change:** `stop()` waits for the server to exit before it deletes the scratch folder, kills it at 10 s, and then fails the test saying it did not stop (DR-467). DR-475 stays open: its cause was not shown.
+- **Files:** `web/e2e/server.ts`, `web/e2e/server-stop.spec.ts` (new) and this plan.
+- **Review:** 11 findings in two passes. In the code that ships, 1 low was patched; 1 low and 1 false were rejected (reasons above). The rest concerned item 2's test, now removed, this plan, or points settled by the manager. No follow-up review recommended.
+- **Verified:** see "Item 1, after the fix"; the commit gate runs `just check`.
+- **Residual risk:** the fix has not run on WebKit, Firefox or Edge before this PR's CI.
+
 ## Verification
 
 **Commands:**
@@ -102,3 +126,7 @@ The other hook tests that make a repo the same way (`test_check_before_commit.py
 - `cd web && npx playwright test --repeat-each=20 e2e/migrate-accounts.spec.ts:134 e2e/model-picker.spec.ts:209 e2e/accounts.spec.ts:221 e2e/replace-key.spec.ts:199` -- expected: all pass
 - `cd web && npm run typecheck` -- expected: no output
 - `just check`, in the commit -- expected: green, `hook-tests` included
+
+## Finishes
+
+- finished 2026-12-26T18:40:07Z, source 232bdf2a6199

@@ -107,7 +107,7 @@ test("a server that has already exited is not waited for", async () => {
   const server = started();
   process.kill(server.pid, "SIGKILL");
   await expect.poll(() => runs(server.pid)).toBe(false);
-  // With no time allowed, any wait at all would end in the limit's error.
+  // The exit has been seen, so a `stop` that waited for one would never return.
   await stop(0);
   expectCleanedUp(server);
 });
