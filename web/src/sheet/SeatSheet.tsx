@@ -7,7 +7,7 @@
 // Show diff, and nothing is overwritten. Esc saves a field being edited and
 // closes the sheet. Instructions are the seat's own text, so they are drawn
 // as plain text in the field and never as markup.
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Answer, Api } from "../api/client";
 import type { ConfigEditBody } from "../api/generated/ConfigEditBody";
 import type { EditedDto } from "../api/generated/EditedDto";
@@ -15,6 +15,7 @@ import type { SeatSheetDto } from "../api/generated/SeatSheetDto";
 import { DialogPortal } from "../app/DialogRoot";
 import { type EditsStore, fieldLabel } from "./edits";
 import { type BrainProps, type Change, ModelSection } from "./ModelSection";
+import { heldApi } from "./press";
 import "./sheet.css";
 
 type Field = "instructions" | "goal" | "backstory" | "description" | "name";
@@ -60,7 +61,9 @@ export interface SeatSheetProps {
   brain?: BrainProps;
 }
 
-export function SeatSheet({ api, seatId, edits, onClose, brain }: SeatSheetProps) {
+export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatSheetProps) {
+  // An answer that adds or removes a line waits for a pressed button (5.29).
+  const api = useMemo(() => heldApi(given), [given]);
   const snap = useSyncExternalStore(edits.subscribe, edits.getSnapshot);
   const [load, setLoad] = useState<Load>({ kind: "loading" });
   const [drafts, setDrafts] = useState<Record<Field, string>>({
