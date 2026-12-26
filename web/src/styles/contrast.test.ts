@@ -369,8 +369,18 @@ describe("no literal colours or sizes outside the tokens", () => {
   });
 
   it("uses the system font only: no remote font, image or script", () => {
+    // Story 5.16: the wizard's two download links (EXPERIENCE "Wizard: no local
+    // server found") open in the owner's browser; the page loads nothing from
+    // them. These two addresses, in this one file, and nothing else.
+    const links = ['page: "https://lmstudio.ai"', 'page: "https://ollama.com"'];
     for (const file of files) {
-      const text = readFileSync(file, "utf8");
+      let text = readFileSync(file, "utf8");
+      if (file === join(ROOT, "web/src/wizard/ModelsStep.tsx")) {
+        for (const link of links) {
+          expect(text.split(link), link).toHaveLength(2);
+          text = text.replace(link, "");
+        }
+      }
       expect(text, file).not.toMatch(/@import|@font-face|https?:\/\//);
     }
   });

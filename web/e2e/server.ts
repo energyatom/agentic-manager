@@ -17,6 +17,11 @@
 // keeps a log beside it, `<file>.log`, one line for each request
 // (`request GET <url>`) and each Keychain call (`keychain set <id>`), never a
 // value.
+//
+// Story 5.16: `empty` is a folder with nothing in it (the first-run wizard)
+// and `seats-only` one with a seat and no company.yaml. `macLocale` and
+// `macTimezone` are what the test server takes for this Mac's own
+// (AGENTIC_E2E_LOCALE, AGENTIC_E2E_TIMEZONE); an empty string is unknown.
 import { test as base } from "@playwright/test";
 import { type ChildProcess, spawn } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -207,17 +212,42 @@ function seedDestinationSeats(project: string): void {
   );
 }
 
-/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `thirty-seats`, `sheet-seats`, `account-seats`, `model-seats` or `destination-seats`. */
+/** `empty` (story 5.16): a folder with nothing in it. */
+const EMPTY = "empty";
+/** `seats-only` (story 5.16): one seat and no company.yaml. */
+const SEATS_ONLY = "seats-only";
+
+function seedSeatsOnly(project: string): void {
+  mkdirSync(join(project, "seats"), { recursive: true });
+  writeFileSync(
+    join(project, "seats", "scout.md"),
+    "---\nschema_version: 2\nname: Scout\nrole: Analyst\nteam: desk\n---\nRead the new items and list them.\n",
+  );
+}
+
+/** What the test server takes for this Mac's settings; `null` leaves it unsaid. */
+interface MacSettings {
+  locale: string | null;
+  timezone: string | null;
+}
+
+/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `empty`, `seats-only`, `thirty-seats`, `sheet-seats`, `account-seats`, `model-seats` or `destination-seats`. */
 function projectSource(fixture: string): string {
   if ([THIRTY, SHEET, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
   return fixture.includes("/") ? join(ROOT, fixture) : join(ROOT, "fixtures/projects", fixture);
 }
 
-async function start(fixture: string, answers: Answers | null): Promise<{ served: Served; stop: () => void }> {
+async function start(
+  fixture: string,
+  answers: Answers | null,
+  mac: MacSettings,
+): Promise<{ served: Served; stop: () => void }> {
   const program = answers === null ? binary() : testBinary();
   const scratch = mkdtempSync(join(tmpdir(), "am-e2e-"));
   const project = join(scratch, "project");
-  cpSync(projectSource(fixture), project, { recursive: true });
+  if (fixture === EMPTY || fixture === SEATS_ONLY) mkdirSync(project);
+  else cpSync(projectSource(fixture), project, { recursive: true });
+  if (fixture === SEATS_ONLY) seedSeatsOnly(project);
   if (fixture === THIRTY) seedThirtySeats(project);
   if (fixture === SHEET) seedSheetSeats(project);
   if (fixture === ACCOUNT_SEATS) seedAccountSeats(project);
@@ -241,6 +271,8 @@ async function start(fixture: string, answers: Answers | null): Promise<{ served
       XDG_DATA_HOME: dataHome,
       XDG_CONFIG_HOME: join(home, "config"),
       ...(answers === null ? {} : { AGENTIC_E2E_ANSWERS: answersFile }),
+      ...(mac.locale === null ? {} : { AGENTIC_E2E_LOCALE: mac.locale }),
+      ...(mac.timezone === null ? {} : { AGENTIC_E2E_TIMEZONE: mac.timezone }),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -285,11 +317,19 @@ async function start(fixture: string, answers: Answers | null): Promise<{ served
   return { served: { ...ready, project, home, cliToken, answer, log }, stop };
 }
 
-export const test = base.extend<{ project: string; answers: Answers | null; served: Served }>({
+export const test = base.extend<{
+  project: string;
+  answers: Answers | null;
+  macLocale: string | null;
+  macTimezone: string | null;
+  served: Served;
+}>({
   project: ["valid-ui-unheld", { option: true }],
   answers: [null, { option: true }],
-  served: async ({ project, answers }, use) => {
-    const { served, stop } = await start(project, answers);
+  macLocale: [null, { option: true }],
+  macTimezone: [null, { option: true }],
+  served: async ({ project, answers, macLocale, macTimezone }, use) => {
+    const { served, stop } = await start(project, answers, { locale: macLocale, timezone: macTimezone });
     try {
       await use(served);
     } finally {

@@ -1315,6 +1315,70 @@ pub struct ModelTestedDto {
     pub notes: Vec<String>,
 }
 
+/// Story 5.16 (AD-32): a project was opened in the running server; its data
+/// is empty, and a client reads `GET /api/v1/status` again.
+pub const EVENT_PROJECT_UPDATED: &str = "project.updated";
+
+/// Story 5.16 (AD-32): `GET /api/v1/status`, whether a project is open.
+/// `project` is `open`, `not-open` (a folder is served and holds no project
+/// that can be opened) or `none` (no folder is served). `step` is the
+/// first-run wizard's step to show, if any; `refusal` says why a folder that
+/// is not open cannot be made a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProjectStatusDto {
+    pub project: String,
+    pub folder: Option<String>,
+    pub refusal: Option<String>,
+    pub step: Option<u8>,
+}
+
+/// Story 5.16: `GET /api/v1/wizard`, what the wizard's step shows: the file
+/// step 1 creates, this Mac's timezone and its region's currency when known
+/// (for the owner to change), the currencies step 1 takes, and what is built
+/// in without a key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WizardDto {
+    pub step: Option<u8>,
+    pub company_file: String,
+    pub timezone: Option<String>,
+    pub currency: Option<String>,
+    pub currencies: Vec<String>,
+    pub built_in: Vec<BuiltInDto>,
+}
+
+/// One built-in capability of [`WizardDto`]: `state` is `ready` or
+/// `starting`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BuiltInDto {
+    pub name: String,
+    pub provider: String,
+    pub state: String,
+}
+
+/// Story 5.16: `POST /api/v1/wizard/company`, the wizard's first step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct CreateCompanyBody {
+    pub name: String,
+    pub timezone: String,
+    pub currency: String,
+}
+
+/// Story 5.16: `POST /api/v1/wizard/complete`, a later step done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct WizardStepBody {
+    pub step: u8,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

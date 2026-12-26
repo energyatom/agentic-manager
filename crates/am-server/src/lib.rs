@@ -36,6 +36,9 @@
 //! - story 5.4: a seat's models, its pick and "Test this model" (UI class),
 //!   through am-app's [`ModelDesk`]; a pick that widens takes two calls and
 //!   a confirm token.
+//! - story 5.16: a server whose folder holds no project yet answers every
+//!   project route `project_not_open` until the first-run wizard's create,
+//!   through am-app's [`ProjectOpener`], opens one in it.
 //!
 //! Session ids, CSRF values, launch and pairing codes and the CLI token are
 //! held in memory only, compared in constant time, and never logged.
@@ -66,6 +69,7 @@ mod secret;
 mod sources;
 mod state;
 mod stop;
+mod wizard;
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -94,6 +98,7 @@ pub use reload::{
 pub use routes::{RouteClass, RouteSpec, route_table, router};
 pub use secret::CliToken;
 pub use state::{AppState, AppStateBuilder, BudgetSource, OrgSource, SourceStatus};
+pub use wizard::{CreateRefusal, CreateRefusalKind, ProjectOpener};
 
 pub const LAUNCH_CODE_TTL: Duration = Duration::from_secs(60);
 pub const PAIRING_CODE_TTL: Duration = Duration::from_secs(60);

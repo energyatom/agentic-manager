@@ -454,17 +454,26 @@ fn serve_on_a_new_project_gives_it_an_id_and_a_runtime_folder_outside_it() {
     );
 }
 
+/// Story 5.16 (AD-32): an empty folder used to be refused; it is now served
+/// for the first-run wizard, held by its marker, and no project is made
+/// until the owner creates one (`serve_wizard.rs` has the rest).
 #[test]
-fn an_empty_folder_is_refused_naming_the_wizard_and_nothing_is_created() {
+fn an_empty_folder_is_served_for_the_wizard_and_no_project_is_created() {
     let e = Env::new();
     let root = e.dir.path().join("empty");
     std::fs::create_dir(&root).unwrap();
-    let (status, out, err) = e.serve_to_exit(&root, &[]);
-    assert!(!status.success(), "{out}{err}");
-    assert!(err.contains("first-run wizard"), "{err}");
-    assert!(!out.contains("serving on"), "{out}");
-    assert!(!e.base().dir().exists(), "the base is not created");
-    assert!(names(&root).is_empty());
+    let mut serve = e.serve(&root, &[]);
+    let port = serve.wait_serving();
+    std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    assert_eq!(names(&root), vec![OPEN_MARKER]);
+    assert_eq!(marker(&root).pid, serve.pid());
+    let projects: Vec<String> = names(e.base().dir())
+        .into_iter()
+        .filter(|n| ProjectId::parse(n).is_some())
+        .collect();
+    assert!(projects.is_empty(), "{projects:?}");
+    serve.stop(&root);
+    assert!(names(&root).is_empty(), "the marker goes at a clean stop");
 }
 
 #[test]

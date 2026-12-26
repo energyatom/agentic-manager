@@ -27,6 +27,7 @@ use crate::runs;
 use crate::sources;
 use crate::state::AppState;
 use crate::stop;
+use crate::wizard;
 use crate::{EVENTS_PATH, WS_PROTOCOL_PREFIX};
 
 /// Who may reach a route (AD-15).
@@ -217,7 +218,7 @@ fn shipped() -> Vec<Route> {
         Route::change("/api/v1/imports/{id}/apply", UiClass, crate::import::apply),
         // Story 4.14 (AD-13): `agentic open`, the CLI token only (a session
         // is refused in the handler); the server opens the browser itself.
-        Route::change("/api/v1/open", CliClass, crate::open::open),
+        Route::change(wizard::OPEN_PATH, CliClass, crate::open::open),
         // Story 5.5a (AD-15, AD-17): this Mac's Accounts. The read is UI
         // class too: a card holds the masked key.
         Route::read("/api/v1/accounts", UiClass, crate::accounts::list),
@@ -238,6 +239,12 @@ fn shipped() -> Vec<Route> {
             UiClass,
             crate::models::test,
         ),
+        // Story 5.16 (AD-32): whether a project is open, and the first-run
+        // wizard: its step, its create and a later step done.
+        Route::read(wizard::STATUS_PATH, CliClass, wizard::status),
+        Route::read(wizard::WIZARD_PATH, UiClass, wizard::wizard),
+        Route::change(wizard::COMPANY_PATH, UiClass, wizard::company),
+        Route::change(wizard::COMPLETE_PATH, UiClass, wizard::complete),
     ]
 }
 

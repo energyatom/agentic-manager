@@ -45,6 +45,11 @@ use am_domain::{
 use am_store::legacy::{self, LegacyMove, Phase};
 use am_store::{OpenReport, Store, StoreConfigHistory, WriteCommand};
 
+mod pre_open;
+
+pub(crate) use pre_open::company_exists;
+pub use pre_open::{CreateRefusal, CreateRefusalKind, NewCompanyInput, PreOpen, pre_open};
+
 /// Why a project was not opened, in words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal(pub String);
@@ -767,6 +772,18 @@ fn store_words(e: am_store::StoreError) -> Refusal {
     Refusal(e.to_string())
 }
 
+/// Story 2.5 (owner Q3(a)): the process's log file opens on the runtime
+/// folder once a project is open (`serve`, `run` and `gate` open here);
+/// nothing when no logger is installed. A log that cannot be opened leaves
+/// warnings on stderr only, and the line says so.
+fn open_log(layout: &RuntimeLayout) -> Option<String> {
+    let e = crate::logging::open_file(layout).err()?;
+    Some(format!(
+        "the log file in {} could not be opened ({e}); warnings go to stderr only",
+        layout.logs().display()
+    ))
+}
+
 /// Opens the project at `req.root` (AD-32's order; see the module docs).
 pub fn open_project(
     places: &Places,
@@ -803,6 +820,8 @@ pub fn open_project(
             root.display()
         ));
     }
+    // Story 5.16: another process sets this folder's company up.
+    pre_open::refuse_held(&places.base, &id_root)?;
     // 4. Root and id.
     let all = records(&places.base);
     let indexed = all.iter().find(|r| r.root.same_root(&id_root));
@@ -1070,6 +1089,7 @@ pub fn open_project(
     for dropped in &reconciled.dropped {
         lines.push(format!("dropped the unwritten config change {dropped}"));
     }
+    lines.extend(pre_open::finish_first_step(&store)?);
     let minted = match &legacy_move {
         Some(m) => m.id_minted,
         None => matches!(class, Class::New(_)),
@@ -1143,16 +1163,7 @@ pub fn open_project(
     };
     std::fs::write(&marker_path, own.to_text())
         .map_err(|e| Refusal(format!("cannot write {}: {e}", marker_path.display())))?;
-    // Story 2.5 (owner Q3(a)): the process's log file opens on the runtime
-    // folder once a project is open (`serve`, `run` and `gate` open here);
-    // nothing when no logger is installed. A log that cannot be opened
-    // leaves warnings on stderr only, and says so.
-    if let Err(e) = crate::logging::open_file(&layout) {
-        lines.push(format!(
-            "the log file in {} could not be opened ({e}); warnings go to stderr only",
-            layout.logs().display()
-        ));
-    }
+    lines.extend(open_log(&layout));
     Ok(Opened {
         marker: MarkerGuard {
             path: marker_path,
@@ -1326,6 +1337,8 @@ pub fn open_project_unchanged(
             root.display()
         ));
     }
+    // Story 5.16: another process sets this folder's company up.
+    pre_open::refuse_held(&places.base, &id_root)?;
     // 4. Root and id: only a root this Mac records under this id.
     let all = records(&places.base);
     match all.iter().find(|r| r.root.same_root(&id_root)) {
@@ -1403,6 +1416,7 @@ pub fn open_project_unchanged(
     for dropped in &reconciled.dropped {
         lines.push(format!("dropped the unwritten config change {dropped}"));
     }
+    lines.extend(pre_open::finish_first_step(&store)?);
     // Tests only: stop this writer's writes as a crash would.
     #[cfg(feature = "test-support")]
     writer.fail_at(testing::writer_fail_point(&root));
@@ -1437,6 +1451,9 @@ pub mod testing {
         /// After the legacy folder moved out, before the store opens and the
         /// move is audited and reported.
         AfterLegacyMove,
+        /// After a new project's store opened and before its `company.yaml`
+        /// is created (story 5.16).
+        BeforeCompanyCreate,
     }
 
     static FAIL: Mutex<Option<FailPoint>> = Mutex::new(None);

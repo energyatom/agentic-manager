@@ -144,6 +144,8 @@ describe("the app shell", () => {
         "/api/v1/org",
         "/api/v1/pair",
         "/api/v1/runs",
+        // Story 5.16: whether a project is open, before anything of one is read.
+        "/api/v1/status",
       ]),
     );
   });

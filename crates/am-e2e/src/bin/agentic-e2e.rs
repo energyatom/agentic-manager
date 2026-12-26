@@ -10,6 +10,9 @@
 //! Beside it, `<file>.log` gets one line for each request (`request GET
 //! <url>`) and each Keychain call (`keychain set <id>`), never a value.
 //!
+//! `AGENTIC_E2E_LOCALE` and `AGENTIC_E2E_TIMEZONE` are this Mac's region
+//! settings to the first-run wizard (story 5.16); without them it has none.
+//!
 //! It runs only on a home folder in the temporary folder, so never on the
 //! owner's own. It is built only with am-e2e's feature `e2e-server`, never in a release,
 //! and it is no part of `agentic` (`no_test_server.rs`, `release_deps.rs`).
@@ -23,6 +26,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use am_app::cli::OwnerSide;
+use am_app::locale::SystemLocale;
 use am_app::runtime::Places;
 use am_app::serve::{ServeOutput, ServeParts, serve};
 use am_domain::net::HttpMethod;
@@ -145,6 +149,11 @@ impl SecretStore for LoggedKeys {
     }
 }
 
+/// The environment's `name`; missing or empty, this Mac does not say it.
+fn said(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
 #[tokio::main]
 async fn main() {
     am_app::logging::install_stderr();
@@ -183,6 +192,10 @@ async fn main() {
             stdout: || Box::new(std::io::stdout()),
         },
         extend: |builder, _, _, _| builder,
+        locale: || SystemLocale {
+            identifier: said("AGENTIC_E2E_LOCALE"),
+            timezone: said("AGENTIC_E2E_TIMEZONE"),
+        },
     };
     let code = serve(&args[1..], parts).await;
     std::process::exit(code);
