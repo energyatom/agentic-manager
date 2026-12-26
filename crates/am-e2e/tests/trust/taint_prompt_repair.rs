@@ -193,7 +193,7 @@ async fn validation_words_hold_no_canary_from_the_message() {
             "Your last message did not match the output schema `choice`. Reply again with one JSON object that does.",
         ),
     );
-    let first = r#"{"kind":"canary-enum-1a2b","count":"canary-str-1a2b","canary-key-1a2b":1}"#;
+    let first = r#"{"kind":"canary-enum-7x6w","count":"canary-str-7x6w","canary-key-7x6w":1}"#;
     let second = r#"{"kind":"canary-enum-9z8y","count":"canary-str-9z8y","canary-key-9z8y":2}"#;
     let p = project();
     let llm = texts(&[first, second, GOOD]);
@@ -206,7 +206,7 @@ async fn validation_words_hold_no_canary_from_the_message() {
     let j = journal(&p.db);
     let item = &j.items[0];
     let words = format!("{reason}\n{}\n{}", item.title, item.body.words());
-    for canary in ["canary-enum", "canary-str", "canary-key", "1a2b", "9z8y"] {
+    for canary in ["canary-enum", "canary-str", "canary-key", "7x6w", "9z8y"] {
         assert!(!words.contains(canary), "{canary} in the words: {words}");
     }
     for word in ["write", "choice", "kind", "count"] {
