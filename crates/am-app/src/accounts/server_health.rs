@@ -15,7 +15,8 @@ use super::key_check::{Asked, ask};
 use super::*;
 
 /// The card of the Account `id`. Its server is asked only when the Account
-/// is confirmed, has no key and is not on one of the app's own ports.
+/// is confirmed, has no key and is not on one of the app's own ports. One
+/// with a key, or at an address that is not this Mac's, is refused.
 pub(super) async fn card_health(
     desk: Arc<Desk>,
     id: String,
@@ -66,6 +67,19 @@ fn listed(desk: &Desk, id: &str) -> Result<(AccountCardDto, Option<Server>), Acc
     if am_config::key_state(account) == KeyState::Stored {
         return Err(has_a_key());
     }
+    // Owner, 2026-12-26: only an address of this Mac, never a provider's or
+    // another machine's.
+    let elsewhere = || {
+        no(
+            Kind::Invalid,
+            "this Account's address is not one on this Mac (http://127.0.0.1:<port>), and only a server on this Mac is asked here; nothing was sent",
+        )
+    };
+    if !endpoint_of(&account.provider, account.base_url.as_deref(), "base_url")
+        .is_ok_and(|at| at.loopback)
+    {
+        return Err(elsewhere());
+    }
     let (mut card, confirmed) = filed.card(places, account);
     let Some(confirmed) = confirmed else {
         return Ok((card, None));
@@ -73,6 +87,9 @@ fn listed(desk: &Desk, id: &str) -> Result<(AccountCardDto, Option<Server>), Acc
     // The file is read again for the confirmation, and may have moved.
     if confirmed.key == KeyState::Stored {
         return Err(has_a_key());
+    }
+    if !confirmed.endpoint.loopback {
+        return Err(elsewhere());
     }
     let port = confirmed.endpoint.port;
     let own_ports = crate::egress::ProjectDirectory::for_accounts(places).own_ports();

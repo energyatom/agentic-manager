@@ -263,8 +263,9 @@ pub trait AccountsDesk: Send + Sync {
     /// person added: such a card is `checking`.
     fn cards(&self) -> BoxFuture<Result<AccountsDto, AccountRefusal>>;
     /// Story 5.24: the card of the keyless Account `id` once its server was
-    /// asked for its models, with no Keychain call. An Account with a key is
-    /// refused, and one that is not in order keeps its card, both unasked.
+    /// asked for its models, with no Keychain call. An Account with a key, or
+    /// at an address off this Mac, is refused, and one that is not in order
+    /// keeps its card, all unasked.
     fn card_health(&self, id: String) -> BoxFuture<Result<AccountCardDto, AccountRefusal>>;
     fn plan_add(&self, ask: AddAsk) -> Result<AddPlanned, AccountRefusal>;
     fn add(

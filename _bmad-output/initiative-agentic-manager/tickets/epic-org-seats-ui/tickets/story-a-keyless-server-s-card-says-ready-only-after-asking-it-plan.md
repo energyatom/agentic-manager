@@ -17,7 +17,7 @@ context:
   - '{project-root}/AGENTS.md'
 warnings: [oversized]
 deferred: []
-source_seal: d7482ccb76248d4a4e0ec27d2556a4ec78fcc409724b9b744f6d05b00845b676
+source_seal: 689abf285f6d5dff2a75a5e882f634a742cfed0bb19a642fdbe020a651eccc6f
 ---
 
 <intent-contract>
@@ -334,7 +334,20 @@ AssertionError: expected 'benchOn this MacNot knownCalls go to …' to contain '
 AssertionError: expected 'benchOn this MacNot knownCalls go to …' to contain 'Ready'
 ```
 
+### Red run of the owner's guard (2026-12-26)
+
+Before the source edit: `cargo nextest run -p am-app --test accounts_card -E "test(unasked)"` (the card's other fields are left out of the message).
+
+```
+        FAIL [   0.111s] (2/3) am-app::accounts_card an_account_with_no_key_off_this_mac_is_refused_unasked
+    thread 'an_account_with_no_key_off_this_mac_is_refused_unasked' (28047372) panicked at crates/am-app/tests/accounts_card.rs:2245:58:
+    off-0: AccountCardDto { id: "off-0", provider: "anthropic", [...] host: "api.anthropic.com", key: None, state: "not-confirmed", [...]
+     Summary [   0.208s] 3 tests run: 2 passed, 1 failed, 73 skipped
+```
+
 ## Plan Change Log
+
+- Reopened 2026-12-26 for the owner's answer on PR 301, relayed by the coordinator: the health route is approved, with one guard. It refuses every Account that is not keyless at a loopback address of this Mac, with a test. Before this, a keyless one elsewhere was never confirmed (`key_use::check`), so it was not asked, but its card came back with a 200. It is now a refusal (`account-invalid`), checked on the file's entry and again on the confirmed address just before the request. This narrows the matrix's NOT_ASKED row to Accounts on this Mac. One row of the test (`openrouter`) went after the red run: it is no provider of the file, so the entry never loads and reads "not found". After the edit `accounts_card` passed 76 of 76 and `rule_12_account_card` 12 of 12.
 
 - `accounts.css` did not change: Checking… and Not running use the neutral dot that was there.
 - One red-run browser test gained a wait: the Remove test typed `yes` before the removal sentence had come, and the dialog empties that on purpose. Its assertions are the same.
@@ -395,3 +408,4 @@ A model is an entry of `data` with an `id` that is a non-empty string. `data: nu
 ## Finishes
 
 - finished 2026-12-26T09:15:20Z, source d7482ccb7624
+- finished 2026-12-26T13:26:31Z, source 689abf285f6d

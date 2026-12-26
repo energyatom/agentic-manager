@@ -2198,6 +2198,65 @@ async fn an_account_with_a_key_is_refused_unasked() {
     assert!(env.calls().is_empty(), "no Keychain call");
 }
 
+/// OFF_THIS_MAC (owner, 2026-12-26): an Account with no key whose address is
+/// not a loopback one of this Mac is refused, whoever wrote it there, and
+/// nobody is contacted: no cloud provider, no other machine.
+#[tokio::test]
+async fn an_account_with_no_key_off_this_mac_is_refused_unasked() {
+    let env = keyless_env().await;
+    let mut ids = Vec::new();
+    let mut entries = String::new();
+    for (n, (provider, url)) in [
+        ("anthropic", None),
+        ("openai", None),
+        ("openai-compatible", Some("https://models.example/v1")),
+        ("openai-compatible", Some("http://models.example/v1")),
+        ("openai-compatible", Some("http://192.168.1.20:8080/v1")),
+        ("openai-compatible", Some("http://0.0.0.0:8080/v1")),
+        (
+            "openai-compatible",
+            Some("http://127.0.0.1.example.com:8080/v1"),
+        ),
+        (
+            "openai-compatible",
+            Some("https://127.0.0.1@models.example/v1"),
+        ),
+        ("ollama", Some("https://ollama.example")),
+        ("ollama", Some("http://10.0.0.5:11434")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("off-{n}");
+        entries += &format!("  - id: {id}\n    provider: {provider}\n");
+        if let Some(url) = url {
+            entries += &format!("    base_url: {url}\n");
+        }
+        ids.push(id);
+    }
+    unconfirmed(&env, &entries);
+    // A confirmed one, moved off this Mac by hand.
+    let moved = env.text().replace(LOOP, "https://models.example/v1");
+    std::fs::write(env.places.user.accounts_file(), moved).unwrap();
+    ids.push(LLAMA.id.into());
+    let servers = Servers::that("", a_list(r#"{"data":[{"id":"m"}]}"#));
+    let desk = env.desk_asking(None, servers.clone());
+    env.calls();
+
+    for id in ids {
+        let refused = desk.card_health(id.clone()).await.expect_err(&id);
+        assert!(refused.kind == AccountRefusalKind::Invalid, "{id}");
+        assert!(refused.words.contains("on this Mac"), "{}", refused.words);
+        assert!(refused.words.contains("nothing was sent"), "{id}");
+        assert!(!refused.words.contains("example"), "{}", refused.words);
+    }
+
+    assert!(servers.asked().is_empty(), "nobody was contacted");
+    assert!(env.egress.requests().is_empty());
+    assert!(env.checks.lock().unwrap().is_empty(), "no client is built");
+    assert!(env.calls().is_empty(), "no Keychain call");
+}
+
 /// NOT_ASKED: an Account no person has confirmed, one whose removal did not
 /// finish and one whose file was edited by hand keep the list's card.
 #[tokio::test]
