@@ -198,17 +198,21 @@ body{-webkit-font-smoothing:antialiased}
 <p class="sub">The page keeps the same files and the same action, so the person can try again.</p>
 <button type="button" class="btn" aria-haspopup="dialog">Update 4 files…</button></div>
 <div class="state"><h3 class="state-name">The update did not finish, and some files could not be put back (5 files here)</h3>
-<div class="alert failed" role="alert">The update did not go through, and 2 files could not be put back. workflows/flow-f1.yaml could not be written: the disk is full. The project is still held, and nothing runs.</div>
-<h4 class="group">Not put back · 2 files</h4>
+<div class="alert failed" role="alert">The update did not go through, and 3 files were not put back. workflows/flow-f1.yaml could not be written: the disk is full. The project is still held, and nothing runs.</div>
+<h4 class="group">Not put back · 3 files</h4>
 <ul class="files">
-<li class="file"><div class="file-head"><span class="file-name">seats/d1-e1.md</span><span class="pill">Kept as saved</span></div><p>Someone saved this file while the update was running. The app never writes over that, so the file is as they saved it. Open it and check that it says what you want.</p></li>
 <li class="file"><div class="file-head"><span class="file-name">seats/d1-e2.md</span><span class="pill">Left at version 2</span></div><p>The disk refused the write. The file holds the update you accepted, and nothing else.</p></li>
+<li class="file"><div class="file-head"><span class="file-name">seats/d1-e1.md</span><span class="pill">Left at version 2</span></div><p>Putting back stopped at seats/d1-e2.md, before reaching this file. It holds the update you accepted.</p></li>
+<li class="file"><div class="file-head"><span class="file-name">company.yaml</span><span class="pill">Left at version 2</span></div><p>Putting back stopped at seats/d1-e2.md, before reaching this file. It holds the update you accepted.</p></li>
 </ul>
 <h4 class="group">What you can do</h4>
 <p>It is safe to leave everything as it is. When you are ready, make room on the disk, read the files that are left (their changes may differ now) and update them. History shows every change the app made.</p>
-<h4 class="group">Still to update · 3 files</h4>
-<p class="mono">company.yaml, tools.yaml, workflows/flow-f1.yaml</p>
-<button type="button" class="btn" aria-haspopup="dialog">Update 3 files…</button></div>
+<h4 class="group">Still to update · 2 files</h4>
+<p class="mono">tools.yaml, workflows/flow-f1.yaml</p>
+<button type="button" class="btn" aria-haspopup="dialog">Update 2 files…</button></div>
+<div class="state"><h3 class="state-name">The same, when the first file not put back was saved meanwhile</h3>
+<div class="file"><div class="file-head"><span class="file-name">seats/d1-e2.md</span><span class="pill">Kept as saved</span></div><p>Someone saved this file while the update was running. The app never writes over that, so the file is as they saved it. Open it and check that it says what you want.</p></div>
+<p class="sub">The files after it are left at version 2, in the same words, because putting back stopped before reaching them.</p></div>
 <div class="state"><h3 class="state-name">Opened again after the app closed part-way</h3>
 <h4 class="page-title">This project's files need an update</h4>
 <p class="lead">Some of this project's files are already updated. The 2 below are left. Nothing runs until you accept them.</p>
@@ -229,7 +233,7 @@ body{-webkit-font-smoothing:antialiased}
 <div class="state"><h3 class="state-name">Banner on every other page while the update waits</h3>
 <div class="banner"><b>This project is held.</b> Its files are from an earlier version of the app. Nothing runs until they are updated. <a href="#s1">See the update…</a></div></div>
 </div>
-<p class="caption"><b>5 · What can happen next.</b> A refusal writes nothing, moves focus to its message and shows the files as they are now; the old yes is spent, so the person opens the confirmation again. The changed file may be one the page did not list (a Source file the update reads, for example); the message still names it. "Every file is as it was" is said only when every file was put back. Otherwise the message counts the files that were not, and each is named with why and how it stands now; the files that are left follow with their notes and diffs, read afresh, as in section 1 (shortened to their names here). After the app closed part-way the page is section 1 with only the files that are left and one more line in the lead. When the updated project allows something new, the held-project page and its two-step confirmation take over in the same window, unchanged: accepting the update never stands in for that review.</p>
+<p class="caption"><b>5 · What can happen next.</b> A refusal writes nothing, moves focus to its message and shows the files as they are now; the old yes is spent, so the person opens the confirmation again. The changed file may be one the page did not list (a Source file the update reads, for example); the message still names it. "Every file is as it was" is said only when every file was put back. Otherwise the message counts the files that were not, and each is named with why and how it stands now. Files are put back in the reverse of the order they were written, and putting back stops at the first one it cannot put back: that file comes first in the list, then the ones never reached. The files that are left follow with their notes and diffs, read afresh, as in section 1 (shortened to their names here). After the app closed part-way the page is section 1 with only the files that are left and one more line in the lead. When the updated project allows something new, the held-project page and its two-step confirmation take over in the same window, unchanged: accepting the update never stands in for that review.</p>
 </section>
 </div>
 
@@ -265,14 +269,15 @@ body{-webkit-font-smoothing:antialiased}
 <div class="alert" role="alert">tools.yaml changed after this page showed it. Nothing was written. The files below are shown as they are now; read them again before you update.</div>
 <div class="banner"><b>This project is held.</b> Its files are from an earlier version of the app. Nothing runs until they are updated. <a href="#s6">See the update…</a></div></div>
 <div class="state"><h3 class="state-name">Some files could not be put back</h3>
-<div class="alert failed" role="alert">The update did not go through, and 1 file could not be put back. tools.yaml could not be written: the disk is full. The project is still held, and nothing runs.</div>
-<h4 class="group">Not put back · 1 file</h4>
+<div class="alert failed" role="alert">The update did not go through, and 2 files were not put back. tools.yaml could not be written: the disk is full. The project is still held, and nothing runs.</div>
+<h4 class="group">Not put back · 2 files</h4>
 <div class="file"><div class="file-head"><span class="file-name">seats/d1-e1.md</span><span class="pill">Kept as saved</span></div><p>Someone saved this file while the update was running. The app never writes over that, so the file is as they saved it. Open it and check that it says what you want.</p></div>
+<div class="file"><div class="file-head"><span class="file-name">company.yaml</span><span class="pill">Left at version 2</span></div><p>Putting back stopped at seats/d1-e1.md, before reaching this file. It holds the update you accepted.</p></div>
 <h4 class="group">What you can do</h4>
-<p>It is safe to leave everything as it is. When you are ready, make room on the disk, read the file that is left (its changes may differ now) and update it. History shows every change the app made.</p>
-<h4 class="group">Still to update · 1 file</h4>
-<p class="mono">tools.yaml</p>
-<button type="button" class="btn" aria-haspopup="dialog">Update 1 file…</button></div>
+<p>It is safe to leave everything as it is. When you are ready, make room on the disk, read the files that are left (their changes may differ now) and update them. History shows every change the app made.</p>
+<h4 class="group">Still to update · 2 files</h4>
+<p class="mono">seats/d1-e2.md, tools.yaml</p>
+<button type="button" class="btn" aria-haspopup="dialog">Update 2 files…</button></div>
 </div>
 </section>
 </div>
@@ -288,7 +293,7 @@ body{-webkit-font-smoothing:antialiased}
 <tr><td>Confirmation</td><td>Return or Esc</td><td>Keeps the files as they are. Focus goes back to Update 4 files….</td></tr>
 <tr><td>Confirmation</td><td>Tab, then Return or Space</td><td>Update 4 files has focus and is pressed. Tab stays inside the dialog.</td></tr>
 <tr><td>After a refusal, or an update that did not finish</td><td>None</td><td>Focus is on the message, above the files as they are now. Return does nothing here.</td></tr>
-<tr><td>Some files could not be put back</td><td>Tab</td><td>From the message to each remaining file's Changes, then Update 3 files…. The files that were not put back are text, read in order.</td></tr>
+<tr><td>Some files could not be put back</td><td>Tab</td><td>From the message to each remaining file's Changes, then Update 2 files…. The files that were not put back are text, read in order.</td></tr>
 </tbody></table>
 <p class="caption"><b>7 · By keyboard alone.</b> No single-key shortcut accepts the update.</p>
 </section>
