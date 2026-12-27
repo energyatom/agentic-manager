@@ -17,7 +17,7 @@ context:
   - '{project-root}/AGENTS.md'
 warnings: []
 deferred: []
-source_seal: f3e7894783fa3939434e962766418787462fbdf9b8fd63e0e4ccc29c004a048f
+source_seal: be73665fc8c9569bf3b2daee82a59df8ae49117dd089d11a372e13f61128fa90
 ---
 
 <intent-contract>
@@ -39,7 +39,7 @@ Oneshot: about 20 lines of source (`dialogWords` in `web/src/accounts/calls.ts`,
 - **Own words, not a change to the shared text.** `UNREACHABLE` is returned by `createApi` for every page and by the sign-in exchange (`session.ts`). The ticket keeps the sign-in page's words, and `exchange()` uses the same constant, so changing it would change them. The words live in a new `dialogWords` (`accounts/calls.ts`) that the five Account dialogs (Add, Replace key, Change, Migrate, Remove) use in place of `errorWords`; for any code but `unreachable` it is `errorWords`. So Add (from the wizard and from the Accounts page) and its siblings say the same plain thing; Replace, Change and Migrate still append their "may already have been done" sentence for a lost answer, by reading the unchanged code.
 - `errorWords` itself is not changed: the Accounts page's cards and page error, the wizard's `wizardWords` and the seat sheet use it or their own, and the ticket does not ask for them.
 - The new words contain no 'agentic ', 'terminal' or 'command' (the dialog says "the app", as the wizard's own `wizardWords` does).
-- Not added: a Playwright test. The dialog's error is the same `role="alert"` paragraph as before and no style changes, so announcing and axe are as they were; running e2e needs the built binary.
+- **Playwright e2e (owner, after review round 1):** `web/e2e/add-unreachable.spec.ts` aborts the page's calls to `/api/v1/accounts/add` (the browser sees a gone server), checks the words, the `role="alert"` and axe (light and dark, `axeFor`, scoped to the dialog) at the first call, the new-key check and the confirmed call. It needs the built `agentic-e2e` binary, which was not built here, so it was written with `tsc` clean but NOT run; CI's Web UI job is its first run. The wizard's vitest tests now cover all three calls too.
 
 ### Red run
 
@@ -81,3 +81,6 @@ Round 1 (one read-only reviewer): high 0, medium 2, low 5, info 1. No round 2: n
 
 - finished 2026-12-27T12:41:01Z, source f3e7894783fa
 - finished 2026-12-27T12:41:17Z, source f3e7894783fa
+
+Round 2 (after the owner asked for the two mediums to be closed; fresh read-only reviewer): high 0, medium 1, low 5. Fixed: the e2e unticks the check with a click, not `uncheck()` (the dialog unmounts the checkbox when the call fails, so `uncheck()` could race), and waits for the first step before running axe. The wizard tests were found to exercise all three calls. The e2e is unrun locally (no `agentic-e2e` binary built); CI is its first run.
+- finished 2026-12-27T13:02:37Z, source be73665fc8c9

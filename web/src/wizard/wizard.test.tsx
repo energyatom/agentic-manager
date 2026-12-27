@@ -334,25 +334,74 @@ describe("step 2", () => {
     expect(asked(gets, "/api/v1/accounts")).toBe(before + 1);
   });
 
-  // Story 5.30 (DR-468): the Account dialog the wizard opens names no tool either.
-  it("shows the Add Account dialog's lost connection in plain words, with no terminal or command", async () => {
-    const { server } = rig(AT_TWO);
-    await settle();
-    await press(/Add a key later/);
-    await press("Add API key");
-    const dialog = screen.getByRole("dialog", { name: "Add an Account" });
-    fireEvent.change(within(dialog).getByLabelText("Provider"), { target: { value: "anthropic" } });
-    fireEvent.change(within(dialog).getByLabelText("Id"), { target: { value: "cloud" } });
-    server.posts["/api/v1/accounts/add"] = () => {
+  // Story 5.30 (DR-468): the Account dialog the wizard opens names no tool either,
+  // at its first call, at the new-key check and at the confirmed call.
+  describe("the Add Account dialog when the app stops answering", () => {
+    const ADD = "/api/v1/accounts/add";
+    const gone = () => {
       throw new TypeError("failed to fetch");
     };
-    await act(async () => {
+    const issued = () =>
+      json(202, {
+        requestId: "r1",
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        sentence: "What is confirmed.",
+        hostWords: "Calls will go to api.anthropic.com",
+        key: "new",
+      });
+    const token = JSON.stringify({ kind: "confirm.token", seq: 1, data: { requestId: "r1", token: "0".repeat(64) } });
+
+    async function open(first: () => Response) {
+      const { server, hear } = rig(AT_TWO);
+      await settle();
+      await press(/Add a key later/);
+      await press("Add API key");
+      const dialog = screen.getByRole("dialog", { name: "Add an Account" });
+      fireEvent.change(within(dialog).getByLabelText("Provider"), { target: { value: "anthropic" } });
+      fireEvent.change(within(dialog).getByLabelText("Id"), { target: { value: "cloud" } });
+      server.posts[ADD] = first;
       fireEvent.click(within(dialog).getByRole("button", { name: "Continue" }));
+      await settle();
+      return { server, hear, dialog };
+    }
+
+    const plain = (dialog: HTMLElement) => {
+      const text = within(dialog).getByRole("alert").textContent;
+      expect(text).toMatch(/not answering.*open the app again.*reload this page/i);
+      for (const word of ["agentic ", "terminal", "command"]) expect(dialog.textContent.toLowerCase()).not.toContain(word);
+    };
+
+    /** The dialog at its second step. */
+    async function second() {
+      const opened = await open(issued);
+      await opened.hear(token);
+      await settle();
+      expect(within(opened.dialog).getByLabelText("Key")).toBeTruthy();
+      return opened;
+    }
+
+    it("says it plainly at its first call", async () => {
+      const { dialog } = await open(gone);
+      plain(dialog);
     });
-    await settle();
-    const text = within(dialog).getByRole("alert").textContent;
-    expect(text).toMatch(/not answering.*open the app again.*reload this page/i);
-    for (const word of ["agentic ", "terminal", "command"]) expect(text.toLowerCase()).not.toContain(word);
+
+    it("says it plainly at the new-key check", async () => {
+      const { server, dialog } = await second();
+      server.posts[ADD] = gone;
+      fireEvent.click(within(dialog).getByLabelText("Check the key with the provider"));
+      await settle();
+      plain(dialog);
+    });
+
+    it("says it plainly at the confirmed call", async () => {
+      const { server, dialog } = await second();
+      server.posts[ADD] = gone;
+      fireEvent.change(within(dialog).getByLabelText("Key"), { target: { value: "sk-ant-canary-wizard-5a30-WXYZ" } });
+      fireEvent.change(within(dialog).getByLabelText("Type cloud to confirm"), { target: { value: "cloud" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Add" }));
+      await settle();
+      plain(dialog);
+    });
   });
 
   it("says every state in its own words, never the card's", async () => {
