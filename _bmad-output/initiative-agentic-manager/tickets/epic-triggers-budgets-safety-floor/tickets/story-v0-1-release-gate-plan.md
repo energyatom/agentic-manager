@@ -3,7 +3,7 @@ title: 'v0.1 release gate'
 type: feature
 ticket: '13'
 created: '2026-12-27'
-status: built
+status: done
 baseline_revision: '55aa2a7b7836dcb248e98e186c5927e02a830273'
 route: 'full'
 route_source: 'auto'
