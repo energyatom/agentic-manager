@@ -505,6 +505,41 @@ fn a_redo_that_would_change_the_identity_is_refused() {
     assert_eq!(read(&r.root, COMPANY), after_undo);
 }
 
+/// Story 5.33, review round 2: an update that did not finish leaves entries
+/// whose Undo or Restore would update one file without the others.
+#[test]
+fn an_entry_that_would_update_one_file_alone_offers_no_undo_or_restore() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = rig("valid");
+    for file in am_config::grant_files(&r.root).into_keys() {
+        let old = read(&r.root, &file).replace("schema_version: 2\n", "schema_version: 1\n");
+        std::fs::write(r.root.join(&file), old).unwrap();
+    }
+    let offers = am_config::migration_offers(&r.root).unwrap();
+    let folder = r.root.join("workflows");
+    let mode = |m| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    let stopped = am_config::accept_migrations(&writer_of(&r), owner(), offers);
+    mode(0o755);
+    stopped.unwrap_err();
+
+    let entries = r.ed.history().unwrap().entries;
+    let of = |kind: &'static str| entries.iter().filter(move |e| e.kind == kind);
+    assert!(of("undo").count() > 0 && of("migration").count() > 0);
+    for e in of("undo").chain(of("migration")) {
+        assert!(!e.can_undo && !e.can_restore, "{} {}", e.kind, e.file);
+    }
+    let before = am_config::grant_files(&r.root);
+    let back = of("undo").next().unwrap();
+    let refusal = r.ed.undo(owner(), Some(&back.id)).unwrap_err();
+    assert!(
+        refusal.words.contains("its version alone"),
+        "{}",
+        refusal.words
+    );
+    assert_eq!(am_config::grant_files(&r.root), before);
+}
+
 #[test]
 fn a_restore_over_an_outside_change_is_refused_as_changed() {
     let r = rig("valid");

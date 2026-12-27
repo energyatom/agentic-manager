@@ -206,6 +206,17 @@ pub enum WriteError {
         written: bool,
         cause: Box<WriteError>,
     },
+    /// Story 5.33 (AD-7, AD-16): an accept of migrations did not finish at
+    /// `file`, and the files it had written were put back, last one first,
+    /// each with one more History entry. `left`: the files that were not,
+    /// the first that could not be and then each one before it; empty when
+    /// every file is as it was.
+    #[error("{}", put_back_words(.file, .cause, .left))]
+    MigrationPutBack {
+        file: String,
+        cause: Box<WriteError>,
+        left: Vec<NotPutBack>,
+    },
     /// Story 1.10: an empty accept while no config file is older.
     #[error(
         "refused: there is nothing to migrate; every config file is at the schema_version this app reads"
@@ -248,6 +259,59 @@ pub enum WriteError {
     History(#[from] HistoryError),
 }
 
+/// Story 5.33: a file an unfinished accept wrote and did not put back.
+#[derive(Debug)]
+pub struct NotPutBack {
+    pub file: String,
+    pub why: NotPutBackWhy,
+}
+
+/// Why a file was not put back.
+#[derive(Debug)]
+pub enum NotPutBackWhy {
+    /// Somebody saved (or removed) it meanwhile; that is never written over.
+    SavedSince,
+    /// The write was refused; the file holds the accepted migration.
+    Refused { cause: Box<WriteError> },
+    /// Putting back stopped at `file` before it reached this one, which
+    /// holds the accepted migration.
+    StoppedAt { file: String },
+}
+
+/// The words of [`WriteError::MigrationPutBack`].
+fn put_back_words(file: &str, cause: &WriteError, left: &[NotPutBack]) -> String {
+    if left.is_empty() {
+        return format!("the update stopped at {file}: {cause}; every file is as it was");
+    }
+    let list: Vec<String> = left
+        .iter()
+        .map(|l| match &l.why {
+            NotPutBackWhy::SavedSince => {
+                format!("{} was saved meanwhile and is kept as saved", l.file)
+            }
+            NotPutBackWhy::Refused { cause } => {
+                format!("{} could not be put back: {cause}", l.file)
+            }
+            NotPutBackWhy::StoppedAt { file } => {
+                format!("{} was not reached after {file}", l.file)
+            }
+        })
+        .collect();
+    format!(
+        "the update stopped at {file}: {cause}; not put back: {}",
+        list.join("; ")
+    )
+}
+
+/// A file the accept wrote: its migration entry (none when History did not
+/// take it), and the bytes it held and holds.
+struct Stepped {
+    file: String,
+    entry: Option<String>,
+    before: Vec<u8>,
+    after: Vec<u8>,
+}
+
 /// The words of [`WriteError::MigrationStopped`].
 fn stopped_words(file: &str, migrated: &[String], written: bool, cause: &WriteError) -> String {
     let mut all = migrated.to_vec();
@@ -273,6 +337,18 @@ fn left_behind(why: &[String]) -> WriteError {
         "the accept would leave config files at an older schema_version, so nothing was migrated:\n- {}",
         why.join("\n- ")
     ))
+}
+
+/// Story 5.33 (AD-7): files from an earlier version are updated together, by
+/// the accept alone. An undo or a restore of one of them would step it past
+/// the others: `tools.yaml` would lose hosts that no seat was given.
+fn refuse_lone_update(file: &str, now: &[u8], then: &[u8]) -> Result<(), WriteError> {
+    if migrate::updates(file, now, then) {
+        return Err(WriteError::BadEdit(format!(
+            "{file}: this would change its version alone, while the project's files are updated together; accept the project's update instead"
+        )));
+    }
+    Ok(())
 }
 
 /// The words of [`WriteError::ChangedSince`].
@@ -1342,6 +1418,7 @@ impl ConfigWriter {
                 entry: entry.id,
             });
         }
+        refuse_lone_update(&entry.file, &current, &entry.before)?;
         self.refuse_account_move(&entry, &current, &entry.before, "undo")?;
         self.step_with(
             actor,
@@ -1383,6 +1460,7 @@ impl ConfigWriter {
                 entry.file, entry.id
             )));
         }
+        refuse_lone_update(&entry.file, &current, &entry.after)?;
         self.refuse_account_move(&entry, &current, &entry.after, "restore")?;
         self.step_with(
             actor,
@@ -1399,7 +1477,8 @@ impl ConfigWriter {
     }
 
     /// Story 1.10 (AD-7): writes every offered file's migrated bytes as one
-    /// `migration` entry each, in the offers' order, or none. Only an
+    /// `migration` entry each, by path, or none (story 5.33: a failure puts
+    /// the files written back, see [`ConfigWriter::put_back`]). Only an
     /// `Actor::Human` (the owner) is accepted. Before any write: each file
     /// must still hold the bytes it held when offered and no key, each offer
     /// must be exactly the app's migration of those bytes, the offers must cover every older file
@@ -1413,7 +1492,7 @@ impl ConfigWriter {
     pub(crate) fn migrate(
         &self,
         actor: Actor,
-        offers: Vec<MigrationOffer>,
+        mut offers: Vec<MigrationOffer>,
     ) -> Result<Vec<HistoryEntry>, WriteError> {
         if !matches!(actor, Actor::Human { .. }) {
             return Err(WriteError::NotOwner {
@@ -1431,6 +1510,10 @@ impl ConfigWriter {
             }
             return Err(left_behind(&why));
         }
+        // Story 5.33: the write order. Every `seats/` file goes before
+        // `tools.yaml`, so its hosts are never in neither place: a write
+        // that stops between them leaves the seats holding theirs.
+        offers.sort_by(|a, b| a.file.cmp(&b.file));
         let mut overrides = BTreeMap::new();
         let mut befores = Vec::with_capacity(offers.len());
         for offer in &offers {
@@ -1526,66 +1609,202 @@ impl ConfigWriter {
             });
         }
         let mut entries: Vec<HistoryEntry> = Vec::with_capacity(offers.len());
+        let mut stepped: Vec<Stepped> = Vec::with_capacity(offers.len());
         // Story 4.18b (PR 213's round-2 low L1): the tracked files are read
         // once, here, and the map is advanced by each step written, as
         // `apply_migration` does; a file saved outside between two steps is
         // never carried in an intent's hash unjudged.
         let mut state = self.scan();
+        // Story 5.33 (AD-15, AD-16): accepting approves nothing new. The
+        // approved grant set follows a write only by the hash it carries, so
+        // an accept that gives the project any access carries none, and what
+        // it gives waits for the two-step confirmation.
+        let follows = self.grants_nothing_new(&state, &overrides);
         for (offer, before) in offers.into_iter().zip(befores) {
-            let stop = |cause: WriteError, written: bool, entries: Vec<HistoryEntry>| {
-                // Nothing reached any file: the refusal stands as it is.
-                if entries.is_empty() && !written {
-                    return cause;
-                }
-                WriteError::MigrationStopped {
-                    file: offer.file.clone(),
-                    migrated: entries.into_iter().map(|e| e.file).collect(),
-                    written,
-                    cause: Box::new(cause),
-                }
-            };
             // An owner's save while earlier files were written is never
             // overwritten: the accept stops here, before this file's intent.
-            if let Err(e) = self.unchanged(&offer.file, &before) {
-                return Err(stop(e, false, entries));
-            }
-            let after_sha256 = sha256_hex(&offer.after);
-            match self.write_step(
-                actor.clone(),
-                &offer.file,
-                Change {
-                    kind: HistoryKind::Migration,
-                    ref_entry: None,
-                    before,
-                    after: offer.after.clone(),
-                    audit: Vec::new(),
-                },
-                self.tracked_hash_of(&state),
-            ) {
+            let mut reached = false;
+            let written = self.unchanged(&offer.file, &before).and_then(|()| {
+                self.write_step_reaching(
+                    actor.clone(),
+                    &offer.file,
+                    Change {
+                        kind: HistoryKind::Migration,
+                        ref_entry: None,
+                        before: before.clone(),
+                        after: offer.after.clone(),
+                        audit: Vec::new(),
+                    },
+                    self.tracked_if(follows, &state),
+                    None,
+                    &mut reached,
+                )
+            });
+            let step = |entry: Option<String>| Stepped {
+                file: offer.file.clone(),
+                entry,
+                before: before.clone(),
+                after: offer.after.clone(),
+            };
+            match written {
                 Ok(entry) => {
                     state.insert(offer.file.clone(), offer.after.clone());
+                    stepped.push(step(Some(entry.id.clone())));
                     entries.push(entry);
                 }
                 Err(e) => {
-                    // A save during the write is a change since the offer.
-                    let e = match e {
+                    // A failure after the rename (the folder sync, the
+                    // History commit) leaves the file migrated with its
+                    // intent pending: the entry is recorded now, and the
+                    // file goes back with the others. Changed by somebody
+                    // since, it is still one the accept wrote: the return
+                    // stops at it.
+                    let entry = self.settle_file(&actor, &offer.file);
+                    let now = std::fs::read(self.root.join(&offer.file));
+                    let as_it_was = now.as_ref().is_ok_and(|b| *b == before);
+                    // A file the accept did not write and that is not as it
+                    // was, saved or removed by somebody, is a change since
+                    // the offer, whatever stopped the write.
+                    let changed = match &now {
+                        Ok(_) => !as_it_was,
+                        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                    };
+                    let cause = match e {
                         WriteError::ChangedOnDisk { .. } => WriteError::ChangedSince {
+                            file: offer.file.clone(),
+                            entry: String::new(),
+                        },
+                        _ if changed && !reached => WriteError::ChangedSince {
                             file: offer.file.clone(),
                             entry: String::new(),
                         },
                         other => other,
                     };
-                    // A failure after the rename (the folder sync, a crash
-                    // point, the History commit) leaves the file migrated
-                    // with its intent pending; `reconcile` records the entry
-                    // at the next start.
-                    let written = std::fs::read(self.root.join(&offer.file))
-                        .is_ok_and(|b| sha256_hex(&b) == after_sha256);
-                    return Err(stop(e, written, entries));
+                    if reached && !as_it_was {
+                        state.insert(offer.file.clone(), offer.after.clone());
+                        stepped.push(step(entry));
+                    }
+                    // Nothing was written and the files are not what was
+                    // offered: the plain refusal stands.
+                    if stepped.is_empty() && matches!(cause, WriteError::ChangedSince { .. }) {
+                        return Err(cause);
+                    }
+                    let left = self.put_back(&actor, stepped, state, follows);
+                    return Err(WriteError::MigrationPutBack {
+                        file: offer.file,
+                        cause: Box::new(cause),
+                        left,
+                    });
                 }
             }
         }
         Ok(entries)
+    }
+
+    /// Story 5.33: whether the project with `overrides` written grants
+    /// nothing beyond what `now` grants, its older files read at this app's
+    /// version. False when it cannot be told.
+    fn grants_nothing_new(
+        &self,
+        now: &BTreeMap<String, Vec<u8>>,
+        overrides: &BTreeMap<String, Vec<u8>>,
+    ) -> bool {
+        let mut then = now.clone();
+        then.extend(overrides.clone());
+        let now = migrate::at_current_version(now);
+        self.classify_files("the update", now, then, &Patch::plain())
+            .is_ok_and(|found| found.is_empty())
+    }
+
+    fn tracked_if(&self, follows: bool, files: &BTreeMap<String, Vec<u8>>) -> Option<String> {
+        follows.then(|| self.tracked_hash_of(files)).flatten()
+    }
+
+    /// Settles the intents a stopped write of `file` left pending, by the
+    /// person whose write it was; the id of the entry recorded, if one was.
+    fn settle_file(&self, actor: &Actor, file: &str) -> Option<String> {
+        let mut entry = None;
+        for p in self.history.pending_intents().ok()? {
+            if p.intent.file == file
+                && let Ok(Some(done)) = self.settle_as(actor.clone(), p)
+            {
+                entry = Some(done.id);
+            }
+        }
+        entry
+    }
+
+    /// Story 5.33 (AD-7, AD-16; owner, 2026-12-27): puts the files a stopped
+    /// accept wrote back to the bytes they held, strictly last one first (so
+    /// `tools.yaml` before any seat), each as one `undo` entry of its
+    /// migration by the same person. A file that no longer holds what the
+    /// accept wrote was saved by somebody and is never written over. It
+    /// stops at the first file it cannot put back and returns that one and
+    /// every one it did not reach. Only [`ConfigWriter::migrate`] calls it.
+    fn put_back(
+        &self,
+        actor: &Actor,
+        stepped: Vec<Stepped>,
+        mut state: BTreeMap<String, Vec<u8>>,
+        follows: bool,
+    ) -> Vec<NotPutBack> {
+        let mut left: Vec<NotPutBack> = Vec::new();
+        for s in stepped.into_iter().rev() {
+            let why = match left.first() {
+                Some(first) => Some(NotPutBackWhy::StoppedAt {
+                    file: first.file.clone(),
+                }),
+                None => self.put_one_back(actor, &s, self.tracked_if(follows, &state)),
+            };
+            match why {
+                Some(why) => left.push(NotPutBack { file: s.file, why }),
+                None => {
+                    state.insert(s.file, s.before);
+                }
+            }
+        }
+        left
+    }
+
+    /// The migration entry of a file whose write History failed on: settled
+    /// now, or recorded although the commit said it failed.
+    fn migration_of(&self, actor: &Actor, s: &Stepped) -> Option<String> {
+        self.settle_file(actor, &s.file).or_else(|| {
+            let all = self.history.entries(Some(s.file.clone())).ok()?;
+            all.into_iter()
+                .max_by_key(|e| e.seq)
+                .filter(|e| e.kind == HistoryKind::Migration && e.after == s.after)
+                .map(|e| e.id)
+        })
+    }
+
+    /// Puts one file back; why it could not be, if it could not.
+    fn put_one_back(
+        &self,
+        actor: &Actor,
+        s: &Stepped,
+        tracked: Option<String>,
+    ) -> Option<NotPutBackWhy> {
+        let undo = Change {
+            kind: HistoryKind::Undo,
+            ref_entry: s.entry.clone().or_else(|| self.migration_of(actor, s)),
+            before: s.after.clone(),
+            after: s.before.clone(),
+            audit: Vec::new(),
+        };
+        let Err(cause) = self.write_step(actor.clone(), &s.file, undo, tracked) else {
+            return None;
+        };
+        self.settle_file(actor, &s.file);
+        // The write may have failed only after its rename.
+        match std::fs::read(self.root.join(&s.file)) {
+            Ok(now) if now == s.before => None,
+            Ok(now) if now != s.after => Some(NotPutBackWhy::SavedSince),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(NotPutBackWhy::SavedSince),
+            _ => Some(NotPutBackWhy::Refused {
+                cause: Box::new(cause),
+            }),
+        }
     }
 
     /// Story 2.13 (AD-15 *Migrate*, AD-16): applies `migration`, every
@@ -2356,6 +2575,20 @@ impl ConfigWriter {
         tracked: Option<String>,
         bound: Option<(Actor, &str)>,
     ) -> Result<HistoryEntry, WriteError> {
+        self.write_step_reaching(actor, file, change, tracked, bound, &mut false)
+    }
+
+    /// [`ConfigWriter::write_step_bound`]; a failure leaves `reached` true
+    /// when the new bytes may have reached the file (story 5.33).
+    fn write_step_reaching(
+        &self,
+        actor: Actor,
+        file: &str,
+        change: Change,
+        tracked: Option<String>,
+        bound: Option<(Actor, &str)>,
+        reached: &mut bool,
+    ) -> Result<HistoryEntry, WriteError> {
         Self::refuse_agent(&actor)?;
         let Change {
             kind,
@@ -2419,14 +2652,17 @@ impl ConfigWriter {
         // Remembered before the rename, so the watcher never sees it as outside.
         self.remember(file, &after_sha256);
         match self.replace(file, &bytes) {
-            Ok(()) => {}
+            Ok(()) => *reached = true,
             Err(Written::No(e)) => {
                 // Nothing reached the file: the intent goes (best effort; a
                 // left intent is dropped by the next reconcile).
                 let _ = self.history.drop_intent(actor, id);
                 return Err(e);
             }
-            Err(Written::Maybe(e)) => return Err(e),
+            Err(Written::Maybe(e)) => {
+                *reached = true;
+                return Err(e);
+            }
         }
         Ok(self.history.commit_entry(actor, id)?)
     }

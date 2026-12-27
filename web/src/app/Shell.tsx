@@ -100,6 +100,8 @@ export interface ShellProps {
   org: OrgDto;
   /** The hold as last read; the banner shows on every route but `/hold`. */
   hold: HoldView;
+  /** Story 5.33: config files from an earlier version wait on `/hold`. */
+  updateWaits: boolean;
   route: AppRoute;
   /** Story 5.20: moves to a route inside the page. */
   navigate(path: string): void;
@@ -108,7 +110,7 @@ export interface ShellProps {
   children: ReactNode;
 }
 
-export function Shell({ org, hold, route, navigate, banner, children }: ShellProps) {
+export function Shell({ org, hold, updateWaits, route, navigate, banner, children }: ShellProps) {
   return (
     <div className="app">
       <a className="skip-link" href="#main">
@@ -118,7 +120,9 @@ export function Shell({ org, hold, route, navigate, banner, children }: ShellPro
       <div className="main-column">
         <Toolbar company={org.company} route={route} />
         <div className="hold-banner" data-slot="hold-banner">
-          {showBanner(hold.kind !== "clear", route.path) && <HoldBanner hold={hold} navigate={navigate} />}
+          {showBanner(hold.kind !== "clear", route.path) && (
+            <HoldBanner hold={hold} updateWaits={updateWaits} navigate={navigate} />
+          )}
         </div>
         {banner}
         <main id="main" className="content" data-slot="content" tabIndex={-1}>

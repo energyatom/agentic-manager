@@ -141,7 +141,11 @@ impl ConfigWriter {
                 sets = Some(
                     files
                         .iter()
-                        .map(|f| owners_of(f).unwrap_or_default())
+                        .map(|f| {
+                            crate::approved_snapshot(&self.root, f)
+                                .map(|s| crate::widening::document_owners(&s))
+                                .unwrap_or_default()
+                        })
                         .collect(),
                 );
             }

@@ -1,0 +1,156 @@
+// @vitest-environment happy-dom
+// Story 5.33: the shell around the Config update page, for what a real
+// project cannot be brought to on demand: the files cannot be read at
+// sign-in, and the last file is put right by hand while the page is open.
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+import type { SignInEnv } from "../api/session";
+import { App } from "./App";
+
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+const HELD = {
+  held: true,
+  firstLoad: false,
+  widenings: [],
+  changedFiles: [],
+  words: "The project waits. `agentic validate` names each file and its fix.",
+};
+const CLEAR = { ...HELD, held: false, words: "Nothing is held." };
+const NONE = { to: 2, files: [], blocked: [], noPath: [], shown: [], partial: false };
+const TOO_OLD = { ...NONE, noPath: [{ file: "seats/a.md", from: 0 }] };
+const WAITING = {
+  ...NONE,
+  files: [
+    {
+      file: "seats/a.md",
+      from: 1,
+      diff: { text: "-schema_version: 1\n+schema_version: 2\n", label: "config", untrusted: true },
+      notes: [],
+    },
+  ],
+  shown: [{ file: "seats/a.md", sha256: "aa" }],
+};
+const FAILED = [500, { code: "update-unreadable", message: "no" }] as const;
+
+function rig(hold: () => unknown, updates: () => readonly [number, unknown]) {
+  let orgs = 0;
+  const env: SignInEnv = {
+    hash: `#code=${"cd".repeat(32)}`,
+    pathname: "/",
+    replaceUrl: () => {},
+    fetch: async (input) => {
+      const path = String(input);
+      if (path === "/api/v1/session") return json(200, { csrf: "csrf-value" });
+      if (path === "/api/v1/org") {
+        orgs += 1;
+        return json(200, { company: "Example Co", teams: [], seats: [] });
+      }
+      if (path === "/api/v1/config/hold") {
+        const answer = hold();
+        return answer === null ? json(500, { code: "hold-unreadable", message: "no" }) : json(200, answer);
+      }
+      if (path === "/api/v1/config/update") {
+        return json(409, { code: "config-changed", message: "no", details: { files: ["seats/a.md"] } });
+      }
+      if (path === "/api/v1/config/updates") return json(...updates());
+      if (path === "/api/v1/config/outside") {
+        const problems = [{ file: "seats/a.md", line: 1, message: "it is older", fix: "accept it" }];
+        return json(200, { state: "invalid", files: [], words: "", diff: null, problems });
+      }
+      return json(404, { code: "not-found", message: "no such route" });
+    },
+  };
+  render(<App env={env} />);
+  return { orgs: () => orgs };
+}
+
+afterEach(cleanup);
+
+describe("a held project's files at sign-in", () => {
+  it("offers Check again in the page's own words when they cannot be read, then shows them", async () => {
+    let answer: readonly [number, unknown] = FAILED;
+    rig(() => HELD, () => answer);
+    await screen.findByRole("heading", { level: 1, name: "This project is held" });
+    const main = screen.getByRole("main");
+    expect(main.textContent).toContain("The app could not read this project's config files");
+    expect(main.textContent).not.toMatch(/terminal|command|agentic /i);
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await screen.findByText("The app still could not read the files. Try again.");
+    answer = [200, TOO_OLD];
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await screen.findByRole("heading", { level: 1, name: "1 file cannot be updated by the app" });
+  });
+
+  it("reads the org again once the last file was put right by hand", async () => {
+    let fixed = false;
+    const { orgs } = rig(
+      () => (fixed ? CLEAR : HELD),
+      () => [200, fixed ? NONE : TOO_OLD],
+    );
+    await screen.findByRole("heading", { level: 1, name: "1 file cannot be updated by the app" });
+    expect(orgs()).toBe(1);
+    fixed = true;
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(orgs()).toBe(2));
+    // What the shell read of the files before says nothing of them now.
+    await screen.findByRole("heading", { level: 1, name: "Org" });
+    expect(screen.queryByRole("region", { name: "Config changed on disk" })).toBeNull();
+  });
+
+  it("keeps what an update came to, and lists no old file, when the person leaves and comes back", async () => {
+    let answer: readonly [number, unknown] = [200, WAITING];
+    rig(() => HELD, () => answer);
+    const update = await screen.findByRole("button", { name: "Update 1 file…" });
+    answer = FAILED;
+    fireEvent.click(update);
+    await screen.findByRole("heading", { level: 1, name: "The app could not read the files" });
+
+    fireEvent.click(screen.getByRole("link", { name: /Org/ }));
+    await screen.findByRole("heading", { level: 1, name: "Org" });
+    const hold = screen.getByRole("region", { name: "Project hold" });
+    expect(hold.textContent).not.toContain("earlier version");
+    fireEvent.click(within(hold).getByRole("link"));
+
+    await screen.findByRole("heading", { level: 1, name: "The app could not read the files" });
+    expect(screen.getByRole("alert").textContent).toContain("seats/a.md changed after this page showed it");
+    expect(screen.queryByRole("button", { name: /^Update/ })).toBeNull();
+    answer = [200, WAITING];
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await screen.findByRole("button", { name: "Update 1 file…" });
+    expect(screen.getByText("Changed since shown")).toBeTruthy();
+  });
+
+  it("hides what the shell read of the files while the held project's files cannot be read", async () => {
+    let answer: readonly [number, unknown] = FAILED;
+    let hold: unknown = HELD;
+    rig(() => hold, () => answer);
+    await screen.findByRole("heading", { level: 1, name: "This project is held" });
+    const outside = () => screen.queryByRole("region", { name: "Config changed on disk" });
+    expect(outside()).toBeNull();
+    answer = [200, NONE];
+    hold = CLEAR;
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await screen.findByRole("heading", { level: 1, name: "Nothing is held" });
+    expect(outside()).toBeNull();
+  });
+
+  it("still shows a change outside the app when the hold cannot be read", async () => {
+    rig(() => null, () => FAILED);
+    await screen.findByRole("heading", { level: 1, name: "Org" });
+    expect(screen.getByRole("region", { name: "Config changed on disk" })).toBeTruthy();
+  });
+
+  it("never says that nothing is held when the hold itself cannot be read", async () => {
+    let hold: unknown = HELD;
+    rig(() => hold, () => FAILED);
+    await screen.findByRole("heading", { level: 1, name: "This project is held" });
+    hold = null;
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await screen.findByRole("heading", { level: 1, name: "The app could not tell whether this project is held" });
+    expect(screen.queryByText(/Nothing is held|grants nothing beyond/)).toBeNull();
+    await screen.findByText("The app still could not read the files. Try again.");
+    hold = HELD;
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await screen.findByRole("heading", { level: 1, name: "This project is held" });
+  });
+});
