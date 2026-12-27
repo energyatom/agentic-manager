@@ -599,7 +599,19 @@ def step(mode):
     for name in os.listdir(d):
         try:
             # The ledger and the pin are never pruned (review of 2834cc9).
-            if name not in ("ledger", "main") and time.time() - os.path.getmtime(os.path.join(d, name)) > 2 * TTL:
+            if name in ("ledger", "main"):
+                continue
+            # A start record of a gate that is still running (its git process is alive) is never pruned:
+            # a gate can take longer than 2 * TTL, and deleting its record makes its own stamp fail.
+            if name.startswith("run-") and name.endswith(".start"):
+                try:
+                    os.kill(int(name[len("run-"):-len(".start")]), 0)
+                    continue
+                except (ValueError, ProcessLookupError):
+                    pass
+                except PermissionError:
+                    continue
+            if time.time() - os.path.getmtime(os.path.join(d, name)) > 2 * TTL:
                 os.unlink(os.path.join(d, name))
         except OSError:
             pass

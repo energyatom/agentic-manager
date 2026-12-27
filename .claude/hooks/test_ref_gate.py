@@ -98,7 +98,16 @@ class RefGate(unittest.TestCase):
         self.ok("switch", "-q", "-c", "story/x")
 
     def tearDown(self):
-        self.tmp.cleanup()
+        # A background git process (maintenance, gc) may still be writing into the temporary
+        # repository while it is deleted ("Directory not empty"): retry a few times (DR-475).
+        for attempt in range(5):
+            try:
+                self.tmp.cleanup()
+                break
+            except OSError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.5)
 
     # -- helpers ---------------------------------------------------------
 
@@ -712,6 +721,28 @@ class RefGate(unittest.TestCase):
         self.hooks_off("update-ref", "refs/heads/main", permissive)
         err = self.refused("branch", "b9", ref="refs/heads/b9")
         self.assertIn("local main", err)
+
+    def test_the_stamp_step_keeps_the_start_record_of_a_live_gate_and_prunes_a_dead_one(self):
+        # A gate can run longer than 2 * TTL, and every worktree shares this folder: another
+        # gate's stamp step must not delete the start record of a gate whose git process is
+        # still alive (its own stamp would then fail), but an old record of a dead process
+        # is still pruned. A reused pid is accepted: a record whose number a live process
+        # happens to hold is kept until that process ends.
+        d = os.path.join(self.repo, STAMPS)
+        os.makedirs(d, exist_ok=True)
+        gone = subprocess.Popen(["git", "--version"], stdout=subprocess.DEVNULL)
+        gone.wait()
+        live_record = os.path.join(d, "run-%d.start" % os.getpid())
+        dead_record = os.path.join(d, "run-%d.start" % gone.pid)
+        for record in (live_record, dead_record):
+            with open(record, "w") as f:
+                f.write("{}")
+            old = time.time() - 3600
+            os.utime(record, (old, old))
+        self.gated_tip()
+        self.assertTrue(os.path.exists(live_record), "a live gate's start record was pruned")
+        self.assertFalse(os.path.exists(dead_record), "a dead gate's old start record was kept")
+        os.remove(live_record)
 
     def recipe(self, name):
         """A justfile recipe's body, as a shell script."""

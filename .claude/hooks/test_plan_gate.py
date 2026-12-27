@@ -88,7 +88,16 @@ class PlanGate(unittest.TestCase):
         self.git("worktree", "add", "-q", "-b", "story/4-32", self.wt, cwd=self.main)
 
     def tearDown(self):
-        self.tmp.cleanup()
+        # A background git process (maintenance, gc) may still be writing into the temporary
+        # repository while it is deleted ("Directory not empty"): retry a few times (DR-475).
+        for attempt in range(5):
+            try:
+                self.tmp.cleanup()
+                break
+            except OSError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.5)
 
     def git(self, *args, cwd):
         subprocess.run(["git", *args], cwd=cwd, env=self.env, check=True,
