@@ -1,0 +1,302 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Older config files, updated from the app: key screens</title>
+<style>
+/* Governing spine sections: EXPERIENCE.md State Patterns ("Config files from an earlier version" rows), Component Patterns (Config update page), Interaction Primitives, Accessibility Floor; Voice and Tone; DESIGN.md Components (proposal-card diff colours, button-primary, button-secondary, status-pill, privilege-widening confirmation).
+   Spines (DESIGN.md + EXPERIENCE.md) win on any conflict with this mock. Static, offline, no JS.
+   Added 2026-12-27 for epic 5 story 33 (register DR-052). The product name is left out of this file on purpose: the story checks the page's own words. Every colour, size and space below the two token blocks is a variable, named as in web/src/styles/tokens.css. */
+
+.theme{color-scheme:light;--bg:#F5F5F7;--surface:#FFFFFF;--surface-2:#FAFAFB;--sidebar:#ECECEF;--ink:#1D1D1F;--ink-2:#5E5E64;--ink-3:#67676C;
+--hairline:#E2E2E7;--control:#85858B;--accent:#0A63E0;--accent-fill:#0A63E0;--on-accent:#FFFFFF;--accent-soft:#E8F0FD;
+--ok:#1A7F45;--warn:#8A5200;--warn-dot:#B86E00;--warn-fill:#FFF3DC;--err:#B3261E;--err-fill:#FDECEC;--scrim:rgba(0,0,0,0.18);
+--shadow-raised:0 1px 2px rgba(0,0,0,0.06),0 0 0 0.5px rgba(0,0,0,0.06);--shadow-floating:0 8px 28px rgba(0,0,0,0.12),0 0 0 0.5px rgba(0,0,0,0.08);
+--font-text:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI Variable Text",system-ui,sans-serif;
+--font-mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
+--display-size:22px;--display-line:28px;--title-size:17px;--title-line:24px;--body-size:13px;--body-line:20px;--callout-size:12px;--callout-line:16px;--mono-line:18px;--caption-size:11px;--caption-line:16px;--caption-tracking:0.02em;
+--weight-regular:400;--weight-medium:500;--weight-semibold:600;
+--radius-xs:4px;--radius-sm:6px;--radius-md:8px;--radius-lg:10px;--radius-xl:12px;--radius-full:9999px;
+--space-1:4px;--space-2:8px;--space-3:12px;--space-4:16px;--space-5:20px;--space-6:24px;--space-8:32px;
+--sidebar-width:216px;--toolbar-height:48px;--control-height:28px;--hit-target-min:24px;--dot-size:8px;--hairline-width:0.5px;--focus-ring-width:2px;
+--window-width:1280px;--page-width:860px;--dialog-width:440px;
+color:var(--ink);background:var(--bg);font-family:var(--font-text);font-size:var(--body-size);line-height:var(--body-line)}
+.theme.dark{color-scheme:dark;--bg:#161618;--surface:#1E1E21;--surface-2:#252528;--sidebar:#1A1A1C;--ink:#F2F2F5;--ink-2:#A1A1A8;--ink-3:#8E8E95;
+--hairline:#2E2E33;--control:#7A7A83;--accent:#4C94FF;--accent-fill:#2468D6;--on-accent:#FFFFFF;--accent-soft:#1F2A3D;
+--ok:#4CC27E;--warn:#F0B44C;--warn-dot:#F0B44C;--warn-fill:#3A2C12;--err:#FF7B72;--err-fill:#3A1D1D;--scrim:rgba(0,0,0,0.40);
+--shadow-raised:0 0 0 0.5px rgba(255,255,255,0.08);--shadow-floating:0 12px 32px rgba(0,0,0,0.5),0 0 0 0.5px rgba(255,255,255,0.10)}
+
+*{box-sizing:border-box;margin:0;padding:0}
+body{-webkit-font-smoothing:antialiased}
+.sheetpage{padding:var(--space-8)}
+.page-title{font-size:var(--display-size);line-height:var(--display-line);font-weight:var(--weight-semibold)}
+.section-title{font-size:var(--title-size);line-height:var(--title-line);font-weight:var(--weight-semibold);margin-bottom:var(--space-3)}
+.lede{max-width:var(--page-width);margin:var(--space-2) 0 var(--space-6);color:var(--ink-2)}
+.caption{max-width:var(--window-width);margin:var(--space-3) 0 var(--space-8);font-size:var(--callout-size);line-height:var(--callout-line);color:var(--ink-2)}
+.caption b{color:var(--ink)}
+.sub{color:var(--ink-2)}
+.small{font-size:var(--callout-size);line-height:var(--callout-line)}
+.mono{font-family:var(--font-mono);font-size:var(--callout-size);line-height:var(--mono-line);overflow-wrap:anywhere}
+
+/* window: the shell as built (story 5.1), shortened */
+.win{max-width:var(--window-width);border-radius:var(--radius-xl);overflow:hidden;box-shadow:var(--shadow-floating);display:grid;grid-template-columns:var(--sidebar-width) minmax(0,1fr);background:var(--bg);position:relative}
+.side{background:var(--sidebar);border-right:var(--hairline-width) solid var(--hairline);padding:var(--space-3) var(--space-2)}
+.side li{list-style:none;height:var(--control-height);display:flex;align-items:center;padding:0 var(--space-2);border-radius:var(--radius-sm)}
+.bar{height:var(--toolbar-height);display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);padding:0 var(--space-4);border-bottom:var(--hairline-width) solid var(--hairline);background:var(--surface)}
+.bar b{font-weight:var(--weight-semibold)}
+
+/* the page */
+.update{max-width:var(--page-width);padding:var(--space-6);display:flex;flex-direction:column;gap:var(--space-4)}
+.lead{color:var(--ink-2)}
+.lead + .lead{margin-top:var(--space-2)}
+.group{font-size:var(--body-size);line-height:var(--body-line);font-weight:var(--weight-semibold);margin-top:var(--space-2)}
+.files{list-style:none;display:flex;flex-direction:column;gap:var(--space-3)}
+.file{background:var(--surface);border-radius:var(--radius-lg);box-shadow:var(--shadow-raised);padding:var(--space-3) var(--space-4);display:flex;flex-direction:column;gap:var(--space-2)}
+.file-head{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-2);justify-content:space-between}
+.file-name{font-family:var(--font-mono);font-size:var(--callout-size);line-height:var(--mono-line);font-weight:var(--weight-semibold);overflow-wrap:anywhere}
+.versions{font-size:var(--callout-size);line-height:var(--callout-line);color:var(--ink-2);font-variant-numeric:tabular-nums}
+.versions b{color:var(--ink);font-weight:var(--weight-semibold)}
+.pill{display:inline-flex;align-items:center;min-height:var(--space-5);padding:0 var(--space-2);border-radius:var(--radius-full);font-size:var(--caption-size);line-height:var(--caption-line);font-weight:var(--weight-medium);background:var(--warn-fill);color:var(--warn)}
+.pill.err{background:var(--err-fill);color:var(--err)}
+.notes{list-style:none;display:flex;flex-direction:column;gap:var(--space-1)}
+.notes li{border-left:var(--focus-ring-width) solid var(--warn-dot);padding-left:var(--space-2);overflow-wrap:anywhere}
+.notes b{font-weight:var(--weight-semibold)}
+.file summary{display:flex;align-items:center;gap:var(--space-1);min-height:var(--hit-target-min);width:fit-content;font-size:var(--callout-size);line-height:var(--callout-line);color:var(--ink-2);cursor:default;list-style:none}
+.file summary::-webkit-details-marker{display:none}
+.file summary::before{content:"▸";content:"▸" / ""}
+.file details[open] summary::before{content:"▾";content:"▾" / ""}
+.diff{background:var(--surface-2);border-radius:var(--radius-md);box-shadow:inset 0 0 0 var(--hairline-width) var(--hairline);padding:var(--space-2) var(--space-3);font-family:var(--font-mono);font-size:var(--callout-size);line-height:var(--mono-line)}
+.diff > *{display:block;white-space:pre-wrap;overflow-wrap:anywhere;text-decoration:none}
+.diff del{color:var(--err)}
+.diff ins{color:var(--ok)}
+.diff .at{color:var(--ink-3)}
+.foot{position:sticky;bottom:0;background:var(--surface);border-top:var(--hairline-width) solid var(--hairline);padding:var(--space-3) var(--space-6);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-3)}
+
+.btn{display:inline-flex;align-items:center;gap:var(--space-2);min-height:var(--control-height);padding:0 var(--space-3);border:0;border-radius:var(--radius-sm);font-family:inherit;font-size:var(--body-size);line-height:var(--body-line);font-weight:var(--weight-medium);background:var(--surface);color:var(--ink);box-shadow:inset 0 0 0 var(--hairline-width) var(--control)}
+.btn.pri{background:var(--accent-fill);color:var(--on-accent);box-shadow:none}
+.btn:focus-visible,.file summary:focus-visible,.btn.focused{outline:var(--focus-ring-width) solid var(--accent);outline-offset:var(--focus-ring-width)}
+.key{font-size:var(--caption-size);line-height:var(--caption-line)}
+
+.alert,.banner{background:var(--surface-2);color:var(--ink);border-left:var(--focus-ring-width) solid var(--warn-dot);border-radius:var(--radius-xs);padding:var(--space-3) var(--space-4)}
+.alert.failed{border-left-color:var(--err)}
+.banner a{color:var(--accent);font-weight:var(--weight-semibold)}
+.toast{background:var(--ink);color:var(--surface);border-radius:var(--radius-md);padding:var(--space-2) var(--space-3);font-size:var(--callout-size);line-height:var(--callout-line);width:fit-content}
+
+.stage{background:var(--scrim);border-radius:var(--radius-xl);padding:var(--space-8);width:fit-content;max-width:100%}
+.dialog{width:var(--dialog-width);max-width:100%;background:var(--surface);border-radius:var(--radius-xl);box-shadow:var(--shadow-floating);padding:var(--space-5);display:flex;flex-direction:column;gap:var(--space-3)}
+.dialog-title{font-size:var(--title-size);line-height:var(--title-line);font-weight:var(--weight-semibold)}
+.dialog ul{padding-left:var(--space-5);display:flex;flex-direction:column;gap:var(--space-1)}
+.actions{display:flex;flex-wrap:wrap;justify-content:space-between;gap:var(--space-2);margin-top:var(--space-2)}
+.states{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,var(--dialog-width)),1fr));gap:var(--space-4);max-width:var(--window-width)}
+.state{background:var(--surface);border-radius:var(--radius-xl);box-shadow:var(--shadow-raised);padding:var(--space-4);display:flex;flex-direction:column;gap:var(--space-3);align-items:flex-start}
+.state > .file,.state > .files{width:100%}
+.state-name{font-size:var(--caption-size);line-height:var(--caption-line);font-weight:var(--weight-semibold);letter-spacing:var(--caption-tracking);color:var(--ink-3)}
+.keys{border-collapse:collapse;max-width:var(--page-width);background:var(--surface);border-radius:var(--radius-lg);box-shadow:var(--shadow-raised)}
+.keys th,.keys td{text-align:left;vertical-align:top;padding:var(--space-2) var(--space-4);border-bottom:var(--hairline-width) solid var(--hairline)}
+.keys th{font-weight:var(--weight-semibold)}
+</style></head><body>
+<main>
+<div class="theme sheetpage">
+<h1 class="page-title">Older config files, updated from the app</h1>
+<p class="lede">The held-project page when a project's config files were written for an earlier version of the app. The person reads what changes in each file, then accepts all of it or none of it. Nothing runs until they do.</p>
+
+<section aria-labelledby="s1">
+<h2 class="section-title" id="s1">1 · Ready to update</h2>
+<div class="win">
+<div class="side"><ul><li>Org</li><li>Inbox</li><li>Runs</li><li>Workflows</li><li>Tables</li><li>Connectors</li><li>Dashboards</li><li>Models &amp; Costs</li><li>Settings</li></ul></div>
+<div>
+<div class="bar"><b>Company A</b><span class="sub">Held · nothing runs</span></div>
+<div class="update">
+<h3 class="page-title">This project's files need an update</h3>
+<div>
+<p class="lead">4 config files were written for an earlier version of the app. Nothing runs, on its own or by hand, until you accept the update below. All 4 files are updated together; if one cannot be written, the app puts the others back.</p>
+<p class="lead">This updates the files' version. It does not approve anything new: whatever the updated files newly allow still waits for your review before anything runs.</p>
+<p class="lead">Comments in these files (text after a #) are not kept. The changes show each one that goes.</p>
+</div>
+<h4 class="group">4 files · 2 with a note</h4>
+<ul class="files">
+<li class="file"><div class="file-head"><span class="file-name">company.yaml</span><span class="versions">Version <b>1</b> now · <b>2</b> after</span></div>
+<details open><summary>Changes in company.yaml</summary><div class="diff"><span class="at">@@ -1,4 +1,4 @@</span><del>-schema_version: 1</del><ins>+schema_version: 2</ins><span> name: Company A</span><span> currency: INR</span><span> timezone: Asia/Kolkata</span></div></details></li>
+<li class="file"><div class="file-head"><span class="file-name">seats/d1-e1.md</span><span class="versions">Version <b>1</b> now · <b>2</b> after</span></div>
+<details><summary>Changes in seats/d1-e1.md</summary><div class="diff"><del>-schema_version: 1</del><ins>+schema_version: 2</ins></div></details></li>
+<li class="file"><div class="file-head"><span class="file-name">seats/d1-e2.md</span><span class="versions">Version <b>1</b> now · <b>2</b> after</span></div>
+<ul class="notes"><li><b>Note.</b> Copies site-b.example, site-g.example from tools.yaml egress_hosts into allowed_hosts, because this seat can fetch.</li></ul>
+<details open><summary>Changes in seats/d1-e2.md</summary><div class="diff"><span class="at">@@ -1,5 +1,5 @@</span><span> ---</span><del>-schema_version: 1</del><ins>+schema_version: 2</ins><span> name: D1-E2</span><span> role: Researcher</span><span> team: d1</span><span class="at">@@ -31,3 +31,6 @@</span><span>   - web_search</span><span>   - read_website</span><span>   - read_url</span><ins>+allowed_hosts:</ins><ins>+  - site-b.example</ins><ins>+  - site-g.example</ins></div></details></li>
+<li class="file"><div class="file-head"><span class="file-name">tools.yaml</span><span class="versions">Version <b>1</b> now · <b>2</b> after</span></div>
+<ul class="notes"><li><b>Note.</b> The egress_hosts entry 'http://site-c.example/feed' was dropped: a host is a name only, with no scheme or path. Add the host name to a seat's allowed_hosts by hand if a seat needs it.</li></ul>
+<details open><summary>Changes in tools.yaml</summary><div class="diff"><span class="at">@@ -1,8 +1,3 @@</span><del>-schema_version: 1</del><del>-# sites the researchers use</del><del>-egress_hosts:</del><del>-  - site-b.example</del><del>-  - site-g.example</del><del>-  - http://site-c.example/feed</del><ins>+schema_version: 2</ins><span> search:</span><span>   provider: builtin</span></div></details></li>
+</ul>
+</div>
+<div class="foot"><span class="small sub">Leaving this page changes nothing. The project stays held.</span><button type="button" class="btn" aria-haspopup="dialog">Update 4 files…</button></div>
+</div></div>
+<p class="caption"><b>1 · Ready to update.</b> Every waiting file is listed by path, with its version now and after, its notes and its diff. Notes always show, above the diff, so a dropped entry or a host a seat gains is never behind a fold. Each diff opens with the page; one the person has closed (seats/d1-e1.md here) keeps its path, versions and notes in view. Removed lines carry a minus and added lines a plus, so colour is never the only signal. Long lines wrap; the page never scrolls sideways. There is one action, in a foot that stays in view, and it is secondary: the page chooses nothing for the person. File text, diffs and notes are drawn as text only, never as markup.</p>
+</section>
+
+<section aria-labelledby="s2">
+<h2 class="section-title" id="s2">2 · The confirmation</h2>
+<div class="stage"><div class="dialog" role="dialog" aria-labelledby="d1-t" aria-describedby="d1-b">
+<h3 class="dialog-title" id="d1-t">Update 4 files?</h3>
+<div id="d1-b"><p>These 4 are updated together. If one cannot be written, the app puts the others back.</p>
+<ul class="mono"><li>company.yaml</li><li>seats/d1-e1.md</li><li>seats/d1-e2.md</li><li>tools.yaml</li></ul></div>
+<p class="sub">Each file gets its own History entry, made by you. Anything the updated files newly allow still waits for your review, and nothing runs before that.</p>
+<div class="actions"><button type="button" class="btn pri focused">Keep files as they are <span class="key" aria-hidden="true">↩</span></button><button type="button" class="btn">Update 4 files</button></div>
+</div></div>
+<p class="caption"><b>2 · The confirmation.</b> Keep files as they are is primary, has focus when the dialog opens, and is what Return and Esc do: no file is written, the project stays held, and focus goes back to Update 4 files… with the line "Nothing changed. The project stays held." Update 4 files is secondary; it works by pointer, or by Tab to it and then Return or Space. It accepts exactly the changes that were on the page, nothing newer. While the files are being written both buttons wait and the button reads "Updating…".</p>
+</section>
+
+<section aria-labelledby="s3">
+<h2 class="section-title" id="s3">3 · A file must be fixed first</h2>
+<div class="win">
+<div class="side"><ul><li>Org</li><li>Inbox</li><li>Runs</li><li>Workflows</li><li>Tables</li><li>Connectors</li><li>Dashboards</li><li>Models &amp; Costs</li><li>Settings</li></ul></div>
+<div>
+<div class="bar"><b>Company A</b><span class="sub">Held · nothing runs</span></div>
+<div class="update">
+<h3 class="page-title">3 files need you before the update</h3>
+<p class="lead">This project's config files were written for an earlier version of the app. They are updated together, so all of them wait until the files below are fixed. Nothing has been changed, and nothing runs.</p>
+<h4 class="group">Fix these first</h4>
+<ul class="files">
+<li class="file"><div class="file-head"><span class="file-name">seats/d1-e3.md</span><span class="pill">Needs you</span></div>
+<p>This file holds what looks like a key or a password, so its changes are not shown here. Open the file in a text editor, remove the value and save. Keys belong in Models &amp; Costs, which keeps them in this Mac's keychain, never in a file.</p></li>
+<li class="file"><div class="file-head"><span class="file-name">tools.yaml</span><span class="pill">Needs you</span></div>
+<p>This is a link to a file kept somewhere else, and the app does not write through links. Put the file itself here in place of the link.</p></li>
+<li class="file"><div class="file-head"><span class="file-name">seats/d2-e1.md</span><span class="pill">Needs you</span></div>
+<p>The app cannot update this file as it is: its allowed_hosts holds text, not a list. Open the file in a text editor, make allowed_hosts a list of host names and save.</p></li>
+</ul>
+<h4 class="group">Waiting with them · 1 file</h4>
+<ul class="files">
+<li class="file"><div class="file-head"><span class="file-name">company.yaml</span><span class="versions">Version <b>1</b> now · <b>2</b> after</span></div>
+<details><summary>Changes in company.yaml</summary><div class="diff"><del>-schema_version: 1</del><ins>+schema_version: 2</ins></div></details></li>
+</ul>
+</div>
+<div class="foot"><span class="small sub">Fix the files, then check again. Checking changes nothing.</span><button type="button" class="btn">Check again</button></div>
+</div></div>
+<p class="caption"><b>3 · Blocked.</b> Each blocked file is named with why and what to do. A value that looks like a key is never shown: not the value, not part of it, not its line, and no diff. For a linked folder the sentence names the folder ("seats is a link to a folder kept somewhere else… Put the folder itself here in place of the link."). There is no update button in this state, not even a disabled one; Check again only reads the files again. With one file the title reads "1 file needs you before the update". When nothing is blocked any more the page becomes section 1; if nothing has changed, a line reads "Checked just now. Nothing has changed."</p>
+</section>
+
+<section aria-labelledby="s4">
+<h2 class="section-title" id="s4">4 · A file the app cannot update</h2>
+<div class="states">
+<div class="state"><h3 class="state-name">Beside files that can be updated: last on the page of section 1</h3>
+<h4 class="group">The app cannot update this file</h4>
+<div class="file"><div class="file-head"><span class="file-name">workflows/flow-f3.yaml</span><span class="pill err">Version 0 · too old</span></div><p>This version of the app has no update from version 0. The file stays as it is and stays an error after the other files are updated. Rewrite it by hand at version 2, with another workflow file as a guide. Nothing runs until then.</p></div>
+<button type="button" class="btn" aria-haspopup="dialog">Update 4 files…</button></div>
+<div class="state"><h3 class="state-name">After the others are updated, or when it is the only one</h3>
+<h4 class="page-title">1 file cannot be updated by the app</h4>
+<p class="lead">Nothing runs until it is rewritten by hand.</p>
+<div class="file"><div class="file-head"><span class="file-name">workflows/flow-f3.yaml</span><span class="pill err">Version 0 · too old</span></div><p>This version of the app has no update from version 0. Rewrite the file by hand at version 2, with another workflow file as a guide, and save it.</p></div>
+<button type="button" class="btn">Check again</button></div>
+</div>
+<p class="caption"><b>4 · No way to update.</b> The file is named and never counted in "Update 4 files…". The other files can still be accepted, and the confirmation adds one line: "workflows/flow-f3.yaml is not part of this and still needs you."</p>
+</section>
+
+<section aria-labelledby="s5">
+<h2 class="section-title" id="s5">5 · What can happen next</h2>
+<div class="states">
+<div class="state"><h3 class="state-name">Refused: a file changed since it was shown</h3>
+<div class="alert" role="alert">seats/d1-e2.md changed after this page showed it. Nothing was written. The files below are shown as they are now; read them again before you update.</div>
+<div class="file"><div class="file-head"><span class="file-name">seats/d1-e2.md</span><span class="pill">Changed since shown</span><span class="versions">Version <b>1</b> now · <b>2</b> after</span></div>
+<ul class="notes"><li><b>Note.</b> Copies site-b.example from tools.yaml egress_hosts into allowed_hosts, because this seat can fetch.</li></ul></div>
+<button type="button" class="btn" aria-haspopup="dialog">Update 4 files…</button></div>
+<div class="state"><h3 class="state-name">The update did not finish, and every file was put back</h3>
+<div class="alert failed" role="alert">The update did not go through. Every file is as it was. tools.yaml could not be written: the disk is full.</div>
+<p class="sub">The page keeps the same files and the same action, so the person can try again.</p>
+<button type="button" class="btn" aria-haspopup="dialog">Update 4 files…</button></div>
+<div class="state"><h3 class="state-name">The update did not finish, and some files could not be put back (5 files here)</h3>
+<div class="alert failed" role="alert">The update did not go through, and 3 files were not put back. workflows/flow-f1.yaml could not be written: the disk is full. The project is still held, and nothing runs.</div>
+<h4 class="group">Not put back · 3 files</h4>
+<ul class="files">
+<li class="file"><div class="file-head"><span class="file-name">seats/d1-e2.md</span><span class="pill">Left at version 2</span></div><p>The disk refused the write. The file holds the update you accepted, and nothing else.</p></li>
+<li class="file"><div class="file-head"><span class="file-name">seats/d1-e1.md</span><span class="pill">Left at version 2</span></div><p>Putting back stopped at seats/d1-e2.md, before reaching this file. It holds the update you accepted.</p></li>
+<li class="file"><div class="file-head"><span class="file-name">company.yaml</span><span class="pill">Left at version 2</span></div><p>Putting back stopped at seats/d1-e2.md, before reaching this file. It holds the update you accepted.</p></li>
+</ul>
+<h4 class="group">What you can do</h4>
+<p>It is safe to leave everything as it is. When you are ready, make room on the disk, read the files that are left (their changes may differ now) and update them. History shows every change the app made.</p>
+<h4 class="group">Still to update · 2 files</h4>
+<p class="mono">tools.yaml, workflows/flow-f1.yaml</p>
+<button type="button" class="btn" aria-haspopup="dialog">Update 2 files…</button></div>
+<div class="state"><h3 class="state-name">The same, when the first file not put back was saved meanwhile</h3>
+<div class="file"><div class="file-head"><span class="file-name">seats/d1-e2.md</span><span class="pill">Kept as saved</span></div><p>Someone saved this file while the update was running. The app never writes over that, so the file is as they saved it. Open it and check that it says what you want.</p></div>
+<p class="sub">The files after it are left at version 2, in the same words, because putting back stopped before reaching them.</p></div>
+<div class="state"><h3 class="state-name">Opened again after the app closed part-way</h3>
+<h4 class="page-title">This project's files need an update</h4>
+<p class="lead">Some of this project's files are already updated. The 2 below are left. Nothing runs until you accept them.</p>
+<ul class="files">
+<li class="file"><div class="file-head"><span class="file-name">seats/d1-e2.md</span><span class="versions">Version <b>1</b> now · <b>2</b> after</span></div></li>
+<li class="file"><div class="file-head"><span class="file-name">tools.yaml</span><span class="versions">Version <b>1</b> now · <b>2</b> after</span></div></li>
+</ul>
+<button type="button" class="btn" aria-haspopup="dialog">Update 2 files…</button></div>
+<div class="state"><h3 class="state-name">Updated, nothing newly allowed: the org chart opens</h3>
+<div class="toast" role="status">4 files updated. The project is no longer held.</div>
+<p class="sub">History shows one entry for each file, made by you.</p></div>
+<div class="state"><h3 class="state-name">Updated, something newly allowed: still held</h3>
+<p role="status">4 files updated. The project is still held.</p>
+<h4 class="page-title">This project is held</h4>
+<p class="lead">What it may do now goes beyond what you approved on this Mac. Nothing runs on its own or by hand until you review it.</p>
+<div class="file"><p>D1-E2 may read pages from site-g.example.</p></div>
+<div class="actions"><button type="button" class="btn pri">Keep current access</button><button type="button" class="btn" aria-haspopup="dialog">Review 1 change…</button></div></div>
+<div class="state"><h3 class="state-name">Banner on every other page while the update waits</h3>
+<div class="banner"><b>This project is held.</b> Its files are from an earlier version of the app. Nothing runs until they are updated. <a href="#s1">See the update…</a></div></div>
+</div>
+<p class="caption"><b>5 · What can happen next.</b> A refusal writes nothing, moves focus to its message and shows the files as they are now; the old yes is spent, so the person opens the confirmation again. The changed file may be one the page did not list (a Source file the update reads, for example); the message still names it. "Every file is as it was" is said only when every file was put back. Otherwise the message counts the files that were not, and each is named with why and how it stands now. Files are put back in the reverse of the order they were written, and putting back stops at the first one it cannot put back: that file comes first in the list, then the ones never reached. The files that are left follow with their notes and diffs, read afresh, as in section 1 (shortened to their names here). After the app closed part-way the page is section 1 with only the files that are left and one more line in the lead. When the updated project allows something new, the held-project page and its two-step confirmation take over in the same window, unchanged: accepting the update never stands in for that review.</p>
+</section>
+</div>
+
+<div class="theme dark sheetpage">
+<section aria-labelledby="s6">
+<h2 class="section-title" id="s6">6 · Dark</h2>
+<div class="win">
+<div class="side"><ul><li>Org</li><li>Inbox</li><li>Runs</li><li>Workflows</li><li>Tables</li><li>Connectors</li><li>Dashboards</li><li>Models &amp; Costs</li><li>Settings</li></ul></div>
+<div>
+<div class="bar"><b>Company A</b><span class="sub">Held · nothing runs</span></div>
+<div class="update">
+<h3 class="page-title">This project's files need an update</h3>
+<div><p class="lead">1 config file was written for an earlier version of the app. Nothing runs, on its own or by hand, until you accept the update below.</p>
+<p class="lead">This updates the file's version. It does not approve anything new: whatever the updated file newly allows still waits for your review before anything runs.</p>
+<p class="lead">Comments in this file (text after a #) are not kept. The changes show each one that goes.</p></div>
+<h4 class="group">1 file · 1 with a note</h4>
+<ul class="files"><li class="file"><div class="file-head"><span class="file-name">tools.yaml</span><span class="versions">Version <b>1</b> now · <b>2</b> after</span></div>
+<ul class="notes"><li><b>Note.</b> No seat can fetch, so site-b.example reached no seat.</li></ul>
+<details open><summary>Changes in tools.yaml</summary><div class="diff"><span class="at">@@ -1,5 +1,3 @@</span><del>-schema_version: 1</del><del>-egress_hosts:</del><del>-  - site-b.example</del><ins>+schema_version: 2</ins><span> search:</span><span>   provider: builtin</span></div></details></li></ul>
+</div>
+<div class="foot"><span class="small sub">Leaving this page changes nothing. The project stays held.</span><button type="button" class="btn" aria-haspopup="dialog">Update 1 file…</button></div>
+</div></div>
+<p class="caption"><b>6 · Dark.</b> The same page with one file, then the confirmation and the other states. With one file the words are singular.</p>
+<div class="states">
+<div class="stage"><div class="dialog" role="dialog" aria-labelledby="d2-t" aria-describedby="d2-b">
+<h3 class="dialog-title" id="d2-t">Update 1 file?</h3>
+<ul class="mono" id="d2-b"><li>tools.yaml</li></ul>
+<p class="sub">It gets a History entry, made by you. Anything the updated file newly allows still waits for your review, and nothing runs before that.</p>
+<div class="actions"><button type="button" class="btn pri focused">Keep file as it is <span class="key" aria-hidden="true">↩</span></button><button type="button" class="btn">Update 1 file</button></div></div></div>
+<div class="state"><h3 class="state-name">Blocked, cannot be updated, refused</h3>
+<div class="file"><div class="file-head"><span class="file-name">seats/d1-e3.md</span><span class="pill">Needs you</span></div><p>This file holds what looks like a key or a password, so its changes are not shown here. Open the file in a text editor, remove the value and save.</p></div>
+<div class="file"><div class="file-head"><span class="file-name">workflows/flow-f3.yaml</span><span class="pill err">Version 0 · too old</span></div><p>This version of the app has no update from version 0. Rewrite the file by hand at version 2.</p></div>
+<div class="alert" role="alert">tools.yaml changed after this page showed it. Nothing was written. The files below are shown as they are now; read them again before you update.</div>
+<div class="banner"><b>This project is held.</b> Its files are from an earlier version of the app. Nothing runs until they are updated. <a href="#s6">See the update…</a></div></div>
+<div class="state"><h3 class="state-name">Some files could not be put back</h3>
+<div class="alert failed" role="alert">The update did not go through, and 2 files were not put back. tools.yaml could not be written: the disk is full. The project is still held, and nothing runs.</div>
+<h4 class="group">Not put back · 2 files</h4>
+<div class="file"><div class="file-head"><span class="file-name">seats/d1-e1.md</span><span class="pill">Kept as saved</span></div><p>Someone saved this file while the update was running. The app never writes over that, so the file is as they saved it. Open it and check that it says what you want.</p></div>
+<div class="file"><div class="file-head"><span class="file-name">company.yaml</span><span class="pill">Left at version 2</span></div><p>Putting back stopped at seats/d1-e1.md, before reaching this file. It holds the update you accepted.</p></div>
+<h4 class="group">What you can do</h4>
+<p>It is safe to leave everything as it is. When you are ready, make room on the disk, read the files that are left (their changes may differ now) and update them. History shows every change the app made.</p>
+<h4 class="group">Still to update · 2 files</h4>
+<p class="mono">seats/d1-e2.md, tools.yaml</p>
+<button type="button" class="btn" aria-haspopup="dialog">Update 2 files…</button></div>
+</div>
+</section>
+</div>
+
+<div class="theme sheetpage">
+<section aria-labelledby="s7">
+<h2 class="section-title" id="s7">7 · By keyboard alone</h2>
+<table class="keys"><thead><tr><th scope="col">Where</th><th scope="col">Key</th><th scope="col">What happens</th></tr></thead><tbody>
+<tr><td>Page opens</td><td>None</td><td>Focus is on the page heading. Return does nothing here.</td></tr>
+<tr><td>Page</td><td>Tab, ⇧Tab</td><td>Each file's Changes in turn, then Update 4 files… (or Check again).</td></tr>
+<tr><td>Changes in a file</td><td>Return or Space</td><td>Closes or opens that diff.</td></tr>
+<tr><td>Update 4 files…</td><td>Return or Space</td><td>Opens the confirmation, with focus on Keep files as they are.</td></tr>
+<tr><td>Confirmation</td><td>Return or Esc</td><td>Keeps the files as they are. Focus goes back to Update 4 files….</td></tr>
+<tr><td>Confirmation</td><td>Tab, then Return or Space</td><td>Update 4 files has focus and is pressed. Tab stays inside the dialog.</td></tr>
+<tr><td>After a refusal, or an update that did not finish</td><td>None</td><td>Focus is on the message, above the files as they are now. Return does nothing here.</td></tr>
+<tr><td>Some files could not be put back</td><td>Tab</td><td>From the message to each remaining file's Changes, then Update 2 files…. The files that were not put back are text, read in order.</td></tr>
+</tbody></table>
+<p class="caption"><b>7 · By keyboard alone.</b> No single-key shortcut accepts the update.</p>
+</section>
+</div>
+</main>
+</body></html>
