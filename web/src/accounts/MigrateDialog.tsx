@@ -12,7 +12,7 @@ import type { RenameAccountBody } from "../api/generated/RenameAccountBody";
 import { UNREACHABLE } from "../api/session";
 import type { TokenWaiter } from "../confirm/confirm";
 import { AccountDialog, useClosed } from "./AccountDialog";
-import { ask, CHANGED, type Clash, clashesIn, confirm, errorWords, MIGRATE_PATH, same } from "./calls";
+import { ask, CHANGED, type Clash, clashesIn, confirm, dialogWords, MIGRATE_PATH, same } from "./calls";
 import { TypedField } from "./KeyFields";
 
 export interface MigrateDialogProps {
@@ -77,7 +77,7 @@ export function MigrateDialog({ api, waiter, rollback, onClose, onDone, onRefuse
       const found = clashesIn(answer.error);
       setNeeded(found.length > 0);
       setClashes((known) => [...known.filter((c) => !found.some((f) => f.id === c.id)), ...found]);
-      const words = errorWords(answer.error);
+      const words = dialogWords(answer.error);
       setError((said) => {
         if (said === null) return words;
         return said.includes(words) ? said : `${said} ${words}`;
@@ -122,7 +122,7 @@ export function MigrateDialog({ api, waiter, rollback, onClose, onDone, onRefuse
       setError(CHANGED);
     } else {
       const lost = answer.error.code === UNREACHABLE.code;
-      const words = lost ? `${errorWords(answer.error)} ${MAYBE_DONE}` : errorWords(answer.error);
+      const words = lost ? `${dialogWords(answer.error)} ${MAYBE_DONE}` : dialogWords(answer.error);
       onRefused(words);
       if (closed.aborted) return;
       setError(words);

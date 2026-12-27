@@ -2,7 +2,7 @@
 // Story 5.16: the first-run wizard with a fake server and the test's clock:
 // which screen the status asks for, what step 1 sends and keeps, and when
 // step 2 looks again, moves on by itself, or only turns Continue on.
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountCardDto } from "../api/generated/AccountCardDto";
 import type { ProjectStatusDto } from "../api/generated/ProjectStatusDto";
@@ -332,6 +332,27 @@ describe("step 2", () => {
     cleanup();
     await pass(LOOK_AGAIN_MS * 3);
     expect(asked(gets, "/api/v1/accounts")).toBe(before + 1);
+  });
+
+  // Story 5.30 (DR-468): the Account dialog the wizard opens names no tool either.
+  it("shows the Add Account dialog's lost connection in plain words, with no terminal or command", async () => {
+    const { server } = rig(AT_TWO);
+    await settle();
+    await press(/Add a key later/);
+    await press("Add API key");
+    const dialog = screen.getByRole("dialog", { name: "Add an Account" });
+    fireEvent.change(within(dialog).getByLabelText("Provider"), { target: { value: "anthropic" } });
+    fireEvent.change(within(dialog).getByLabelText("Id"), { target: { value: "cloud" } });
+    server.posts["/api/v1/accounts/add"] = () => {
+      throw new TypeError("failed to fetch");
+    };
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Continue" }));
+    });
+    await settle();
+    const text = within(dialog).getByRole("alert").textContent;
+    expect(text).toMatch(/not answering.*open the app again.*reload this page/i);
+    for (const word of ["agentic ", "terminal", "command"]) expect(text.toLowerCase()).not.toContain(word);
   });
 
   it("says every state in its own words, never the card's", async () => {

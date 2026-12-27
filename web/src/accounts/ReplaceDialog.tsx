@@ -12,7 +12,7 @@ import type { AccountIssuedDto } from "../api/generated/AccountIssuedDto";
 import { UNREACHABLE } from "../api/session";
 import type { TokenWaiter } from "../confirm/confirm";
 import { AccountDialog, useClosed } from "./AccountDialog";
-import { ask, CHANGED, confirm, errorWords, REPLACE_PATH, same } from "./calls";
+import { ask, CHANGED, confirm, dialogWords, REPLACE_PATH, same } from "./calls";
 import { KeyFields, TypedField, type Unusual } from "./KeyFields";
 
 export interface ReplaceDialogProps {
@@ -77,7 +77,7 @@ export function ReplaceDialog({ api, waiter, card, onClose, onDone, onRefused }:
       if (answer.kind === "asked") return show(answer.issued);
       read.current = null;
       setShown(null);
-      const words = errorWords(answer.error);
+      const words = dialogWords(answer.error);
       setError((said) => {
         if (said === null) return words;
         return said.includes(words) ? said : `${said} ${words}`;
@@ -124,7 +124,7 @@ export function ReplaceDialog({ api, waiter, card, onClose, onDone, onRefused }:
       setError(CHANGED);
     } else {
       const lost = answer.error.code === UNREACHABLE.code;
-      const words = lost ? `${errorWords(answer.error)} ${MAYBE_DONE}` : errorWords(answer.error);
+      const words = lost ? `${dialogWords(answer.error)} ${MAYBE_DONE}` : dialogWords(answer.error);
       onRefused(words);
       if (closed.aborted) return;
       setError(words);
