@@ -144,6 +144,7 @@ async function runTest(sheet: Locator) {
 async function addCloud(page: Page) {
   await picker(page).getByRole("button", { name: "Add Account…" }).click();
   const dialog = page.getByRole("dialog", { name: "Add an Account" });
+  await expect(dialog.getByRole("combobox", { name: "Provider" }), "no provider is chosen").toHaveValue("");
   await dialog.getByRole("combobox", { name: "Provider" }).selectOption({ label: "Anthropic" });
   await dialog.getByRole("textbox", { name: "Id" }).fill("cloud");
   await dialog.getByRole("button", { name: "Continue" }).click();

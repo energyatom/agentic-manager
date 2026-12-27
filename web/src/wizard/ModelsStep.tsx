@@ -13,7 +13,7 @@
 // A card's own words from the server may name other tools of the app, so this
 // step says each state in its own words.
 import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
-import { AddDialog } from "../accounts/AddDialog";
+import { AddDialog, type StartProvider } from "../accounts/AddDialog";
 import { ACCOUNTS_PATH, healthPath } from "../accounts/calls";
 import type { Api } from "../api/client";
 import type { AccountCardDto } from "../api/generated/AccountCardDto";
@@ -168,6 +168,8 @@ export function ModelsStep({ api, waiter, builtIn, onStatus }: ModelsStepProps) 
   const [note, setNote] = useState("");
   const [later, setLater] = useState(false);
   const [adding, setAdding] = useState(false);
+  /** What the button that opened the dialog names; Add API key names none. */
+  const [startProvider, setStartProvider] = useState<StartProvider>();
   /** Counts the answers, so the next look waits for the last one. */
   const [looks, setLooks] = useState(0);
   const latest = useRef(0);
@@ -237,9 +239,10 @@ export function ModelsStep({ api, waiter, builtIn, onStatus }: ModelsStepProps) 
     moveOn.current = true;
     void look();
   };
-  const add = () => {
+  const add = (provider?: StartProvider) => {
     moveOn.current = false;
     setNote("");
+    setStartProvider(provider);
     setAdding(true);
   };
   const close = useCallback(() => setAdding(false), []);
@@ -302,10 +305,10 @@ export function ModelsStep({ api, waiter, builtIn, onStatus }: ModelsStepProps) 
           </button>
           {later && (
             <div className="account-actions">
-              <button type="button" className="button-secondary" onClick={add}>
+              <button type="button" className="button-secondary" onClick={() => add()}>
                 Add API key
               </button>
-              <button type="button" className="button-secondary" onClick={add}>
+              <button type="button" className="button-secondary" onClick={() => add("openai-compatible")}>
                 + OpenAI-compatible URL
               </button>
             </div>
@@ -328,7 +331,9 @@ export function ModelsStep({ api, waiter, builtIn, onStatus }: ModelsStepProps) 
           </button>
         </div>
       </div>
-      {adding && <AddDialog api={api} waiter={waiter} onClose={close} onDone={added} />}
+      {adding && (
+        <AddDialog api={api} waiter={waiter} startProvider={startProvider} onClose={close} onDone={added} />
+      )}
     </>
   );
 }

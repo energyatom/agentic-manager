@@ -394,11 +394,16 @@ test.describe("Ollama with no model", () => {
 
 // --------------------------------------------------------------- a key, later
 
+const COMPATIBLE_ROW = "+ OpenAI-compatible URL";
+
 async function openAdd(page: Page, row: string): Promise<Locator> {
   await page.getByRole("button", { name: /Add a key later/ }).click();
   await page.getByRole("button", { name: row }).click();
   const dialog = addDialog(page);
-  await expect(dialog.getByRole("combobox", { name: "Provider" }), "no provider is chosen").toHaveValue("");
+  // Story 5.31: only the row that names a provider has it chosen (RULE-20).
+  await expect(dialog.getByRole("combobox", { name: "Provider" }), `${row}: the provider`).toHaveValue(
+    row === COMPATIBLE_ROW ? "openai-compatible" : "",
+  );
   return dialog;
 }
 
@@ -457,7 +462,6 @@ test.describe("an OpenAI-compatible URL", () => {
     await toModels(page, served);
     const dialog = await openAdd(page, "+ OpenAI-compatible URL");
     const describe = async (id: string, url: string) => {
-      await dialog.getByRole("combobox", { name: "Provider" }).selectOption({ label: "OpenAI-compatible" });
       await dialog.getByRole("textbox", { name: "Id" }).fill(id);
       await dialog.getByRole("textbox", { name: "Server URL" }).fill(url);
     };
@@ -486,7 +490,6 @@ test.describe("an OpenAI-compatible URL", () => {
     served.answer({});
     await toModels(page, served);
     const dialog = await openAdd(page, "+ OpenAI-compatible URL");
-    await dialog.getByRole("combobox", { name: "Provider" }).selectOption({ label: "OpenAI-compatible" });
     await dialog.getByRole("textbox", { name: "Id" }).fill("bench");
     await dialog.getByRole("textbox", { name: "Server URL" }).fill("http://127.0.0.1:8080/v1");
     await dialog.getByRole("checkbox", { name: "This server needs no key" }).check();
@@ -502,5 +505,92 @@ test.describe("an OpenAI-compatible URL", () => {
     served.answer({ [LOCAL]: { status: 200, body: '{"data":[{"id":"model-a"}]}' } });
     await expect(bench).toContainText("Ready", { timeout: 20_000 });
     await expect(next(page)).toBeEnabled();
+  });
+});
+
+// Story 5.31 (DR-464, DR-471): the row opens the dialog with its provider
+// chosen. A local model works here, so the step itself asks for nothing more.
+test.describe("the OpenAI-compatible row", () => {
+  const models = '{"data":[{"id":"model-a"},{"id":"model-b"}]}';
+  test.use({ answers: { ...loaded, [LOCAL]: { status: 200, body: models } } });
+
+  const address = (dialog: Locator) => dialog.getByRole("textbox", { name: "Server URL" });
+
+  test("opens at the address and sends nothing; another provider can be chosen", async ({ page, served }) => {
+    await toModels(page, served);
+    await expect(next(page)).toBeEnabled();
+    const sent: string[] = [];
+    page.on("request", (request) => sent.push(`${request.method()} ${request.url()}`));
+    const logged = served.log();
+    const dialog = await openAdd(page, COMPATIBLE_ROW);
+    await expect(address(dialog)).toBeFocused();
+    await axeClean(page, "the dialog with OpenAI-compatible chosen");
+    expect(sent, "opening the dialog sends nothing").toEqual([]);
+    expect(served.log()).toEqual(logged);
+
+    await dialog.getByRole("combobox", { name: "Provider" }).selectOption({ label: "Anthropic" });
+    await expect(address(dialog)).toHaveCount(0);
+    await dialog.getByRole("textbox", { name: "Id" }).fill("cloud");
+    await dialog.getByRole("button", { name: "Continue" }).click();
+    await expect(dialog).toContainText("Calls will go to api.anthropic.com");
+  });
+
+  test("a typed key is gone once the dialog closes, and when it opens again", async ({ page, served }) => {
+    await toModels(page, served);
+    const dialog = await openAdd(page, COMPATIBLE_ROW);
+    const toKey = async () => {
+      await address(dialog).fill("https://openrouter.ai/api/v1");
+      await dialog.getByRole("textbox", { name: "Id" }).fill("router");
+      await dialog.getByRole("button", { name: "Continue" }).click();
+      await expect(dialog).toContainText("Calls will go to openrouter.ai");
+    };
+    await toKey();
+    await keyField(dialog).fill(CANARY);
+    // The field itself, still held here after it left the page.
+    const field = await keyField(dialog).elementHandle();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    expect(await field?.evaluate((el) => (el as HTMLInputElement).value)).toBe("");
+
+    await page.getByRole("button", { name: COMPATIBLE_ROW }).click();
+    await expect(address(dialog)).toBeFocused();
+    await expect(page.locator("input[type='password']")).toHaveCount(0);
+    await toKey();
+    await expect(keyField(dialog)).toHaveValue("");
+    const values = await page.evaluate(() => [...document.querySelectorAll("input")].map((input) => input.value));
+    expect(values.join()).not.toContain(CANARY);
+    expect(served.log().join("\n")).not.toContain(CANARY);
+    expect(keychainSets(served)).toEqual([]);
+  });
+
+  test("adds a server with the keyboard alone", async ({ page, served }) => {
+    await toModels(page, served);
+    await expect(next(page)).toBeEnabled();
+    await tabTo(page, page.getByRole("button", { name: /Add a key later/ }));
+    await page.keyboard.press("Enter");
+    const row = page.getByRole("button", { name: COMPATIBLE_ROW });
+    await tabTo(page, row);
+    await page.keyboard.press("Enter");
+    const dialog = addDialog(page);
+    await expect(address(dialog)).toBeFocused();
+    await page.keyboard.type("http://127.0.0.1:8080/v1");
+    // Back over the optional name to the id.
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Shift+Tab");
+    await expect(dialog.getByRole("textbox", { name: "Id" })).toBeFocused();
+    await page.keyboard.type("bench");
+    await tabTo(page, dialog.getByRole("checkbox", { name: "This server needs no key" }));
+    await page.keyboard.press("Space");
+    await tabTo(page, dialog.getByRole("button", { name: "Continue" }));
+    await page.keyboard.press("Enter");
+    await expect(dialog).toContainText("On this Mac · 127.0.0.1:8080");
+    await expect(dialog.getByRole("textbox", { name: "Type bench to confirm" })).toBeFocused();
+    await axeClean(page, "the dialog's second step");
+    await page.keyboard.type("bench");
+    await expect(dialog.getByRole("button", { name: "Add", exact: true })).toBeEnabled();
+    await page.keyboard.press("Enter");
+    await expect(dialog).toBeHidden();
+    await expect(row).toBeFocused();
+    await expect(page.locator("body")).toContainText("model-b");
   });
 });
