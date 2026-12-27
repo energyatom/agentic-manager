@@ -52,7 +52,16 @@ class Hook(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.tmp.cleanup()
+        # A background git process (maintenance, gc) may still be writing into the temporary
+        # repository while it is deleted ("Directory not empty"): retry a few times (DR-475).
+        for attempt in range(5):
+            try:
+                cls.tmp.cleanup()
+                break
+            except OSError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.5)
 
     def own(self, name):
         return os.path.join(self.home, "cargo-target", name)
