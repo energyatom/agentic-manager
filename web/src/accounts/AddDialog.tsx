@@ -4,7 +4,8 @@
 // it is read once when Add is pressed and emptied at once, so it is in no
 // state, no error and no closed dialog. The Account's id is typed to confirm.
 // The token is also for whether a new key is checked, so turning the check on
-// or off asks again. No provider is chosen for the person (RULE-20).
+// or off asks again. No provider is chosen for the person (RULE-20), except
+// OpenAI-compatible when what they pressed names it (story 5.31).
 import { type FormEvent, type RefObject, useEffect, useId, useRef, useState } from "react";
 import type { Api } from "../api/client";
 import type { AccountDoneDto } from "../api/generated/AccountDoneDto";
@@ -25,16 +26,21 @@ const PROVIDERS: Array<[string, string]> = [
   [OLLAMA, "Ollama on another port"],
 ];
 
+/** The one provider the dialog may open with: never a named, paid one (RULE-20). */
+export type StartProvider = typeof COMPATIBLE;
+
 export interface AddDialogProps {
   api: Api;
   waiter: TokenWaiter;
+  /** Chosen when the dialog opens, with the focus in its address; none without it. */
+  startProvider?: StartProvider;
   onClose(): void;
   onDone(done: AccountDoneDto): void;
 }
 
-export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
+export function AddDialog({ api, waiter, startProvider, onClose, onDone }: AddDialogProps) {
   const base = `add-${useId().replace(/[^A-Za-z0-9]/g, "")}`;
-  const [provider, setProvider] = useState("");
+  const [provider, setProvider] = useState<string>(startProvider ?? "");
   const [id, setId] = useState("");
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
@@ -52,11 +58,14 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
   const [typedId, setTypedId] = useState("");
   /** The latest call 1; an older one's answer is dropped. */
   const latest = useRef(0);
+  const address = useRef<HTMLInputElement>(null);
   const key = useRef<HTMLInputElement>(null);
   const typed = useRef<HTMLInputElement>(null);
   const add = useRef<HTMLButtonElement>(null);
   const closed = useClosed();
   useEffect(() => () => waiter.clear(), [waiter]);
+  // The address is there from the start only with a provider that has one.
+  useEffect(() => address.current?.focus(), []);
 
   const second = shown !== null;
   const [tries, setTries] = useState(0);
@@ -70,6 +79,13 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
   const takesUrl = compatible || provider === OLLAMA;
   const takesKey = shown?.key === "new" || shown?.key === "same-as-stored";
   const ready = !busy && !asking && typedId === id;
+  // The key field is emptied when it goes, with the dialog or before it.
+  useEffect(() => {
+    const field = key.current;
+    return () => {
+      if (field) field.value = "";
+    };
+  }, [takesKey]);
 
   const body = (checkKey: boolean): AddAccountBody => ({
     id,
@@ -204,7 +220,7 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
           </div>
           {text("Id", "id", id, setId)}
           {text("Name (optional)", "name", name, setName)}
-          {takesUrl && text("Server URL", "url", url, setUrl)}
+          {takesUrl && text("Server URL", "url", url, setUrl, address)}
           {compatible && (
             <label className="account-check">
               <input type="checkbox" checked={noKey} onChange={(event) => setNoKey(event.target.checked)} />

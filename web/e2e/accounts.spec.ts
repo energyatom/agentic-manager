@@ -53,6 +53,7 @@ const requests = (log: string[], url: string) => log.filter((line) => line === `
 async function describe(page: Page, id: string, provider: string, url?: string) {
   await addButton(page).click();
   const dialog = addDialog(page);
+  await expect(dialog.getByRole("combobox", { name: "Provider" }), "no provider is chosen").toHaveValue("");
   await dialog.getByRole("combobox", { name: "Provider" }).selectOption({ label: provider });
   await dialog.getByRole("textbox", { name: "Id" }).fill(id);
   if (url !== undefined) await dialog.getByRole("textbox", { name: "Server URL" }).fill(url);
