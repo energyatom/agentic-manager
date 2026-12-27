@@ -42,6 +42,9 @@ export interface RouteContext {
   update: ConfigUpdateDto | null;
   /** Story 5.33: whether files wait could not be read. */
   unread: boolean;
+  /** Story 5.33: why the last update did not go through. */
+  trouble: ConfigUpdatePageProps["trouble"];
+  onTrouble: ConfigUpdatePageProps["onTrouble"];
   /** Story 5.33: what an update came to while the files could not be read after it. */
   lost: Lost | null;
   onLost(held: Held, lost: Lost): void;
@@ -90,10 +93,12 @@ export const ROUTES: AppRoute[] = [
   {
     path: "/hold",
     label: "Held project",
-    render: ({ hold, api, waiter, navigate, refreshHold, update, lost, unread, updateSaid, readAgain, onRead, onLost }) =>
+    render: ({ hold, api, waiter, navigate, refreshHold, update, trouble, onTrouble, lost, unread, updateSaid, readAgain, onRead, onLost }) =>
       update !== null ? (
         <ConfigUpdatePage
           update={update}
+          trouble={trouble}
+          onTrouble={onTrouble}
           lost={lost}
           onLost={onLost}
           api={api}

@@ -47,7 +47,10 @@ export interface Lost {
 
 export interface ConfigUpdatePageProps {
   update: ConfigUpdateDto;
-  /** Kept by the shell, so that leaving this page does not lose it. */
+  /** Why the last update did not go through. This and `lost` are kept by the
+   * shell, so that leaving this page does not lose them. */
+  trouble: Trouble | null;
+  onTrouble(trouble: Trouble | null): void;
   lost: Lost | null;
   onLost(held: Held, lost: Lost): void;
   api: Api;
@@ -56,9 +59,10 @@ export interface ConfigUpdatePageProps {
   readAgain(): Promise<Held>;
   /**
    * Shows `held`. With no file left the shell leaves this page and says
-   * `words`; `written` when files were updated.
+   * `words`; `written` when files were updated; `failed` when `words` say why
+   * an update did not go through.
    */
-  onRead(held: Held, words: string, written: boolean): void;
+  onRead(held: Held, words: string, written: boolean, failed: boolean): void;
 }
 
 type Phase = { kind: "idle" } | { kind: "asking" } | { kind: "open" | "writing"; requestId: string };
@@ -173,9 +177,18 @@ function Lead({ update }: { update: ConfigUpdateDto }) {
   );
 }
 
-export function ConfigUpdatePage({ update, lost, onLost, api, waiter, readAgain, onRead }: ConfigUpdatePageProps) {
+export function ConfigUpdatePage({
+  update,
+  trouble,
+  onTrouble,
+  lost,
+  onLost,
+  api,
+  waiter,
+  readAgain,
+  onRead,
+}: ConfigUpdatePageProps) {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
-  const [trouble, setTrouble] = useState<Trouble | null>(lost?.trouble ?? null);
   const [status, setStatus] = useState("");
   const title = useRef<HTMLHeadingElement>(null);
   const alert = useRef<HTMLDivElement>(null);
@@ -192,9 +205,9 @@ export function ConfigUpdatePage({ update, lost, onLost, api, waiter, readAgain,
   const say = async (what: Trouble) => {
     const held = await readAgain();
     setPhase({ kind: "idle" });
-    setTrouble(what);
+    onTrouble(what);
     if (held.unread) return onLost(held, { trouble: what, updated: 0 });
-    onRead(held, troubleWords(what, false), wroteSome(what));
+    onRead(held, troubleWords(what, false), wroteSome(what), true);
   };
 
   const ask = async () => {
@@ -203,7 +216,7 @@ export function ConfigUpdatePage({ update, lost, onLost, api, waiter, readAgain,
     setStatus("");
     const asked = await askUpdate(api, waiter, update.shown);
     if ("kind" in asked) return say(asked);
-    setTrouble(null);
+    onTrouble(null);
     setPhase({ kind: "open", requestId: asked.requestId });
   };
 
@@ -221,11 +234,11 @@ export function ConfigUpdatePage({ update, lost, onLost, api, waiter, readAgain,
     const held = await readAgain();
     const updated = done.files.length;
     setPhase({ kind: "idle" });
-    setTrouble(null);
+    onTrouble(null);
     if (held.unread) return onLost(held, { trouble: null, updated });
     const said = updatedWords(updated, held.hold.kind !== "clear");
     setStatus(said);
-    onRead(held, said, true);
+    onRead(held, said, true, false);
   };
 
   const check = async () => {
@@ -238,15 +251,15 @@ export function ConfigUpdatePage({ update, lost, onLost, api, waiter, readAgain,
       return setStatus("The app could not read the files just now, so nothing was checked. Try again.");
     }
     if (lost !== null) {
-      if (lost.trouble !== null) return onRead(held, troubleWords(lost.trouble, false), wroteSome(lost.trouble));
+      if (lost.trouble !== null) return onRead(held, troubleWords(lost.trouble, false), wroteSome(lost.trouble), true);
       const said = updatedWords(lost.updated, held.hold.kind !== "clear");
       setStatus(said);
-      return onRead(held, said, true);
+      return onRead(held, said, true, false);
     }
     const same = JSON.stringify(held.update) === JSON.stringify(update);
-    setTrouble(null);
+    onTrouble(null);
     setStatus(same ? "Checked just now. Nothing has changed." : "Checked just now. The files are shown as they are now.");
-    if (!same) onRead(held, "Checked just now. No file waits for an update.", false);
+    onRead(held, "Checked just now. No file waits for an update.", false, false);
   };
 
   const canUpdate = blocked.length === 0 && files.length > 0;

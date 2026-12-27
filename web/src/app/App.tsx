@@ -39,7 +39,7 @@ import { EditsStore, inTextField, shortcutOf } from "../sheet/edits";
 import { SeatSheet } from "../sheet/SeatSheet";
 import { UndoToast } from "../sheet/UndoToast";
 import type { Held, Lost } from "../update/ConfigUpdatePage";
-import { readUpdate } from "../update/update";
+import { readUpdate, type Trouble } from "../update/update";
 import type { ConfigUpdateDto } from "../api/generated/ConfigUpdateDto";
 import { FolderRefused, STATUS_PATH, Wizard } from "../wizard/Wizard";
 import { ConfigBanner } from "./ConfigBanner";
@@ -109,11 +109,13 @@ interface ReadyProps {
   /** Story 5.33: the config files that wait for an update (null: none). */
   update: ConfigUpdateDto | null;
   unread: boolean;
+  trouble: Trouble | null;
+  onTrouble(trouble: Trouble | null): void;
   lost: Lost | null;
   onLost(held: Held, lost: Lost): void;
   updateSaid: string;
   readAgain(): Promise<Held>;
-  onRead(held: Held, words: string, written: boolean): void;
+  onRead(held: Held, words: string, written: boolean, failed: boolean): void;
 }
 
 function Ready({
@@ -129,6 +131,8 @@ function Ready({
   refreshHold: readHoldAgain,
   update,
   unread,
+  trouble,
+  onTrouble,
   lost,
   onLost,
   updateSaid,
@@ -302,6 +306,8 @@ function Ready({
         openSheet,
         update,
         unread,
+        trouble,
+        onTrouble,
         lost,
         onLost: (held, what) => {
           setOutside(null);
@@ -309,10 +315,10 @@ function Ready({
         },
         updateSaid,
         readAgain,
-        onRead: (held, words, written) => {
+        onRead: (held, words, written, failed) => {
           // What was read while the files waited says nothing of them now.
           if (written || held.update === null) setOutside(null);
-          onRead(held, words, written);
+          onRead(held, words, written, failed);
         },
       })}
       {showSheet && (
@@ -348,6 +354,7 @@ export function App({ env }: { env: SignInEnv }) {
   const [held, setHeld] = useState<Held>({ hold: { kind: "clear" }, update: null });
   /** Story 5.33: what the held page says of an update just made. */
   const [updateSaid, setUpdateSaid] = useState("");
+  const [trouble, setTrouble] = useState<Trouble | null>(null);
   const [lost, setLost] = useState<Lost | null>(null);
   const [path, setPath] = useState(env.pathname);
   const started = useRef(false);
@@ -512,7 +519,11 @@ export function App({ env }: { env: SignInEnv }) {
       // once they are written, or the last one was put right by hand.
       const show = (read: Held, written: boolean) => {
         setHeld(read);
-        if (read.unread !== true) setLost(null);
+        if (read.unread !== true) {
+          setLost(null);
+          // With no file left to update, the page that says it is gone.
+          if (read.update === null) setTrouble(null);
+        }
         const waited = held.update !== null || held.unread === true;
         if (!written && !(waited && read.update === null && read.unread !== true)) return;
         void getOrg(state.api).then((org) => {
@@ -525,7 +536,7 @@ export function App({ env }: { env: SignInEnv }) {
         if (then !== undefined) navigate(then);
         return read.unread !== true;
       };
-      const onRead = (read: Held, words: string, written: boolean) => {
+      const onRead = (read: Held, words: string, written: boolean, failed: boolean) => {
         show(read, written);
         if (written) {
           state.edits.clearConflicts();
@@ -534,7 +545,8 @@ export function App({ env }: { env: SignInEnv }) {
         if (read.update !== null) return;
         if (read.hold.kind !== "clear") return setUpdateSaid(words);
         navigate("/");
-        state.edits.tell(words);
+        if (failed) state.edits.warn(words);
+        else state.edits.tell(words);
         document.getElementById("main")?.focus();
       };
       return (
@@ -551,6 +563,8 @@ export function App({ env }: { env: SignInEnv }) {
           refreshHold={refreshHold}
           update={held.update}
           unread={held.unread === true}
+          trouble={trouble}
+          onTrouble={setTrouble}
           lost={lost}
           onLost={(read, what) => {
             setHeld(read);

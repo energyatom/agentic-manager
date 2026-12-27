@@ -32,7 +32,25 @@ const WAITING = {
 };
 const FAILED = [500, { code: "update-unreadable", message: "no" }] as const;
 
-function rig(hold: () => unknown, updates: () => readonly [number, unknown]) {
+const CHANGED = [409, { code: "config-changed", message: "no", details: { files: ["seats/a.md"] } }] as const;
+const UNFINISHED = [
+  409,
+  {
+    code: "update-not-finished",
+    message: "no",
+    details: {
+      file: "tools.yaml",
+      cause: "disk-full",
+      left: [{ file: "seats/b.md", why: { kind: "saved-since" } }],
+    },
+  },
+] as const;
+
+function rig(
+  hold: () => unknown,
+  updates: () => readonly [number, unknown],
+  update: readonly [number, unknown] = CHANGED,
+) {
   let orgs = 0;
   const env: SignInEnv = {
     hash: `#code=${"cd".repeat(32)}`,
@@ -49,9 +67,7 @@ function rig(hold: () => unknown, updates: () => readonly [number, unknown]) {
         const answer = hold();
         return answer === null ? json(500, { code: "hold-unreadable", message: "no" }) : json(200, answer);
       }
-      if (path === "/api/v1/config/update") {
-        return json(409, { code: "config-changed", message: "no", details: { files: ["seats/a.md"] } });
-      }
+      if (path === "/api/v1/config/update") return json(...update);
       if (path === "/api/v1/config/updates") return json(...updates());
       if (path === "/api/v1/config/outside") {
         const problems = [{ file: "seats/a.md", line: 1, message: "it is older", fix: "accept it" }];
@@ -118,6 +134,35 @@ describe("a held project's files at sign-in", () => {
     fireEvent.click(screen.getByRole("button", { name: "Check again" }));
     await screen.findByRole("button", { name: "Update 1 file…" });
     expect(screen.getByText("Changed since shown")).toBeTruthy();
+  });
+
+  it("still says which files were not put back when the person leaves and comes back", async () => {
+    rig(() => HELD, () => [200, WAITING], UNFINISHED);
+    fireEvent.click(await screen.findByRole("button", { name: "Update 1 file…" }));
+    await screen.findByRole("list", { name: "Not put back" });
+
+    fireEvent.click(screen.getByRole("link", { name: /Org/ }));
+    await screen.findByRole("heading", { level: 1, name: "Org" });
+    fireEvent.click(within(screen.getByRole("region", { name: "Project hold" })).getByRole("link"));
+
+    expect((await screen.findByRole("alert")).textContent).toContain("1 file was not put back");
+    const left = within(screen.getByRole("list", { name: "Not put back" }));
+    expect(left.getByRole("listitem", { name: "seats/b.md" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Update 1 file…" })).toBeTruthy();
+  });
+
+  it("warns, and does not report a success, when an update's end is unknown and no file waits", async () => {
+    let written = false;
+    rig(
+      () => (written ? CLEAR : HELD),
+      () => [200, written ? NONE : WAITING],
+      [500, { code: "internal", message: "no" }],
+    );
+    const update = await screen.findByRole("button", { name: "Update 1 file…" });
+    written = true;
+    fireEvent.click(update);
+    await screen.findByRole("heading", { level: 1, name: "Org" });
+    expect(screen.getByText(/cannot say whether the files were updated/).getAttribute("role")).toBe("alert");
   });
 
   it("hides what the shell read of the files while the held project's files cannot be read", async () => {

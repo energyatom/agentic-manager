@@ -12,13 +12,13 @@ review: quick
 review_source: pinned
 lenses_ran: [quick]
 review_loop_iteration: 0
-followup_review_recommended: true
+followup_review_recommended: false
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/_bmad-output/initiative-agentic-manager/ux-agentic-manager/mockups/key-config-update.html'
 warnings: [oversized]
 deferred: []
-source_seal: 3b9629287d0f417aac742afe184883b378f9d0d9c47ef9dba56b930e9fca72ac
+source_seal: fbf5ae2f9fba4ed429abb7764db364d7dc11d1cc162837fe5c5e97f44347aa18
 ---
 
 <intent-contract>
@@ -131,6 +131,20 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; 
     Received: "http://127.0.0.1:53530/"
 ```
 
+### Red run, late review (2026-12-28)
+
+`npx vitest run src/update src/app/AppUpdate.test.tsx`, before the source change:
+
+```
+ FAIL  src/app/AppUpdate.test.tsx > a held project's files at sign-in > still says which files were not put back when the person leaves and comes back
+TestingLibraryElementError: Unable to find role="alert"
+ FAIL  src/app/AppUpdate.test.tsx > a held project's files at sign-in > warns, and does not report a success, when an update's end is unknown and no file waits
+AssertionError: expected 'status' to be 'alert' // Object.is equality
+ FAIL  src/update/ConfigUpdatePage.test.tsx > the config update page > hands the shell what Check again read, also when no file changed
+AssertionError: expected [] to have a length of 1 but got +0
+      Tests  3 failed | 20 passed (23)
+```
+
 ### Decisions while building
 
 - The read has its own path, `/api/v1/config/updates`: `route_table` lets only the run start share a path with a GET, and that check stays as it is.
@@ -181,6 +195,12 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; 
   - `[medium]` Check again could answer "Nothing is held" when the hold itself could not be read — the page says that it could not tell, with Check again.
   - `[low]` Old banner words for up to four seconds after Check again on the held page — cleared at once.
 
+### 2026-12-28 — Late review of the patches after the verify-only pass
+- a fresh read-only reviewer: 3 low, no high or medium; AD-15 and AD-16 confirmed. All patched, each test seen failing first ("Red run, late review").
+  - `[low]` Check again with no change did not tell the shell what it had read — it always does.
+  - `[low]` Why an update did not go through, and which files were not put back, was lost on leaving the page — the shell keeps it.
+  - `[low]` An update that failed was reported on Org like a success — it is a warning.
+
 ## Design Notes
 
 - **The approved set.** Today an accept carries the hash of the tracked files, so an approved set at version 1 follows it file by file, and hosts a seat gains would be approved with nobody asked. The accept now compares the project before (each older file read at this app's version, less the key the step retires) with the project after, through the one classifier. When anything widens, or it cannot be told, no step carries the hash.
@@ -208,9 +228,9 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; 
 
 **Review.** Round 1: 11 findings, round 2: 12, all patched; none deferred or rejected. The verify-only pass found 5 more (medium 3, low 2), all patched. Round 2 by verdict: high 1, medium 8, low 3.
 
-**Follow-up review: recommended.** Round 2 patched a high. The part no reviewer has read is the last patch of the shell: what it keeps and hides when the hold or the files cannot be read (`App.tsx`, `HoldPage.tsx`).
+**Follow-up review: done.** It was recommended because round 2 patched a high and nobody had read the last patch of the shell. A fresh reviewer read it and found 3 lows, all patched; those three small fixes were only self-checked.
 
-**Verification performed.** clippy with `-D warnings` clean; nextest of am-config, am-server, am-app, am-api and am-e2e 3,525 passed, 6 skipped; web typecheck clean, 506 unit tests passed; Playwright 140 passed; denylist, gen-types, check-deps, seam-guard, runtime-paths and fixed-hosts clean.
+**Verification performed.** clippy with `-D warnings` clean; nextest of am-config, am-server, am-app, am-api and am-e2e 3,525 passed, 6 skipped; web typecheck clean, 509 unit tests passed; Playwright 140 passed before the late review's fixes, and the update, hold and shell specs again after them; CI's first run failed on one browser test, which used a version that only a test build has a step from, and that test was corrected; denylist, gen-types, check-deps, seam-guard, runtime-paths and fixed-hosts clean.
 
 **Residual risks.**
 - Files not put back are not tested over the real route: the failure cannot be timed there.
@@ -219,3 +239,4 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; 
 ## Finishes
 
 - finished 2026-12-27T19:57:28Z, source 3b9629287d0f
+- finished 2026-12-27T21:06:34Z, source fbf5ae2f9fba

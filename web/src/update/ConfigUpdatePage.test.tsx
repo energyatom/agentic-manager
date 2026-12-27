@@ -12,7 +12,7 @@ import type { ConfigUpdateUnfinishedDto } from "../api/generated/ConfigUpdateUnf
 import { DialogRoot } from "../app/DialogRoot";
 import { TokenWaiter } from "../confirm/confirm";
 import { ConfigUpdatePage, type Held, type Lost } from "./ConfigUpdatePage";
-import { blockedWords, noPathWords, noteWords, troubleWords, whatToDo } from "./update";
+import { blockedWords, noPathWords, noteWords, type Trouble, troubleWords, whatToDo } from "./update";
 
 const TOKEN = "ab".repeat(32);
 const HOLD = { held: true, firstLoad: false, widenings: [], changedFiles: [], words: "" };
@@ -54,12 +54,15 @@ function rig(first: ConfigUpdateDto, accept: () => Answer<unknown> | Promise<Ans
   };
   function Shell() {
     const [update, setUpdate] = useState<ConfigUpdateDto | null>(first);
+    const [trouble, setTrouble] = useState<Trouble | null>(null);
     const [lost, setLost] = useState<Lost | null>(null);
     return (
       <>
         {update !== null && (
           <ConfigUpdatePage
             update={update}
+            trouble={trouble}
+            onTrouble={setTrouble}
             lost={lost}
             onLost={(_, what) => setLost(what)}
             api={api}
@@ -188,6 +191,15 @@ describe("the config update page", () => {
       ),
     );
     expect(read).toHaveLength(0);
+  });
+
+  it("hands the shell what Check again read, also when no file changed", async () => {
+    const blocked = waiting([], { blocked: [{ file: "a.yaml", why: { kind: "secret" } }] });
+    const { read } = rig(blocked, () => refuse("x"), still(blocked));
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await screen.findByText("Checked just now. Nothing has changed.");
+    expect(read).toHaveLength(1);
+    expect(read[0]).toMatchObject({ held: still(blocked), written: false });
   });
 
   it("lists no file as waiting when they cannot be read after an update", async () => {
