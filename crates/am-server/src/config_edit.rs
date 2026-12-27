@@ -10,6 +10,10 @@
 //!   owner as a person; the editor writes through the config writer, whose
 //!   History records it. An edit carries the hash it was read at: a file
 //!   changed since is refused as `config-changed` and nothing is written.
+//! - `POST /api/v1/config/goal {id, goal, beforeSha256}` and
+//!   `POST /api/v1/config/guidance {id, note, beforeSha256}` (story 5.8; UI
+//!   class): a CEO goal and a guidance note in `company.yaml`, added,
+//!   replaced or removed the same way.
 //! - `GET /api/v1/config/history` and `GET /api/v1/config/outside` (CLI
 //!   class, reads): Settings › History, and whether a file changed outside
 //!   the app or does not load.
@@ -19,8 +23,8 @@
 //! (AD-15).
 
 use am_api::{
-    ConfigEditBody, EditedDto, HistoryDto, OutsideDto, RestoreBody, SeatSheetDto, UndoBody,
-    UndoneDto,
+    ConfigEditBody, EditedDto, GoalEditBody, GuidanceEditBody, HistoryDto, OutsideDto, RestoreBody,
+    SeatSheetDto, UndoBody, UndoneDto,
 };
 use am_domain::Actor;
 use axum::body::Bytes;
@@ -35,7 +39,8 @@ use crate::state::AppState;
 /// Why the editor refused, as the route answers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditRefusalKind {
-    /// No such seat (an edit) or no such History entry (undo, restore).
+    /// No such seat, goal or note (an edit) or no such History entry (undo,
+    /// restore).
     NotFound,
     /// A field the sheet does not edit.
     NotEditable,
@@ -77,6 +82,12 @@ pub trait ConfigEditor: Send + Sync {
         value: &str,
         before_sha256: &str,
     ) -> Result<EditedDto, EditRefusal>;
+    /// Story 5.8 (R7): adds a CEO goal (no `id`), replaces one, or removes
+    /// it (no `goal`), built on the `company.yaml` that hashes to
+    /// `before_sha256`.
+    fn set_goal(&self, by: Actor, body: GoalEditBody) -> Result<EditedDto, EditRefusal>;
+    /// Story 5.8 (R8): the same for a guidance note.
+    fn set_guidance(&self, by: Actor, body: GuidanceEditBody) -> Result<EditedDto, EditRefusal>;
     /// Undoes `entry_id`, or (`None`) the last edit of this run of the app.
     fn undo(&self, by: Actor, entry_id: Option<&str>) -> Result<UndoneDto, EditRefusal>;
     /// Puts back what the last undo took away.
@@ -259,6 +270,74 @@ pub(crate) async fn edit(State(state): State<AppState>, body: Bytes) -> Response
         Some(Err(r)) => refusal_response(r, false),
         None => envelope::internal(),
     }
+}
+
+/// The answer of a goal or note edit; its refusals name what the person sees
+/// on that sheet, not a seat or a field.
+fn direction_answer(done: Option<Result<EditedDto, EditRefusal>>) -> Response {
+    match done {
+        Some(Ok(dto)) => redacted::json(StatusCode::OK, &dto),
+        Some(Err(r)) => match r.kind {
+            EditRefusalKind::NotFound => envelope::error(
+                StatusCode::NOT_FOUND,
+                "entry-not-found",
+                &redacted::text(&r.words),
+                Some("Close the sheet and open it again for the entries there are."),
+            ),
+            EditRefusalKind::Invalid => envelope::error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "config-invalid",
+                &redacted::text(&r.words),
+                Some("Change the field it names, then save again."),
+            ),
+            // Another window of the app may have made the change: then there
+            // is nothing to reload.
+            EditRefusalKind::Changed => envelope::error(
+                StatusCode::CONFLICT,
+                "config-changed",
+                &redacted::text(&r.words),
+                Some(
+                    "If the page says a file changed outside the app, reload it; otherwise check the entries. Then save again; your text is kept.",
+                ),
+            ),
+            _ => refusal_response(r, false),
+        },
+        None => envelope::internal(),
+    }
+}
+
+/// `body` as `T`, only when it names `key`: a `null` there removes an entry,
+/// so a body that left the key out must not read as one.
+fn naming<T: serde::de::DeserializeOwned>(body: &[u8], key: &str) -> Option<T> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    value.get(key)?;
+    serde_json::from_value(value).ok()
+}
+
+/// `POST /api/v1/config/goal` (story 5.8).
+pub(crate) async fn goal(State(state): State<AppState>, body: Bytes) -> Response {
+    let Some(editor) = state.config_editor() else {
+        return unavailable();
+    };
+    let Some(body) = naming::<GoalEditBody>(&body, "goal") else {
+        return envelope::bad_request(
+            "The body must be JSON {\"id\": \"<goal id>\" or null, \"goal\": {\"text\", \"team\", \"target\", \"period\", \"ends\"} or null, \"beforeSha256\": \"<hash>\"}.",
+        );
+    };
+    direction_answer(blocking(move || editor.set_goal(owner(), body)).await)
+}
+
+/// `POST /api/v1/config/guidance` (story 5.8).
+pub(crate) async fn guidance(State(state): State<AppState>, body: Bytes) -> Response {
+    let Some(editor) = state.config_editor() else {
+        return unavailable();
+    };
+    let Some(body) = naming::<GuidanceEditBody>(&body, "note") else {
+        return envelope::bad_request(
+            "The body must be JSON {\"id\": \"<note id>\" or null, \"note\": {\"text\", \"team\", \"seat\", \"expiresInDays\"} or null, \"beforeSha256\": \"<hash>\"}.",
+        );
+    };
+    direction_answer(blocking(move || editor.set_guidance(owner(), body)).await)
 }
 
 fn answer(done: Option<Result<UndoneDto, EditRefusal>>) -> Response {

@@ -10,22 +10,28 @@ import { type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEf
 import type { BudgetsDto } from "../api/generated/BudgetsDto";
 import type { OrgDto } from "../api/generated/OrgDto";
 import type { SeatDto } from "../api/generated/SeatDto";
-import { buildChart, type ChartNode, initialsOf, visibleOrder } from "../org/chart";
+import { buildChart, type ChartNode, firstCardId, initialsOf, visibleOrder } from "../org/chart";
 import { arrange, type Box, CONTAINER_HEADER } from "../org/geometry";
+import { daysWords, hatFact, hatFactName, type OpenItems, opensOf, withDays } from "../org/hats";
 import { fitZoom, GAP_ROW, ZOOM_MAX, ZOOM_MIN, zoomBy } from "../org/layout";
 import { type LiveState, moneyWords, seatSpend, seatStatus, type Status, teamSpend, teamStatus } from "../org/live";
 import { seatWords } from "../app/words";
 import "../org/org.css";
 
 export interface OpenTarget {
-  kind: "seat" | "team";
+  /** Story 5.8: `goals` and `guidance` are the owner's two sheets; `id` is then the owner's seat. */
+  kind: "seat" | "team" | "goals" | "guidance";
   id: string;
+  /** The card it was opened from, when that is not the seat's or team's own: focus goes back to it. */
+  card?: string;
 }
 
 export interface OrgPageProps {
   org: OrgDto;
   live: LiveState;
   budgets: BudgetsDto | null;
+  /** Story 5.8: the open Inbox items the hats count; null until they were read. */
+  items?: OpenItems | null;
   /** Where the expanded teams are kept (page state; `localStorage` in the page). */
   storage?: Storage;
   /** Return on a seat or team: the sheet route (a later story). */
@@ -87,7 +93,7 @@ function modelWords(seat: SeatDto): string {
   return seat.account === null ? seat.model : `${seat.model} on ${seat.account}`;
 }
 
-export function OrgPage({ org, live, budgets, storage = pageStorage(), onOpen }: OrgPageProps) {
+export function OrgPage({ org, live, budgets, items = null, storage = pageStorage(), onOpen }: OrgPageProps) {
   const [expanded, setExpanded] = useState<Set<string>>(() => readExpanded(storage, org));
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -230,10 +236,16 @@ export function OrgPage({ org, live, budgets, storage = pageStorage(), onOpen }:
   };
 
   const open = (n: ChartNode) => {
-    const target: OpenTarget = n.kind === "seat" ? { kind: "seat", id: n.seat!.id } : { kind: "team", id: n.team!.id };
     // Story 5.3 built the seat sheet; a team's sheet is a later story.
-    if (target.kind === "team") setNote("The sheet for this opens here once it is built.");
-    onOpen(target);
+    if (n.kind === "team") {
+      setNote("The sheet for this opens here once it is built.");
+      return onOpen({ kind: "team", id: n.team!.id });
+    }
+    const opens = opensOf(n.hat);
+    if (opens === "later") return setNote(`The ${n.hat!.name} page opens here once it is built.`);
+    setNote("");
+    const own = n.id === firstCardId(n);
+    onOpen({ kind: opens, id: n.seat!.id, ...(own ? {} : { card: n.id }) });
   };
 
   const onClick = (event: MouseEvent) => {
@@ -249,9 +261,12 @@ export function OrgPage({ org, live, budgets, storage = pageStorage(), onOpen }:
     const here = meta.get(n.id);
     let to: ChartNode | undefined;
     switch (event.key) {
-      case "ArrowDown":
-        to = n.inner[0] ?? n.children[0];
+      case "ArrowDown": {
+        // What hangs below a person hangs below the first of their hats.
+        const first = order.find((c) => c.id === firstCardId(n)) ?? n;
+        to = first.inner[0] ?? first.children[0];
         break;
+      }
       case "ArrowUp":
         to = here?.parent ?? undefined;
         break;
@@ -283,24 +298,29 @@ export function OrgPage({ org, live, budgets, storage = pageStorage(), onOpen }:
   const labelOf = (n: ChartNode): string => {
     if (n.kind === "seat") {
       const s = n.seat!;
-      if (s.human) return `${s.name}, ${s.role}, you`;
+      if (s.human) {
+        const fact = n.hat === null ? null : hatFactName(n.hat, org, items);
+        return [s.name, s.role, "you", n.hat?.name, fact].filter((part) => part != null).join(", ");
+      }
       const spend = moneyWords(seatSpend(budgets, s.id));
       return `${s.name}, ${s.role}, ${modelWords(s)}, ${seatStatus(s, live).words}, ${spend} this week`;
     }
     const team = n.team!;
     const seats = seatsOf.get(team.id) ?? [];
     const status = teamStatus(seats, live);
-    if (seats.length === 0) return `${team.name}, ${status.words}`;
+    const guidance = n.note === null ? "" : `, ${withDays(`${n.note.label}: ${n.note.text}`, n.note)}`;
+    if (seats.length === 0) return `${team.name}, ${status.words}${guidance}`;
     const you = seats.filter((s) => s.human).length;
     const youWords = you > 0 ? `, ${you} ${you === 1 ? "is" : "are"} you` : "";
     const spend = moneyWords(teamSpend(budgets, seats.map((s) => s.id)));
-    return `${team.name}, ${status.words}, ${seatWords(seats.length)}${youWords}, ${spend} this week`;
+    return `${team.name}, ${status.words}, ${seatWords(seats.length)}${youWords}, ${spend} this week${guidance}`;
   };
 
   const card = (n: ChartNode): ReactNode => {
     if (n.kind === "seat") {
       const s = n.seat!;
       const status = seatStatus(s, live);
+      const fact = n.hat === null ? null : hatFact(n.hat, org, items);
       return (
         <div className={`node-card seat-card${s.human ? " seat-card-human" : ""}`}>
           <div className="seat-top">
@@ -311,9 +331,13 @@ export function OrgPage({ org, live, budgets, storage = pageStorage(), onOpen }:
             </div>
           </div>
           {s.human ? (
-            <div className="seat-occupant">
-              <span className="you-badge">You</span>
-            </div>
+            <>
+              <div className="seat-occupant">
+                <span className="you-badge">You</span>
+                {n.hat !== null && <span className="hat-chip">{n.hat.name}</span>}
+              </div>
+              {fact !== null && <div className="hat-fact">{fact}</div>}
+            </>
           ) : (
             <>
               <div className="seat-occupant" title={occupantText(s)}>
@@ -353,9 +377,10 @@ export function OrgPage({ org, live, budgets, storage = pageStorage(), onOpen }:
         <div className="node-card team-container">
           <div className={`team-label${room}`} style={{ height: CONTAINER_HEADER }}>
             {statusDot(status.kind)}
-            <span>
+            <span className="team-label-words">
               {team.name} · {seatWords(seats.length)} · {moneyWords(teamSpend(budgets, seats.map((s) => s.id)))} this week
             </span>
+            {n.note !== null && <span className="note-pill">{withDays(`◇ ${n.note.label}`, n.note)}</span>}
           </div>
         </div>
       );
@@ -380,6 +405,13 @@ export function OrgPage({ org, live, budgets, storage = pageStorage(), onOpen }:
               {seatWords(seats.length)}
               {you > 0 && ` · ${you} ${you === 1 ? "is" : "are"} you`}
             </span>
+          </div>
+        )}
+        {/* A long note is cut; its days left never are. */}
+        {n.note !== null && (
+          <div className="note-strip">
+            <span className="note-text">◇ {n.note.text}</span>
+            {n.note.daysLeft !== null && <span className="note-days"> · {daysWords(n.note)}</span>}
           </div>
         )}
       </div>

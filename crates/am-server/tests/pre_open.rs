@@ -86,6 +86,10 @@ impl OrgSource for Org {
             company: "Example".to_string(),
             teams: Vec::new(),
             seats: Vec::new(),
+            hats: Vec::new(),
+            goals: Vec::new(),
+            guidance: Vec::new(),
+            company_sha256: String::new(),
         })
     }
 }

@@ -8,6 +8,7 @@ import type { Api } from "../api/client";
 import type { EventBus } from "../api/events";
 import type { BudgetsDto } from "../api/generated/BudgetsDto";
 import type { OrgDto } from "../api/generated/OrgDto";
+import { countOpen, type OpenItems, opensOf } from "../org/hats";
 import { applyEvent, applyRead, EMPTY_LIVE, endRunningBefore, type LiveState } from "../org/live";
 import { OrgPage, type OpenTarget } from "./OrgPage";
 
@@ -37,6 +38,7 @@ function stepId(step: unknown): string | null {
 export function OrgRoute({ org, api, bus, onOpen }: { org: OrgDto; api: Api; bus: EventBus; onOpen(target: OpenTarget): void }) {
   const [live, setLive] = useState<LiveState>(EMPTY_LIVE);
   const [budgets, setBudgets] = useState<BudgetsDto | null>(null);
+  const [items, setItems] = useState<OpenItems | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -86,5 +88,30 @@ export function OrgRoute({ org, api, bus, onOpen }: { org: OrgDto; api: Api; bus
     };
   }, [api, bus]);
 
-  return <OrgPage org={org} live={live} budgets={budgets} onOpen={onOpen} />;
+  // Story 5.8: what the Reviewer and Developer hats count, read only when one
+  // of them is declared. Of two reads out at once only the later is taken.
+  const counted = org.hats.some((hat) => opensOf(hat) === "later");
+  useEffect(() => {
+    if (!counted) return;
+    let latest = 0;
+    const read = () => {
+      latest += 1;
+      const mine = latest;
+      void api.get<unknown>("/api/v1/inbox").then((answer) => {
+        if (mine === latest && answer.ok) setItems(countOpen(answer.data));
+      });
+    };
+    read();
+    const offReconnect = bus.subscribeReconnect(read);
+    const off = bus.subscribe((raw) => {
+      if (typeof raw === "string" && raw.includes('"inbox.updated"')) read();
+    });
+    return () => {
+      latest = -1;
+      off();
+      offReconnect();
+    };
+  }, [api, bus, counted]);
+
+  return <OrgPage org={org} live={live} budgets={budgets} items={items} onOpen={onOpen} />;
 }

@@ -640,12 +640,16 @@ fn headed(label: &str, body: &str) -> Instruction {
 /// opened or read; a link is its title and URL. A seat that lacks a field
 /// gets no part for it.
 ///
-/// CEO goals, guidance notes and memory notes have no source in the config
-/// yet, so their slots stay empty here: story 5.8 ("Human seats, CEO goals
-/// and guidance notes") fills the first two and story 5.3 (the seat sheet,
-/// with 10.2 and 10.4, the learning loop) fills memory. The engine's order,
-/// types, expiry and journal are built and tested with values.
-fn prompt_of(snapshot: &ConfigSnapshot, seat: &am_config::Seat) -> StepPrompt {
+/// Story 5.8: the CEO goals running at `goals_at` and the guidance notes
+/// that reach the seat, by the one rule the seat sheet uses too
+/// (`am_config::direction`). A note goes in with its expiry: the engine
+/// drops it from an attempt that starts later. Memory notes have no source
+/// yet (10.2 and 10.4, the learning loop), so their slot stays empty.
+fn prompt_of(
+    snapshot: &ConfigSnapshot,
+    seat: &am_config::Seat,
+    goals_at: jiff::Timestamp,
+) -> StepPrompt {
     // AD-27 *Fence line* (2026-12-09): every step attempt that calls a
     // model (a plain step, a branch, a fan-in, an AI review) is planned here.
     let mut prompt = StepPrompt::default().with_fence(Instruction::authored(FENCE_LINE));
@@ -678,6 +682,15 @@ fn prompt_of(snapshot: &ConfigSnapshot, seat: &am_config::Seat) -> StepPrompt {
         }
         prompt = prompt.with_skill(id.clone(), headed(&prompt::skill_label(id), &body));
     }
+    for goal in snapshot.goals_for(&seat.id, goals_at) {
+        let text = headed(&prompt::ceo_goal_label(&goal.id), &goal_body(&goal));
+        prompt = prompt.with_ceo_goal(goal.id, text);
+    }
+    for note in snapshot.guidance_for(&seat.id) {
+        let expires = snapshot.expires_at(&note);
+        let text = headed(&prompt::guidance_label(&note.id), &note.text);
+        prompt = prompt.with_guidance(note.id, text, expires);
+    }
     if !seat.knowledge.is_empty() {
         let names: Vec<String> = seat.knowledge.iter().map(|k| k.file.clone()).collect();
         prompt = prompt
@@ -692,6 +705,24 @@ fn prompt_of(snapshot: &ConfigSnapshot, seat: &am_config::Seat) -> StepPrompt {
         prompt = prompt.with_saved_links(headed(prompt::SAVED_LINKS, &prompt::link_list(&links)));
     }
     prompt
+}
+
+/// Story 5.8: a CEO goal as the prompt says it: its text, then its target
+/// and its last day when it has them.
+pub(crate) fn goal_body(goal: &am_config::entities::Goal) -> String {
+    let mut body = goal.text.clone();
+    if let Some(target) = &goal.target {
+        let over = goal
+            .period
+            .as_ref()
+            .map(|p| format!(" this {p}"))
+            .unwrap_or_default();
+        body.push_str(&format!("\nTarget: {target}{over}."));
+    }
+    if let Some(ends) = goal.ends {
+        body.push_str(&format!("\nEnds: {ends}."));
+    }
+    body
 }
 
 /// The step's output schema and its repair instruction (AD-36), built from
@@ -814,6 +845,10 @@ pub mod testing {
 /// endpoint the step was priced on (DR-185); the run pins `accounts`'
 /// sha256 and journals each Account's destination (DR-092). The seats'
 /// notes and warnings come back with the plan, to print before the run.
+///
+/// Story 5.8: a run keeps the CEO goals it was planned with. `begun` is when
+/// a run already going was made, so planning it again to go on picks the
+/// same goals; `None` is a new run, planned now.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn plan_of(
     snapshot: &ConfigSnapshot,
@@ -823,8 +858,10 @@ pub(crate) async fn plan_of(
     providers: &RunProviders,
     clock: Arc<dyn Clock>,
     limits: Arc<ExecLimits>,
+    begun: Option<jiff::Timestamp>,
     not_done: &str,
 ) -> Result<Planned, String> {
+    let goals_at = begun.unwrap_or_else(|| clock.now());
     let Some(wf) = snapshot.workflows().get(workflow) else {
         let known: Vec<&str> = snapshot.workflows().keys().map(String::as_str).collect();
         let known = if known.is_empty() {
@@ -1094,7 +1131,7 @@ pub(crate) async fn plan_of(
                 max_output_tokens: step.max_tokens,
                 provider,
                 fallbacks,
-                prompt: prompt_of(snapshot, seat),
+                prompt: prompt_of(snapshot, seat, goals_at),
                 output_schema,
                 grants: seat.grants.clone(),
                 seat_team: seat.team.clone(),
@@ -1936,6 +1973,7 @@ pub(crate) async fn planned_on(
         &providers,
         clock.clone(),
         limits.clone(),
+        None,
         not_done,
     )
     .await
@@ -2097,6 +2135,7 @@ async fn start(
         &providers,
         ctx.clock.clone(),
         ctx.limits.clone(),
+        None,
         NOT_STARTED,
     )
     .await?;
@@ -3763,6 +3802,7 @@ mod tests {
             &RunProviders::Fixed(providers),
             clock.clone(),
             ExecLimits::new(),
+            None,
             NOT_STARTED,
         )
         .await

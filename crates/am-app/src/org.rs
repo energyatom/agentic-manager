@@ -2,15 +2,39 @@
 //! current config declares them, for `GET /api/v1/org` (the shell's
 //! toolbar, sidebar and Org route). Read from the config files each time,
 //! like the budgets route, so an edit shows on the next ask.
+//!
+//! Story 5.8: the hats, and the CEO goals and guidance notes still in force
+//! by the clock it is given, with the hash of `company.yaml` an edit of
+//! them carries back.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use am_api::{OrgDto, SeatDto, TeamDto};
+use am_api::{GoalDto, GuidanceDto, HatDto, OrgDto, SeatDto, TeamDto};
+use am_domain::Clock;
 
-/// The org of the project at `root`, or why its config cannot be read. The
-/// old Accounts file alone does not stop it (story 5.5b): that project is
-/// held, and the shell this draws is the way to the Accounts page's Migrate….
+/// "Goal G1", as the page and the toast name a CEO goal.
+pub(crate) fn goal_label(id: &str) -> String {
+    format!("Goal {}", id.to_uppercase())
+}
+
+/// "Note N1", the same for a guidance note.
+pub(crate) fn note_label(id: &str) -> String {
+    format!("Note {}", id.to_uppercase())
+}
+
+/// The org of the project at `root` now, or why its config cannot be read.
 pub fn project_org(root: &Path) -> Result<OrgDto, String> {
+    org_at(root, crate::cli::system_clock().now())
+}
+
+/// [`project_org`] at `now`. The old Accounts file alone does not stop it
+/// (story 5.5b): that project is held, and the shell this draws is the way
+/// to the Accounts page's Migrate….
+fn org_at(root: &Path, now: jiff::Timestamp) -> Result<OrgDto, String> {
+    // Read before the load: a change in between leaves an old hash, and an
+    // edit on an old hash is refused.
+    let company_file = std::fs::read(root.join("company.yaml")).unwrap_or_default();
     let mut loaded = am_config::load(root).map_err(|e| e.to_string())?;
     if loaded.snapshot.is_none() {
         let mut files = am_config::grant_files(root);
@@ -83,22 +107,65 @@ pub fn project_org(root: &Path) -> Result<OrgDto, String> {
         company: company.name.clone(),
         teams,
         seats,
+        hats: company
+            .hats
+            .iter()
+            .map(|hat| HatDto {
+                id: hat.id.clone(),
+                name: hat.name.clone(),
+            })
+            .collect(),
+        goals: snapshot
+            .active_goals(now)
+            .into_iter()
+            .map(|goal| GoalDto {
+                label: goal_label(&goal.id),
+                id: goal.id,
+                text: goal.text,
+                team: goal.team,
+                target: goal.target,
+                period: goal.period,
+                ends: goal.ends.map(|day| day.to_string()),
+            })
+            .collect(),
+        guidance: snapshot
+            .active_guidance(now)
+            .into_iter()
+            .map(|note| GuidanceDto {
+                label: note_label(&note.id),
+                days_left: snapshot
+                    .days_left(&note, now)
+                    .and_then(|days| u32::try_from(days).ok()),
+                id: note.id,
+                text: note.text,
+                team: note.team,
+                seat: note.seat,
+            })
+            .collect(),
+        company_sha256: am_config::sha256_hex(&company_file),
     })
 }
 
-/// The Org route's source: the project folder's current config.
+/// The Org route's source: the project folder's current config, read at the
+/// clock's now.
 pub struct ProjectOrg {
     root: PathBuf,
+    clock: Arc<dyn Clock>,
 }
 
 impl ProjectOrg {
     pub fn new(root: PathBuf) -> ProjectOrg {
-        ProjectOrg { root }
+        ProjectOrg::with_clock(root, crate::cli::system_clock())
+    }
+
+    /// [`ProjectOrg::new`] on `clock` (story 5.8): what has ended is gone.
+    pub fn with_clock(root: PathBuf, clock: Arc<dyn Clock>) -> ProjectOrg {
+        ProjectOrg { root, clock }
     }
 }
 
 impl am_server::OrgSource for ProjectOrg {
     fn org(&self) -> Result<OrgDto, String> {
-        project_org(&self.root)
+        org_at(&self.root, self.clock.now())
     }
 }

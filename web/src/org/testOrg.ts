@@ -21,7 +21,11 @@ export function seat(id: string, over: Partial<SeatDto> = {}): SeatDto {
   };
 }
 
+/** Story 5.8: a company with no hats, goals or notes. */
+const NO_DIRECTION = { hats: [], goals: [], guidance: [], companySha256: "a1".repeat(32) };
+
 export const sampleOrg: OrgDto = {
+  ...NO_DIRECTION,
   company: "Example Co",
   teams: [
     { id: "top", name: "Top team", description: null, parent: null, seatCount: 1 },
@@ -39,6 +43,18 @@ export const sampleOrg: OrgDto = {
   ],
 };
 
+/** `sampleOrg` whose company declares the four hats with a live fact and one of its own (story 5.8). */
+export const hatOrg: OrgDto = {
+  ...sampleOrg,
+  hats: [
+    { id: "ceo", name: "CEO" },
+    { id: "vision-creator", name: "Vision Creator" },
+    { id: "reviewer", name: "Reviewer" },
+    { id: "developer", name: "Developer" },
+    { id: "chair", name: "Chair" },
+  ],
+};
+
 /** A human, a head under it and `n` more AI seats in the head's team. */
 export function bigOrg(n: number): OrgDto {
   const seats: SeatDto[] = [
@@ -47,6 +63,7 @@ export function bigOrg(n: number): OrgDto {
   ];
   for (let i = 1; i <= n; i += 1) seats.push(seat(`s${i}`, { name: `S${i}`, team: "big" }));
   return {
+    ...NO_DIRECTION,
     company: "Big Co",
     teams: [
       { id: "top", name: "Top team", description: null, parent: null, seatCount: 1 },

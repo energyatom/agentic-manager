@@ -6,16 +6,26 @@
 // as that seat's card (the Owner above the departments). A team is a box
 // when collapsed and a container of its seat tree when expanded; the teams
 // that hang below it stay below it.
+//
+// Story 5.8: a Human seat is one card for each hat the company declares. The
+// first keeps the seat's id and what hangs below it; the others stand beside
+// it, as its siblings. With no hats it is the one card it was.
+import type { GuidanceDto } from "../api/generated/GuidanceDto";
+import type { HatDto } from "../api/generated/HatDto";
 import type { OrgDto } from "../api/generated/OrgDto";
 import type { SeatDto } from "../api/generated/SeatDto";
 import type { TeamDto } from "../api/generated/TeamDto";
 
 export interface ChartNode {
-  /** `seat:<id>` or `team:<id>`. */
+  /** `seat:<id>`, `seat:<id>/hat:<hat id>` (a later hat's card) or `team:<id>`. */
   id: string;
   kind: "seat" | "team";
   seat: SeatDto | null;
   team: TeamDto | null;
+  /** The hat this card shows; null for an AI seat, a team, or when none is declared. */
+  hat: HatDto | null;
+  /** The newest active guidance note on this team; null for a seat. */
+  note: GuidanceDto | null;
   /** A team that shows its seats (it has some and was expanded). */
   expanded: boolean;
   /** An expanded team's seat tree (roots); a seat's reports in its team. */
@@ -27,7 +37,20 @@ export interface ChartNode {
 const HEAD_ROLE = "Head";
 
 function node(kind: ChartNode["kind"], key: string, seat: SeatDto | null, team: TeamDto | null): ChartNode {
-  return { id: `${kind}:${key}`, kind, seat, team, expanded: false, inner: [], children: [] };
+  return { id: `${kind}:${key}`, kind, seat, team, hat: null, note: null, expanded: false, inner: [], children: [] };
+}
+
+/** `n`, then a card for each hat after the first when a person fills the seat. */
+function withHats(n: ChartNode, hats: HatDto[]): ChartNode[] {
+  const [first, ...rest] = hats;
+  if (n.seat?.human !== true || first === undefined) return [n];
+  n.hat = first;
+  return [n, ...rest.map((hat) => ({ ...node("seat", `${n.seat!.id}/hat:${hat.id}`, n.seat, null), hat }))];
+}
+
+/** The card of `n`'s seat that has what hangs below it: `n` itself but for a later hat's card. */
+export function firstCardId(n: ChartNode): string {
+  return n.kind === "seat" ? `seat:${n.seat!.id}` : n.id;
 }
 
 /** The seat tree of one team: its roots and each seat's reports, in id order. */
@@ -92,7 +115,10 @@ export function buildChart(org: OrgDto, expanded: ReadonlySet<string>): ChartNod
   for (const team of org.teams) {
     const seats = byTeam.get(team.id) ?? [];
     if (bare(team.id)) nodes.set(team.id, node("seat", seats[0]!.id, seats[0]!, null));
-    else nodes.set(team.id, node("team", team.id, null, team));
+    else {
+      const note = org.guidance.filter((g) => g.team === team.id).at(-1) ?? null;
+      nodes.set(team.id, { ...node("team", team.id, null, team), note });
+    }
   }
   // Seats whose team is not declared are not drawn (the config loader refuses them).
   const outerOf = (s: SeatDto): ChartNode | undefined => nodes.get(s.team);
@@ -135,7 +161,9 @@ export function buildChart(org: OrgDto, expanded: ReadonlySet<string>): ChartNod
   const seatNode = (s: SeatDto, shape: TeamShape, seen: Set<string>): ChartNode => {
     seen.add(s.id);
     const n = node("seat", s.id, s, null);
-    n.children = (shape.reports.get(s.id) ?? []).filter((r) => !seen.has(r.id)).map((r) => seatNode(r, shape, seen));
+    n.children = (shape.reports.get(s.id) ?? [])
+      .filter((r) => !seen.has(r.id))
+      .flatMap((r) => withHats(seatNode(r, shape, seen), org.hats));
     return n;
   };
 
@@ -146,11 +174,12 @@ export function buildChart(org: OrgDto, expanded: ReadonlySet<string>): ChartNod
       const shape = shapeOf(team.id);
       self.expanded = true;
       const seen = new Set<string>();
-      self.inner = shape.roots.filter((r) => !seen.has(r.id)).map((r) => seatNode(r, shape, seen));
+      self.inner = shape.roots
+        .filter((r) => !seen.has(r.id))
+        .flatMap((r) => withHats(seatNode(r, shape, seen), org.hats));
     }
     const parent = attach.get(team.id);
-    if (parent === undefined) roots.push(self);
-    else parent.children.push(self);
+    (parent === undefined ? roots : parent.children).push(...withHats(self, org.hats));
   }
   return roots;
 }

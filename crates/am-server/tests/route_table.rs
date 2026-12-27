@@ -157,6 +157,10 @@ fn expected() -> Vec<RouteSpec> {
         spec("POST", "/api/v1/config/undo", RouteClass::UiClass, true),
         spec("POST", "/api/v1/config/redo", RouteClass::UiClass, true),
         spec("POST", "/api/v1/config/restore", RouteClass::UiClass, true),
+        // Story 5.8 (R7, R8, AD-15): a CEO goal and a guidance note are a
+        // person's edits of company.yaml.
+        spec("POST", "/api/v1/config/goal", RouteClass::UiClass, true),
+        spec("POST", "/api/v1/config/guidance", RouteClass::UiClass, true),
         // Story 5.5a (AD-15, AD-17): Models & Costs and its Accounts. The
         // read's class is the builder's to settle (UI class if the table
         // takes a UI-class read, else CLI class with the masked key left

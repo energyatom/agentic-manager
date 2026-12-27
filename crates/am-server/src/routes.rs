@@ -213,6 +213,14 @@ fn shipped() -> Vec<Route> {
             UiClass,
             crate::config_edit::restore,
         ),
+        // Story 5.8 (R7, R8, AD-15): a CEO goal and a guidance note in
+        // company.yaml, the owner's writes.
+        Route::change("/api/v1/config/goal", UiClass, crate::config_edit::goal),
+        Route::change(
+            "/api/v1/config/guidance",
+            UiClass,
+            crate::config_edit::guidance,
+        ),
         // Story 4.11b: import Proposals, applied from the UI class only.
         Route::read("/api/v1/imports", CliClass, crate::import::list),
         Route::change("/api/v1/imports/{id}/apply", UiClass, crate::import::apply),

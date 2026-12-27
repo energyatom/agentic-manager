@@ -38,7 +38,7 @@ use crate::snapshot::ConfigSnapshot;
 
 /// The role of the Human seat template: a seat a person answers, which
 /// calls no model even when the company names a default one.
-const PERSON_ROLE: &str = "Human seat";
+pub(crate) const PERSON_ROLE: &str = "Human seat";
 
 /// How a write came to be, where it changes the classification.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -426,6 +426,8 @@ impl Cx<'_> {
             max_chain_spend,
             teams,
             hats,
+            goals,
+            guidance,
             default_model,
             budget,
         } = &self.a.company;
@@ -502,6 +504,27 @@ impl Cx<'_> {
                 name: _,
                 description: _,
             } = hat;
+        }
+        // Story 5.8: the owner's words, whom they are for and when they end.
+        // They reach a prompt and grant no tool, host, folder or budget.
+        for goal in goals {
+            let Goal {
+                id: _,
+                text: _,
+                team: _,
+                target: _,
+                period: _,
+                ends: _,
+            } = goal;
+        }
+        for note in guidance {
+            let Guidance {
+                id: _,
+                text: _,
+                team: _,
+                seat: _,
+                expires: _,
+            } = note;
         }
         if let Some(m) = default_model {
             let ModelRef { account, model: _ } = m;

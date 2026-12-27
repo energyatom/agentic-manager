@@ -35,7 +35,9 @@ test.describe("Company A", () => {
     const d1 = treeItem(page, /^Department 1/);
     await expect(d1).toHaveAttribute("aria-expanded", "false");
     await expect(treeItem(page, /^D1-E2,/)).toHaveCount(0);
-    await expect(treeItem(page, /^Owner,/)).toHaveAccessibleName("Owner, Human seat, you");
+    // Story 5.8: one card for each hat the company declares.
+    await expect(treeItem(page, /^Owner,/)).toHaveCount(4);
+    await expect(treeItem(page, /^Owner,/).first()).toHaveAccessibleName("Owner, Human seat, you, CEO, No goal yet");
 
     await page.getByTestId("toggle-d1").click();
     await expect(d1).toHaveAttribute("aria-expanded", "true");
@@ -76,13 +78,19 @@ test.describe("Company A", () => {
     expect(glyph.border, "and drawn with a visible stroke").toBeGreaterThanOrEqual(2);
     expect(glyph.shown).toBe("solid");
 
-    // (3) The Owner card: nothing but a little padding below its last row.
-    const owner = page.locator('[data-card-id="seat:owner"] .seat-card');
-    const gap = await owner.evaluate((card) => {
-      const bottom = Math.max(...[...card.children].map((c) => c.getBoundingClientRect().bottom));
-      return card.getBoundingClientRect().bottom - bottom;
-    });
-    expect(gap, "space under the Owner card's last row").toBeLessThanOrEqual(16);
+    // (3) The Owner's cards (story 5.8: one for each hat): nothing but a little padding below the last row.
+    const owner = page.locator('[data-card-id^="seat:owner"] .seat-card');
+    await expect(owner).toHaveCount(4);
+    const gaps = await owner.evaluateAll((cards) =>
+      cards.map((card) => {
+        const bottom = Math.max(...[...card.children].map((c) => c.getBoundingClientRect().bottom));
+        return card.getBoundingClientRect().bottom - bottom;
+      }),
+    );
+    for (const gap of gaps) {
+      expect(gap, "space under an Owner card's last row").toBeLessThanOrEqual(16);
+      expect(gap, "the last row is inside its card").toBeGreaterThanOrEqual(0);
+    }
 
     // (1) Model and account: the long model is cut with an ellipsis, the account stays whole,
     // the tooltip and the accessible name keep every character.
@@ -113,7 +121,10 @@ test.describe("Company A", () => {
 
   test("toggles with Space and Shift+Mod+E and is walked with the arrows", async ({ page, served }) => {
     await openOrg(page, served.origin, served.pairingCode);
-    await treeItem(page, /^Owner,/).focus();
+    // Story 5.8: the hats are siblings, and Down from any of them goes to the first one's teams.
+    await treeItem(page, /^Owner, Human seat, you, CEO,/).focus();
+    await page.keyboard.press("ArrowRight");
+    await expect(treeItem(page, /^Owner, Human seat, you, Vision Creator,/)).toBeFocused();
     await page.keyboard.press("ArrowDown");
     await expect(treeItem(page, /^Department 1/)).toHaveAttribute("aria-selected", "true");
     await page.keyboard.press("Space");

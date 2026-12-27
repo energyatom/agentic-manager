@@ -25,12 +25,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use am_api::{
-    DropSourceDto, EditedDto, HistoryDto, HistoryEntryDto, OutsideDto, ProblemDto, ReceivedDto,
-    SeatSheetDto, UndoneDto, UntrustedTextDto,
+    DropSourceDto, EditedDto, GoalEditBody, GuidanceEditBody, HistoryDto, HistoryEntryDto,
+    OutsideDto, ProblemDto, ReceivedDto, SeatSheetDto, UndoneDto, UntrustedTextDto,
 };
-use am_config::{ConfigEdit, ConfigWriter, EditOp, Severity, USER_ACCOUNTS_FILE, WriteError};
+use am_config::{
+    ConfigEdit, ConfigSnapshot, ConfigWriter, EditOp, Severity, USER_ACCOUNTS_FILE, WriteError,
+};
 use am_domain::widening::{Widening, WideningConsent};
-use am_domain::{Actor, ConfigHistory, HistoryEntry, HistoryKind};
+use am_domain::{Actor, Clock, ConfigHistory, HistoryEntry, HistoryKind};
 use am_server::{ConfigEditor, EditRefusal, EditRefusalKind, ModelSlot, SetModelAsk};
 use am_store::{Store, StoreConfigHistory};
 
@@ -41,6 +43,14 @@ use crate::user::Standing;
 /// writer over the project's History.
 pub fn editor(root: &Path, store: &Store) -> Arc<dyn ConfigEditor> {
     open(root, store)
+}
+
+/// [`editor`] on `clock` (story 5.8): the day a guidance note's days are
+/// counted from, and what still reaches a seat.
+pub fn editor_at(root: &Path, store: &Store, clock: Arc<dyn Clock>) -> Arc<dyn ConfigEditor> {
+    let mut editor = open_editor(root, store, None);
+    editor.clock = clock;
+    Arc::new(editor)
 }
 
 /// [`editor`], whose outside-change read also names this Mac's Accounts file
@@ -89,6 +99,7 @@ fn open_editor(root: &Path, store: &Store, places: Option<Places>) -> Editor {
         baseline,
         stacks: Mutex::new(Stacks::default()),
         places,
+        clock: crate::cli::system_clock(),
     }
 }
 
@@ -125,7 +136,13 @@ pub struct Editor {
     stacks: Mutex<Stacks>,
     /// Where this Mac's Accounts file is, when the banner names it too.
     places: Option<Places>,
+    clock: Arc<dyn Clock>,
 }
+
+/// The file the CEO goals and guidance notes are in (story 5.8).
+const COMPANY: &str = "company.yaml";
+/// How many days a guidance note may last.
+const NOTE_DAYS: std::ops::RangeInclusive<i32> = 1..=3650;
 
 fn refuse(kind: EditRefusalKind, words: impl Into<String>) -> EditRefusal {
     EditRefusal {
@@ -151,6 +168,62 @@ fn label_of(field: &str) -> &'static str {
         "description" => "Description",
         _ => "Name",
     }
+}
+
+fn invalid(words: &str) -> EditRefusal {
+    refuse(
+        EditRefusalKind::Invalid,
+        format!("{words} Nothing was written."),
+    )
+}
+
+/// A goal's or a note's text as it is written, refused when it is blank.
+fn words_of(text: &str, what: &str) -> Result<String, EditRefusal> {
+    match text.trim() {
+        "" => Err(invalid(&format!("The {what} is empty."))),
+        text => Ok(text.to_string()),
+    }
+}
+
+/// An item of `company.yaml`'s lists: the keys that have a value.
+fn item(id: &str, text: String, rest: &[(&str, Option<serde_json::Value>)]) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("id".into(), id.into());
+    map.insert("text".into(), text.into());
+    for (key, value) in rest {
+        if let Some(value) = value {
+            map.insert((*key).to_string(), value.clone());
+        }
+    }
+    map.into()
+}
+
+/// A field left empty is one that is not set.
+fn given(value: Option<String>) -> Option<serde_json::Value> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(Into::into)
+}
+
+/// A target as YAML: a whole number plainly, any other text as the text it
+/// is, so no digit is lost on the way.
+fn target_value(value: Option<String>) -> Option<serde_json::Value> {
+    let text = given(value)?;
+    let whole = text
+        .as_str()
+        .and_then(|t| t.parse::<i64>().ok().filter(|n| n.to_string() == t));
+    Some(whole.map_or(text, Into::into))
+}
+
+/// The id after the highest of `ids` (`g7` gives `g8`), an ended one's too.
+fn next_id(letter: char, ids: &[String]) -> String {
+    let highest = ids
+        .iter()
+        .filter_map(|id| id.strip_prefix(letter)?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("{letter}{}", highest.saturating_add(1))
 }
 
 fn who(actor: &Actor) -> String {
@@ -336,6 +409,11 @@ impl Editor {
                 format!("There is no seat {seat} in this project. Nothing was written."),
             ));
         }
+        Ok((self.writer_of(&file)?, file))
+    }
+
+    /// The writer, refused when `file` changed outside the app.
+    fn writer_of(&self, file: &str) -> Result<&ConfigWriter, EditRefusal> {
         let writer = self.writer()?;
         let outside = self.changed().map_err(|why| {
             refuse(
@@ -343,13 +421,86 @@ impl Editor {
                 format!("History cannot be read: {why}. Nothing was written."),
             )
         })?;
-        if outside.iter().any(|(f, _, _)| *f == file) {
+        if outside.iter().any(|(f, _, _)| f == file) {
             return Err(refuse(
                 EditRefusalKind::Changed,
                 format!("{file} changed outside the app. Reload it first. Nothing was written."),
             ));
         }
-        Ok((writer, file))
+        Ok(writer)
+    }
+
+    /// Story 5.8: the writer and the config an edit of `company.yaml` is
+    /// built on, refused when that file changed outside the app or since it
+    /// was read at `before_sha256`.
+    fn company(&self, before_sha256: &str) -> Result<(&ConfigWriter, ConfigSnapshot), EditRefusal> {
+        let writer = self.writer_of(COMPANY)?;
+        let bytes = std::fs::read(self.root.join(COMPANY)).unwrap_or_default();
+        if am_config::sha256_hex(&bytes) != before_sha256 {
+            return Err(refuse(
+                EditRefusalKind::Changed,
+                format!("{COMPANY} changed since this was opened. Nothing was written."),
+            ));
+        }
+        let snapshot = am_config::load(&self.root)
+            .ok()
+            .and_then(|loaded| loaded.snapshot)
+            .ok_or_else(|| invalid("The project's config does not load."))?;
+        Ok((writer, snapshot))
+    }
+
+    /// Story 5.8: one item of `list` in `company.yaml` written by `by`. `at`
+    /// is where the item is among the list's `count`, `None` for a new one,
+    /// which goes last; `value` of `None` removes it, and the list with its
+    /// last item.
+    #[allow(clippy::too_many_arguments)]
+    fn write_item(
+        &self,
+        writer: &ConfigWriter,
+        by: Actor,
+        list: &str,
+        (at, count): (Option<usize>, usize),
+        value: Option<serde_json::Value>,
+        before_sha256: &str,
+        label: &str,
+    ) -> Result<EditedDto, EditRefusal> {
+        let whole = vec![list.to_string()];
+        let one = |i: usize| vec![list.to_string(), i.to_string()];
+        let op = match (value, at) {
+            (Some(value), None) if count == 0 => EditOp::Set {
+                path: whole,
+                value: serde_json::Value::Array(vec![value]),
+            },
+            (Some(value), at) => EditOp::Set {
+                path: one(at.unwrap_or(count)),
+                value,
+            },
+            (None, None) => return Err(invalid("There is nothing to add.")),
+            (None, Some(_)) if count == 1 => EditOp::Remove { path: whole },
+            (None, Some(i)) => EditOp::Remove { path: one(i) },
+        };
+        let edit = ConfigEdit {
+            file: COMPANY.into(),
+            ops: vec![op],
+            body: None,
+        };
+        let entry = writer
+            .apply_with_audit(by, edit, before_sha256, Vec::new())
+            .map_err(refusal_of)?;
+        Ok(self.edited(&entry, label))
+    }
+
+    /// Where `id` is in `ids`: `None` for no id (a new one), refused when
+    /// it names none of them.
+    fn place(ids: &[String], id: Option<&str>, what: &str) -> Result<Option<usize>, EditRefusal> {
+        let Some(id) = id else { return Ok(None) };
+        match ids.iter().position(|i| i == id) {
+            Some(at) => Ok(Some(at)),
+            None => Err(refuse(
+                EditRefusalKind::NotFound,
+                format!("There is no {what} {id} in this project. Nothing was written."),
+            )),
+        }
     }
 
     /// `entry`, just written, as the next thing Undo takes back.
@@ -569,6 +720,33 @@ impl ConfigEditor for Editor {
                 text: backstory.clone(),
             });
         }
+        // Story 5.8: what the seat's next prompt would hold, by the rule the
+        // plan builder uses; the engine leaves an expired note out, so this
+        // does too.
+        let now = self.clock.now();
+        for goal in snapshot.goals_for(id, now) {
+            also_receives.push(ReceivedDto {
+                kind: "ceo-goal".into(),
+                label: format!("CEO goal {}", goal.id.to_uppercase()),
+                text: crate::run::goal_body(&goal),
+            });
+        }
+        for note in snapshot.guidance_for(id) {
+            let left = snapshot.days_left(&note, now);
+            if left.is_some_and(|days| days < 1) {
+                continue;
+            }
+            let left = match left {
+                Some(1) => " (1 day left)".to_string(),
+                Some(days) => format!(" ({days} days left)"),
+                None => String::new(),
+            };
+            also_receives.push(ReceivedDto {
+                kind: "guidance".into(),
+                label: format!("Guidance {}{left}", note.id.to_uppercase()),
+                text: note.text,
+            });
+        }
         let drop_sources = snapshot
             .sources()
             .values()
@@ -645,6 +823,73 @@ impl ConfigEditor for Editor {
             .apply_with_audit(by, edit, before_sha256, Vec::new())
             .map_err(refusal_of)?;
         Ok(self.edited(&entry, label_of(field)))
+    }
+
+    fn set_goal(&self, by: Actor, body: GoalEditBody) -> Result<EditedDto, EditRefusal> {
+        let sha = &body.before_sha256;
+        let (writer, snapshot) = self.company(sha)?;
+        let goals = &snapshot.company().goals;
+        let ids: Vec<String> = goals.iter().map(|g| g.id.clone()).collect();
+        let at = Self::place(&ids, body.id.as_deref(), "goal")?;
+        let id = body.id.unwrap_or_else(|| next_id('g', &ids));
+        let value = match body.goal {
+            Some(goal) => Some(item(
+                &id,
+                words_of(&goal.text, "goal")?,
+                &[
+                    ("team", given(goal.team)),
+                    ("target", target_value(goal.target)),
+                    ("period", given(goal.period)),
+                    ("ends", given(goal.ends)),
+                ],
+            )),
+            None => None,
+        };
+        let label = crate::org::goal_label(&id);
+        self.write_item(writer, by, "goals", (at, ids.len()), value, sha, &label)
+    }
+
+    fn set_guidance(&self, by: Actor, body: GuidanceEditBody) -> Result<EditedDto, EditRefusal> {
+        let sha = &body.before_sha256;
+        let (writer, snapshot) = self.company(sha)?;
+        let notes = &snapshot.company().guidance;
+        let ids: Vec<String> = notes.iter().map(|n| n.id.clone()).collect();
+        let at = Self::place(&ids, body.id.as_deref(), "guidance note")?;
+        let id = body.id.unwrap_or_else(|| next_id('n', &ids));
+        let value = match body.note {
+            Some(note) => {
+                let text = words_of(&note.text, "guidance note")?;
+                let expires = match note.expires_in_days {
+                    Some(days) if !NOTE_DAYS.contains(&days) => {
+                        return Err(invalid(&format!(
+                            "A guidance note lasts from {} to {} days, not {days}.",
+                            NOTE_DAYS.start(),
+                            NOTE_DAYS.end()
+                        )));
+                    }
+                    Some(days) => {
+                        let day = snapshot
+                            .today(self.clock.now())
+                            .checked_add(jiff::Span::new().days(days))
+                            .map_err(|_| invalid("No calendar has the day that note would end."))?;
+                        Some(day.to_string().into())
+                    }
+                    None => None,
+                };
+                Some(item(
+                    &id,
+                    text,
+                    &[
+                        ("team", given(note.team)),
+                        ("seat", given(note.seat)),
+                        ("expires", expires),
+                    ],
+                ))
+            }
+            None => None,
+        };
+        let label = crate::org::note_label(&id);
+        self.write_item(writer, by, "guidance", (at, ids.len()), value, sha, &label)
     }
 
     fn undo(&self, by: Actor, entry_id: Option<&str>) -> Result<UndoneDto, EditRefusal> {

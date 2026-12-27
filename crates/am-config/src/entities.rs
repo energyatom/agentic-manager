@@ -30,6 +30,10 @@ pub struct Company {
     pub max_chain_spend: Option<i64>,
     pub teams: Vec<Team>,
     pub hats: Vec<Hat>,
+    /// Story 5.8: the CEO goals, oldest first.
+    pub goals: Vec<Goal>,
+    /// Story 5.8: the guidance notes, oldest first.
+    pub guidance: Vec<Guidance>,
     /// The company default model (story 2.6, owner Q4(a)): a seat with no
     /// `model:` resolves to it and runs on it. An Account this Mac lacks is
     /// a warning, as for a seat's model.
@@ -67,6 +71,34 @@ pub struct Hat {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+}
+
+/// Story 5.8 (R7): a CEO goal in `company.yaml`: the owner's words, and
+/// optionally whom it is for, a number to reach and its last day.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Goal {
+    pub id: String,
+    pub text: String,
+    /// The team it is for; `None` is the whole company.
+    pub team: Option<String>,
+    /// A plain decimal, kept as the text it was written with.
+    pub target: Option<String>,
+    /// `week`, `month`, `quarter` or `year`.
+    pub period: Option<String>,
+    /// Its last day, in the company's time zone.
+    pub ends: Option<jiff::civil::Date>,
+}
+
+/// Story 5.8 (R8): a guidance note in `company.yaml`, on exactly one of a
+/// team and a seat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guidance {
+    pub id: String,
+    pub text: String,
+    pub team: Option<String>,
+    pub seat: Option<String>,
+    /// The first day without it, in the company's time zone.
+    pub expires: Option<jiff::civil::Date>,
 }
 
 /// An Account of this Mac's user Accounts file (AD-17, AD-31): never a

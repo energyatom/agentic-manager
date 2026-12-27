@@ -77,6 +77,19 @@ fn the_classifier_destructures_every_schema_type() {
     );
 }
 
+/// Story 5.8: a CEO goal and a guidance note are schema types too, wherever
+/// their structs are defined.
+#[test]
+fn the_classifier_destructures_goals_and_guidance() {
+    let text = source("src/widening.rs");
+    for name in ["Goal {", "Guidance {"] {
+        assert!(
+            code_lines(&text).iter().any(|(_, l)| l.contains(name)),
+            "widening.rs does not destructure `{name}`"
+        );
+    }
+}
+
 #[test]
 fn the_compile_fail_doctest_is_there() {
     let text = source("src/widening.rs");

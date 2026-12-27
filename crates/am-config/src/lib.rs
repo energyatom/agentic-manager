@@ -64,6 +64,7 @@ mod canon;
 mod checks;
 mod cron;
 pub mod department;
+pub mod direction;
 pub mod entities;
 mod fields;
 mod finding;

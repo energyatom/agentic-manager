@@ -35,6 +35,7 @@ import {
 import { WideningDialog } from "../confirm/WideningDialog";
 import type { UntrustedTextDto } from "../api/generated/UntrustedTextDto";
 import type { OpenTarget } from "../pages/OrgPage";
+import { DirectionSheet } from "../sheet/DirectionSheet";
 import { EditsStore, inTextField, shortcutOf } from "../sheet/edits";
 import { SeatSheet } from "../sheet/SeatSheet";
 import { UndoToast } from "../sheet/UndoToast";
@@ -71,13 +72,20 @@ function kindOf(raw: unknown): string | null {
   }
 }
 
-const SEAT_HASH = /^#seat=(.+)$/;
+/** The sheets the address names: a seat's own, and the owner's two of story 5.8. */
+const SHEET_HASH = /^#(seat|goals|guidance)=(.+)$/;
 
-function seatOfHash(hash: string): string | null {
-  const found = SEAT_HASH.exec(hash);
-  if (found === null || found[1] === undefined) return null;
+interface OpenSheet {
+  kind: "seat" | "goals" | "guidance";
+  /** The seat's id. */
+  id: string;
+}
+
+function sheetOfHash(hash: string): OpenSheet | null {
+  const found = SHEET_HASH.exec(hash);
+  if (found === null || found[2] === undefined) return null;
   try {
-    return decodeURIComponent(found[1]);
+    return { kind: found[1] as OpenSheet["kind"], id: decodeURIComponent(found[2]) };
   } catch {
     return null;
   }
@@ -104,11 +112,14 @@ interface ReadyProps {
   refreshHold(then?: string): void;
 }
 
-function Ready({ org, api, edits, initialOutside, hold, path, navigate, bus, waiter, refreshHold }: ReadyProps) {
+function Ready({ org: firstOrg, api, edits, initialOutside, hold, path, navigate, bus, waiter, refreshHold }: ReadyProps) {
   const route = routeFor(path);
   const snap = useSyncExternalStore(edits.subscribe, edits.getSnapshot);
+  const [org, setOrg] = useState(firstOrg);
   const [outside, setOutside] = useState<OutsideDto | null>(initialOutside);
-  const [sheet, setSheet] = useState<string | null>(null);
+  const [sheet, setSheet] = useState<OpenSheet | null>(null);
+  /** The card the sheet was opened from, when it is not the seat's first (5.8). */
+  const card = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [review, setReview] = useState<Review | null>(null);
@@ -121,23 +132,40 @@ function Ready({ org, api, edits, initialOutside, hold, path, navigate, bus, wai
     setOutside(answer.ok ? answer.data : null);
   }, [api]);
 
-  // The page asks again every few seconds and when the window is looked at.
+  /** Counts the reads of the org: an older answer never replaces a newer one. */
+  const orgReads = useRef({ asked: 0, shown: 0 });
+  const readOrg = useCallback(async () => {
+    const reads = orgReads.current;
+    reads.asked += 1;
+    const mine = reads.asked;
+    const answer = await getOrg(api);
+    if (!answer.ok || mine < reads.shown) return;
+    reads.shown = mine;
+    setOrg(answer.data);
+  }, [api]);
+
+  // The page asks again every few seconds and when the window is looked at,
+  // and then reads the org too: a goal or note may have ended meanwhile (5.8).
   useEffect(() => {
     const timer = setInterval(() => void readOutside(), OUTSIDE_POLL_MS);
-    const onFocus = () => void readOutside();
+    const onFocus = () => {
+      void readOutside();
+      void readOrg();
+    };
     window.addEventListener("focus", onFocus);
     return () => {
       clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [readOutside]);
+  }, [readOutside, readOrg]);
 
-  // An undo, a redo or a Reload moved the config: ask again.
+  // An undo, a redo, a Reload or a saved goal or note moved the config: ask again.
   useEffect(() => {
     if (snap.revision === lastRevision.current) return;
     lastRevision.current = snap.revision;
     void readOutside();
-  }, [snap.revision, readOutside]);
+    void readOrg();
+  }, [snap.revision, readOutside, readOrg]);
 
   // Cmd+Z and Shift+Cmd+Z act on the config from anywhere but a text field,
   // which keeps its own undo.
@@ -155,7 +183,7 @@ function Ready({ org, api, edits, initialOutside, hold, path, navigate, bus, wai
 
   // Back and Forward move the sheet with the address.
   useEffect(() => {
-    const sync = () => setSheet(seatOfHash(window.location.hash));
+    const sync = () => setSheet(sheetOfHash(window.location.hash));
     window.addEventListener("popstate", sync);
     window.addEventListener("hashchange", sync);
     return () => {
@@ -166,19 +194,18 @@ function Ready({ org, api, edits, initialOutside, hold, path, navigate, bus, wai
 
   const openSheet = (target: OpenTarget) => {
     window.history.pushState(null, "", `#${target.kind}=${encodeURIComponent(target.id)}`);
-    if (target.kind === "seat") setSheet(target.id);
+    card.current = target.card ?? null;
+    if (target.kind !== "team") setSheet({ kind: target.kind, id: target.id });
   };
 
   const closeSheet = () => {
-    const id = sheet;
     window.history.replaceState(null, "", window.location.pathname + window.location.search);
     setSheet(null);
-    if (id !== null) {
-      const card = [...document.querySelectorAll<HTMLElement>("[data-node-id]")].find(
-        (el) => el.dataset.nodeId === `seat:${id}`,
-      );
-      card?.focus();
-    }
+    if (sheet === null) return;
+    const own = `seat:${sheet.id}`;
+    const from = card.current?.startsWith(`${own}/`) ? card.current : own;
+    const nodes = [...document.querySelectorAll<HTMLElement>("[data-node-id]")];
+    (nodes.find((el) => el.dataset.nodeId === from) ?? nodes.find((el) => el.dataset.nodeId === own))?.focus();
   };
 
   const finishReload = () => {
@@ -231,7 +258,7 @@ function Ready({ org, api, edits, initialOutside, hold, path, navigate, bus, wai
   };
 
   const current = hold.kind === "held" ? hold.hold : null;
-  const showSheet = sheet !== null && route.path === "/";
+  const showSheet = route.path === "/" ? sheet : null;
 
   return (
     <Shell
@@ -261,14 +288,26 @@ function Ready({ org, api, edits, initialOutside, hold, path, navigate, bus, wai
         outside,
         openSheet,
       })}
-      {showSheet && (
+      {showSheet?.kind === "seat" && (
         <SeatSheet
-          key={sheet}
+          key={showSheet.id}
           api={api}
-          seatId={sheet}
+          seatId={showSheet.id}
           edits={edits}
           onClose={closeSheet}
           brain={{ waiter, onReview: reload, onManageAccounts: () => navigate("/models") }}
+        />
+      )}
+      {showSheet !== null && showSheet.kind !== "seat" && (
+        <DirectionSheet
+          key={showSheet.kind}
+          api={api}
+          kind={showSheet.kind}
+          seatId={showSheet.id}
+          org={org}
+          edits={edits}
+          onClose={closeSheet}
+          onSeatSheet={() => openSheet({ kind: "seat", id: showSheet.id, ...(card.current === null ? {} : { card: card.current }) })}
         />
       )}
       <UndoToast edits={edits} />

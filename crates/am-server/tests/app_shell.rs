@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use am_api::{OrgDto, SeatDto, TeamDto};
+use am_api::{GoalDto, GuidanceDto, HatDto, OrgDto, SeatDto, TeamDto};
 use am_server::{AppState, OrgSource, bind, router, serve_router};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -89,6 +89,30 @@ fn sample() -> OrgDto {
             tint: Some("steel".to_string()),
             step_keys: vec!["gather".to_string()],
         }],
+        // Story 5.8: the hats, the goals and notes in force and the hash an
+        // edit of them carries back.
+        hats: vec![HatDto {
+            id: "ceo".to_string(),
+            name: "CEO".to_string(),
+        }],
+        goals: vec![GoalDto {
+            id: "g1".to_string(),
+            label: "Goal G1".to_string(),
+            text: "Ship it.".to_string(),
+            team: None,
+            target: Some("40".to_string()),
+            period: Some("quarter".to_string()),
+            ends: Some("2027-03-31".to_string()),
+        }],
+        guidance: vec![GuidanceDto {
+            id: "n1".to_string(),
+            label: "Note N1".to_string(),
+            text: "Keep it short.".to_string(),
+            team: Some("alpha".to_string()),
+            seat: None,
+            days_left: Some(30),
+        }],
+        company_sha256: "ab".repeat(32),
     }
 }
 
@@ -241,7 +265,21 @@ async fn the_org_route_answers_in_camel_case() {
                     "reportsTo": null, "human": false, "account": "local-lmstudio",
                     "model": "example-local", "tint": "steel", "stepKeys": ["gather"]
                 }
-            ]
+            ],
+            "hats": [{ "id": "ceo", "name": "CEO" }],
+            "goals": [
+                {
+                    "id": "g1", "label": "Goal G1", "text": "Ship it.", "team": null,
+                    "target": "40", "period": "quarter", "ends": "2027-03-31"
+                }
+            ],
+            "guidance": [
+                {
+                    "id": "n1", "label": "Note N1", "text": "Keep it short.",
+                    "team": "alpha", "seat": null, "daysLeft": 30
+                }
+            ],
+            "companySha256": "ab".repeat(32)
         })
     );
 }

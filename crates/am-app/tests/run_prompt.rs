@@ -12,8 +12,9 @@
 //!   `Backstory`, `skill:brief` (its body, then `references/layout.md`),
 //!   `Reference files` and `Saved links` as system parts, each headed
 //!   (`am_engine::prompt::heading`), and the step's instruction as the one
-//!   user part; no CEO, guidance or memory part (their slots have no
-//!   source yet, Question 1) and no part for anything the seat lacks;
+//!   user part; no CEO, guidance or memory part (the fixture declares no
+//!   goal or note, and memory has no source yet) and no part for anything
+//!   the seat lacks;
 //! - the journal holds the same parts, labelled;
 //! - `output_schema` is no longer refused: a matching message succeeds, an
 //!   invalid one is repaired once with the schema's own text in the repair
@@ -252,9 +253,10 @@ async fn plan_of_builds_the_seat_parts_from_the_prompt_parts_fixture() {
     }
 }
 
-/// Question 1: CEO goals, guidance notes and memory notes have no source
-/// in the config yet, so the shipped plan builder leaves their slots
-/// empty: no part of theirs is sent or journaled.
+/// A project that declares no CEO goal and no guidance note (story 5.8;
+/// `tests/direction.rs` has those that do), and memory notes, which have no
+/// source yet: their slots stay empty, no part of theirs is sent or
+/// journaled.
 #[tokio::test]
 async fn plan_of_leaves_ceo_guidance_and_memory_empty() {
     let env = env();

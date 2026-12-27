@@ -6,7 +6,9 @@
 // reload call; Settings › History is a route. Written first.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { OrgDto } from "../api/generated/OrgDto";
 import type { SignInEnv } from "../api/session";
+import { hatOrg } from "../org/testOrg";
 import { App } from "./App";
 
 const CODE = "cd".repeat(32);
@@ -17,6 +19,10 @@ const ORG = {
   seats: [
     { id: "alpha", name: "Alpha", role: "Analyst", team: "core", reportsTo: null, human: false, account: null, model: null, tint: null, stepKeys: [] },
   ],
+  hats: [],
+  goals: [],
+  guidance: [],
+  companySha256: SHA,
 };
 const SHEET = {
   id: "alpha",
@@ -62,7 +68,7 @@ const HISTORY = {
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
 
-function rig(outside: () => unknown = () => CLEAN) {
+function rig(outside: () => unknown = () => CLEAN, org: () => unknown = () => ORG) {
   // Only the config commands: the sign-in's own exchange is not what these tests are about.
   const posts: Array<{ path: string; body: unknown }> = [];
   const gets: string[] = [];
@@ -85,7 +91,7 @@ function rig(outside: () => unknown = () => CLEAN) {
         gets.push(path);
       }
       if (path === "/api/v1/session" || path === "/api/v1/pair") return json(200, { csrf: "csrf-value" });
-      if (path === "/api/v1/org") return json(200, ORG);
+      if (path === "/api/v1/org") return json(200, org());
       if (path === "/api/v1/config/hold") return json(200, NOT_HELD);
       if (path === "/api/v1/config/outside") return json(200, outside());
       if (path === "/api/v1/seats/alpha") return json(200, SHEET);
@@ -135,6 +141,58 @@ describe("the sheet in the app", () => {
     fireEvent.keyDown(seat, { key: "Enter" });
     expect(await screen.findByRole("dialog", { name: "Alpha seat sheet" })).toBeTruthy();
     expect(window.location.hash).toBe("#seat=alpha");
+  });
+
+  it("a hat's card opens its sheet (5.8), a closed sheet gives the focus back to that card, and an undo reads the org again", async () => {
+    let org: OrgDto = hatOrg;
+    const { env } = rig(() => CLEAN, () => org);
+    render(<App env={env} />);
+    await screen.findByRole("tree", { name: "Org chart" });
+    const card = (hat: string) => screen.getByRole("treeitem", { name: new RegExp(`^Boss, Human seat, you, ${hat}`) });
+    for (const [hat, hash, dialog] of [
+      ["CEO", "#goals=boss", "CEO goals"],
+      ["Vision Creator", "#guidance=boss", "Guidance notes"],
+      ["Chair", "#seat=boss", "boss seat sheet"],
+    ] as const) {
+      fireEvent.keyDown(card(hat), { key: "Enter" });
+      const sheet = await screen.findByRole("dialog", { name: dialog });
+      expect(window.location.hash).toBe(hash);
+      fireEvent.keyDown(sheet, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(document.activeElement, hat).toBe(card(hat));
+    }
+    org = { ...hatOrg, goals: [{ id: "g1", label: "Goal G1", text: "Ship.", team: null, target: null, period: null, ends: null }] };
+    fireEvent.keyDown(document.body, { key: "z", metaKey: true });
+    await waitFor(() => expect(card("CEO").getAttribute("aria-label")).toBe("Boss, Human seat, you, CEO, Goal G1: Ship."));
+  });
+});
+
+describe("the org while the page stays open (5.8)", () => {
+  it("is read again when the window is looked at, and an older answer never replaces a newer one", async () => {
+    const goal = { id: "g1", label: "Goal G1", text: "Ship.", team: null, target: null, period: null, ends: null };
+    const { env } = rig(() => CLEAN, () => ({ ...hatOrg, goals: [goal] }));
+    // Once the page is up, each read of the org waits here for its answer.
+    const waiting: Array<(org: OrgDto) => void> = [];
+    let hold = false;
+    const first = env.fetch;
+    env.fetch = (input, init) =>
+      hold && String(input) === "/api/v1/org"
+        ? new Promise((give) => waiting.push((org) => give(json(200, org))))
+        : first(input, init);
+    render(<App env={env} />);
+    await screen.findByRole("treeitem", { name: "Boss, Human seat, you, CEO, Goal G1: Ship." });
+    await act(async () => {}); // the App's focus listener is in place before the event
+    hold = true;
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(waiting).toHaveLength(2);
+    await act(async () => waiting[1]!(hatOrg));
+    const ended = "Boss, Human seat, you, CEO, No goal yet";
+    expect(await screen.findByRole("treeitem", { name: ended })).toBeTruthy();
+    await act(async () => waiting[0]!({ ...hatOrg, goals: [goal] }));
+    expect(screen.getByRole("treeitem", { name: ended })).toBeTruthy();
   });
 });
 

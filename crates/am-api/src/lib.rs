@@ -783,6 +783,59 @@ pub struct OrgDto {
     pub teams: Vec<TeamDto>,
     /// Story 5.2: the seats the org chart draws.
     pub seats: Vec<SeatDto>,
+    /// Story 5.8: the hats the owner wears, in file order; the chart draws
+    /// one card for each.
+    pub hats: Vec<HatDto>,
+    /// Story 5.8: the CEO goals still running, oldest first.
+    pub goals: Vec<GoalDto>,
+    /// Story 5.8: the guidance notes not expired, oldest first.
+    pub guidance: Vec<GuidanceDto>,
+    /// Story 5.8: the sha256 of `company.yaml` as read here; an edit of a
+    /// goal or a note carries it back.
+    pub company_sha256: String,
+}
+
+/// One hat of [`OrgDto`] (story 5.8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HatDto {
+    pub id: String,
+    pub name: String,
+}
+
+/// One CEO goal of [`OrgDto`] (story 5.8; R7): the owner's words, the team
+/// it is for (`null`: the whole company), and the number, period and last
+/// day it has, if any.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GoalDto {
+    pub id: String,
+    /// "Goal G1".
+    pub label: String,
+    pub text: String,
+    pub team: Option<String>,
+    pub target: Option<String>,
+    /// `week`, `month`, `quarter` or `year`.
+    pub period: Option<String>,
+    /// `YYYY-MM-DD`.
+    pub ends: Option<String>,
+}
+
+/// One guidance note of [`OrgDto`] (story 5.8; R8), on a team or a seat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GuidanceDto {
+    pub id: String,
+    /// "Note N1".
+    pub label: String,
+    pub text: String,
+    pub team: Option<String>,
+    pub seat: Option<String>,
+    /// The company's days it has left, today included; `null` never expires.
+    pub days_left: Option<u32>,
 }
 
 /// One seat of [`OrgDto`] (story 5.2), as its file declares it: who it is,
@@ -853,8 +906,8 @@ pub struct SeatSheetDto {
     pub drop_sources: Vec<DropSourceDto>,
 }
 
-/// One thing a seat's prompt also carries (`goal`, `backstory`; later
-/// stories add the CEO goal, guidance and memory notes).
+/// One thing a seat's prompt also carries (`goal`, `backstory`, and since
+/// story 5.8 `ceo-goal` and `guidance`; memory notes come later).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -886,6 +939,56 @@ pub struct ConfigEditBody {
     pub field: String,
     pub value: String,
     pub before_sha256: String,
+}
+
+/// Story 5.8: `POST /api/v1/config/goal`'s body. No `id` adds `goal`, an
+/// `id` replaces that goal with it, and a `goal` of `null` removes it. The
+/// route refuses a body without the `goal` key, so leaving it out removes
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct GoalEditBody {
+    pub id: Option<String>,
+    pub goal: Option<GoalValueDto>,
+    /// The sha256 of `company.yaml` the edit was made on.
+    pub before_sha256: String,
+}
+
+/// What a CEO goal says ([`GoalEditBody`]); only `text` is needed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct GoalValueDto {
+    pub text: String,
+    pub team: Option<String>,
+    pub target: Option<String>,
+    pub period: Option<String>,
+    pub ends: Option<String>,
+}
+
+/// Story 5.8: `POST /api/v1/config/guidance`'s body, as [`GoalEditBody`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct GuidanceEditBody {
+    pub id: Option<String>,
+    pub note: Option<GuidanceValueDto>,
+    /// The sha256 of `company.yaml` the edit was made on.
+    pub before_sha256: String,
+}
+
+/// What a guidance note says ([`GuidanceEditBody`]): its text, exactly one
+/// of a team and a seat, and how many of the company's days it lasts (1 to
+/// 3650; `null` never expires).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct GuidanceValueDto {
+    pub text: String,
+    pub team: Option<String>,
+    pub seat: Option<String>,
+    pub expires_in_days: Option<i32>,
 }
 
 /// Story 5.3: `POST /api/v1/config/undo`'s body: `{}` undoes the last edit

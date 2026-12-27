@@ -95,7 +95,8 @@
   font: var(--weight-regular) var(--body-size) / var(--body-line) var(--font-text);
 }
 
-input.sheet-input {
+input.sheet-input,
+select.sheet-input {
   height: var(--control-height);
   padding-block: 0;
 }
@@ -135,6 +136,22 @@ input.sheet-input {
 .sheet-drop-count,
 .sheet-drop-policy {
   color: var(--ink-2);
+}
+
+/* Story 5.8: a CEO goal or guidance note in its sheet. */
+.direction-text {
+  flex-basis: 100%;
+  white-space: pre-wrap;
+}
+
+.direction-actions {
+  display: flex;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+form .direction-actions {
+  margin-left: 0;
 }
 
 .sheet-more {

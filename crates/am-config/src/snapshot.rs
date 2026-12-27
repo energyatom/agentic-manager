@@ -48,6 +48,8 @@ impl ConfigSnapshot {
                 max_chain_spend: None,
                 teams: Vec::new(),
                 hats: Vec::new(),
+                goals: Vec::new(),
+                guidance: Vec::new(),
                 default_model: None,
                 budget: None,
             },
