@@ -13,7 +13,7 @@ import type { AccountIssuedDto } from "../api/generated/AccountIssuedDto";
 import type { AccountUseDto } from "../api/generated/AccountUseDto";
 import type { TokenWaiter } from "../confirm/confirm";
 import { AccountDialog, useClosed } from "./AccountDialog";
-import { ask, CHANGED, confirm, errorWords, REMOVE_PATH, usesIn } from "./calls";
+import { ask, CHANGED, confirm, dialogWords, REMOVE_PATH, usesIn } from "./calls";
 import { TypedField } from "./KeyFields";
 
 export interface RemoveDialogProps {
@@ -60,7 +60,7 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
       if (answer.kind === "asked") show(answer.issued);
       else {
         setUses(usesIn(answer.error));
-        if (!keepError) setError(errorWords(answer.error));
+        if (!keepError) setError(dialogWords(answer.error));
       }
     },
     [api, waiter, id, show, closed],
@@ -90,7 +90,7 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
       show(answer.issued);
       setError(CHANGED);
     } else {
-      setError(errorWords(answer.error));
+      setError(dialogWords(answer.error));
       // The token is used up: ask again, for the next try.
       await describe(keepKey, true);
     }

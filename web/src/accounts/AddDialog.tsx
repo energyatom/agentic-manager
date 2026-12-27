@@ -12,7 +12,7 @@ import type { AccountIssuedDto } from "../api/generated/AccountIssuedDto";
 import type { AddAccountBody } from "../api/generated/AddAccountBody";
 import type { TokenWaiter } from "../confirm/confirm";
 import { AccountDialog, useClosed } from "./AccountDialog";
-import { ADD_PATH, ask, CHANGED, confirm, errorWords, same } from "./calls";
+import { ADD_PATH, ask, CHANGED, confirm, dialogWords, same } from "./calls";
 import { KeyFields, type Unusual } from "./KeyFields";
 
 const COMPATIBLE = "openai-compatible";
@@ -100,7 +100,7 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
     // Another provider may come next; the server still knows who refused.
     setMustCheck(false);
     setCheck(true);
-    if (!keepError) setError(errorWords(answer.error));
+    if (!keepError) setError(dialogWords(answer.error));
   };
 
   const next = (event: FormEvent) => {
@@ -127,7 +127,7 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
       show(answer.issued);
       setError(CHANGED);
     } else {
-      setError(errorWords(answer.error));
+      setError(dialogWords(answer.error));
       const refused = answer.error.code === "key-refused";
       if (refused) {
         setMustCheck(true);

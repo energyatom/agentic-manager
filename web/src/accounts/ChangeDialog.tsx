@@ -15,7 +15,7 @@ import type { ChangeAccountBody } from "../api/generated/ChangeAccountBody";
 import { UNREACHABLE } from "../api/session";
 import type { TokenWaiter } from "../confirm/confirm";
 import { AccountDialog, useClosed } from "./AccountDialog";
-import { ask, CHANGE_PATH, CHANGED, confirm, errorWords, same } from "./calls";
+import { ask, CHANGE_PATH, CHANGED, confirm, dialogWords, same } from "./calls";
 import { KeyFields, TypedField, type Unusual } from "./KeyFields";
 
 const COMPATIBLE = "openai-compatible";
@@ -108,7 +108,7 @@ export function ChangeDialog({ api, waiter, card, confirmOnly, onClose, onDone, 
       // Another provider may come next; the server still knows who refused.
       setMustCheck(false);
       setCheck(true);
-      const words = errorWords(answer.error);
+      const words = dialogWords(answer.error);
       setError((said) => {
         if (said === null) return words;
         return said.includes(words) ? said : `${said} ${words}`;
@@ -165,7 +165,7 @@ export function ChangeDialog({ api, waiter, card, confirmOnly, onClose, onDone, 
       setError(CHANGED);
     } else {
       const lost = answer.error.code === UNREACHABLE.code;
-      const words = lost ? `${errorWords(answer.error)} ${MAYBE_DONE}` : errorWords(answer.error);
+      const words = lost ? `${dialogWords(answer.error)} ${MAYBE_DONE}` : dialogWords(answer.error);
       onRefused(words);
       if (closed.aborted) return;
       setError(words);

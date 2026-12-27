@@ -4,6 +4,7 @@
 // (`TokenWaiter`, in memory only). Call 2 repeats the request with the token.
 // A key travels only in call 2's body, from the caller's hand to `fetch`:
 // nothing here keeps, logs or returns it.
+import { UNREACHABLE } from "../api/session";
 import type { Api } from "../api/client";
 import type { AccountDoneDto } from "../api/generated/AccountDoneDto";
 import type { AccountIssuedDto } from "../api/generated/AccountIssuedDto";
@@ -123,8 +124,22 @@ export async function confirm(
 /** What a `changed` answer says above the new sentence. */
 export const CHANGED = "Something changed since this was shown. Read it again before you confirm. Nothing was written.";
 
+/**
+ * Story 5.30 (DR-468): what an Account dialog says when the app stops
+ * answering. A person in the first-run wizard may never have used a terminal,
+ * so it names no command. The shared `UNREACHABLE` text stays as it is, for
+ * the sign-in page, where the pairing code really is in the terminal, and for
+ * the cards and the page, which are not dialogs; the code is the same, because the Replace, Change and Migrate dialogs read it.
+ */
+const NOT_ANSWERING = "The app is not answering. Open the app again, then reload this page.";
+
 export function errorWords(error: ApiError): string {
   return error.fix ? `${error.message} ${error.fix}` : error.message;
+}
+
+/** An error as an Account dialog says it. */
+export function dialogWords(error: ApiError): string {
+  return error.code === UNREACHABLE.code ? NOT_ANSWERING : errorWords(error);
 }
 
 /** An id this Mac has at another destination than the old file's. */
