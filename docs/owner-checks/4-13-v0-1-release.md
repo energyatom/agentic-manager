@@ -49,3 +49,17 @@ git push origin v0.1.0
 ```
 
 Merges to main may start again now. After the tag you start shadow-running your own departments beside Paperclip.
+
+## Result: passed, 2026-12-27
+
+Reported by the owner, who ran every step. The model, sha, result and repairs were also read from the golden-local record.
+
+- **Tag:** v0.1.0, annotated, on `2e2d07dbfe7a674eb124910a4e47010bf07497f6`, pushed.
+- **golden-local (step 3):** pass, on `qwen3.5:9b`, with the raw-stream option on. Run `01a2b72b-fc6f-7109-a667-b074505c7ea8`, tracked files clean, no repair on any step. The record is `~/Library/Application Support/agentic-manager/golden-local/2e2d07dbfe7a674eb124910a4e47010bf07497f6.json`.
+- **Report review:** it escalated to the owner after 3 AI returns, past `max_returns` 2, and the owner approved it. This is the designed behaviour (DR-486).
+- **Owner's gate:** approved.
+- **Drafts:** three Draft items were left open in the scratch project, which step 3 expects.
+- **Raw stream:** no files saved, so DR-234 is accepted as a known limit for v0.1 and carried to 11.8.
+- **release-check (step 4):** "2e2d07d may be tagged", all suites green.
+
+Merging to main has resumed.
