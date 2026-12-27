@@ -284,10 +284,11 @@ test("blocked files are named with their fix; Check again only reads", async ({ 
 });
 
 test("a file too old for any update is named, left alone, and stays after the others", async ({ page, served, request }) => {
-  write(served, "workflows/older.yaml", "schema_version: 0\nname: Older\nteam: desk\nsteps: []\n");
+  // Below 0: a test server built for tests has a step from 0 (story 1.10).
+  write(served, "workflows/older.yaml", "schema_version: -1\nname: Older\nteam: desk\nsteps: []\n");
   const old = read(served, "workflows/older.yaml");
   await open(page, served);
-  await expect(card(page, "workflows/older.yaml")).toContainText("Version 0 · too old");
+  await expect(card(page, "workflows/older.yaml")).toContainText("Version -1 · too old");
   await press(page, update(page, 4));
   await expect(dialogOf(page)).toContainText("workflows/older.yaml is not part of this and still needs you.");
   await press(page, dialogOf(page).getByRole("button", { name: "Update 4 files", exact: true }));
