@@ -7,7 +7,9 @@ import type { SignInEnv } from "../api/session";
 import { App } from "./App";
 
 const CODE = "cd".repeat(32);
+const NO_DIRECTION = { hats: [], goals: [], guidance: [], companySha256: "" };
 const ORG = {
+  ...NO_DIRECTION,
   company: "Example Co",
   teams: [
     { id: "alpha", name: "Alpha team", description: "Does the first thing", parent: null, seatCount: 3 },
@@ -111,7 +113,7 @@ describe("the app shell", () => {
   });
 
   it("says so when the project has no teams", async () => {
-    const { env } = rig(`#code=${CODE}`, () => json(200, { company: "Example Co", teams: [], seats: [] }));
+    const { env } = rig(`#code=${CODE}`, () => json(200, { ...NO_DIRECTION, company: "Example Co", teams: [], seats: [] }));
     render(<App env={env} />);
     expect(await screen.findByText("No teams yet")).toBeTruthy();
   });

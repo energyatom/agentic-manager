@@ -706,6 +706,7 @@ fn writer_config_files_lists_every_known_config_file_only() {
             "schemas/summary.json",
             "seats/alpha.md",
             "seats/beta.md",
+            "seats/owner.md",
             "skills/brief/SKILL.md",
             "sources/feed.yaml",
             "tables/items.yaml",

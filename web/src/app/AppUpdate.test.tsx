@@ -61,7 +61,9 @@ function rig(
       if (path === "/api/v1/session") return json(200, { csrf: "csrf-value" });
       if (path === "/api/v1/org") {
         orgs += 1;
-        return json(200, { company: "Example Co", teams: [], seats: [] });
+        // Another name at each read, so that a test sees which one is shown.
+        const company = orgs === 1 ? "Example Co" : `Example Co ${orgs}`;
+        return json(200, { company, teams: [], seats: [], hats: [], goals: [], guidance: [], companySha256: "" });
       }
       if (path === "/api/v1/config/hold") {
         const answer = hold();
@@ -108,6 +110,7 @@ describe("a held project's files at sign-in", () => {
     fixed = true;
     fireEvent.click(screen.getByRole("button", { name: "Check again" }));
     await waitFor(() => expect(orgs()).toBe(2));
+    await waitFor(() => expect(document.querySelector("[data-slot='company-name']")?.textContent).toBe("Example Co 2"));
     // What the shell read of the files before says nothing of them now.
     await screen.findByRole("heading", { level: 1, name: "Org" });
     expect(screen.queryByRole("region", { name: "Config changed on disk" })).toBeNull();

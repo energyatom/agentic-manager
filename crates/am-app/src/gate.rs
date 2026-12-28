@@ -2102,6 +2102,15 @@ pub(crate) async fn pinned_plan(
         ),
     };
     let providers = (planning.providers)(&wiring).map_err(|e| format!("{e}. {kept}"))?;
+    // Story 5.8: the CEO goals the run was planned with are those of its
+    // first step's start (a queued run is planned later than it is made).
+    let begun = grants
+        .steps(&run.id)
+        .map_err(|e| format!("{e}. {kept}"))?
+        .into_iter()
+        .filter_map(|step| step.started_at)
+        .chain([run.created_at.clone()])
+        .find_map(|at| at.parse().ok());
     Ok(plan_of(
         &snapshot,
         &accounts,
@@ -2110,6 +2119,7 @@ pub(crate) async fn pinned_plan(
         &providers,
         planning.clock.clone(),
         planning.limits.clone(),
+        begun,
         kept,
     )
     .await?

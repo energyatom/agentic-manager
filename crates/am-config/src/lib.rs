@@ -64,10 +64,12 @@ mod canon;
 mod checks;
 mod cron;
 pub mod department;
+pub mod direction;
 pub mod entities;
 mod fields;
 mod finding;
 mod hand_offs;
+mod hats;
 mod kinds;
 mod linediff;
 mod migrate;
@@ -1051,6 +1053,8 @@ impl Loader {
             &self.seats,
             &mut self.reports,
         );
+        // Story 5.8: the seat that wears each hat.
+        hats::check(&self.refs.hat_lines, &self.seats, &mut self.reports);
         migrate::word_blocked(&self.places.project, &mut self.reports, &self.files);
         let mut findings: Vec<Finding> = self
             .reports

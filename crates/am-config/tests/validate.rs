@@ -77,7 +77,7 @@ fn valid_project_has_no_findings_and_every_entity() {
     assert_eq!(snap.capabilities().models.len(), 1);
     assert_eq!(snap.tools().mcp_servers.len(), 1);
     let seats: Vec<&String> = snap.seats().keys().collect();
-    assert_eq!(seats, ["alpha", "beta"]);
+    assert_eq!(seats, ["alpha", "beta", "owner"]);
     assert_eq!(snap.seats()["alpha"].tools.len(), 3);
     assert!(
         snap.seats()["alpha"]

@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use am_api::{
-    EditedDto, HistoryDto, HistoryEntryDto, OutsideDto, SeatSheetDto, UndoneDto, UntrustedTextDto,
+    EditedDto, GoalEditBody, GuidanceEditBody, HistoryDto, HistoryEntryDto, OutsideDto,
+    SeatSheetDto, UndoneDto, UntrustedTextDto,
 };
 use am_domain::Actor;
 use am_server::{AppState, ConfigEditor, EditRefusal, EditRefusalKind, bind, router, serve_router};
@@ -101,6 +102,43 @@ impl ConfigEditor for Fake {
                 entry: entry("e1", "edit"),
                 sha256: "cd".repeat(32),
                 label: "Instructions".into(),
+            },
+        )
+    }
+    // Story 5.8: a CEO goal and a guidance note.
+    fn set_goal(&self, by: Actor, body: GoalEditBody) -> Result<EditedDto, EditRefusal> {
+        let what = match &body.goal {
+            Some(g) => format!(
+                "{} team={:?} target={:?} period={:?} ends={:?}",
+                g.text, g.team, g.target, g.period, g.ends
+            ),
+            None => "removed".into(),
+        };
+        self.answer(
+            &by,
+            format!("goal {:?} {what} on {}", body.id, body.before_sha256),
+            EditedDto {
+                entry: entry("e5", "edit"),
+                sha256: "ef".repeat(32),
+                label: "Goal G1".into(),
+            },
+        )
+    }
+    fn set_guidance(&self, by: Actor, body: GuidanceEditBody) -> Result<EditedDto, EditRefusal> {
+        let what = match &body.note {
+            Some(n) => format!(
+                "{} team={:?} seat={:?} days={:?}",
+                n.text, n.team, n.seat, n.expires_in_days
+            ),
+            None => "removed".into(),
+        };
+        self.answer(
+            &by,
+            format!("guidance {:?} {what} on {}", body.id, body.before_sha256),
+            EditedDto {
+                entry: entry("e6", "edit"),
+                sha256: "ef".repeat(32),
+                label: "Note N1".into(),
             },
         )
     }
@@ -412,6 +450,8 @@ async fn without_an_editor_every_route_says_so_in_words() {
         ("GET", "/api/v1/config/outside", ""),
         ("POST", "/api/v1/config/edit", EDIT),
         ("POST", "/api/v1/config/undo", "{}"),
+        ("POST", "/api/v1/config/goal", GOAL),
+        ("POST", "/api/v1/config/guidance", GUIDANCE),
     ] {
         let extra = if method == "GET" {
             &s.token
@@ -421,6 +461,170 @@ async fn without_an_editor_every_route_says_so_in_words() {
         let r = send(s.port, method, path, extra, body).await;
         assert_eq!(r.status, 503, "{path}: {}", r.body);
         assert_eq!(r.json()["code"], "no-config-editor");
+    }
+}
+
+// ---- Story 5.8 (R7, R8, AD-15): a CEO goal and a guidance note
+
+const GOAL: &str = r#"{"id":null,"goal":{"text":"Ship it.","team":"alpha","target":"40","period":"quarter","ends":"2027-03-31"},"beforeSha256":"aa"}"#;
+const GUIDANCE: &str = r#"{"id":null,"note":{"text":"Keep it short.","team":"alpha","seat":null,"expiresInDays":30},"beforeSha256":"aa"}"#;
+
+#[tokio::test]
+async fn a_goal_and_a_note_hand_the_editor_the_owner_and_the_whole_body() {
+    let s = start(true).await;
+    for (path, body, label) in [
+        ("/api/v1/config/goal", GOAL, "Goal G1"),
+        (
+            "/api/v1/config/goal",
+            r#"{"id":"g1","goal":{"text":"Ship it.","team":null,"target":null,"period":null,"ends":null},"beforeSha256":"bb"}"#,
+            "Goal G1",
+        ),
+        (
+            "/api/v1/config/goal",
+            r#"{"id":"g1","goal":null,"beforeSha256":"cc"}"#,
+            "Goal G1",
+        ),
+        ("/api/v1/config/guidance", GUIDANCE, "Note N1"),
+        (
+            "/api/v1/config/guidance",
+            r#"{"id":"n1","note":{"text":"Keep it short.","team":null,"seat":"scout","expiresInDays":null},"beforeSha256":"bb"}"#,
+            "Note N1",
+        ),
+        (
+            "/api/v1/config/guidance",
+            r#"{"id":"n1","note":null,"beforeSha256":"cc"}"#,
+            "Note N1",
+        ),
+    ] {
+        let r = send(s.port, "POST", path, &s.session, body).await;
+        assert_eq!(r.status, 200, "{body}: {}", r.body);
+        let v = r.json();
+        assert_eq!(v["label"], label);
+        assert_eq!(v["entry"]["who"], "You");
+        assert_eq!(v["sha256"], "ef".repeat(32));
+    }
+    let calls = s.calls.lock().unwrap().clone();
+    assert!(calls.iter().all(|c| c.0 == "owner/Owner"), "{calls:?}");
+    let asked: Vec<&str> = calls.iter().map(|c| c.1.as_str()).collect();
+    assert_eq!(
+        asked,
+        [
+            r#"goal None Ship it. team=Some("alpha") target=Some("40") period=Some("quarter") ends=Some("2027-03-31") on aa"#,
+            r#"goal Some("g1") Ship it. team=None target=None period=None ends=None on bb"#,
+            r#"goal Some("g1") removed on cc"#,
+            r#"guidance None Keep it short. team=Some("alpha") seat=None days=Some(30) on aa"#,
+            r#"guidance Some("n1") Keep it short. team=None seat=Some("scout") days=None on bb"#,
+            r#"guidance Some("n1") removed on cc"#,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_goal_and_guidance_writes_refuse_the_cli_token_and_reach_nothing() {
+    let s = start(true).await;
+    for (path, body) in [
+        ("/api/v1/config/goal", GOAL),
+        ("/api/v1/config/guidance", GUIDANCE),
+    ] {
+        let r = send(s.port, "POST", path, &s.token, body).await;
+        assert_eq!(r.status, 403, "{path}: {}", r.body);
+        assert_eq!(r.json()["code"], "ui-class-only", "{path}");
+    }
+    assert!(s.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_goal_or_note_body_that_is_not_the_command_is_refused_before_the_editor() {
+    let s = start(true).await;
+    for (path, body) in [
+        ("/api/v1/config/goal", ""),
+        ("/api/v1/config/goal", "not json"),
+        // No hash, an unknown key at either level, a value of another kind.
+        ("/api/v1/config/goal", r#"{"id":"g1","goal":null}"#),
+        // A left-out value is not a removal.
+        ("/api/v1/config/goal", r#"{"id":"g1","beforeSha256":"aa"}"#),
+        (
+            "/api/v1/config/guidance",
+            r#"{"id":"n1","beforeSha256":"aa"}"#,
+        ),
+        (
+            "/api/v1/config/goal",
+            r#"{"id":"g1","goal":null,"beforeSha256":"aa","extra":1}"#,
+        ),
+        (
+            "/api/v1/config/goal",
+            r#"{"id":null,"goal":{"text":"x","team":null,"target":null,"period":null,"ends":null,"extra":1},"beforeSha256":"aa"}"#,
+        ),
+        (
+            "/api/v1/config/goal",
+            r#"{"id":null,"goal":"x","beforeSha256":"aa"}"#,
+        ),
+        ("/api/v1/config/guidance", ""),
+        ("/api/v1/config/guidance", r#"{"id":"n1","note":null}"#),
+        (
+            "/api/v1/config/guidance",
+            r#"{"id":null,"note":{"text":"x","team":"alpha","seat":null,"expiresInDays":null,"extra":1},"beforeSha256":"aa"}"#,
+        ),
+        (
+            "/api/v1/config/guidance",
+            r#"{"id":null,"note":{"text":"x","team":"alpha","seat":null,"expiresInDays":"soon"},"beforeSha256":"aa"}"#,
+        ),
+    ] {
+        let r = send(s.port, "POST", path, &s.session, body).await;
+        assert_eq!(r.status, 400, "{path} {body}: {}", r.body);
+    }
+    assert!(s.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_goal_or_note_keeps_its_status_and_its_words() {
+    let s = start(true).await;
+    for (kind, status, code) in [
+        (EditRefusalKind::NotFound, 404, None),
+        (EditRefusalKind::Changed, 409, Some("config-changed")),
+        (EditRefusalKind::Invalid, 422, Some("config-invalid")),
+        (EditRefusalKind::Refused, 403, Some("edit-refused")),
+        (EditRefusalKind::NoChange, 409, Some("no-change")),
+        (EditRefusalKind::Failed, 500, Some("edit-failed")),
+    ] {
+        *s.fake.refuse.lock().unwrap() = Some(kind);
+        for (path, body) in [
+            ("/api/v1/config/goal", GOAL),
+            ("/api/v1/config/guidance", GUIDANCE),
+        ] {
+            let r = send(s.port, "POST", path, &s.session, body).await;
+            assert_eq!(r.status, status, "{path} {kind:?}: {}", r.body);
+            let v = r.json();
+            if let Some(code) = code {
+                assert_eq!(v["code"], code, "{path}");
+            }
+            assert!(
+                v["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Nothing was written"),
+                "{v}"
+            );
+        }
+    }
+}
+
+/// Another window of the app may have made the change, and then there is
+/// nothing to reload: the advice says what to do in both cases.
+#[tokio::test]
+async fn a_goal_or_note_refused_for_a_changed_file_gets_advice_right_for_both_causes() {
+    let s = start(true).await;
+    *s.fake.refuse.lock().unwrap() = Some(EditRefusalKind::Changed);
+    for (path, body) in [
+        ("/api/v1/config/goal", GOAL),
+        ("/api/v1/config/guidance", GUIDANCE),
+    ] {
+        let v = send(s.port, "POST", path, &s.session, body).await.json();
+        assert_eq!(
+            v["fix"],
+            "If the page says a file changed outside the app, reload it; otherwise check the entries. Then save again; your text is kept.",
+            "{path}: {v}"
+        );
     }
 }
 

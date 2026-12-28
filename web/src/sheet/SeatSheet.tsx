@@ -202,7 +202,9 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
             next.goal ? { kind: "goal", label: "Goal", text: next.goal } : null,
             next.backstory ? { kind: "backstory", label: "Backstory", text: next.backstory } : null,
           ].filter((r) => r !== null);
-          return { kind: "ready", sheet: { ...next, alsoReceives: received } };
+          // The CEO goals and guidance notes that reach it (5.8) stay as read.
+          const others = now.sheet.alsoReceives.filter((r) => r.kind !== "goal" && r.kind !== "backstory");
+          return { kind: "ready", sheet: { ...next, alsoReceives: [...received, ...others] } };
         });
       }
       edits.saved(fieldLabel(field));
@@ -452,7 +454,7 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
                 <h3 className="sheet-heading">Also receives</h3>
                 <ul className="sheet-received" aria-label="Also receives">
                   {sheet.alsoReceives.map((item) => (
-                    <li key={item.kind}>
+                    <li key={`${item.kind} ${item.label}`}>
                       <span className="sheet-received-label">{item.label}</span>
                       <span className="sheet-received-text">{item.text}</span>
                     </li>

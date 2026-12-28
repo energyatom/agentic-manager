@@ -106,7 +106,9 @@ function rig(first: ProjectStatusDto) {
         return json(200, { cards: server.cards, defaultModel: null, pricesUpdated: null, problem: null });
       }
       if (path === BENCH_HEALTH) return server.health();
-      if (path === "/api/v1/org") return json(200, { company: "Example Co", teams: [], seats: [] });
+      if (path === "/api/v1/org") {
+        return json(200, { company: "Example Co", teams: [], seats: [], hats: [], goals: [], guidance: [], companySha256: "" });
+      }
       return json(404, { code: "not-found", message: "no such route" });
     },
   };

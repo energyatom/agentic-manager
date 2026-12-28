@@ -202,13 +202,34 @@ pub(crate) fn parse(text: &str, offset: u32) -> Result<Node, ParseError> {
     match serde_saphyr::from_str_with_options::<Spanned<Raw>>(text, options) {
         Ok(raw) => Ok(convert(text, raw, offset)),
         Err(e) => {
-            let line = e.location().map(|l| line_of(&l)).unwrap_or(1).max(1) + offset;
-            Err(ParseError {
-                line,
-                message: plain_message(&e.to_string()),
-            })
+            let at = e.location();
+            let line = at.map(|l| line_of(&l)).unwrap_or(1).max(1) + offset;
+            let mut message = plain_message(&e.to_string());
+            // Story 5.8: a number such as `.inf` stops the whole file here,
+            // before any field is read, so the message names its key.
+            if message.starts_with("non-finite float")
+                && let Some(key) = at.and_then(|l| key_before(text, &l))
+            {
+                message = format!("'{key}' is not a plain number: {message}");
+            }
+            Err(ParseError { line, message })
         }
     }
+}
+
+/// The key of the `key: value` whose value starts at `loc`.
+fn key_before(text: &str, loc: &serde_saphyr::Location) -> Option<String> {
+    let line = text
+        .lines()
+        .nth(usize::try_from(loc.line()).ok()?.checked_sub(1)?)?;
+    let column = usize::try_from(loc.column()).ok()?.checked_sub(1)?;
+    let before: String = line.chars().take(column).collect();
+    let key = before.trim_end().strip_suffix(':')?;
+    let key = key
+        .rsplit(['{', ',', ' '])
+        .next()?
+        .trim_matches(['"', '\'']);
+    (!key.is_empty()).then(|| key.to_owned())
 }
 
 /// The parser's message without its snippet or position prefix.

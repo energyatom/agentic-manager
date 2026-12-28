@@ -17,9 +17,11 @@ use am_domain::workspace::Access;
 
 use crate::checks;
 use crate::cron;
+use crate::direction::{GOAL_PERIODS, is_target, parse_day};
 use crate::entities::*;
 use crate::fields::{Fields, Text, fields, parse_duration, unique};
 use crate::finding::Report;
+use crate::hats::HatLine;
 use crate::node::{self, Kind, Node};
 use crate::refs::{HostTarget, RESERVED_ACCOUNTS, RefKind, Refs, StepWrites, Tree};
 
@@ -59,6 +61,8 @@ pub(crate) const COMPANY_KEYS: &[&str] = &[
     "default_model",
     "teams",
     "hats",
+    "goals",
+    "guidance",
 ];
 
 /// The top-level keys of this Mac's user Accounts file (`accounts.yaml`), in schema order: the loader's allow-list
@@ -557,17 +561,30 @@ pub(crate) fn company(
         let Some(h) = fields(rep, item, "hat") else {
             continue;
         };
-        h.allow(rep, &["id", "name", "description"]);
+        h.allow(rep, &["id", "name", "description", "seat"]);
+        let seat = h.id(rep, "seat");
+        if let Some(s) = &seat {
+            refs.push(rep, s.line, RefKind::Seat, &s.value);
+        }
         if let (Some(id), Some(name)) = (h.req_id(rep, "id"), h.req_text(rep, "name", "Hat name")) {
             hat_ids.push(id.clone());
+            refs.hat_lines.push(HatLine {
+                file: rep.file.clone(),
+                hat: id.value.clone(),
+                line: seat.as_ref().map_or(id.line, |s| s.line),
+                seat: seat.as_ref().map(|s| s.value.clone()),
+            });
             hats.push(Hat {
                 id: id.value,
                 name: name.value,
                 description: value(h.text(rep, "description")),
+                seat: value(seat),
             });
         }
     }
     unique(rep, "hat", &hat_ids);
+    let goals = goals(rep, refs, &f);
+    let guidance = guidance(rep, refs, &f);
 
     Some(Company {
         project_id: value(project_id),
@@ -580,9 +597,120 @@ pub(crate) fn company(
         max_chain_spend,
         teams,
         hats,
+        goals,
+        guidance,
         default_model,
         budget,
     })
+}
+
+/// Story 5.8: `company.yaml`'s `goals:`.
+fn goals(rep: &mut Report, refs: &mut Refs, company: &Fields) -> Vec<Goal> {
+    let mut out = Vec::new();
+    let mut ids = Vec::new();
+    for item in company.list(rep, "goals") {
+        let Some(g) = fields(rep, item, "goal") else {
+            continue;
+        };
+        g.allow(rep, &["id", "text", "team", "target", "period", "ends"]);
+        let id = g.req_id(rep, "id");
+        let text = g.req_text(rep, "text", "What the company should reach");
+        let team = g.id(rep, "team");
+        if let Some(t) = &team {
+            refs.push(rep, t.line, RefKind::Team, &t.value);
+        }
+        let target = g.text(rep, "target").filter(|t| {
+            let ok = is_target(&t.value);
+            if !ok {
+                rep.error(
+                    t.line,
+                    format!("the goal's target '{}' is not a plain number", t.value),
+                    "write a number from 0 up, with at most 12 digits before the point and 6 after it, e.g. `target: 40`",
+                );
+            }
+            ok
+        });
+        let period = g.choice(rep, "period", GOAL_PERIODS);
+        let ends = day(rep, &g, "ends");
+        ids.extend(id.clone());
+        if let (Some(id), Some(text)) = (id, text) {
+            out.push(Goal {
+                id: id.value,
+                text: text.value,
+                team: value(team),
+                target: value(target),
+                period: value(period),
+                ends,
+            });
+        }
+    }
+    unique(rep, "goal", &ids);
+    out
+}
+
+/// Story 5.8: `company.yaml`'s `guidance:`.
+fn guidance(rep: &mut Report, refs: &mut Refs, company: &Fields) -> Vec<Guidance> {
+    let mut out = Vec::new();
+    let mut ids = Vec::new();
+    for item in company.list(rep, "guidance") {
+        let Some(n) = fields(rep, item, "guidance note") else {
+            continue;
+        };
+        n.allow(rep, &["id", "text", "team", "seat", "expires"]);
+        let id = n.req_id(rep, "id");
+        let text = n.req_text(rep, "text", "What the seats should do");
+        let team = n.id(rep, "team");
+        if let Some(t) = &team {
+            refs.push(rep, t.line, RefKind::Team, &t.value);
+        }
+        let seat = n.id(rep, "seat");
+        if let Some(s) = &seat {
+            refs.push(rep, s.line, RefKind::Seat, &s.value);
+        }
+        match (n.absent("team"), n.absent("seat")) {
+            (true, true) => rep.error(
+                n.line,
+                "the guidance note names no team and no seat",
+                "add `team: <team-id>` or `seat: <seat-id>`",
+            ),
+            (false, false) => rep.error(
+                n.line,
+                "the guidance note names both a team and a seat",
+                "keep only one of `team:` and `seat:`",
+            ),
+            _ => {}
+        }
+        let expires = day(rep, &n, "expires");
+        ids.extend(id.clone());
+        if let (Some(id), Some(text)) = (id, text) {
+            out.push(Guidance {
+                id: id.value,
+                text: text.value,
+                team: value(team),
+                seat: value(seat),
+                expires,
+            });
+        }
+    }
+    unique(rep, "guidance note", &ids);
+    out
+}
+
+/// An optional day, written `YYYY-MM-DD`.
+fn day(rep: &mut Report, f: &Fields, name: &str) -> Option<jiff::civil::Date> {
+    let t = f.text(rep, name)?;
+    let day = parse_day(&t.value);
+    if day.is_none() {
+        rep.error(
+            t.line,
+            format!(
+                "'{name}' in {} is '{}', which is not a day",
+                f.what, t.value
+            ),
+            format!("write a real day as `{name}: 2027-03-31`"),
+        );
+    }
+    day
 }
 
 /// The one key `local_windows` takes (review round 2, owner 2026-12-04).

@@ -194,6 +194,31 @@ describe("saving", () => {
     expect(posts[1]!.body).toMatchObject({ field: "instructions", value: "Line one\nLine two" });
   });
 
+  it("a saved goal leaves the CEO goals and guidance notes under Also receives (5.8)", async () => {
+    const received = [
+      ...SHEET.alsoReceives,
+      { kind: "ceo-goal", label: "CEO goal G1", text: "Ship every week." },
+      { kind: "ceo-goal", label: "CEO goal G2", text: "Answer in a day." },
+      { kind: "guidance", label: "Guidance N1 (30 days left)", text: "State confidence." },
+    ];
+    const { posts } = rig({ sheet: { ok: true, status: 200, data: { ...SHEET, alsoReceives: received } } });
+    const sheet = await screen.findByRole("dialog");
+    fireEvent.click(await within(sheet).findByText("More", { exact: true }));
+    const goal = box("Goal");
+    fireEvent.change(goal, { target: { value: "Ship it." } });
+    fireEvent.keyDown(goal, { key: "Enter" });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const items = () => within(within(sheetEl()).getByRole("list", { name: "Also receives" })).getAllByRole("listitem");
+    await waitFor(() =>
+      expect(items().map((li) => li.textContent)).toEqual([
+        "GoalShip it.",
+        "CEO goal G1Ship every week.",
+        "CEO goal G2Answer in a day.",
+        "Guidance N1 (30 days left)State confidence.",
+      ]),
+    );
+  });
+
   it("More holds Goal, Backstory, Description and Name, each saved under its own name", async () => {
     const { posts } = rig();
     const sheet = await screen.findByRole("dialog");
