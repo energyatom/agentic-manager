@@ -325,7 +325,7 @@ async fn a_consent_short_of_the_plans_widenings_is_refused_by_the_applier() {
     let (template, _) = sample();
     let (root, id) = opened_with(&cli, &blank_template(), &template).await;
     let p = served(&cli, &root).await;
-    let applier = am_app::import_apply::applier(&root, &p.store, p.knowledge.clone());
+    let applier = am_app::import_apply::applier(&root, &p.store, p.knowledge.clone(), Vec::new());
     let preview = applier.check(&id).unwrap();
     assert!(!preview.widenings.is_empty());
     let short = &preview.widenings[..preview.widenings.len() - 1];

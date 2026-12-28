@@ -210,6 +210,22 @@ pub trait ConfigHistory: Send + Sync {
             "this History cannot bind a write to a Proposal, so nothing was written".into(),
         ))
     }
+    /// Story 5.19 (AD-32): commits an intent by the person `by` together
+    /// with `decided`, the audit entries of the decision it carries out, so
+    /// they stand before the file (or anything else) changes; its commit
+    /// does not write them again. Any other actor, or no entry, is refused.
+    /// A History that cannot refuses (the default), so nothing is written.
+    fn begin_decided_intent(
+        &self,
+        by: crate::Actor,
+        intent: NewIntent,
+        decided: Vec<AuditNote>,
+    ) -> Result<String, HistoryError> {
+        let _ = (by, intent, decided);
+        Err(HistoryError::Store(
+            "this History cannot record a decision with its write, so nothing was written".into(),
+        ))
+    }
     /// Story 4.18d (PR 217 question 7; AD-15): how many versions the store
     /// holds of the document `doc`. The writer asks it for each id a write
     /// newly declares, to name a takeover of kept versions. A History that

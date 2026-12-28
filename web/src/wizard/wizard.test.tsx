@@ -17,6 +17,7 @@ const status = (over: Partial<ProjectStatusDto>): ProjectStatusDto => ({
   folder: "/example/folder",
   refusal: null,
   step: 1,
+  decision: null,
   ...over,
 });
 const AT_TWO = status({ project: "open", step: 2 });

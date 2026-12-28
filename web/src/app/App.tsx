@@ -17,6 +17,7 @@
 // Story 5.16 (AD-32): before the org the page asks `GET /api/v1/status`. A
 // folder with no company yet shows the first-run wizard, or why it cannot
 // hold one; the wizard gives way to the shell once its last step is done.
+// Story 5.19: a project that stays closed shows what its person can decide.
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { type Api, createApi, getHold, getOrg } from "../api/client";
 import { connectEvents, EventBus, type EventSocket } from "../api/events";
@@ -35,6 +36,7 @@ import {
 import { WideningDialog } from "../confirm/WideningDialog";
 import type { UntrustedTextDto } from "../api/generated/UntrustedTextDto";
 import { CostMeter, useSpending } from "../costs/CostMeter";
+import { DecisionPage } from "../decision/DecisionPage";
 import { useOffline } from "../org/network";
 import type { OpenTarget } from "../pages/OrgPage";
 import { DirectionSheet } from "../sheet/DirectionSheet";
@@ -490,7 +492,7 @@ export function App({ env }: { env: SignInEnv }) {
   /** A status that cannot be read leaves it to the org's own answer. */
   const readStatus = async (api: Api) => {
     const read = await api.get<ProjectStatusDto>(STATUS_PATH);
-    showStatus(api, read.ok ? read.data : { project: "open", folder: null, refusal: null, step: null });
+    showStatus(api, read.ok ? read.data : { project: "open", folder: null, refusal: null, step: null, decision: null });
   };
 
   // Another page may have finished a step: the server says when a project
@@ -569,6 +571,18 @@ export function App({ env }: { env: SignInEnv }) {
       );
     case "first-run": {
       const { api, status } = state;
+      const why = status.decision ?? null;
+      if (why !== null) {
+        return (
+          <DecisionPage
+            api={api}
+            waiter={waiter.current}
+            why={why}
+            folder={status.folder ?? ""}
+            onStatus={(next) => showStatus(api, next)}
+          />
+        );
+      }
       if (status.step === null) return <FolderRefused words={status.refusal ?? "No company can be opened here."} />;
       return (
         <Wizard

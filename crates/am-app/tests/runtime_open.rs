@@ -11,8 +11,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use am_app::runtime::{
-    Marker, OpenRequest, Opened, Places, Prompt, Refusal, find_runtime, open_project, read_mac_id,
-    records,
+    Action, Look, Marker, OpenRequest, Opened, Places, Prompt, Refusal, find_runtime, open_or_hold,
+    open_project, read_mac_id, records,
 };
 use am_domain::runtime::{LEGACY_COPY_PREFIX, OPEN_MARKER, legacy_dir, open_marker};
 use am_domain::{
@@ -77,6 +77,16 @@ impl Env {
             take_over,
         };
         open_project(&self.places, &self.fake, &req, prompt)
+    }
+
+    /// As `agentic serve` opens it (story 5.19).
+    fn look(&self, root: &Path) -> Result<Look, Refusal> {
+        let req = OpenRequest {
+            root: root.to_path_buf(),
+            confirm_move: false,
+            take_over: false,
+        };
+        open_or_hold(&self.places, &self.fake, &req, &mut Answers::none())
     }
 
     fn layout(&self, id: &ProjectId) -> RuntimeLayout {
@@ -791,6 +801,43 @@ fn an_unverified_legacy_copy_is_refused_and_the_old_folder_is_untouched() {
         before
     );
     assert_eq!(id_of(&root), None);
+
+    // Story 5.19: the app stays up with those words, and no action.
+    am_store::legacy::testing::fail_at(Some(am_store::legacy::FailPoint::CorruptCopy));
+    let look = e.look(&root);
+    am_store::legacy::testing::fail_at(None);
+    match look {
+        Ok(Look::Held(held)) => {
+            assert!(held.reason().is_none());
+            assert!(held.words().contains("did not match"), "{}", held.words());
+        }
+        Ok(Look::Open(_)) => panic!("it opened"),
+        Err(e) => panic!("the app would end: {e}"),
+    }
+    assert!(legacy_dir(&root).join("state.db").exists());
+}
+
+/// Story 5.19: the store that holds the audit is itself in the old folder,
+/// so the move out comes first; the decision's entry is the next write.
+#[test]
+fn a_decision_with_a_legacy_folder_is_audited_before_company_yaml() {
+    let e = env();
+    let root = legacy_project(&e, "a", COMPANY, true);
+    write_marker(&root, &MacId::mint().to_string(), 7, "Studio Mac");
+    let Ok(Look::Held(mut held)) = e.look(&root) else {
+        panic!("it is held");
+    };
+    let shown = held.shown();
+    let o = held
+        .decide(&e.fake, Action::OpenHere, &shown)
+        .unwrap_or_else(|r| panic!("{}", r.words))
+        .expect("it opens");
+    let entries = audit(&o);
+    let at = |what: &str| {
+        let found = entries.iter().position(|e| e.to_string().contains(what));
+        found.unwrap_or_else(|| panic!("no {what}: {entries:#?}"))
+    };
+    assert!(at("project.taken_over") < at("company.yaml"));
 }
 
 // ------------------------------------------------------------ database

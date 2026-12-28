@@ -13,13 +13,17 @@
 
 use std::sync::Arc;
 
-use am_api::{CreateCompanyBody, ProjectStatusDto, WizardDto, WizardStepBody};
+use am_api::{
+    CreateCompanyBody, ProjectActionDto, ProjectIgnoreDto, ProjectStatusDto, WizardDto,
+    WizardStepBody,
+};
 use am_domain::{Actor, BoxFuture};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 
+use crate::decide::{CHECK_PATH, DECIDE_PATH};
 use crate::routes::RouteSpec;
 use crate::state::AppState;
 use crate::{EVENTS_PATH, envelope, redacted};
@@ -31,7 +35,9 @@ pub(crate) const COMPLETE_PATH: &str = "/api/v1/wizard/complete";
 pub(crate) const OPEN_PATH: &str = "/api/v1/open";
 
 /// The session and CLI routes that answer with no open project (AD-32).
-const ANSWERS_PRE_OPEN: [(&str, &str); 5] = [
+const ANSWERS_PRE_OPEN: [(&str, &str); 7] = [
+    ("POST", CHECK_PATH),
+    ("POST", DECIDE_PATH),
     ("GET", EVENTS_PATH),
     ("POST", OPEN_PATH),
     ("GET", STATUS_PATH),
@@ -53,6 +59,9 @@ pub enum CreateRefusalKind {
     OpenElsewhere,
     /// What was asked cannot be made.
     Invalid,
+    /// Story 5.19: what keeps the project closed is not what was shown, or
+    /// the action does not settle it.
+    DecisionChanged,
     Failed,
 }
 
@@ -79,18 +88,36 @@ pub trait ProjectOpener: Send + Sync {
     ) -> BoxFuture<Result<ProjectStatusDto, CreateRefusal>>;
     /// Records a later step as done by `by`.
     fn complete(&self, by: Actor, step: u8) -> Result<ProjectStatusDto, CreateRefusal>;
+    /// Story 5.19: reads again why the folder stays closed, and installs its
+    /// project in `state` when nothing keeps it closed any more.
+    fn check(&self, state: &AppState) -> BoxFuture<Result<ProjectStatusDto, CreateRefusal>>;
+    /// Carries out `by`'s decision on what the page `shown`, and installs
+    /// the project in `state`; a status that is still not open names what
+    /// else keeps it closed. Refused for anyone but a person.
+    fn decide(
+        &self,
+        state: &AppState,
+        by: Actor,
+        action: ProjectActionDto,
+        shown: String,
+    ) -> BoxFuture<Result<ProjectStatusDto, CreateRefusal>>;
+    /// Whether to offer the open project's `.gitignore` line.
+    fn ignore(&self) -> Result<ProjectIgnoreDto, CreateRefusal>;
+    /// Adds that line as `by`; refused for anyone but a person.
+    fn add_ignore(&self, by: Actor) -> Result<ProjectIgnoreDto, CreateRefusal>;
 }
 
 /// The person at the signed-in page.
-fn owner() -> Actor {
+pub(crate) fn owner() -> Actor {
     Actor::Human {
         person: "owner".into(),
         hat: "Owner".into(),
     }
 }
 
-fn refused(r: CreateRefusal) -> Response {
+pub(crate) fn refused(r: CreateRefusal) -> Response {
     let (status, code) = match r.kind {
+        CreateRefusalKind::DecisionChanged => (StatusCode::CONFLICT, "decision-changed"),
         CreateRefusalKind::CompanyExists => (StatusCode::CONFLICT, "company-exists"),
         CreateRefusalKind::OpenElsewhere => (StatusCode::CONFLICT, "open-elsewhere"),
         CreateRefusalKind::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
@@ -99,7 +126,7 @@ fn refused(r: CreateRefusal) -> Response {
     envelope::error(status, code, &redacted::text(&r.words), None)
 }
 
-fn answer<T: serde::Serialize>(done: Result<T, CreateRefusal>) -> Response {
+pub(crate) fn answer<T: serde::Serialize>(done: Result<T, CreateRefusal>) -> Response {
     match done {
         Ok(v) => redacted::json(StatusCode::OK, &v),
         Err(r) => refused(r),
@@ -107,7 +134,7 @@ fn answer<T: serde::Serialize>(done: Result<T, CreateRefusal>) -> Response {
 }
 
 /// `work` with the opener, off the executor (it reads files or the store).
-async fn with_opener<T: serde::Serialize + Send + 'static>(
+pub(crate) async fn with_opener<T: serde::Serialize + Send + 'static>(
     state: &AppState,
     work: impl FnOnce(Arc<dyn ProjectOpener>) -> Result<T, CreateRefusal> + Send + 'static,
 ) -> Response {
@@ -127,6 +154,7 @@ pub(crate) async fn status(State(state): State<AppState>) -> Response {
             folder: None,
             refusal: None,
             step: None,
+            decision: None,
         };
         return redacted::json(StatusCode::OK, &none);
     }

@@ -29,24 +29,35 @@
 //!    record, then the index; or the legacy move under its journal; the
 //!    store (migrations, backups); `ConfigIdentityAssign` when minted; the
 //!    audits; the marker; then the base lock is released.
+//!
+//! What a person can settle (another Mac's marker, an unmounted recorded
+//! volume, a changed id, a copy) holds the folder for the app's page instead
+//! ([`open_or_hold`], story 5.19). An open on a person's decision writes in
+//! another order: the runtime folder and the store, the decision's audit
+//! entry, and only then the root record, the index, `company.yaml` and the
+//! marker; a failure before the entry leaves all of those as they were.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use am_config::{ConfigIdentityAssign, ConfigWriter};
+use am_config::{ConfigIdentityAssign, ConfigIdentityDecision, ConfigWriter};
 use am_domain::runtime::{
     APP_DATA_NAME, AppDataLayout, RUNTIME_BASE_NAME, legacy_dir, open_marker,
 };
 use am_domain::{
-    Actor, IdentityError, MacId, ProjectId, ProjectIdentity, RootIdentity, RuntimeBase,
+    Actor, AuditNote, IdentityError, MacId, ProjectId, ProjectIdentity, RootIdentity, RuntimeBase,
     RuntimeLayout, VolumeState,
 };
 use am_store::legacy::{self, LegacyMove, Phase};
 use am_store::{OpenReport, Store, StoreConfigHistory, WriteCommand};
 
+mod decide;
 mod pre_open;
 
+use decide::Decisions;
+pub use decide::{Action, DecideRefusal, DecideRefusalKind, Held, Look, Reason, open_or_hold};
 pub(crate) use pre_open::company_exists;
 pub use pre_open::{CreateRefusal, CreateRefusalKind, NewCompanyInput, PreOpen, pre_open};
 
@@ -484,16 +495,16 @@ fn unreadable_indexed(base: &RuntimeBase, root: &RootIdentity) -> Option<Project
 /// stale. A line whose runtime folder still exists but whose record cannot
 /// be read is kept, so that root is never taken for a new one.
 fn refresh_index(base: &RuntimeBase) -> Result<(), Refusal> {
-    write_index(base, None)
+    write_index(base, &[])
 }
 
-/// [`refresh_index`], leaving out the project `without`.
-fn write_index(base: &RuntimeBase, without: Option<ProjectId>) -> Result<(), Refusal> {
+/// [`refresh_index`], leaving out the projects `without`.
+fn write_index(base: &RuntimeBase, without: &[ProjectId]) -> Result<(), Refusal> {
     let mut known = records(base);
-    known.retain(|r| Some(r.project_id) != without);
+    known.retain(|r| !without.contains(&r.project_id));
     let mut want = index_text(&known);
     for (volume, file_id, id) in index_lines(base) {
-        if Some(id) == without {
+        if without.contains(&id) {
             continue;
         }
         let layout = base.project(&id);
@@ -538,7 +549,7 @@ pub(crate) fn unregister(
         return refuse(format!("{} cannot be read", file.display()));
     };
     agree(&record)?;
-    write_index(base, Some(id))?;
+    write_index(base, &[id])?;
     std::fs::remove_file(&file)
         .map_err(|e| Refusal(format!("cannot remove {}: {e}", file.display())))?;
     Ok(true)
@@ -613,6 +624,22 @@ impl MarkerGuard {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Writes `own` as a new file in place of what stands at `path`: a link
+/// there goes, and what it points to is not touched.
+fn write_marker(path: &Path, own: &Marker) -> Result<(), Refusal> {
+    let written = (|| {
+        if !is_absent(path) {
+            std::fs::remove_file(path)?;
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?
+            .write_all(own.to_text().as_bytes())
+    })();
+    written.map_err(|e| Refusal(format!("cannot write {}: {e}", path.display())))
 }
 
 impl Drop for MarkerGuard {
@@ -764,6 +791,42 @@ enum Decision {
     TakeOver { other: Marker },
 }
 
+/// Why [`resolve`] did not open the project.
+enum Stop {
+    /// Not a project this process can hold: no folder, or it is open or held
+    /// elsewhere, or a step of the open failed.
+    Exit(Refusal),
+    /// Nobody can settle it with a decision.
+    Words(Refusal),
+    /// A person can: `reason`, and `words` as the command line says it.
+    Ask {
+        reason: Box<Reason>,
+        words: Refusal,
+        company_sha256: String,
+    },
+    /// A decision no longer meets what it was taken on.
+    Changed,
+}
+
+impl From<Refusal> for Stop {
+    fn from(r: Refusal) -> Stop {
+        Stop::Exit(r)
+    }
+}
+
+impl Stop {
+    fn words(e: impl std::fmt::Display) -> Stop {
+        Stop::Words(words(e))
+    }
+
+    fn into_refusal(self) -> Refusal {
+        match self {
+            Stop::Exit(r) | Stop::Words(r) | Stop::Ask { words: r, .. } => r,
+            Stop::Changed => Refusal("the project changed while it was being opened".into()),
+        }
+    }
+}
+
 fn identity_words(e: IdentityError) -> Refusal {
     Refusal(e.to_string())
 }
@@ -791,87 +854,167 @@ pub fn open_project(
     req: &OpenRequest,
     prompt: &mut dyn Prompt,
 ) -> Result<Opened, Refusal> {
+    resolve(places, identity, req, Decisions::NONE, false, prompt).map_err(Stop::into_refusal)
+}
+
+/// [`open_project`], telling apart what a person can settle, with the
+/// decisions a person took (`approved`, story 5.19). Each holds only for the
+/// very reason and `company.yaml` it was taken on, or nothing is written.
+/// `held_by_us`: this process holds the folder's pre-open lock.
+fn resolve(
+    places: &Places,
+    identity: &dyn ProjectIdentity,
+    req: &OpenRequest,
+    approved: Decisions,
+    held_by_us: bool,
+    prompt: &mut dyn Prompt,
+) -> Result<Opened, Stop> {
     let root = match req.root.canonicalize() {
         Ok(r) if r.is_dir() => r,
         Ok(r) => {
-            return refuse(format!(
+            return Err(Stop::Exit(Refusal(format!(
                 "{} is not a folder; give the project folder",
                 r.display()
-            ));
+            ))));
         }
         Err(_) => {
-            return refuse(format!(
+            return Err(Stop::Exit(Refusal(format!(
                 "the project folder {} does not exist",
                 req.root.display()
-            ));
+            ))));
         }
     };
     // 1. The identity tools.
-    let id_root = identity.root(&root).map_err(identity_words)?;
-    let mac_name = identity.mac_name().map_err(identity_words)?;
-    // 2. company.yaml (nothing is created before this passes).
-    let head = am_config::read_company(&root).map_err(words)?;
-    // 3. The base lock; the identity re-checked under it.
+    let id_root = identity.root(&root).map_err(Stop::words)?;
+    let mac_name = identity.mac_name().map_err(Stop::words)?;
+    // 2. company.yaml (nothing is created before this passes). A malformed
+    // id is a changed one when this Mac knows the folder (check 4).
+    match am_config::read_company(&root) {
+        Err(am_config::CompanyRefusal::BadProjectId { .. }) if places.base.dir().is_dir() => {}
+        other => {
+            other.map_err(Stop::words)?;
+        }
+    }
+    // 3. The base lock; the identity and company.yaml read again under it.
     let _base_lock = take_base_lock(&places.base)?;
-    let again = identity.root(&root).map_err(identity_words)?;
+    let again = identity.root(&root).map_err(Stop::words)?;
     if !again.same_root(&id_root) {
-        return refuse(format!(
+        return Err(Stop::words(format!(
             "the project folder {} changed while it was being opened; open it again",
             root.display()
-        ));
+        )));
     }
-    // Story 5.16: another process sets this folder's company up.
-    pre_open::refuse_held(&places.base, &id_root)?;
+    let company_sha256 = decide::company_sha256(&root);
+    let (found, malformed) = match am_config::read_company(&root) {
+        Ok(head) => (head.project_id, None),
+        Err(e) => match &e {
+            am_config::CompanyRefusal::BadProjectId { value, .. } => {
+                (None, Some((value.clone(), words(&e))))
+            }
+            _ => return Err(Stop::words(e)),
+        },
+    };
+    // Story 5.16: another process sets this folder's company up, or (story
+    // 5.19) waits for a decision on it.
+    if !held_by_us {
+        pre_open::refuse_held(&places.base, &id_root)?;
+    }
+    let mut approvals = decide::Approvals::new(approved, &company_sha256);
     // 4. Root and id.
     let all = records(&places.base);
     let indexed = all.iter().find(|r| r.root.same_root(&id_root));
-    if indexed.is_none()
-        && let Some(lost) = unreadable_indexed(&places.base, &id_root)
-    {
-        return refuse(format!(
-            "this folder is in the root index as project {lost}, but that project's root record {} cannot be read; nothing is opened and no new id is made. Restore the record (or move the runtime folder {} aside if it is not this project's), then open the project again",
-            places.base.project(&lost).root_record().display(),
-            places.base.project(&lost).dir().display()
-        ));
+    if indexed.is_none() {
+        if let Some((_, bad)) = malformed {
+            return Err(Stop::Words(bad));
+        }
+        if let Some(lost) = unreadable_indexed(&places.base, &id_root) {
+            return Err(Stop::words(format!(
+                "this folder is in the root index as project {lost}, but that project's root record {} cannot be read; nothing is opened and no new id is made. Restore the record (or move the runtime folder {} aside if it is not this project's), then open the project again",
+                places.base.project(&lost).root_record().display(),
+                places.base.project(&lost).dir().display()
+            )));
+        }
     }
     let mut decisions = Vec::new();
-    let class = match (indexed, head.project_id) {
+    // The id a person's decision writes into company.yaml.
+    let mut id_write: Option<IdWrite> = None;
+    let class = match (indexed, found) {
         (Some(rec), Some(id)) if rec.project_id == id => Class::Normal(id),
         (Some(rec), found) => {
             let layout = places.base.project(&rec.project_id);
             let journal = legacy::read_journal(&layout).map_err(store_words)?;
-            if found.is_none() && journal.is_some_and(|j| j.unfinished()) {
+            if found.is_none() && malformed.is_none() && journal.is_some_and(|j| j.unfinished()) {
                 Class::ResumeLegacy(rec.project_id)
             } else {
-                let found = found
-                    .map(|f| format!("'{f}'"))
-                    .unwrap_or_else(|| "none (the line was removed)".into());
-                return refuse(format!(
-                    "this folder's project id changed: its runtime folder {} belongs to project id '{}', but company.yaml now has {found}; nothing is opened and no new id is made. Either write the id back (set `project_id: {}` in company.yaml, right after schema_version) to keep this project's state, or treat the folder as a new project by removing the project_id line, which starts it with an empty runtime folder",
-                    layout.dir().display(),
-                    rec.project_id,
-                    rec.project_id
-                ));
+                if am_store::lock_is_held(&layout) {
+                    let who = am_store::lock_holder(&layout)
+                        .map_or_else(|| "another process".into(), |h| h.to_string());
+                    return Err(Stop::Exit(Refusal(format!(
+                        "the project is already open on this Mac ({who}); close it there first"
+                    ))));
+                }
+                let said = match (&malformed, found) {
+                    (Some((_, bad)), _) => bad.clone(),
+                    (None, found) => {
+                        let found = found
+                            .map(|f| format!("'{f}'"))
+                            .unwrap_or_else(|| "none (the line was removed)".into());
+                        Refusal(format!(
+                            "this folder's project id changed: its runtime folder {} belongs to project id '{}', but company.yaml now has {found}; nothing is opened and no new id is made. Either write the id back (set `project_id: {}` in company.yaml, right after schema_version) to keep this project's state, or treat the folder as a new project by removing the project_id line, which starts it with an empty runtime folder",
+                            layout.dir().display(),
+                            rec.project_id,
+                            rec.project_id
+                        ))
+                    }
+                };
+                let reason = Reason::IdChanged {
+                    recorded: rec.project_id,
+                    found: malformed
+                        .map(|(value, _)| value)
+                        .or_else(|| found.map(|f| f.to_string())),
+                };
+                let action = approvals.ask(&reason, said)?;
+                let write = IdWrite::new(action, reason, rec.project_id);
+                let class = match write.new {
+                    true => Class::New(write.id),
+                    false => Class::Normal(write.id),
+                };
+                id_write = Some(write);
+                class
             }
         }
         (None, Some(id)) => match all.iter().find(|r| r.project_id == id) {
             None => Class::SecondMac(id),
-            Some(other) => match identity.locate(&other.root).map_err(identity_words)? {
+            Some(other) => match identity.locate(&other.root).map_err(Stop::words)? {
                 VolumeState::Unmounted => {
-                    if !req.confirm_move {
-                        return refuse(format!(
-                            "project {id} was last opened at {}, on a volume that is not mounted now, so this folder may be a copy or the project moved; mount that volume and open the project from there, or, if this folder is the project now, open it with `agentic serve --project {} --confirm-move` in a terminal",
-                            other.root.path.display(),
-                            root.display()
-                        ));
-                    }
-                    decisions.push(Decision::ConfirmMove {
-                        from: other.root.clone(),
-                    });
-                    Class::Move {
+                    let moved = Class::Move {
                         id,
                         from: other.root.clone(),
                         human: true,
+                    };
+                    if req.confirm_move {
+                        decisions.push(Decision::ConfirmMove {
+                            from: other.root.clone(),
+                        });
+                        moved
+                    } else {
+                        let reason = Reason::DiskAway {
+                            recorded: other.root.clone(),
+                            project: id,
+                        };
+                        let action = approvals.ask(&reason, Refusal(format!(
+                            "project {id} was last opened at {}, on a volume that is not mounted now, so this folder may be a copy or the project moved; mount that volume and open the project from there, or, if this folder is the project now, open it with `agentic serve --project {} --confirm-move` in a terminal",
+                            other.root.path.display(),
+                            root.display()
+                        )))?;
+                        if action == Action::ConfirmMove {
+                            moved
+                        } else {
+                            let write = IdWrite::new(action, reason, id);
+                            let class = Class::New(write.id);
+                            id_write = Some(write);
+                            class
+                        }
                     }
                 }
                 VolumeState::Mounted { root: Some(there) } => {
@@ -881,24 +1024,33 @@ pub fn open_project(
                     let holds = match am_config::read_company(&there) {
                         Ok(h) => h.project_id == Some(id),
                         Err(e) => {
-                            return refuse(format!(
+                            return Err(Stop::words(format!(
                                 "project {id} was last opened at {}, which is still there, but its company.yaml cannot be read ({e}), so this app cannot tell whether {} is a copy of it or the project moved; nothing is opened. Make that company.yaml readable and open the project again",
                                 other.root.path.display(),
                                 root.display()
-                            ));
+                            )));
                         }
                     };
                     if holds {
-                        return refuse(format!(
+                        let reason = Reason::Copy {
+                            original: other.root.clone(),
+                            project: id,
+                        };
+                        let action = approvals.ask(&reason, Refusal(format!(
                             "this folder ({}) is a copy of the project at {}: both hold project id {id}, and its runtime state belongs to the original. To treat this copy as a new project, remove the `project_id` line from this folder's company.yaml and open it again; it then gets its own id and an empty runtime folder",
                             root.display(),
                             other.root.path.display()
-                        ));
-                    }
-                    Class::Move {
-                        id,
-                        from: other.root.clone(),
-                        human: false,
+                        )))?;
+                        let write = IdWrite::new(action, reason, id);
+                        let class = Class::New(write.id);
+                        id_write = Some(write);
+                        class
+                    } else {
+                        Class::Move {
+                            id,
+                            from: other.root.clone(),
+                            human: false,
+                        }
                     }
                 }
                 VolumeState::Mounted { root: None } => Class::Move {
@@ -920,12 +1072,18 @@ pub fn open_project(
     if has_legacy {
         legacy::check_lock(&old).map_err(store_words)?;
         if layout.state_db().exists() && !unfinished {
-            return refuse(format!(
+            return Err(Stop::words(format!(
                 "the project has both an old runtime folder in the project ({}) and runtime state at {}, which this app did not move there; nothing is opened. Keep the one you want: move the other out of the way, then open the project again",
                 old.display(),
                 layout.dir().display()
-            ));
+            )));
         }
+    }
+    if id_write.is_some() && (has_legacy || unfinished) {
+        return Err(Stop::Exit(Refusal(format!(
+            "the project's old runtime folder ({}) is still in it, or its move out is not finished, so its id is not changed. Move that folder out of the way, then decide again",
+            old.display()
+        ))));
     }
     let legacy_move = (has_legacy || unfinished).then(|| {
         let (pid, minted) = match &journal {
@@ -941,14 +1099,21 @@ pub fn open_project(
         }
     });
     // 6. The database version.
-    am_store::check_database(&layout.state_db()).map_err(store_words)?;
+    am_store::check_database(&layout.state_db()).map_err(Stop::words)?;
     if has_legacy {
         am_store::check_database(&RuntimeLayout::at(old.clone()).state_db())
-            .map_err(store_words)?;
+            .map_err(Stop::words)?;
     }
     // 7. The marker.
     let mac_id = read_mac_id(&places.app_data)?;
     let marker_path = open_marker(&root);
+    let mut taken_from: Option<Marker> = None;
+    if std::fs::symlink_metadata(&marker_path).is_ok_and(|m| m.is_dir()) {
+        return Err(Stop::words(format!(
+            "{} is a folder, and this app keeps its open marker, a file, there; nothing is opened. Move that folder away, then open the project again",
+            marker_path.display()
+        )));
+    }
     if marker_path.exists() {
         let found = std::fs::read_to_string(&marker_path)
             .ok()
@@ -968,41 +1133,50 @@ pub fn open_project(
                         .unwrap_or_else(|| {
                             format!("pid {} on this Mac, opened {}", m.pid, m.opened_at)
                         });
-                    return refuse(format!(
+                    return Err(Stop::Exit(Refusal(format!(
                         "the project is already open on this Mac ({holder}); close it there first"
-                    ));
+                    ))));
                 }
             }
             other => {
                 let other = other.unwrap_or(Marker {
-                    mac_name: "an unknown Mac (the marker cannot be read)".into(),
+                    mac_name: decide::UNKNOWN_MAC.into(),
                     mac_id: String::new(),
                     pid: 0,
                     opened_at: "at an unknown time".into(),
                 });
-                if !req.take_over {
-                    return refuse(format!(
+                if req.take_over {
+                    decisions.push(Decision::TakeOver {
+                        other: other.clone(),
+                    });
+                } else {
+                    approvals.ask(&Reason::AnotherMac { marker: other.clone() }, Refusal(format!(
                         "the project is open on another Mac, {} (since {}); close it there first. If that Mac is off or the marker is left over, open it here with `agentic serve --project {} --take-over` in a terminal",
                         other.mac_name,
                         other.opened_at,
                         root.display()
-                    ));
+                    )))?;
                 }
-                decisions.push(Decision::TakeOver { other });
+                taken_from = Some(other);
             }
         }
+    }
+    // A decision on a reason that is gone, or one that waited for another.
+    approvals.all_used()?;
+    if matches!(approved, Decisions::Waiting([_, ..])) {
+        return Err(Stop::Changed);
     }
     // 8. The decision flags.
     if !decisions.is_empty() {
         if let Some(why) = am_config::decisions_locked(&root) {
-            return refuse(format!(
+            return Err(Stop::Exit(Refusal(format!(
                 "--confirm-move and --take-over cannot be used from the command line while {why}; open the project in the app (the UI) and decide there"
-            ));
+            ))));
         }
         if !prompt.interactive() {
-            return refuse(
-                "--confirm-move and --take-over need a terminal: run `agentic serve` in a terminal to answer the question",
-            );
+            return Err(Stop::Exit(Refusal(
+                "--confirm-move and --take-over need a terminal: run `agentic serve` in a terminal to answer the question".into(),
+            )));
         }
         for d in &decisions {
             let (question, no) = match d {
@@ -1023,158 +1197,383 @@ pub fn open_project(
                 ),
             };
             if !prompt.ask(&question) {
-                return refuse(no);
+                return Err(Stop::Exit(Refusal(no.into())));
             }
         }
     }
     // 9. The writes.
-    let mac_id = match mac_id {
-        Some(m) => m,
-        None => mint_mac_id(&places.app_data)?,
+    let decided = id_write.is_some()
+        || taken_from.is_some()
+        || matches!(class, Class::Move { human: true, .. });
+    let new_folder = is_absent(layout.dir());
+    let mut audited = false;
+    let id_root = RootIdentity {
+        path: root.clone(),
+        ..id_root
     };
-    let this_root = RootRecord {
-        project_id: id,
-        root: RootIdentity {
-            path: root.clone(),
-            ..id_root.clone()
+    let work = Writes {
+        places,
+        root,
+        mac_name,
+        mac_id,
+        marker_path,
+        layout,
+        class,
+        id_write,
+        company_sha256,
+        taken_from,
+        this_root: RootRecord {
+            project_id: id,
+            root: id_root,
         },
+        re_record: indexed.map(|r| r.root.path.clone()),
+        // With an older project's state to move out, the order stays that of
+        // its journal: the root record first (AD-32), and the store that
+        // takes the audit comes with the move. What the decision itself
+        // changes, the marker, still follows its entry.
+        audit_first: decided && legacy_move.is_none(),
+        legacy_move,
     };
-    match &class {
-        Class::New(_) | Class::SecondMac(_) | Class::Move { .. } => {
-            ensure_private_dir(layout.dir())?;
-            record_root(&places.base, &this_root)?;
+    work.run(&mut audited).inspect_err(|_| {
+        if work.audit_first && new_folder && !audited {
+            let _ = std::fs::remove_dir_all(work.layout.dir());
         }
-        Class::Normal(_) | Class::ResumeLegacy(_) => {
+    })
+}
+
+/// The id a person's decision writes into `company.yaml` (story 5.19).
+struct IdWrite {
+    id: ProjectId,
+    /// A new project's, just minted; else the recorded one, put back.
+    new: bool,
+    reason: Reason,
+    /// The id the reason names: the recorded project's.
+    recorded: ProjectId,
+}
+
+impl IdWrite {
+    fn new(action: Action, reason: Reason, recorded: ProjectId) -> IdWrite {
+        let new = action != Action::KeepState;
+        IdWrite {
+            id: if new { ProjectId::mint() } else { recorded },
+            new,
+            reason,
+            recorded,
+        }
+    }
+}
+
+/// The writes of an open whose checks passed (check 9), in AD-32's order.
+/// With a person's decision (`audit_first`, story 5.19) the runtime folder
+/// and the store come first, then the decision's audit entry, and only then
+/// the root record, the index, `company.yaml` and the marker.
+struct Writes<'a> {
+    places: &'a Places,
+    root: PathBuf,
+    mac_name: String,
+    mac_id: Option<MacId>,
+    marker_path: PathBuf,
+    layout: RuntimeLayout,
+    class: Class,
+    id_write: Option<IdWrite>,
+    company_sha256: String,
+    /// The other Mac's marker a person decided to replace.
+    taken_from: Option<Marker>,
+    this_root: RootRecord,
+    /// Where this folder's record says it is, when it has one.
+    re_record: Option<PathBuf>,
+    audit_first: bool,
+    legacy_move: Option<LegacyMove>,
+}
+
+impl Writes<'_> {
+    /// The root record and the index.
+    fn record(&self) -> Result<(), Refusal> {
+        let base = &self.places.base;
+        match &self.class {
+            Class::New(_) | Class::SecondMac(_) | Class::Move { .. } => {
+                ensure_private_dir(self.layout.dir())?;
+                record_root(base, &self.this_root)
+            }
             // A folder renamed or moved on its volume keeps its file id; its
             // record follows it, so later refusals name where it is now.
-            if indexed.is_some_and(|r| r.root.path != root) {
-                record_root(&places.base, &this_root)?;
-            } else {
-                refresh_index(&places.base)?;
+            Class::Normal(_) | Class::ResumeLegacy(_)
+                if self.re_record.as_ref().is_some_and(|p| *p != self.root) =>
+            {
+                record_root(base, &self.this_root)
             }
+            Class::Normal(_) | Class::ResumeLegacy(_) => refresh_index(base),
         }
     }
-    #[cfg(feature = "test-support")]
-    if testing::failing(testing::FailPoint::AfterRootRecord) {
-        return refuse("simulated crash after the root record");
+
+    /// [`Writes::record`] for a new project in a folder this Mac recorded
+    /// under `old`: that record goes, the rest of its runtime folder stays.
+    /// So does the record of an earlier try that stopped in here: only one
+    /// may claim the folder. The index first, as in [`unregister`].
+    fn record_instead_of(&self, old: ProjectId) -> Result<(), Refusal> {
+        let base = &self.places.base;
+        replace_file(
+            &self.layout.root_record(),
+            self.this_root.to_text().as_bytes(),
+        )?;
+        #[cfg(feature = "test-support")]
+        if testing::failing(testing::FailPoint::AfterNewRecord) {
+            return refuse("simulated failure after the new root record");
+        }
+        let mut gone: Vec<ProjectId> = records(base)
+            .iter()
+            .filter(|r| r.root.same_root(&self.this_root.root))
+            .map(|r| r.project_id)
+            .filter(|id| *id != self.this_root.project_id && *id != old)
+            .collect();
+        // Last, so that a stop on the way still asks about `old`.
+        gone.push(old);
+        write_index(base, &gone)?;
+        for id in gone {
+            let file = base.project(&id).root_record();
+            std::fs::remove_file(&file)
+                .map_err(|e| Refusal(format!("cannot remove {}: {e}", file.display())))?;
+        }
+        Ok(())
     }
-    let kept = match &legacy_move {
-        Some(m) => Some(legacy::move_legacy(m).map_err(store_words)?),
-        None => None,
-    };
-    #[cfg(feature = "test-support")]
-    if kept.is_some() && testing::failing(testing::FailPoint::AfterLegacyMove) {
-        return refuse("simulated failure after the legacy move");
+
+    /// The arguments of the audit entry on the other Mac's marker.
+    fn taken_over_args(other: &Marker) -> BTreeMap<String, String> {
+        decide::args(&[
+            ("reason", "another-mac"),
+            ("other_mac", &other.mac_name),
+            ("opened_at", &other.opened_at),
+        ])
     }
-    let (store, mut report): (Store, OpenReport) =
-        am_store::open_runtime(&layout, mac_name.clone()).map_err(store_words)?;
-    report.legacy_kept = kept.as_ref().map(|k| k.kept.clone());
-    let mut lines = report.lines();
-    if lines.is_empty() {
-        lines.push(format!("database at version {}", report.version));
-    }
-    let history = StoreConfigHistory::new(&store).map_err(store_words)?;
-    let writer = ConfigWriter::open(&root, std::sync::Arc::new(history)).map_err(words)?;
-    let reconciled = writer
-        .reconcile(Actor::System {
-            component: "config-writer".into(),
-        })
-        .map_err(words)?;
-    for entry in &reconciled.completed {
-        lines.push(format!(
-            "completed the interrupted write of {} (History entry {})",
-            entry.file, entry.id
-        ));
-    }
-    for dropped in &reconciled.dropped {
-        lines.push(format!("dropped the unwritten config change {dropped}"));
-    }
-    lines.extend(pre_open::finish_first_step(&store)?);
-    let minted = match &legacy_move {
-        Some(m) => m.id_minted,
-        None => matches!(class, Class::New(_)),
-    };
-    let head_now = am_config::read_company(&root).map_err(words)?;
-    if minted && head_now.project_id.is_none() {
+
+    /// Writes the decided id: its audit entries with the intent, then the
+    /// root, then the one line of `company.yaml`.
+    fn write_id(
+        &self,
+        write: &IdWrite,
+        writer: &ConfigWriter,
+        audited: &mut bool,
+    ) -> Result<String, Refusal> {
+        let id = write.id.to_string();
+        let mut notes = vec![AuditNote {
+            action: if write.new {
+                "project.treated_as_new".into()
+            } else {
+                "project.id_kept".into()
+            },
+            target: id.clone(),
+            args: write.reason.audit_args(),
+        }];
+        if let Some(other) = &self.taken_from {
+            notes.push(AuditNote {
+                action: "project.taken_over".into(),
+                target: id.clone(),
+                args: Self::taken_over_args(other),
+            });
+        }
         writer
-            .assign_identity(
-                runtime_actor(),
-                ConfigIdentityAssign {
-                    project_id: id.to_string(),
+            .decide_identity(
+                owner(),
+                ConfigIdentityDecision {
+                    project_id: id.clone(),
+                    before_sha256: self.company_sha256.clone(),
+                    audit: notes,
+                },
+                &mut || {
+                    *audited = true;
+                    match (&write.reason, write.new) {
+                        (Reason::IdChanged { .. }, true) => self.record_instead_of(write.recorded),
+                        _ => self.record(),
+                    }
+                    .map_err(|e| e.0)
                 },
             )
             .map_err(words)?;
-        lines.push(format!("gave the project its id {id} (company.yaml)"));
+        Ok(if write.new {
+            format!("treated as a new project: its id is {id} now (company.yaml)")
+        } else {
+            format!("wrote the project's id {id} back (company.yaml)")
+        })
     }
-    if legacy_move.is_some() && minted {
-        legacy::mark(&layout, Phase::IdWritten).map_err(store_words)?;
-    }
-    let audit = |actor: Actor, action: &str, outcome: String| {
-        store
-            .writer()
-            .exec(
-                actor,
-                WriteCommand::Audit {
-                    action: action.into(),
-                    target: id.to_string(),
-                    outcome,
-                    hash: None,
-                    args: Default::default(),
-                },
-            )
-            .map_err(store_words)
-    };
-    if let Class::Move { from, human, .. } = &class {
-        let actor = if *human { owner() } else { runtime_actor() };
-        audit(
-            actor,
-            "project.moved",
-            format!("from {} to {}", from.path.display(), root.display()),
-        )?;
-        lines.push(format!(
-            "the project moved from {} to {}",
-            from.path.display(),
-            root.display()
-        ));
-    }
-    for d in &decisions {
-        if let Decision::TakeOver { other } = d {
-            audit(
-                owner(),
-                "project.taken_over",
-                format!("from {} (opened {})", other.mac_name, other.opened_at),
-            )?;
-            lines.push(format!("opened here, taken over from {}", other.mac_name));
+
+    fn run(&self, audited: &mut bool) -> Result<Opened, Stop> {
+        let Writes {
+            places,
+            root,
+            layout,
+            class,
+            legacy_move,
+            ..
+        } = self;
+        let id = self.this_root.project_id;
+        let mac_id = match self.mac_id {
+            Some(m) => m,
+            None => mint_mac_id(&places.app_data)?,
+        };
+        if self.audit_first {
+            ensure_private_dir(layout.dir())?;
+        } else {
+            self.record()?;
         }
+        #[cfg(feature = "test-support")]
+        if testing::failing(testing::FailPoint::AfterRootRecord) {
+            refuse::<()>("simulated crash after the root record")?;
+        }
+        let kept = match &legacy_move {
+            Some(m) => Some(legacy::move_legacy(m).map_err(|e| match e {
+                // Tried again at the next start; no decision settles it.
+                e @ am_store::StoreError::LegacyUnverified { .. } => Stop::words(e),
+                e => Stop::Exit(store_words(e)),
+            })?),
+            None => None,
+        };
+        #[cfg(feature = "test-support")]
+        if kept.is_some() && testing::failing(testing::FailPoint::AfterLegacyMove) {
+            refuse::<()>("simulated failure after the legacy move")?;
+        }
+        let (store, mut report): (Store, OpenReport) =
+            am_store::open_runtime(layout, self.mac_name.clone()).map_err(store_words)?;
+        report.legacy_kept = kept.as_ref().map(|k| k.kept.clone());
+        let mut lines = report.lines();
+        if lines.is_empty() {
+            lines.push(format!("database at version {}", report.version));
+        }
+        let history = StoreConfigHistory::new(&store).map_err(store_words)?;
+        let writer = ConfigWriter::open(root, std::sync::Arc::new(history)).map_err(words)?;
+        let reconciled = writer
+            .reconcile(Actor::System {
+                component: "config-writer".into(),
+            })
+            .map_err(words)?;
+        for entry in &reconciled.completed {
+            lines.push(format!(
+                "completed the interrupted write of {} (History entry {})",
+                entry.file, entry.id
+            ));
+        }
+        for dropped in &reconciled.dropped {
+            lines.push(format!("dropped the unwritten config change {dropped}"));
+        }
+        lines.extend(pre_open::finish_first_step(&store)?);
+        let audit =
+            |actor: Actor, action: &str, outcome: String, args: BTreeMap<String, String>| {
+                store
+                    .writer()
+                    .exec(
+                        actor,
+                        WriteCommand::Audit {
+                            action: action.into(),
+                            target: id.to_string(),
+                            outcome,
+                            hash: None,
+                            args,
+                        },
+                    )
+                    .map_err(store_words)
+            };
+        // The decisions, and what the system noticed: a move, another Mac.
+        let audit_open = |lines: &mut Vec<String>| -> Result<(), Refusal> {
+            if let Class::Move { from, human, .. } = class {
+                let (actor, args) = if *human {
+                    let from = from.path.display().to_string();
+                    let args = decide::args(&[("reason", "disk-away"), ("old_root", &from)]);
+                    (owner(), args)
+                } else {
+                    (runtime_actor(), BTreeMap::new())
+                };
+                audit(
+                    actor,
+                    "project.moved",
+                    format!("from {} to {}", from.path.display(), root.display()),
+                    args,
+                )?;
+                lines.push(format!(
+                    "the project moved from {} to {}",
+                    from.path.display(),
+                    root.display()
+                ));
+            }
+            if let Some(other) = &self.taken_from {
+                // With an id to write, its entry goes in with that write.
+                if self.id_write.is_none() {
+                    audit(
+                        owner(),
+                        "project.taken_over",
+                        format!("from {} (opened {})", other.mac_name, other.opened_at),
+                        Self::taken_over_args(other),
+                    )?;
+                }
+                lines.push(format!("opened here, taken over from {}", other.mac_name));
+            }
+            Ok(())
+        };
+        if self.audit_first {
+            #[cfg(feature = "test-support")]
+            if testing::failing(testing::FailPoint::BeforeDecisionAudit) {
+                refuse::<()>("simulated failure before the decision's audit entry")?;
+            }
+            match &self.id_write {
+                Some(write) => {
+                    #[cfg(feature = "test-support")]
+                    writer.fail_at(testing::writer_fail_point(root));
+                    lines.push(self.write_id(write, &writer, audited)?);
+                    audit_open(&mut lines)?;
+                }
+                None => {
+                    audit_open(&mut lines)?;
+                    *audited = true;
+                    self.record()?;
+                }
+            }
+        } else {
+            audit_open(&mut lines)?;
+        }
+        let minted = match &legacy_move {
+            Some(m) => m.id_minted,
+            None => matches!(class, Class::New(_)),
+        };
+        let head_now = am_config::read_company(root).map_err(words)?;
+        if minted && head_now.project_id.is_none() {
+            writer
+                .assign_identity(
+                    runtime_actor(),
+                    ConfigIdentityAssign {
+                        project_id: id.to_string(),
+                    },
+                )
+                .map_err(words)?;
+            lines.push(format!("gave the project its id {id} (company.yaml)"));
+        }
+        if legacy_move.is_some() && minted {
+            legacy::mark(layout, Phase::IdWritten).map_err(store_words)?;
+        }
+        if let Some(k) = &kept {
+            audit(
+                runtime_actor(),
+                "project.legacy_moved",
+                format!("kept at {}", k.kept.display()),
+                BTreeMap::new(),
+            )?;
+            legacy::mark(layout, Phase::Done).map_err(store_words)?;
+        }
+        let own = Marker {
+            mac_name: self.mac_name.clone(),
+            mac_id: mac_id.to_string(),
+            pid: std::process::id(),
+            opened_at: am_store::ts(jiff::Timestamp::now()),
+        };
+        let path = self.marker_path.clone();
+        write_marker(&path, &own)?;
+        lines.extend(open_log(layout));
+        Ok(Opened {
+            marker: MarkerGuard { path, own },
+            writer,
+            store,
+            layout: layout.clone(),
+            project_id: id,
+            lines,
+        })
     }
-    if let Some(k) = &kept {
-        audit(
-            runtime_actor(),
-            "project.legacy_moved",
-            format!("kept at {}", k.kept.display()),
-        )?;
-        legacy::mark(&layout, Phase::Done).map_err(store_words)?;
-    }
-    let own = Marker {
-        mac_name,
-        mac_id: mac_id.to_string(),
-        pid: std::process::id(),
-        opened_at: am_store::ts(jiff::Timestamp::now()),
-    };
-    std::fs::write(&marker_path, own.to_text())
-        .map_err(|e| Refusal(format!("cannot write {}: {e}", marker_path.display())))?;
-    lines.extend(open_log(&layout));
-    Ok(Opened {
-        marker: MarkerGuard {
-            path: marker_path,
-            own,
-        },
-        writer,
-        store,
-        layout,
-        project_id: id,
-        lines,
-    })
 }
 
 // ---------------------------------------------------------------- read-only
@@ -1454,6 +1853,12 @@ pub mod testing {
         /// After a new project's store opened and before its `company.yaml`
         /// is created (story 5.16).
         BeforeCompanyCreate,
+        /// After the store opened for a person's decision and before the
+        /// decision's audit entry (story 5.19).
+        BeforeDecisionAudit,
+        /// After the root record of a new project in a folder recorded under
+        /// another id, before the old record goes (story 5.19).
+        AfterNewRecord,
     }
 
     static FAIL: Mutex<Option<FailPoint>> = Mutex::new(None);
@@ -1491,9 +1896,9 @@ pub mod testing {
     static WRITER_FAIL: Mutex<Vec<(std::path::PathBuf, am_config::FailPoint)>> =
         Mutex::new(Vec::new());
 
-    /// Stops the writes of the writer that `open_project_unchanged` builds
-    /// for the project at `root` at `point`, as a crash would (story 2.1);
-    /// `None` clears it.
+    /// Stops the writes of the writer that `open_project_unchanged` builds,
+    /// or that writes a decided id (story 5.19), for the project at `root`
+    /// at `point`, as a crash would (story 2.1); `None` clears it.
     pub fn fail_writer_at(root: &std::path::Path, point: Option<am_config::FailPoint>) {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         if let Ok(mut all) = WRITER_FAIL.lock() {

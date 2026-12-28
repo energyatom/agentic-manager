@@ -70,6 +70,7 @@ mod fields;
 mod finding;
 mod hand_offs;
 mod hats;
+mod ignore;
 mod kinds;
 mod linediff;
 mod migrate;
@@ -105,6 +106,7 @@ pub use base_url::{
 pub use checks::SCHEMA_VERSION;
 pub use entities::*;
 pub use finding::{Finding, Severity};
+pub use ignore::{add_ignore_line, lacks_ignore_line};
 pub use migrate::{
     BlockedFile, BlockedWhy, MigrationListing, MigrationNote, MigrationOffer, NoPathFile,
     accept_migrations, migration_listing, migration_offers, updates,
@@ -127,10 +129,10 @@ pub use writer::FailPoint;
 #[cfg(feature = "test-support")]
 pub use writer::create_project_from_template_with;
 pub use writer::{
-    ConfigCreate, ConfigEdit, ConfigIdentityAssign, ConfigWriter, EditOp, LocalAccounts,
-    NotPutBack, NotPutBackWhy, ReconcileReport, SAID, WriteError, canonical_bytes, config_files,
-    create_project_from_template, seed_project_id, set_every_seat_model, set_seat_models,
-    sha256_hex,
+    ConfigCreate, ConfigEdit, ConfigIdentityAssign, ConfigIdentityDecision, ConfigWriter, EditOp,
+    LocalAccounts, NotPutBack, NotPutBackWhy, ReconcileReport, SAID, WriteError, canonical_bytes,
+    config_files, create_project_from_template, seed_project_id, set_every_seat_model,
+    set_seat_models, sha256_hex,
 };
 
 use finding::Report;
@@ -510,6 +512,20 @@ pub fn snapshot_of_files(
     files: BTreeMap<String, Vec<u8>>,
 ) -> Result<Loaded, LoadError> {
     load_exact(root, files, LoadOptions::default())
+}
+
+/// [`snapshot_of_files`], told the roots of the other projects this Mac has
+/// opened (story 5.19, DR-058; AD-30): a folder linked in one is an error.
+pub fn snapshot_of_files_beside(
+    root: &Path,
+    files: BTreeMap<String, Vec<u8>>,
+    recent_roots: Vec<PathBuf>,
+) -> Result<Loaded, LoadError> {
+    let options = LoadOptions {
+        recent_roots,
+        ..LoadOptions::default()
+    };
+    load_exact(root, files, options)
 }
 
 /// Story 5.33 (AD-15, AD-16): what the config files a person approved on

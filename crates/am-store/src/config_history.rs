@@ -323,6 +323,36 @@ fn summary(tx: &Transaction, id: &str) -> Result<Summary, StoreError> {
     .ok_or_else(|| StoreError::NoConfigIntent(id.to_string()))
 }
 
+/// Story 5.19: [`begin`] for a person's decision, and the audit entries of
+/// `decided`, written after the intent's own in the same transaction.
+pub(crate) fn begin_decided(
+    tx: &Transaction,
+    actor: &Actor,
+    id: &str,
+    i: &NewIntent,
+    decided: &[AuditNote],
+    now: &str,
+) -> Result<ConfigAudit, StoreError> {
+    if !matches!(actor, Actor::Human { .. }) {
+        return Err(invalid("only a person decides on a project"));
+    }
+    if decided.is_empty() {
+        return Err(invalid("a decision needs its audit entry"));
+    }
+    if decided
+        .iter()
+        .any(|n| n.action.trim().is_empty() || n.target.trim().is_empty())
+    {
+        return Err(invalid("an audit note needs an action and a target"));
+    }
+    let entry = begin(tx, actor, id, i, None, now)?;
+    let notes = decided
+        .iter()
+        .map(|note| (actor.clone(), note_entry(note)))
+        .collect();
+    Ok((entry, notes))
+}
+
 fn notes_of(text: &str) -> Result<Vec<AuditNote>, serde_json::Error> {
     serde_json::from_str(text)
 }
@@ -671,6 +701,26 @@ impl ConfigHistory for StoreConfigHistory {
         let id = new_id();
         self.writer
             .begin_proposal_intent(by, &id, intent, &proposal_id)
+            .map_err(history_error)?;
+        Ok(id)
+    }
+
+    fn begin_decided_intent(
+        &self,
+        by: Actor,
+        intent: NewIntent,
+        decided: Vec<AuditNote>,
+    ) -> Result<String, HistoryError> {
+        let id = new_id();
+        self.writer
+            .config_intent(
+                by,
+                crate::ConfigIntent::BeginDecided {
+                    id: id.clone(),
+                    intent: Box::new(intent),
+                    decided,
+                },
+            )
             .map_err(history_error)?;
         Ok(id)
     }

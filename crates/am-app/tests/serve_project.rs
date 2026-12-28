@@ -477,7 +477,7 @@ fn an_empty_folder_is_served_for_the_wizard_and_no_project_is_created() {
 }
 
 #[test]
-fn a_copy_is_refused_naming_both_folders_and_a_move_opens() {
+fn a_copy_stays_closed_naming_both_folders_and_a_move_opens() {
     let e = Env::new();
     let a = e.project("a", COMPANY);
     let id = e.open_once(&a);
@@ -485,12 +485,13 @@ fn a_copy_is_refused_naming_both_folders_and_a_move_opens() {
     am_testkit::copy_tree(&a, &b);
     let b = b.canonicalize().unwrap();
 
-    let (status, _, err) = e.serve_to_exit(&b, &[]);
-    assert!(!status.success(), "{err}");
-    assert!(err.contains(&a.display().to_string()), "{err}");
-    assert!(err.contains(&b.display().to_string()), "{err}");
-    assert!(err.contains("new project"), "{err}");
+    // Story 5.19: serve stays up with the reason, and the folder closed.
+    let mut held = e.serve(&b, &[]);
+    held.wait_serving();
+    let said = held.wait_line("reason", |l| l.contains(&a.display().to_string()));
+    assert!(said.contains(&b.display().to_string()), "{said}");
     assert!(!open_marker(&b).exists());
+    held.stop_closed();
 
     // The original goes: the copy is now the project (a move).
     std::fs::remove_dir_all(&a).unwrap();
@@ -537,7 +538,7 @@ fn serve_migrates_an_older_database_after_a_backup_and_prints_the_line() {
 }
 
 #[test]
-fn serve_refuses_a_newer_database_and_exits_non_zero() {
+fn serve_keeps_a_project_with_a_newer_database_closed_and_says_why() {
     let e = Env::new();
     let root = e.project("p", COMPANY);
     e.open_once(&root);
@@ -546,13 +547,14 @@ fn serve_refuses_a_newer_database_and_exits_non_zero() {
     let newer = SCHEMA_VERSION + 1;
     am_store::testing::database_at_version(&db, newer).unwrap();
     let before = std::fs::read(&db).unwrap();
-    let (status, out, err) = e.serve_to_exit(&root, &[]);
-    assert!(!status.success(), "{out}{err}");
+    // Story 5.19: serve stays up, so that the page can say it too.
     let want = format!(
         "the database is version {newer}, newer than this app knows ({SCHEMA_VERSION}); update the app"
     );
-    assert!(err.contains(&want), "{err}");
-    assert!(!out.contains("serving on"), "{out}");
+    let mut serve = e.serve(&root, &[]);
+    serve.wait_serving();
+    serve.wait_line("reason", |l| l.contains(&want));
+    serve.stop_closed();
     assert_eq!(std::fs::read(&db).unwrap(), before);
     assert!(!open_marker(&root).exists());
 }
@@ -671,9 +673,11 @@ fn another_macs_marker_opens_only_after_take_over_on_a_terminal() {
     );
     std::fs::write(open_marker(&root), &other).unwrap();
 
-    let (status, _, err) = e.serve_to_exit(&root, &[]);
-    assert!(!status.success());
-    assert!(err.contains("Studio Mac"), "{err}");
+    // Story 5.19: without the flag serve stays up and the page asks.
+    let mut held = e.serve(&root, &[]);
+    held.wait_serving();
+    held.wait_line("reason", |l| l.contains("Studio Mac"));
+    held.stop_closed();
     let (status, _, err) = e.serve_to_exit(&root, &["--take-over"]);
     assert!(!status.success());
     assert!(err.contains("need a terminal"), "{err}");
@@ -887,6 +891,13 @@ fn base32_words(text: &str) -> Vec<String> {
 }
 
 impl Serve {
+    /// A clean stop of a serve whose project never opened (story 5.19).
+    fn stop_closed(mut self) {
+        kill(self.pid(), "-TERM");
+        let status = self.wait_exit();
+        assert!(status.success(), "{status:?}: {:?}", self.seen);
+    }
+
     /// Waits (bounded) until a line matching `pred` has been seen.
     fn wait_line(&mut self, what: &str, pred: impl Fn(&str) -> bool) -> String {
         if let Some(l) = self.seen.iter().find(|l| pred(l)) {

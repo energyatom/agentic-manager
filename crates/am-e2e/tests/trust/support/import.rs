@@ -248,7 +248,7 @@ pub async fn served(cli: &Cli, root: &Path) -> Served {
     let layout = cli.layout(root).expect("opened once");
     let store = Arc::new(Store::open(&db).unwrap());
     let clock = FakeClock::at(CLOCK);
-    let applier = am_app::import_apply::applier(root, &store, layout.knowledge_dir());
+    let applier = am_app::import_apply::applier(root, &store, layout.knowledge_dir(), Vec::new());
     let (listener, port) = bind(0).await.unwrap();
     let state = AppState::builder(port)
         .clock(clock.clone() as Arc<dyn Clock>)

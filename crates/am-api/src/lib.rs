@@ -1880,7 +1880,8 @@ pub const EVENT_PROJECT_UPDATED: &str = "project.updated";
 /// `project` is `open`, `not-open` (a folder is served and holds no project
 /// that can be opened) or `none` (no folder is served). `step` is the
 /// first-run wizard's step to show, if any; `refusal` says why a folder that
-/// is not open cannot be made a project.
+/// is not open cannot be made a project. Story 5.19: `decision` is what a
+/// person can settle to open a project that stays closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -1889,6 +1890,72 @@ pub struct ProjectStatusDto {
     pub folder: Option<String>,
     pub refusal: Option<String>,
     pub step: Option<u8>,
+    pub decision: Option<ProjectDecisionDto>,
+}
+
+/// Story 5.19 (AD-32): why a project stays closed until a person decides.
+/// `mac` and `since` name another Mac's marker (none when it cannot be
+/// read); `folder` is the recorded folder, or the original of a copy;
+/// `recorded_id` and `found_id` are the id this Mac recorded and the one in
+/// `company.yaml` now; `waiting` is the action already chosen for an earlier
+/// reason, carried out together with this one. `shown` names all of it, and the file it was read
+/// from: a decision carries it back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProjectDecisionDto {
+    pub kind: ProjectDecisionKindDto,
+    pub mac: Option<String>,
+    pub since: Option<String>,
+    pub folder: Option<String>,
+    pub recorded_id: Option<String>,
+    pub found_id: Option<String>,
+    pub actions: Vec<ProjectActionDto>,
+    pub waiting: Option<ProjectActionDto>,
+    pub shown: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum ProjectDecisionKindDto {
+    AnotherMac,
+    DiskAway,
+    IdChanged,
+    Copy,
+}
+
+/// What a person can decide on a [`ProjectDecisionDto`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum ProjectActionDto {
+    OpenHere,
+    ConfirmMove,
+    KeepState,
+    TreatAsNew,
+}
+
+/// Story 5.19: `POST /api/v1/project/decide`; `confirm_token` on the second
+/// call only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ProjectDecideBody {
+    pub action: ProjectActionDto,
+    pub shown: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub confirm_token: Option<String>,
+}
+
+/// Story 5.19: `/api/v1/project/ignore`, whether git could take the open
+/// project's marker in, so the open report offers its `.gitignore` line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProjectIgnoreDto {
+    pub offer: bool,
 }
 
 /// Story 5.16: `GET /api/v1/wizard`, what the wizard's step shows: the file

@@ -79,6 +79,7 @@ use crate::account_migration::{ConfigMigration, MigrationStep, plan_renames};
 use crate::widening::Patch;
 
 mod guard;
+mod identity;
 use crate::canon::{self, FileKind};
 use crate::department::ImportWrite;
 use crate::finding::Report;
@@ -86,10 +87,11 @@ use crate::migrate::{self, MigrationOffer};
 use crate::user_accounts::{LEGACY_ACCOUNTS_FILE, USER_ACCOUNTS_FILE};
 use crate::{
     FOLDERS, Finding, LoadError, LoadOptions, MODEL_FILES, Severity, checks, linediff, load_exact,
-    load_with,
+    load_full,
 };
 pub(crate) use guard::classify_project;
 pub(crate) use guard::note as widened_note;
+pub use identity::ConfigIdentityDecision;
 
 /// One change to a file's tree. A path names mapping keys, and list items by
 /// their number from 0 (`["teams", "1", "name"]`).
@@ -474,10 +476,23 @@ pub struct ConfigWriter {
     /// classification (story 5.5b, DR-400), read at each write; none unless
     /// [`ConfigWriter::with_local_accounts`] names them.
     local_accounts: Option<LocalAccounts>,
+    /// The other projects this Mac has opened (story 5.19, DR-058), for the
+    /// checks of a change; none unless [`ConfigWriter::with_recent_roots`].
+    recent_roots: Vec<PathBuf>,
     #[cfg(feature = "test-support")]
     fail: Mutex<Option<FailPoint>>,
     #[cfg(feature = "test-support")]
     after_classify: Mutex<Option<ClassifyHook>>,
+}
+
+/// How a write's intent is opened.
+enum Begun<'a> {
+    Plain,
+    /// Bound to a person's apply of the Proposal named (story 4.33b).
+    Proposal(Actor, &'a str),
+    /// With the audit entries of a person's decision, and what runs after
+    /// they stand and before the file changes (story 5.19).
+    Decided(Vec<AuditNote>, &'a mut dyn FnMut() -> Result<(), String>),
 }
 
 /// The ids of the Accounts whose calls stay on this Mac now.
@@ -518,6 +533,7 @@ impl ConfigWriter {
             serial: Mutex::new(()),
             own: Mutex::new(VecDeque::new()),
             local_accounts: None,
+            recent_roots: Vec::new(),
             #[cfg(feature = "test-support")]
             fail: Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -554,6 +570,7 @@ impl ConfigWriter {
             serial: Mutex::new(()),
             own: Mutex::new(VecDeque::new()),
             local_accounts: None,
+            recent_roots: Vec::new(),
             #[cfg(feature = "test-support")]
             fail: Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -568,6 +585,22 @@ impl ConfigWriter {
     pub fn with_local_accounts(mut self, ids: LocalAccounts) -> ConfigWriter {
         self.local_accounts = Some(ids);
         self
+    }
+
+    /// This writer, told the roots of the other projects this Mac has opened
+    /// (story 5.19, DR-058; AD-30): a change that links a folder of one of
+    /// them is refused, as `agentic validate` and every run start refuse it.
+    pub fn with_recent_roots(mut self, roots: Vec<PathBuf>) -> ConfigWriter {
+        self.recent_roots = roots;
+        self
+    }
+
+    /// How this writer loads the project to check a change.
+    fn load_options(&self) -> LoadOptions {
+        LoadOptions {
+            recent_roots: self.recent_roots.clone(),
+            ..LoadOptions::default()
+        }
     }
 
     /// A plain write's [`Patch`], with this writer's local Accounts.
@@ -1636,7 +1669,7 @@ impl ConfigWriter {
                         audit: Vec::new(),
                     },
                     self.tracked_if(follows, &state),
-                    None,
+                    Begun::Plain,
                     &mut reached,
                 )
             });
@@ -2575,7 +2608,11 @@ impl ConfigWriter {
         tracked: Option<String>,
         bound: Option<(Actor, &str)>,
     ) -> Result<HistoryEntry, WriteError> {
-        self.write_step_reaching(actor, file, change, tracked, bound, &mut false)
+        let begun = match bound {
+            Some((by, proposal)) => Begun::Proposal(by, proposal),
+            None => Begun::Plain,
+        };
+        self.write_step_reaching(actor, file, change, tracked, begun, &mut false)
     }
 
     /// [`ConfigWriter::write_step_bound`]; a failure leaves `reached` true
@@ -2586,7 +2623,7 @@ impl ConfigWriter {
         file: &str,
         change: Change,
         tracked: Option<String>,
-        bound: Option<(Actor, &str)>,
+        begun: Begun<'_>,
         reached: &mut bool,
     ) -> Result<HistoryEntry, WriteError> {
         Self::refuse_agent(&actor)?;
@@ -2632,12 +2669,18 @@ impl ConfigWriter {
             }
         }
         let before_now = intent.before.clone();
-        let id = match bound {
-            Some((by, proposal)) => {
+        let mut before_write = None;
+        let id = match begun {
+            Begun::Proposal(by, proposal) => {
                 self.history
                     .begin_proposal_intent(by, intent, proposal.to_string())?
             }
-            None => self.history.begin_intent(actor.clone(), intent)?,
+            Begun::Decided(notes, step) => {
+                before_write = Some(step);
+                self.history
+                    .begin_decided_intent(actor.clone(), intent, notes)?
+            }
+            Begun::Plain => self.history.begin_intent(actor.clone(), intent)?,
         };
         // The file is read again here, after the (slow) validation and the
         // durable intent: a save made outside the app since the change was
@@ -2648,6 +2691,12 @@ impl ConfigWriter {
             return Err(WriteError::ChangedOnDisk {
                 files: vec![file.to_string()],
             });
+        }
+        if let Some(step) = before_write
+            && let Err(words) = step()
+        {
+            let _ = self.history.drop_intent(actor, id);
+            return Err(WriteError::Interrupted(words));
         }
         // Remembered before the rename, so the watcher never sees it as outside.
         self.remember(file, &after_sha256);
@@ -2674,12 +2723,13 @@ impl ConfigWriter {
             files.extend(overrides);
             return Ok(user_errors(&files));
         }
-        let loaded = load_with(&self.root, overrides).map_err(|e| match e {
-            LoadError::NotFound(p) | LoadError::NotADirectory(p) => WriteError::BadPath {
-                file: p.display().to_string(),
-                reason: "the project folder is gone".into(),
-            },
-        })?;
+        let loaded =
+            load_full(&self.root, overrides, self.load_options()).map_err(|e| match e {
+                LoadError::NotFound(p) | LoadError::NotADirectory(p) => WriteError::BadPath {
+                    file: p.display().to_string(),
+                    reason: "the project folder is gone".into(),
+                },
+            })?;
         Ok(loaded
             .findings
             .into_iter()
@@ -2693,13 +2743,12 @@ impl ConfigWriter {
         if self.user {
             return Ok(user_errors(&files));
         }
-        let loaded =
-            load_exact(&self.root, files, LoadOptions::default()).map_err(|e| match e {
-                LoadError::NotFound(p) | LoadError::NotADirectory(p) => WriteError::BadPath {
-                    file: p.display().to_string(),
-                    reason: "the project folder is gone".into(),
-                },
-            })?;
+        let loaded = load_exact(&self.root, files, self.load_options()).map_err(|e| match e {
+            LoadError::NotFound(p) | LoadError::NotADirectory(p) => WriteError::BadPath {
+                file: p.display().to_string(),
+                reason: "the project folder is gone".into(),
+            },
+        })?;
         Ok(loaded
             .findings
             .into_iter()

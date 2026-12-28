@@ -25,12 +25,28 @@
 //! ```
 //!
 //! Written before any of it exists.
+//!
+//! Story 5.19 adds the decisions of a folder that stays closed:
+//!
+//! ```text
+//! ProjectStatusDto.decision: Option<ProjectDecisionDto { kind, mac, since,
+//!     folder, recordedId, foundId, actions, shown }>
+//! ProjectOpener::check(&self, &AppState) -> BoxFuture<Result<ProjectStatusDto, CreateRefusal>>
+//! ProjectOpener::decide(&self, &AppState, by: Actor, ProjectActionDto, shown: String) -> the same
+//! ProjectOpener::ignore(&self) -> Result<ProjectIgnoreDto { offer }, CreateRefusal>
+//! ProjectOpener::add_ignore(&self, by: Actor) -> the same
+//! CreateRefusalKind::DecisionChanged -> 409 decision-changed
+//! POST /api/v1/project/check, POST /api/v1/project/decide (two calls, with a confirm token),
+//! GET and POST /api/v1/project/ignore (an open project's)      // all UI class
+//! ```
 #![forbid(unsafe_code)]
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use am_api::{CreateCompanyBody, OrgDto, ProjectStatusDto, WizardDto};
+use am_api::{
+    CreateCompanyBody, OrgDto, ProjectActionDto, ProjectIgnoreDto, ProjectStatusDto, WizardDto,
+};
 use am_domain::{Actor, BoxFuture};
 use am_server::{
     AppState, AppStateBuilder, BrowserLauncher, CreateRefusal, CreateRefusalKind, OrgSource,
@@ -45,7 +61,9 @@ const COMPANY: &str = r#"{"name":"Example","timezone":"Europe/Berlin","currency"
 
 /// What still answers with no open project, by method and path; every page
 /// and exchange does too.
-const OPEN_ROUTES: [(&str, &str); 5] = [
+const OPEN_ROUTES: [(&str, &str); 7] = [
+    ("POST", "/api/v1/project/check"),
+    ("POST", "/api/v1/project/decide"),
     ("GET", "/api/v1/events"),
     ("POST", "/api/v1/open"),
     ("GET", "/api/v1/status"),
@@ -56,11 +74,32 @@ const OPEN_ROUTES: [(&str, &str); 5] = [
 // ----------------------------------------------------------- fakes
 
 fn not_open() -> Value {
-    json!({ "project": "not-open", "folder": "/example/folder", "refusal": null, "step": 1 })
+    json!({ "project": "not-open", "folder": "/example/folder", "refusal": null, "step": 1, "decision": null })
 }
 
 fn opened(step: u8) -> Value {
-    json!({ "project": "open", "folder": "/example/folder", "refusal": null, "step": step })
+    json!({ "project": "open", "folder": "/example/folder", "refusal": null, "step": step, "decision": null })
+}
+
+/// A folder another Mac has open, as the page is told.
+fn held() -> Value {
+    json!({
+        "project": "not-open",
+        "folder": "/example/folder",
+        "refusal": "Studio Mac has it open.",
+        "step": null,
+        "decision": {
+            "kind": "another-mac",
+            "mac": "Studio Mac",
+            "since": "2026-11-21T14:02:00.000Z",
+            "folder": null,
+            "recordedId": null,
+            "foundId": null,
+            "actions": ["open-here"],
+            "waiting": null,
+            "shown": "seen-1",
+        },
+    })
 }
 
 fn status(v: Value) -> ProjectStatusDto {
@@ -149,6 +188,40 @@ impl ProjectOpener for Opener {
             return Err(r);
         }
         Ok(status(opened(step + 1)))
+    }
+
+    fn check(&self, _: &AppState) -> BoxFuture<Result<ProjectStatusDto, CreateRefusal>> {
+        let answer = self.refusal().map_or_else(|| Ok(self.status()), Err);
+        Box::pin(async move { answer })
+    }
+
+    fn decide(
+        &self,
+        state: &AppState,
+        by: Actor,
+        action: ProjectActionDto,
+        shown: String,
+    ) -> BoxFuture<Result<ProjectStatusDto, CreateRefusal>> {
+        let asked = format!("decide {action:?} {shown}");
+        self.asked.lock().unwrap().push((by, asked));
+        if let Some(r) = self.refusal() {
+            return Box::pin(async move { Err(r) });
+        }
+        state.open_project(AppState::builder(state.port()).org_source(Arc::new(Org)));
+        *self.now.lock().unwrap() = Some(opened(2));
+        Box::pin(async move { Ok(status(opened(2))) })
+    }
+
+    fn ignore(&self) -> Result<ProjectIgnoreDto, CreateRefusal> {
+        Ok(ProjectIgnoreDto { offer: true })
+    }
+
+    fn add_ignore(&self, by: Actor) -> Result<ProjectIgnoreDto, CreateRefusal> {
+        self.asked.lock().unwrap().push((by, "add ignore".into()));
+        match self.refusal() {
+            Some(r) => Err(r),
+            None => Ok(ProjectIgnoreDto { offer: false }),
+        }
     }
 }
 
@@ -510,6 +583,212 @@ async fn a_refused_create_keeps_its_words_and_the_project_stays_closed() {
     assert_eq!(s.state.events().last_seq(), before);
     let r = s.post("/api/v1/wizard/company", COMPANY).await;
     assert_eq!(r.status, 200, "{}", r.body);
+}
+
+// ------------------------------------------------- decisions (story 5.19)
+
+const DECIDE: &str = "/api/v1/project/decide";
+
+fn open_here(shown: &str, token: Option<&str>) -> String {
+    let mut body = json!({ "action": "open-here", "shown": shown });
+    if let Some(token) = token {
+        body["confirmToken"] = json!(token);
+    }
+    body.to_string()
+}
+
+/// The session's event stream; the server's frames are not masked.
+struct Socket {
+    stream: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl Socket {
+    async fn open(s: &Served) -> Socket {
+        let mut stream = TcpStream::connect(("127.0.0.1", s.port)).await.unwrap();
+        let request = format!(
+            "GET /api/v1/events HTTP/1.1\r\nConnection: Upgrade\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\nCookie: {}\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: am.csrf.{}\r\n\r\n",
+            s.port, s.session[2].1, s.session[0].1, s.session[1].1,
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut socket = Socket {
+            stream,
+            buf: Vec::new(),
+        };
+        loop {
+            if let Some(i) = socket.buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                socket.buf.drain(..i + 4);
+                return socket;
+            }
+            socket.fill(socket.buf.len() + 1).await;
+        }
+    }
+
+    async fn fill(&mut self, n: usize) {
+        let mut tmp = [0u8; 4096];
+        while self.buf.len() < n {
+            let read = tokio::time::timeout(Duration::from_secs(5), self.stream.read(&mut tmp));
+            let got = read.await.expect("a frame in time").unwrap();
+            assert!(got > 0, "the stream closed");
+            self.buf.extend_from_slice(&tmp[..got]);
+        }
+    }
+
+    /// The next `confirm.token` frame's token.
+    async fn token(&mut self) -> String {
+        loop {
+            self.fill(2).await;
+            let (len, off) = match self.buf[1] & 0x7f {
+                126 => {
+                    self.fill(4).await;
+                    (u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize, 4)
+                }
+                127 => panic!("no frame here is over 64 KiB"),
+                n => (n as usize, 2),
+            };
+            self.fill(off + len).await;
+            let payload: Vec<u8> = self.buf.drain(..off + len).skip(off).collect();
+            let frame: Value = serde_json::from_slice(&payload).unwrap_or(Value::Null);
+            if frame["kind"] == "confirm.token" {
+                return frame["data"]["token"].as_str().unwrap().to_string();
+            }
+        }
+    }
+}
+
+/// A server whose folder another Mac has open, signed in.
+async fn held_folder() -> Served {
+    let s = pre_open().await;
+    *s.opener.now.lock().unwrap() = Some(held());
+    s
+}
+
+#[tokio::test]
+async fn a_decision_is_two_calls_and_opens_the_project_in_the_running_server() {
+    let s = held_folder().await;
+    assert_eq!(s.get("/api/v1/status").await.json(), held());
+    // With no live connection there is nowhere to send the token.
+    let r = s.post(DECIDE, &open_here("seen-1", None)).await;
+    assert_eq!(r.code(), "websocket-required", "{}", r.body);
+    let mut socket = Socket::open(&s).await;
+    let r = s.post(DECIDE, &open_here("seen-1", None)).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert!(s.opener.asked().is_empty(), "call 1 decides nothing");
+    let token = socket.token().await;
+    assert!(!r.body.contains(&token), "the token is not in the answer");
+    let r = s.post(DECIDE, &open_here("seen-1", Some(&token))).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json(), opened(2));
+    let asked = s.opener.asked();
+    assert_eq!(asked.len(), 1);
+    assert!(is_owner(&asked[0].0), "{:?}", asked[0].0);
+    assert_eq!(asked[0].1, "decide OpenHere seen-1");
+    assert_eq!(s.get("/api/v1/org").await.status, 200, "the same session");
+}
+
+/// A token is for one use, one action and one reason as it was shown.
+#[tokio::test]
+async fn a_token_for_something_else_decides_nothing() {
+    let s = held_folder().await;
+    let mut two = held();
+    two["decision"]["actions"] = json!(["open-here", "confirm-move"]);
+    *s.opener.now.lock().unwrap() = Some(two.clone());
+    let mut socket = Socket::open(&s).await;
+    for (action, shown) in [("confirm-move", "seen-1"), ("open-here", "seen-2")] {
+        two["decision"]["shown"] = json!("seen-1");
+        *s.opener.now.lock().unwrap() = Some(two.clone());
+        let r = s.post(DECIDE, &open_here("seen-1", None)).await;
+        assert_eq!(r.status, 202, "{}", r.body);
+        let token = socket.token().await;
+        two["decision"]["shown"] = json!(shown);
+        *s.opener.now.lock().unwrap() = Some(two.clone());
+        let body = json!({ "action": action, "shown": shown, "confirmToken": token }).to_string();
+        let r = s.post(DECIDE, &body).await;
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (403, "confirm-token-invalid")
+        );
+        // It is used up now.
+        two["decision"]["shown"] = json!("seen-1");
+        *s.opener.now.lock().unwrap() = Some(two.clone());
+        let r = s.post(DECIDE, &open_here("seen-1", Some(&token))).await;
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (403, "confirm-token-invalid")
+        );
+    }
+    assert!(s.opener.asked().is_empty());
+}
+
+#[tokio::test]
+async fn a_decision_on_what_is_no_longer_shown_or_not_offered_is_refused() {
+    let s = held_folder().await;
+    let mut socket = Socket::open(&s).await;
+    for body in [
+        open_here("seen-0", None),
+        json!({ "action": "treat-as-new", "shown": "seen-1" }).to_string(),
+    ] {
+        let r = s.post(DECIDE, &body).await;
+        assert_eq!((r.status, r.code().as_str()), (409, "decision-changed"));
+    }
+    // am-app reads it again under its lock, and may refuse then.
+    let r = s.post(DECIDE, &open_here("seen-1", None)).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let token = socket.token().await;
+    *s.opener.refuse.lock().unwrap() = Some(CreateRefusalKind::DecisionChanged);
+    let r = s.post(DECIDE, &open_here("seen-1", Some(&token))).await;
+    assert_eq!((r.status, r.code().as_str()), (409, "decision-changed"));
+    assert_eq!(r.json()["message"], "These are the words for the owner.");
+    // A body that is not a decision reaches nobody, nor does one when
+    // nothing waits.
+    let n = s.opener.asked().len();
+    for body in ["", "{}", r#"{"action":"delete","shown":"seen-1"}"#] {
+        assert_eq!(s.post(DECIDE, body).await.status, 400, "{body}");
+    }
+    *s.opener.now.lock().unwrap() = Some(not_open());
+    let r = s.post(DECIDE, &open_here("seen-1", None)).await;
+    assert_eq!((r.status, r.code().as_str()), (409, "decision-changed"));
+    assert_eq!(s.opener.asked().len(), n);
+}
+
+/// AD-15: the command-line token reaches no decision, open or not.
+#[tokio::test]
+async fn the_cli_token_decides_nothing() {
+    let s = held_folder().await;
+    for (method, path) in [
+        ("POST", DECIDE),
+        ("POST", "/api/v1/project/check"),
+        ("GET", "/api/v1/project/ignore"),
+        ("POST", "/api/v1/project/ignore"),
+    ] {
+        let r = send(s.port, method, path, &s.token, &open_here("seen-1", None)).await;
+        assert_eq!((r.status, r.code().as_str()), (403, "ui-class-only"));
+    }
+    assert!(s.opener.asked().is_empty());
+    assert_eq!(s.get("/api/v1/status").await.json(), held());
+}
+
+#[tokio::test]
+async fn check_again_answers_the_status_and_the_ignore_line_is_an_open_projects() {
+    let s = held_folder().await;
+    let r = s.post("/api/v1/project/check", "{}").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json(), held());
+    let r = s.get("/api/v1/project/ignore").await;
+    assert_eq!((r.status, r.code().as_str()), (409, NOT_OPEN));
+    let r = s.post("/api/v1/project/ignore", "{}").await;
+    assert_eq!((r.status, r.code().as_str()), (409, NOT_OPEN));
+
+    let s = pre_open().await;
+    let r = s.post("/api/v1/wizard/company", COMPANY).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = s.get("/api/v1/project/ignore").await;
+    assert_eq!((r.status, r.json()), (200, json!({ "offer": true })));
+    let r = s.post("/api/v1/project/ignore", "{}").await;
+    assert_eq!((r.status, r.json()), (200, json!({ "offer": false })));
+    let asked = s.opener.asked();
+    assert_eq!(asked[1].1, "add ignore");
+    assert!(is_owner(&asked[1].0));
 }
 
 #[tokio::test]

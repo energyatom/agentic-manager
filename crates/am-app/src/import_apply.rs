@@ -39,12 +39,19 @@ const SEED_PREFIX: &str = "runtime-seed/knowledge/";
 
 /// The applier of the project at `root`, writing through its own config
 /// writer over the project's History, copying seed files into `knowledge`
-/// (the runtime folder's `knowledge/`).
-pub fn applier(root: &Path, store: &Store, knowledge: PathBuf) -> Arc<dyn ImportApplier> {
+/// (the runtime folder's `knowledge/`). `recent_roots`: the other projects
+/// this Mac has opened (DR-058).
+pub fn applier(
+    root: &Path,
+    store: &Store,
+    knowledge: PathBuf,
+    recent_roots: Vec<PathBuf>,
+) -> Arc<dyn ImportApplier> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let writer = StoreConfigHistory::new(store)
         .map_err(|e| e.to_string())
-        .and_then(|h| ConfigWriter::open(&root, Arc::new(h)).map_err(|e| e.to_string()));
+        .and_then(|h| ConfigWriter::open(&root, Arc::new(h)).map_err(|e| e.to_string()))
+        .map(|writer| writer.with_recent_roots(recent_roots));
     Arc::new(Applier {
         root,
         store: store.handle(),

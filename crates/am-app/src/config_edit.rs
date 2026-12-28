@@ -81,6 +81,8 @@ fn open_editor(root: &Path, store: &Store, places: Option<Places>) -> Editor {
         // Story 5.5b (DR-400): a keyless Account on this Mac is no way off it.
         Ok(match places.clone() {
             Some(places) => writer
+                // DR-058 (AD-30): nor a link into another project opened here.
+                .with_recent_roots(crate::cli::other_recorded_roots(&places, &root))
                 .with_local_accounts(Arc::new(move || crate::key_use::local_accounts(&places))),
             None => writer,
         })

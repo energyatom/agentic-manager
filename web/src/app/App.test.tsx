@@ -147,6 +147,8 @@ describe("the app shell", () => {
         "/api/v1/config/outside",
         "/api/v1/org",
         "/api/v1/pair",
+        // Story 5.19: whether git could take the open marker in.
+        "/api/v1/project/ignore",
         "/api/v1/runs",
         // Story 5.16: whether a project is open, before anything of one is read.
         "/api/v1/status",

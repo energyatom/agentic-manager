@@ -231,6 +231,12 @@ fn expected() -> Vec<RouteSpec> {
         spec("GET", "/api/v1/wizard", RouteClass::UiClass, false),
         spec("POST", "/api/v1/wizard/company", RouteClass::UiClass, true),
         spec("POST", "/api/v1/wizard/complete", RouteClass::UiClass, true),
+        // Story 5.19 (AD-15, AD-32): the decisions of a folder that stays
+        // closed, and the open report's .gitignore line, are the page's alone.
+        spec("POST", "/api/v1/project/check", RouteClass::UiClass, true),
+        spec("POST", "/api/v1/project/decide", RouteClass::UiClass, true),
+        spec("GET", "/api/v1/project/ignore", RouteClass::UiClass, false),
+        spec("POST", "/api/v1/project/ignore", RouteClass::UiClass, true),
     ]
 }
 
@@ -409,8 +415,9 @@ async fn no_state_changing_route_accepts_get_or_head() {
     assert_eq!(
         shared,
         // Story 5.6 (DR-248): `GET /api/v1/stop` reads what a stop would end.
-        vec!["/api/v1/runs", "/api/v1/stop"],
-        "only the run start and the stop share a path"
+        // Story 5.19: and `/project/ignore` whether git could take the marker.
+        vec!["/api/v1/runs", "/api/v1/stop", "/api/v1/project/ignore"],
+        "only the run start, the stop and the ignore line share a path"
     );
     for s in all
         .iter()

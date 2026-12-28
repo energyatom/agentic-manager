@@ -53,10 +53,14 @@ export interface Served {
   project: string;
   /** The scratch HOME, under which this launch keeps everything it writes. */
   home: string;
+  /** This launch's process id. */
+  pid: number;
   /** This launch's CLI token, read from its run file. */
   cliToken(): string;
   /** Changes the test server's answers (only with `answers`). */
   answer(next: Answers): void;
+  /** Story 5.19: changes what the test server says of the disks (only with `answers`). */
+  disk(next: Disk): void;
   /** The test server's log, one entry a line (only with `answers`). */
   log(): string[];
 }
@@ -378,15 +382,58 @@ function projectSource(fixture: string): string {
 /** How long a server may take to exit after SIGTERM before it is killed and the test fails. */
 const STOP_LIMIT_MS = 10_000;
 
-/** Starts a server; `stop` ends it and deletes its scratch folder. Tests use the `served` fixture; only `server-stop.spec.ts` calls this. */
+/**
+ * Story 5.19: what became of a project since it was last open. The server
+ * opens it once and closes it; `change` then gets its folder and returns the
+ * folder to serve. With `disk`, what this Mac says of the disk it was on.
+ */
+export interface Since {
+  change: (project: string) => string;
+  disk?: Disk;
+}
+
+/** `away`: every recorded disk is not connected; `fails`: the Mac's own tool for a disk fails. */
+export type Disk = "away" | "fails" | "there";
+
+/** Runs the program on `project` until it serves, then ends it. */
+async function openOnce(program: string, project: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const child = spawn(program, ["serve", "--no-browser", "--port", "0", "--project", project], {
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let seen = "";
+  await new Promise<void>((done, fail) => {
+    const limit = setTimeout(() => {
+      child.kill("SIGKILL");
+      fail(new Error(`the first open did not end:\n${seen}`));
+    }, 40_000);
+    let asked = false;
+    const look = (chunk: Buffer) => {
+      seen += chunk.toString();
+      if (asked || !/pairing code [A-Z2-7]{8}/.test(seen)) return;
+      asked = true;
+      child.kill("SIGTERM");
+    };
+    child.stdout.on("data", look);
+    child.stderr.on("data", look);
+    child.on("exit", (status) => {
+      clearTimeout(limit);
+      if (asked && status === 0) done();
+      else fail(new Error(`the first open ended (${status}):\n${seen}`));
+    });
+  });
+}
+
+/** Starts a server; `stop` ends it and deletes its scratch folder. Tests use the `served` fixture; only `server-stop.spec.ts` and `decisions.spec.ts` call this. */
 export async function start(
   fixture: string,
   answers: Answers | null,
   mac: MacSettings = { locale: null, timezone: null },
+  since: Since | null = null,
 ): Promise<{ served: Served; stop: (limitMs?: number) => Promise<void> }> {
   const program = answers === null ? binary() : testBinary();
   const scratch = mkdtempSync(join(tmpdir(), "am-e2e-"));
-  const project = join(scratch, "project");
+  let project = join(scratch, "project");
   if (fixture === EMPTY || fixture === SEATS_ONLY) mkdirSync(project);
   else cpSync(projectSource(fixture), project, { recursive: true });
   if (fixture === SEATS_ONLY) seedSeatsOnly(project);
@@ -412,16 +459,24 @@ export async function start(
           .split("\n")
           .filter((line) => line !== "")
       : [];
+  const diskFile = join(scratch, "disk");
+  const disk = (next: Disk) => writeFileSync(diskFile, next);
+  const env = {
+    ...process.env,
+    HOME: home,
+    XDG_DATA_HOME: dataHome,
+    XDG_CONFIG_HOME: join(home, "config"),
+    ...(answers === null ? {} : { AGENTIC_E2E_ANSWERS: answersFile, AGENTIC_E2E_DISK: diskFile }),
+    ...(mac.locale === null ? {} : { AGENTIC_E2E_LOCALE: mac.locale }),
+    ...(mac.timezone === null ? {} : { AGENTIC_E2E_TIMEZONE: mac.timezone }),
+  };
+  if (since !== null) {
+    await openOnce(program, project, env);
+    project = since.change(project);
+    disk(since.disk ?? "there");
+  }
   const child: ChildProcess = spawn(program, ["serve", "--no-browser", "--port", "0", "--project", project], {
-    env: {
-      ...process.env,
-      HOME: home,
-      XDG_DATA_HOME: dataHome,
-      XDG_CONFIG_HOME: join(home, "config"),
-      ...(answers === null ? {} : { AGENTIC_E2E_ANSWERS: answersFile }),
-      ...(mac.locale === null ? {} : { AGENTIC_E2E_LOCALE: mac.locale }),
-      ...(mac.timezone === null ? {} : { AGENTIC_E2E_TIMEZONE: mac.timezone }),
-    },
+    env,
     stdio: ["ignore", "pipe", "pipe"],
   });
   // The run file's folder (am-app Places: macOS app support, else XDG_DATA_HOME).
@@ -476,7 +531,7 @@ export async function start(
     await stop();
     throw new Error(`${program} is not the test server agentic-e2e: it did not print its marker line`);
   }
-  return { served: { ...ready, project, home, cliToken, answer, log }, stop };
+  return { served: { ...ready, project, home, pid: child.pid!, cliToken, answer, disk, log }, stop };
 }
 
 export const test = base.extend<{

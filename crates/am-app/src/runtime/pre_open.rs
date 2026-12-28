@@ -79,12 +79,41 @@ fn is_unfinished_create(layout: &RuntimeLayout) -> Result<bool, Refusal> {
     Ok(entries.is_empty())
 }
 
-/// Who holds a pre-open lock file, as it recorded itself.
-fn holder(lock: &Path) -> String {
-    std::fs::read_to_string(lock)
-        .ok()
-        .and_then(|t| t.trim().strip_prefix("pid: ")?.parse::<u32>().ok())
-        .map_or_else(|| "another process".into(), |pid| format!("pid {pid}"))
+/// What a pre-open lock file says it waits for while a project is held for a
+/// person's decision (story 5.19).
+pub(super) const DECISION: &str = "decision";
+
+/// Takes the pre-open lock of the folder `id_root` and records this process
+/// in it, with what it waits `for_a` (nothing: the company's setup). The
+/// caller holds the base's lock.
+pub(super) fn lock_folder(
+    base: &RuntimeBase,
+    id_root: &RootIdentity,
+    for_a: Option<&str>,
+) -> Result<File, Refusal> {
+    let path = base.pre_open_lock(&id_root.volume, id_root.file_id);
+    let cannot = |e: std::io::Error| Refusal(format!("cannot lock {}: {e}", path.display()));
+    let mut lock = private_options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(cannot)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            refuse_held(base, id_root)?;
+            return refuse("the folder is already open on this Mac; close it there first");
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(cannot(e)),
+    }
+    let waits = for_a.map(|w| format!("waits_for: {w}\n"));
+    let text = format!("pid: {}\n{}", std::process::id(), waits.unwrap_or_default());
+    lock.set_len(0)
+        .and_then(|()| lock.write_all(text.as_bytes()))
+        .map_err(cannot)?;
+    Ok(lock)
 }
 
 /// Refuses, naming the holder, while a process holds the folder of
@@ -95,13 +124,22 @@ pub(super) fn refuse_held(base: &RuntimeBase, id_root: &RootIdentity) -> Result<
         Ok(f) => matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)),
         Err(_) => false,
     };
-    if held {
-        return refuse(format!(
-            "the folder is already open on this Mac ({}), where its company is being set up; finish or close it there first",
-            holder(&path)
-        ));
+    if !held {
+        return Ok(());
     }
-    Ok(())
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let field = |key: &str| text.lines().find_map(|l| l.strip_prefix(key));
+    let who = field("pid: ")
+        .and_then(|p| p.parse::<u32>().ok())
+        .map_or_else(|| "another process".into(), |pid| format!("pid {pid}"));
+    let what = if field("waits_for: ") == Some(DECISION) {
+        "where it waits for a decision; decide or close it there first"
+    } else {
+        "where its company is being set up; finish or close it there first"
+    };
+    refuse(format!(
+        "the folder is already open on this Mac ({who}), {what}"
+    ))
 }
 
 /// Holds the folder `root`, which has no `company.yaml`, in the pre-open
@@ -153,26 +191,7 @@ pub fn pre_open(
             ));
         }
     }
-    let path = places.base.pre_open_lock(&id_root.volume, id_root.file_id);
-    let cannot = |e: std::io::Error| Refusal(format!("cannot lock {}: {e}", path.display()));
-    let mut lock = private_options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(cannot)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            refuse_held(&places.base, &id_root)?;
-            return refuse("the folder is already open on this Mac; close it there first");
-        }
-        Err(std::fs::TryLockError::Error(e)) => return Err(cannot(e)),
-    }
-    lock.set_len(0)
-        .and_then(|()| lock.write_all(format!("pid: {}\n", std::process::id()).as_bytes()))
-        .map_err(cannot)?;
+    let lock = lock_folder(&places.base, &id_root, None)?;
     let mac_id = match read_mac_id(&places.app_data)? {
         Some(id) => id,
         None => mint_mac_id(&places.app_data)?,
@@ -259,8 +278,7 @@ impl PreOpen {
             pid: std::process::id(),
             opened_at: am_store::ts(jiff::Timestamp::now()),
         };
-        std::fs::write(&path, own.to_text())
-            .map_err(|e| Refusal(format!("cannot write {}: {e}", path.display())))?;
+        write_marker(&path, &own)?;
         self.marker = Some(MarkerGuard { path, own });
         Ok(())
     }

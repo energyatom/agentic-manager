@@ -1878,6 +1878,13 @@ pub(crate) enum ConfigIntent {
     /// The intent row, committed before the file is written. `id` becomes
     /// the History entry's id. Audited `config.intent_opened`.
     Begin { id: String, intent: Box<NewIntent> },
+    /// Story 5.19: `Begin` by a person, with the audit entries of the
+    /// decision it carries out in the same transaction.
+    BeginDecided {
+        id: String,
+        intent: Box<NewIntent>,
+        decided: Vec<am_domain::AuditNote>,
+    },
     /// Deletes the intent and inserts its History entry in one transaction,
     /// audited `config.edited`, `config.undone`, `config.restored`,
     /// `config.outside_edit`, `config.migrated` or `config.created`, then
@@ -1902,6 +1909,11 @@ pub(crate) fn execute_config_intent(
             config_history::begin(tx, actor, id, intent, None, &now)?,
             Vec::new(),
         ),
+        ConfigIntent::BeginDecided {
+            id,
+            intent,
+            decided,
+        } => config_history::begin_decided(tx, actor, id, intent, decided, &now)?,
         ConfigIntent::Commit { intent_id } => config_history::complete(tx, intent_id, false, &now)?,
         ConfigIntent::Reconcile { intent_id } => {
             config_history::complete(tx, intent_id, true, &now)?

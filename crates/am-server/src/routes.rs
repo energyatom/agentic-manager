@@ -17,6 +17,7 @@ use axum::response::Response;
 use axum::routing::{MethodRouter, get, post};
 
 use crate::assets;
+use crate::decide;
 use crate::envelope;
 use crate::events;
 use crate::guard::{self, Authed, Guard};
@@ -282,6 +283,12 @@ fn shipped() -> Vec<Route> {
         Route::read(wizard::WIZARD_PATH, UiClass, wizard::wizard),
         Route::change(wizard::COMPANY_PATH, UiClass, wizard::company),
         Route::change(wizard::COMPLETE_PATH, UiClass, wizard::complete),
+        // Story 5.19 (AD-15, AD-32): a person's decision on a project that
+        // stays closed, and the open report's `.gitignore` line.
+        Route::change(decide::CHECK_PATH, UiClass, decide::check),
+        Route::change(decide::DECIDE_PATH, UiClass, decide::decide),
+        Route::read(decide::IGNORE_PATH, UiClass, decide::ignore),
+        Route::change(decide::IGNORE_PATH, UiClass, decide::add_ignore),
     ]
 }
 
