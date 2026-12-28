@@ -29,8 +29,9 @@ use extract::{Linked, caps, extractor, shell};
 
 /// The extract child's heap limit (DR-345).
 const HEAP_LIMIT: u64 = 512 << 20;
-/// The memory watchdog, out of the heap limit's way.
-const WATCHDOG_AWAY: u64 = 2 << 30;
+/// The memory watchdog, out of the heap limit's way: more than the child can
+/// be counted as using, however long the system counts blocks it has freed.
+const WATCHDOG_AWAY: u64 = 1 << 40;
 /// Just under the default 64 MiB Flate limit: each stream decodes whole.
 const UNDER_FLATE: u64 = 60 << 20;
 
@@ -78,13 +79,12 @@ async fn run(case: &str, pdf: Vec<u8>) -> Result<Extraction, Refusal> {
 }
 
 /// Pages that decode to nothing but spaces hold no text, and saying so is
-/// right. Should the file cost too much time or memory first, it is refused:
-/// macOS counts blocks the child has freed as resident for a while, so the
-/// watchdog may stop there what the heap limit lets pass.
-fn assert_no_text_or_stopped(case: &str, got: Result<Extraction, Refusal>, all: u32) {
+/// right. The pages together decode to more than the heap limit, so the
+/// answer also shows that no page's bytes are kept for the next.
+fn assert_no_text(case: &str, got: Result<Extraction, Refusal>, all: u32) {
+    assert!(u64::from(all) * UNDER_FLATE > HEAP_LIMIT, "{case}");
     match got {
         Ok(Extraction::NoTextLayer { pages, .. }) => assert_eq!(pages, all, "{case}"),
-        Err(Refusal::MemoryLimit { .. } | Refusal::TimedOut { .. }) => {}
         other => panic!("{case}: {other:?}"),
     }
 }
@@ -144,18 +144,18 @@ async fn many_streams_each_under_the_limit_give_no_text() {
     let contents: Vec<String> = (0..12).map(|i| format!("S{i}")).collect();
     let streams: Vec<Vec<u8>> = (0..12).map(|_| flate_spaces()).collect();
     let got = run("many streams", pdf_with_pages(&contents, &streams)).await;
-    assert_no_text_or_stopped("many streams", got, 12);
+    assert_no_text("many streams", got, 12);
 }
 
 #[tokio::test]
 async fn pages_sharing_one_stream_give_no_text() {
-    let contents: Vec<String> = (0..40).map(|_| "S0".to_string()).collect();
+    let contents: Vec<String> = (0..12).map(|_| "S0".to_string()).collect();
     let got = run(
         "shared stream",
         pdf_with_pages(&contents, &[flate_spaces()]),
     )
     .await;
-    assert_no_text_or_stopped("shared stream", got, 40);
+    assert_no_text("shared stream", got, 12);
 }
 
 #[tokio::test]

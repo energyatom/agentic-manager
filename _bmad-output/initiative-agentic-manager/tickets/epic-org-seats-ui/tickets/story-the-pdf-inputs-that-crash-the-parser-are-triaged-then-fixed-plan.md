@@ -205,6 +205,18 @@ FAIL am-e2e::rule_14_page_check text_outside_a_forms_box_is_kept
 - The layer fix is closed: the run comparison is sound and leaves nothing on the document that changes the later read.
 - Medium, not fixed here, for the owner: a page with over 256 KB of contents loses, without a word, a text block that holds a stray `ET` in a string, a font name or a comment. Run on both versions with hand-built PDFs: both lose it, so the version change did not cause it. In the crate note and the PR.
 
+### After the first CI run (99f9d6c)
+
+macOS CI failed one test of this story, a fault in the test and not in the reader:
+
+```
+FAIL [  28.468s] (3106/5336) am-e2e::rule_14_heap_cap pages_sharing_one_stream_give_no_text
+thread 'pages_sharing_one_stream_give_no_text' panicked at crates/am-e2e/tests/trust/rule_14_heap_cap.rs:71:5:
+shared stream: 28.447737833s
+```
+
+It allowed two endings. On the builder's Mac the 2 GiB memory watch counted freed blocks and stopped the file after 2 seconds; the CI Mac did not count that far, read all 40 pages, and passed the test's 25 second bound. With the watch moved out of the way the full read shows here too (11.9 s). Now the watch cannot end these tests, the only right answer is "no text layer", and the file has 12 pages: still 720 MiB together, over the 512 MiB heap limit, so a reader that kept the pages would be refused. The heap limit, the 25 second bound and the source are unchanged. The Linux job of that run died of a full runner disk while building; no test ran.
+
 ## Auto Run Result
 
 **Summary:** `pdf_oxide` goes from 0.3.78 to 0.3.82, which fixes the one bug behind all 143 crashes, and `jiff` from 1.0.0 to 1.1.1 with it. The reader's warnings are mapped again, its structured warnings are heard as well, it reads on one thread, and text it would now leave out silently (clipped, or in a layer that is off) is kept or refuses the file.
