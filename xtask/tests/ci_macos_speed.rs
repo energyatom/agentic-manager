@@ -54,13 +54,17 @@ fn the_ci_profile_optimises_the_dependencies_and_sets_nothing_else() {
 #[test]
 fn the_macos_job_lays_the_profile_first_and_keys_its_cache_by_it() {
     let job = macos();
-    let lay = at(&job, "cat .github/ci-cargo.toml >>");
-    assert!(job[lay].ends_with(">> \"${CARGO_HOME:-$HOME/.cargo}/config.toml\""));
+    // The runner has no ~/.cargo before cargo first runs (run 52372043079).
+    let home: Vec<&String> = job.iter().filter(|l| l.contains(".cargo")).collect();
     assert_eq!(
-        job.iter().filter(|l| l.contains("config.toml")).count(),
-        1,
-        "only the profile is written to cargo's config"
+        home,
+        [
+            "mkdir -p \"${CARGO_HOME:-$HOME/.cargo}\"",
+            "cat .github/ci-cargo.toml >> \"${CARGO_HOME:-$HOME/.cargo}/config.toml\"",
+        ],
+        "only the profile is written to cargo's config, in a folder that exists"
     );
+    let lay = at(&job, "cat .github/ci-cargo.toml >>");
     assert!(lay < at(&job, "cargo fetch --locked"));
     let cache = at(&job, "Swatinem/rust-cache@");
     assert!(lay < cache);
@@ -107,18 +111,25 @@ fn the_macos_job_still_runs_every_check() {
         assert!(here >= last, "`{step}` moved");
         last = here;
     }
+    // No step swallows its failure or sets a variable of its own (RUSTFLAGS,
+    // a nextest or a profile setting), and none runs without `bash -e`.
     for line in &job {
         for word in [
             "continue-on-error",
             "||",
-            "set +e",
+            "set +",
             "; true",
-            "NEXTEST",
-            "CARGO_PROFILE",
+            "; :",
+            "exit 0",
+            "shell:",
+            "env:",
+            "GITHUB_ENV",
+            "export ",
         ] {
             assert!(!line.contains(word), "`{word}` in the macOS job: {line}");
         }
     }
+    assert!(!text(".github/workflows/ci.yml").contains("\ndefaults:"));
     // The job's own `if` (docs-only pull requests) is the only condition.
     let conditions = job
         .iter()

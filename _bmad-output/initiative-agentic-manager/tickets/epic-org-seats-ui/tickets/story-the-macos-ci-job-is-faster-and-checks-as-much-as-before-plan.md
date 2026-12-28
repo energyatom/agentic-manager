@@ -3,20 +3,21 @@ title: 'The macOS CI job is faster, and checks as much as before'
 type: chore
 ticket: 39
 created: '2026-12-29'
-status: in-progress
+status: built
 baseline_revision: '069b729b0e116ea39f7c0984e27b6b933670561c'
 route: oneshot
 route_source: auto
 risk: medium
 review: quick
 review_source: pinned
-lenses_ran: []
+lenses_ran: [quick]
 review_loop_iteration: 0
 followup_review_recommended: false
 context:
   - '{project-root}/AGENTS.md'
 warnings: []
 deferred: []
+source_seal: a678ca85fff6884e80eb1003df7963bd7c8ec03de834279e3577baaad3b45b0f
 ---
 
 <intent-contract>
@@ -78,6 +79,29 @@ Before any change to the workflow. `CARGO_TARGET_DIR=~/cargo-target/s539 cargo n
 
 The one that passes holds the job's list of checks, which must not change.
 
+### Red run, change 2 (only main saves the Rust caches)
+
+Before the workflow changed again. Same command:
+
+```
+        FAIL [   0.009s] (4/5) xtask::ci_macos_speed only_main_saves_the_rust_caches
+    a cache step that saves on pull requests: ["- uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3", "with:", "cache-on-failure: true", "key: ${{ hashFiles('.github/ci-cargo.toml') }}"]
+        FAIL [   0.009s] (5/5) xtask::ci_macos_speed the_macos_job_lays_the_profile_first_and_keys_its_cache_by_it
+     Summary [   0.012s] 5 tests run: 3 passed, 2 failed, 0 skipped
+```
+
+**Taken out again before it was committed (review round 2), and left as a proposal.** The case for it: the 14 caches take 10.56 GB, 4.46 GB of it copies saved by pull requests 325 and 329, against GitHub's usual limit of 10 GB. The case against it is stronger today. No cache has been evicted: all 14 were still listed at 19:50 UTC on 2026-12-28. And without its own copies a pull request that changes `Cargo.lock` or a manifest rebuilds on every push, every pull request starts cold after the merge until a macOS run on main finishes (two recent ones, 52303749482 and 52347874461, were cancelled for want of a runner), and coverage starts from a stale cache whenever main skipped that job. The saving would be the save step, 37 to 51 s, and only on runs without an exact match. Its test went out with it.
+
+### Red run, the runner has no `~/.cargo` yet
+
+The first CI run (52372043079) failed in the new step after 21 s: `/Users/runner/.cargo/config.toml: No such file or directory`. The step now makes the folder first. The test before that fix, same command:
+
+```
+        FAIL [   0.008s] (4/4) xtask::ci_macos_speed the_macos_job_lays_the_profile_first_and_keys_its_cache_by_it
+    assertion `left == right` failed: only the profile is written to cargo's config, in a folder that exists
+     Summary [   0.011s] 4 tests run: 3 passed, 1 failed, 0 skipped
+```
+
 ## Plan Change Log
 
 ## Review Triage Log
@@ -98,9 +122,36 @@ The one that passes holds the job's list of checks, which must not change.
   - `[low]` `[patch]` the key was not tied to the cache step — the whole step is compared.
   - `[low]` `[patch]` nothing shows that the setting took effect — the CI runs' timings show it; reported in the pull request.
 
+### 2026-12-29 — Review pass (round 2)
+- verdicts: 11 findings — high 0, medium 3, low 8, false 0, maybe-false 0
+- findings:
+  - `[medium]` `[patch]` with change 2, a pull request that changes the macOS key is cold on every push — change 2 taken out.
+  - `[medium]` `[patch]` with change 2, every pull request is cold after the merge until main's macOS job finishes, and that job is often cancelled — change 2 taken out.
+  - `[medium]` `[patch]` with change 2, coverage pull requests rebuild from main's stale cache — change 2 taken out.
+  - `[low]` `[patch]` the save step is saved only without an exact match — said in the proposal.
+  - `[low]` `[patch]` not every code pull request adds copies, and docs ones can — the proposal names the measured copies.
+  - `[low]` `[patch]` "past GitHub's 10 GB" was stated as fact in two comments — both are gone.
+  - `[low]` `[reject]` "the store's tests" generalises from two files — true of those two; the CI timings are the evidence that counts.
+  - `[low]` `[patch]` a job or step variable such as RUSTFLAGS was not refused — `env:`, `GITHUB_ENV` and `export` are.
+  - `[low]` `[patch]` more ways to swallow a failure — `set +`, `; :`, `exit 0`, `shell:` and a workflow `defaults:` are refused.
+  - `[low]` `[patch]` a write to `~/.cargo/config` was not counted — every line that names `.cargo` is.
+  - `[low]` `[reject]` the change 2 test read only `ci.yml` — the test is gone.
+
 ## Verification
 
 **Commands:**
 - `cargo nextest run -p xtask` -- expected: every test that reads `ci.yml` passes, the older ones unchanged
 - `just check` (the commit gate) -- expected: green
 - at least three green macOS runs after the change -- expected: a shorter job with no fewer tests than main
+
+## Auto Run Result
+
+- **Change:** the macOS CI job compiles its dependencies at `opt-level = 2`; the profile's hash is in its cache key.
+- **Files:** `.github/ci-cargo.toml` (the profile), `.github/workflows/ci.yml` (one step, one cache key), `xtask/tests/ci_macos_speed.rs` (four tests).
+- **Review:** two rounds; 20 of 23 findings fixed, 3 rejected with their reason above, none deferred. No follow-up review is recommended.
+- **Verification:** the commit gate, and the pull request's CI runs. The times after the change are in the pull request (333), because they exist only once this commit has run there.
+- **Residual risk:** the gain on CI is not proven by anything in this file. A slower or equal result means the change is taken out.
+
+## Finishes
+
+- finished 2026-12-28T19:58:58Z, source a678ca85fff6

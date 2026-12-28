@@ -84,7 +84,9 @@ jobs:
       # optimised; our own crates keep the dev profile. The file's hash is in
       # the cache key, because an exact match is never saved again.
       - name: Optimise the dependencies (.github/ci-cargo.toml)
-        run: cat .github/ci-cargo.toml >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+        run: |
+          mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
+          cat .github/ci-cargo.toml >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
