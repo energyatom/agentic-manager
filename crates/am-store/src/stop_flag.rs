@@ -225,6 +225,32 @@ pub(crate) fn release(
 }
 
 impl Reader {
+    /// Story 5.6: how many schedules and triggers are in `state`
+    /// ([`crate::ACTIVE`]: those a stop pauses; [`PAUSED_STOP`]: those it
+    /// paused).
+    pub fn triggers_in(&self, state: &str) -> Result<u32, StoreError> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM triggers WHERE state = ?1",
+            params![state],
+            |r| r.get(0),
+        )?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// Story 5.6: how many queued runs the pause of every active schedule
+    /// and trigger would cancel (`schedule::drop_queued`'s own choice).
+    pub fn queued_by_active_triggers(&self) -> Result<u32, StoreError> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id FROM triggers WHERE state = 'active'")?;
+        let active: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let mut queued = 0;
+        for id in active {
+            queued += crate::schedule::queued_of(&self.conn, &id)?.len();
+        }
+        Ok(u32::try_from(queued).unwrap_or(u32::MAX))
+    }
+
     /// The global stop flag, while Stop everything holds.
     pub fn global_stop(&self) -> Result<Option<GlobalStop>, StoreError> {
         Ok(self

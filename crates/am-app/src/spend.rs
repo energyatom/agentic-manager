@@ -15,9 +15,7 @@
 //! company currencies are summed per currency (`EUR … + INR …`), never
 //! converted; USD sums every row. Calls on this Mac are marked `local`.
 
-use std::collections::BTreeMap;
-
-use am_store::SpendRow;
+use am_store::{SpendRow, SpendSum, spend_by};
 
 /// The base currency of every amount.
 const USD: &str = "USD";
@@ -25,104 +23,27 @@ const USD: &str = "USD";
 /// What the footnote says of a `-` company amount.
 const UNKNOWN_COMPANY: &str = "recorded before company-currency settlement";
 
-/// The sums of a group of calls.
-struct Sum {
-    usd: i128,
-    company: BTreeMap<String, i128>,
-    /// A row with no company amount (from before migration 0013).
-    unknown: bool,
-    input: i128,
-    output: i128,
-    /// The calls' time, from the rows that hold both stamps.
-    millis: Option<i128>,
-    calls: usize,
-    all_local: bool,
+/// `EUR 0.004554 · USD 0.00495`: the company amounts, then USD.
+fn money(sum: &SpendSum) -> String {
+    let usd = format!("{USD} {}", amount(sum.usd));
+    // A USD company's amounts are its USD amounts: said once.
+    if !sum.unknown && sum.company.len() == 1 && sum.company.get(USD) == Some(&sum.usd) {
+        return usd;
+    }
+    let mut parts: Vec<String> = sum
+        .company
+        .iter()
+        .map(|(currency, sum)| format!("{currency} {}", amount(*sum)))
+        .collect();
+    if sum.unknown || parts.is_empty() {
+        parts.push("-".into());
+    }
+    format!("{} · {usd}", parts.join(" + "))
 }
 
-impl Sum {
-    fn new() -> Sum {
-        Sum {
-            usd: 0,
-            company: BTreeMap::new(),
-            unknown: false,
-            input: 0,
-            output: 0,
-            millis: None,
-            calls: 0,
-            all_local: true,
-        }
-    }
-
-    /// Adds a settled row's amounts, tokens and time.
-    fn settled(&mut self, row: &SpendRow) {
-        self.add(
-            row,
-            row.settled_micro_usd.unwrap_or(0),
-            row.settled_micro_company,
-        );
-        self.input += i128::from(row.input_tokens.unwrap_or(0));
-        self.output += i128::from(row.output_tokens.unwrap_or(0));
-        if let Some(took) = row
-            .settled_at
-            .as_deref()
-            .and_then(|to| millis_between(&row.created_at, to))
-        {
-            self.millis = Some(self.millis.unwrap_or(0) + took);
-        }
-    }
-
-    /// Adds an open row's reservation.
-    fn reserved(&mut self, row: &SpendRow) {
-        self.add(row, row.reserved_micro_usd, row.reserved_micro_company);
-    }
-
-    fn add(&mut self, row: &SpendRow, usd: i64, company: Option<i64>) {
-        self.usd += i128::from(usd);
-        match (&row.currency, company) {
-            (Some(currency), Some(amount)) => {
-                *self.company.entry(currency.clone()).or_insert(0) += i128::from(amount);
-            }
-            _ => self.unknown = true,
-        }
-        self.calls += 1;
-        self.all_local &= row.local == Some(true);
-    }
-
-    /// `EUR 0.004554 · USD 0.00495`: the company amounts, then USD.
-    fn money(&self) -> String {
-        let usd = format!("{USD} {}", amount(self.usd));
-        // A USD company's amounts are its USD amounts: said once.
-        if !self.unknown && self.company.len() == 1 && self.company.get(USD) == Some(&self.usd) {
-            return usd;
-        }
-        let mut parts: Vec<String> = self
-            .company
-            .iter()
-            .map(|(currency, sum)| format!("{currency} {}", amount(*sum)))
-            .collect();
-        if self.unknown || parts.is_empty() {
-            parts.push("-".into());
-        }
-        format!("{} · {usd}", parts.join(" + "))
-    }
-
-    /// `2,100/160 tokens`.
-    fn tokens(&self) -> String {
-        format!("{}/{} tokens", grouped(self.input), grouped(self.output))
-    }
-
-    fn time(&self) -> String {
-        self.millis.map_or_else(|| "-".into(), seconds)
-    }
-
-    /// ` · local` when every call of the group ran on this Mac.
-    fn local(&self) -> &'static str {
-        if self.calls > 0 && self.all_local {
-            " · local"
-        } else {
-            ""
-        }
-    }
+/// `2,100/160 tokens`.
+fn tokens(sum: &SpendSum) -> String {
+    format!("{}/{} tokens", grouped(sum.input), grouped(sum.output))
 }
 
 /// An amount of micro-units in units: up to six decimals, trailing zeros
@@ -156,14 +77,6 @@ fn seconds(millis: i128) -> String {
     format!("{}.{:03}s", millis / 1000, millis % 1000)
 }
 
-fn millis_between(from: &str, to: &str) -> Option<i128> {
-    let from: jiff::Timestamp = from.parse().ok()?;
-    let to: jiff::Timestamp = to.parse().ok()?;
-    Some(i128::from(
-        (to.as_millisecond() - from.as_millisecond()).max(0),
-    ))
-}
-
 fn calls(n: usize) -> String {
     if n == 1 {
         "1 call".into()
@@ -175,14 +88,11 @@ fn calls(n: usize) -> String {
 /// The settled spend of `rows` (a run's), after its run line: `  EUR … ·
 /// USD … · in/out tokens`; empty when none of them settled.
 pub(crate) fn run_suffix<'a>(rows: impl Iterator<Item = &'a SpendRow>) -> String {
-    let mut sum = Sum::new();
-    for row in rows.filter(|r| r.state == "settled") {
-        sum.settled(row);
-    }
+    let sum = SpendSum::settled(rows);
     if sum.calls == 0 {
         return String::new();
     }
-    format!("  {} · {}", sum.money(), sum.tokens())
+    format!("  {} · {}", money(&sum), tokens(&sum))
 }
 
 /// Story 3.9 (EXPERIENCE.md's "Run resumed after crash"; currency-neutral,
@@ -221,22 +131,14 @@ pub(crate) fn attempt_suffix<'a>(rows: impl Iterator<Item = &'a SpendRow>) -> St
     if rows.is_empty() {
         return String::new();
     }
-    let mut sum = Sum::new();
-    let mut open = 0;
-    let mut all_local = true;
-    for row in &rows {
-        all_local &= row.local == Some(true);
-        if row.state == "settled" {
-            sum.settled(row);
-        } else {
-            open += 1;
-        }
-    }
+    let sum = SpendSum::settled(rows.iter().copied());
+    let open = rows.len() - sum.calls;
+    let all_local = rows.iter().all(|r| r.local == Some(true));
     let mut out = if sum.calls > 0 {
         format!(
             "  {} · {} · {}",
-            sum.money(),
-            sum.tokens(),
+            money(&sum),
+            tokens(&sum),
             calls(rows.len())
         )
     } else {
@@ -259,52 +161,29 @@ pub(crate) fn section(rows: &[SpendRow]) -> Vec<String> {
         return Vec::new();
     }
     let mut out = vec![head(rows)];
-    let settled: Vec<&SpendRow> = rows.iter().filter(|r| r.state == "settled").collect();
-    let mut weeks: BTreeMap<(bool, String), Sum> = BTreeMap::new();
-    let mut teams: BTreeMap<(bool, String), Sum> = BTreeMap::new();
-    let mut seats: BTreeMap<(bool, String), Sum> = BTreeMap::new();
-    // Known keys first, in order; the unknown (`-`) last.
-    let key = |v: &Option<String>| (v.is_none(), v.clone().unwrap_or_else(|| "-".into()));
-    for row in &settled {
-        weeks
-            .entry(key(&row.week))
-            .or_insert_with(Sum::new)
-            .settled(row);
-        teams
-            .entry(key(&row.team))
-            .or_insert_with(Sum::new)
-            .settled(row);
-        seats
-            .entry(key(&row.seat))
-            .or_insert_with(Sum::new)
-            .settled(row);
-    }
-    let line = |label: String, sum: &Sum| {
+    let line = |label: String, sum: &SpendSum| {
         format!(
             "  {label}  {} · {} · {}{}",
-            sum.money(),
-            sum.tokens(),
-            sum.time(),
-            sum.local()
+            money(sum),
+            tokens(sum),
+            sum.millis.map_or_else(|| "-".into(), seconds),
+            if sum.local() { " · local" } else { "" }
         )
     };
-    for ((_, week), sum) in &weeks {
+    for (week, sum) in &spend_by(rows, |r| r.week.clone()) {
         out.push(line(week_label(week), sum));
     }
-    for ((_, team), sum) in &teams {
+    for (team, sum) in &spend_by(rows, |r| r.team.clone()) {
         out.push(line(format!("team {team}"), sum));
     }
-    for ((_, seat), sum) in &seats {
+    for (seat, sum) in &spend_by(rows, |r| r.seat.clone()) {
         out.push(line(format!("seat {seat}"), sum));
     }
-    let mut open = Sum::new();
-    for row in rows.iter().filter(|r| r.state != "settled") {
-        open.reserved(row);
-    }
+    let open = SpendSum::reserved(rows);
     if open.calls > 0 {
         out.push(format!(
             "  reserved, not settled: {} ({})",
-            open.money(),
+            money(&open),
             calls(open.calls)
         ));
     }

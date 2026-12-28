@@ -17,7 +17,8 @@
 //!   caller; the caller hands in only the caps.
 //! - A ledger row from before 0033 has no month: it counts toward every
 //!   month its week overlaps (the safe side).
-//! - The 80% alert is one record per (scope, key, period), never repeated.
+//! - The 80% alert is one record per (scope, key, period) and cap, never
+//!   repeated; a second needs a cap above every one alerted before (DR-328).
 
 use std::collections::BTreeMap;
 
@@ -357,6 +358,25 @@ pub struct BudgetLine {
     /// amount: when non-zero the writer refuses every reservation there
     /// (`BreachKind::Unchecked`), whatever the sums show.
     pub unchecked: i64,
+}
+
+/// Story 5.6: the company's spend in one budget week, in the company
+/// currency and in USD; `unchecked` as in [`BudgetLine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanyWeek {
+    pub settled_micro: i64,
+    pub reserved_micro: i64,
+    pub settled_micro_usd: i64,
+    pub reserved_micro_usd: i64,
+    pub unchecked: i64,
+}
+
+/// Story 5.6: an open Budget ask of the company's weekly cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanyAsk {
+    pub item_id: String,
+    pub title: String,
+    pub body: String,
 }
 
 /// One 80% alert as recorded.
@@ -1087,8 +1107,10 @@ fn alert_notice(p: &Passed, currency: &str) -> crate::NewNotice {
 }
 
 /// Records the 80% alert of each passed scope at or past 80% of its cap,
-/// once per (scope, key, period); its `budget.alerted` entries. Story 4.3:
-/// a new alert also raises its notice, in the same transaction.
+/// once per (scope, key, period) and cap; its `budget.alerted` entries.
+/// Story 4.3: a new alert also raises its notice, in the same transaction.
+/// DR-328 (migration 0055): a raised cap alerts again; a cap at or under
+/// one alerted before never does.
 pub(crate) fn record_alerts(
     tx: &Transaction,
     actor: &Actor,
@@ -1107,8 +1129,10 @@ pub(crate) fn record_alerts(
         }
         let id = new_id();
         let n = tx.execute(
-            "INSERT OR IGNORE INTO budget_alerts (id, scope, scope_key, period, spend_micro, cap_micro, currency, run_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO budget_alerts (id, scope, scope_key, period, spend_micro, cap_micro, currency, run_id, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+             WHERE NOT EXISTS (SELECT 1 FROM budget_alerts
+                 WHERE scope = ?2 AND scope_key = ?3 AND period = ?4 AND cap_micro >= ?6)",
             params![id, p.scope.as_str(), p.key, p.period, p.spend, p.cap, currency, run_id, now],
         )?;
         if n == 1 {
@@ -1904,6 +1928,56 @@ impl Reader {
             }
         }
         Ok(lines)
+    }
+
+    /// Story 5.6: the company's spend in `week`, capped or not: the sums
+    /// the writer checks a company cap against ([`sums`]), with their USD
+    /// amounts.
+    pub fn company_week(&self, currency: &str, week: &str) -> Result<CompanyWeek, StoreError> {
+        let s = sums(&self.conn, &Filter::CompanyWeek(week), currency)?;
+        let (settled_usd, reserved_usd) = self.conn.query_row(
+            "SELECT COALESCE(SUM(CASE WHEN state = 'settled' THEN settled ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state <> 'settled' THEN reserved ELSE 0 END), 0)
+             FROM (SELECT state, settled_micro_usd AS settled, reserved_micro_usd AS reserved FROM ledger WHERE week = ?1
+                   UNION ALL
+                   SELECT state, settled_micro_usd, reserved_micro_usd FROM assistant_spend WHERE week = ?1
+                   UNION ALL
+                   SELECT state, settled_micro_usd, reserved_micro_usd FROM probe_spend WHERE week = ?1)",
+            params![week],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(CompanyWeek {
+            settled_micro: s.settled,
+            reserved_micro: s.reserved,
+            settled_micro_usd: settled_usd,
+            reserved_micro_usd: reserved_usd,
+            unchecked: s.unchecked,
+        })
+    }
+
+    /// Story 5.6: the oldest open Budget ask of the company's cap in
+    /// `week`, the one a person answers to let the stopped run go on. One
+    /// raised at a cap under `cap`, the one in force, no longer stands: a
+    /// person's higher cap has overtaken it.
+    pub fn open_company_ask(&self, week: &str, cap: i64) -> Result<Option<CompanyAsk>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT i.id, i.title, i.body
+                 FROM budget_breaches b JOIN inbox_items i ON i.id = b.item_id
+                 WHERE b.scope = ?1 AND b.period = ?2 AND b.cap_micro >= ?3
+                   AND i.status = 'open' AND i.closed IS NULL
+                 ORDER BY b.created_at, b.rowid LIMIT 1",
+                params![CapScope::CompanyWeek.as_str(), week, cap],
+                |r| {
+                    Ok(CompanyAsk {
+                        item_id: r.get(0)?,
+                        title: r.get(1)?,
+                        body: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// Every 80% alert, oldest first.

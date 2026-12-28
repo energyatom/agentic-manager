@@ -1,0 +1,60 @@
+/* Story 5.6: Stop everything (DESIGN `button-stop`, the destructive confirm's
+   err-fill pair on Stop all). Tokens only. */
+.button-secondary.button-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--err);
+  white-space: nowrap;
+}
+
+.stop-glyph {
+  width: var(--dot-size);
+  height: var(--dot-size);
+  background: currentColor;
+}
+
+.button-primary.button-stop-all {
+  background: var(--err);
+  color: var(--on-err);
+}
+
+.stop-list {
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.stop-row {
+  padding: var(--space-2) 0;
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.stop-row-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.stop-row-words {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.stop-row-name {
+  font-weight: var(--weight-semibold);
+}
+
+.stop-row-when,
+.stop-row-asks {
+  margin: 0;
+  color: var(--ink-2);
+}
+
+/* Above the Undo toast, which may show at the same time. */
+.stop-toast {
+  bottom: calc(var(--space-6) + var(--toolbar-height) + var(--space-2));
+}

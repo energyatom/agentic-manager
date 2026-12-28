@@ -825,6 +825,44 @@ pub fn release_stop_with(
     Ok(count)
 }
 
+/// Story 5.6 (DR-248; owner, 2026-12-02; AD-8, AD-28): Stop everything's
+/// waiting runs. Cancels, as the person `by`, each run that waits for a
+/// person and is not in `driven` (one driven is its driver's to stop at a
+/// safe point), with its Inbox item closed `run_cancelled`; `only` names
+/// the runs to look at (`None`: all). Returns how many were cancelled and
+/// how many could not be (each logged).
+pub fn cancel_waiting(
+    reader: &Reader,
+    writer: &Writer,
+    by: &Actor,
+    driven: &[String],
+    only: Option<&[String]>,
+) -> Result<(u32, u32), StoreError> {
+    let (mut cancelled, mut failed) = (0, 0);
+    for run_id in reader.waiting_runs()? {
+        if driven.contains(&run_id) || only.is_some_and(|o| !o.contains(&run_id)) {
+            continue;
+        }
+        let done = writer.exec(
+            by.clone(),
+            WriteCommand::StopRun {
+                run_id,
+                calls: vec![],
+                by: am_store::StopBy::Direct,
+                nonce: None,
+            },
+        );
+        match done {
+            Ok(()) => cancelled += 1,
+            Err(e) => {
+                tracing::warn!(error = %e, "Stop everything could not cancel a waiting run");
+                failed += 1;
+            }
+        }
+    }
+    Ok((cancelled, failed))
+}
+
 /// The resume of the schedule `trigger_id` by `by` at `now`: `active`, its
 /// next fire computed from `now` (the paused time is not caught up). Only a
 /// person's is taken: the writer refuses any other actor, with nothing
@@ -963,6 +1001,11 @@ pub struct ScheduleLoop {
     /// A stop request was taken and its flag could not be persisted: the
     /// loop holds until it restarts (4.1's hold, kept as the fallback).
     unpersisted: bool,
+    /// Story 5.6: the runs a taken stop found driven and that are not let
+    /// go yet; one that then waits for a person is cancelled.
+    stopping: Vec<String>,
+    /// Story 5.6: the last stop has not read the waiting runs yet.
+    waiting_owed: bool,
     /// The config last synced into the triggers table: an unchanged config
     /// is not synced again.
     synced: Option<ScheduleConfig>,
@@ -980,6 +1023,8 @@ impl ScheduleLoop {
             parts,
             held: false,
             unpersisted: false,
+            stopping: Vec::new(),
+            waiting_owed: false,
             synced: None,
             warned: std::collections::HashSet::new(),
         }
@@ -1016,6 +1061,7 @@ impl ScheduleLoop {
     pub async fn tick(&mut self) -> Result<(), ScheduleError> {
         self.take_stop();
         self.read_hold();
+        self.cancel_let_go();
         let now = self.parts.clock.now();
         let mut first: Option<ScheduleError> = None;
         let sync = self.sync(now).await;
@@ -1092,8 +1138,9 @@ impl ScheduleLoop {
         let Some(nonce) = am_store::take_serve_stop_request(&w.layout, w.pid, &w.started_at) else {
             return;
         };
+        let owner = w.owner.clone();
         let persisted = self.parts.store.writer().exec(
-            w.owner.clone(),
+            owner.clone(),
             WriteCommand::SetGlobalStop { nonce: Some(nonce) },
         );
         if let Err(e) = persisted {
@@ -1105,8 +1152,69 @@ impl ScheduleLoop {
         tracing::warn!(
             "agentic stop: every run this server drives is stopped at its next safe point, and nothing starts on its own until `agentic stop --release`"
         );
+        let driven = self.parts.driver.driving();
         self.parts.driver.cancel_all();
         self.held = true;
+        self.stopping = driven;
+        self.waiting_owed = true;
+        self.cancel_owed(&owner);
+    }
+
+    /// The first cancel of the waiting runs a stop owes. When the runs
+    /// cannot be read it is still owed at the next tick; one that could not
+    /// be cancelled is tried again with the late ones.
+    fn cancel_owed(&mut self, owner: &Actor) {
+        let driven = self.parts.driver.driving();
+        if self.cancel_waiting(owner, &driven, None) {
+            self.waiting_owed = false;
+            return;
+        }
+        let left = self.parts.store.reader().and_then(|r| r.waiting_runs());
+        if let Ok(left) = left {
+            self.waiting_owed = false;
+            self.stopping.extend(left);
+        }
+    }
+
+    /// Story 5.6: a run the stop found driven, let go since: cancelled if it
+    /// waits for a person now. One that could not be is tried again.
+    fn cancel_let_go(&mut self) {
+        if self.stopping.is_empty() && !self.waiting_owed {
+            return;
+        }
+        let Some(owner) = self.parts.stop.as_ref().map(|w| w.owner.clone()) else {
+            return;
+        };
+        // Not after a release: a run that waits since is not the stop's.
+        self.waiting_owed &= self.held;
+        if self.waiting_owed {
+            self.cancel_owed(&owner);
+        }
+        let driving = self.parts.driver.driving();
+        let (still, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stopping)
+            .into_iter()
+            .partition(|id| driving.contains(id));
+        self.stopping = still;
+        if !gone.is_empty() && !self.cancel_waiting(&owner, &driving, Some(&gone)) {
+            self.stopping.extend(gone);
+        }
+    }
+
+    /// [`cancel_waiting`] on this loop's store: whether every one was.
+    fn cancel_waiting(&mut self, by: &Actor, driven: &[String], only: Option<&[String]>) -> bool {
+        let store = &self.parts.store;
+        let done = store
+            .reader()
+            .and_then(|r| cancel_waiting(&r, &store.writer(), by, driven, only));
+        match done {
+            Ok((_, failed)) => failed == 0,
+            Err(e) => {
+                self.warn_once(format!(
+                    "agentic stop: the waiting runs cannot be read ({e})"
+                ));
+                false
+            }
+        }
     }
 
     /// The config's schedules into the triggers table (AD-18).

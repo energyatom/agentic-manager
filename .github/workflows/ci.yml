@@ -131,6 +131,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # PR #325's Linux build died twice (No space left on device; ld "Bus
+      # error") after the lock changed and the cache only partly matched.
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h /
       - name: Rust toolchain (rust-toolchain.toml)
         run: bash .github/retry.sh rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
       - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6

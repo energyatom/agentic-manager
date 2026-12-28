@@ -140,6 +140,8 @@ describe("the app shell", () => {
     // The Org page fetches them after it draws, so the set is awaited, not read at once.
     await waitFor(() =>
       expect(seen.map((s) => s.path).sort()).toEqual([
+        // Story 5.6: once for the chart, once for the toolbar's meter.
+        "/api/v1/budgets",
         "/api/v1/budgets",
         "/api/v1/config/hold",
         "/api/v1/config/outside",
@@ -148,6 +150,8 @@ describe("the app shell", () => {
         "/api/v1/runs",
         // Story 5.16: whether a project is open, before anything of one is read.
         "/api/v1/status",
+        // Story 5.6: whether Stop everything holds, and what runs.
+        "/api/v1/stop",
       ]),
     );
   });

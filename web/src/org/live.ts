@@ -21,7 +21,7 @@ export interface LiveState {
 
 export const EMPTY_LIVE: LiveState = { steps: {}, seq: 0 };
 
-export type StatusKind = "idle" | "running" | "failed";
+export type StatusKind = "idle" | "running" | "failed" | "waiting";
 
 export interface Status {
   kind: StatusKind;
@@ -90,20 +90,24 @@ export function endRunningBefore(state: LiveState, running: string[], floor: num
   return { ...state, steps };
 }
 
-export function seatStatus(seat: SeatDto, live: LiveState): Status {
+const NONE: ReadonlySet<string> = new Set();
+
+/** `waiting`: the seats whose calls wait for the network (story 5.6, ./network.ts). */
+export function seatStatus(seat: SeatDto, live: LiveState, waiting: ReadonlySet<string> = NONE): Status {
   const mine = Object.values(live.steps).filter((s) => seat.stepKeys.includes(s.stepKey));
-  if (mine.some((s) => s.status === "running")) return { kind: "running", words: "Working…" };
+  const offline = waiting.has(seat.id);
+  if (!offline && mine.some((s) => s.status === "running")) return { kind: "running", words: "Working…" };
   if (mine.some((s) => s.status === "failed")) return { kind: "failed", words: "Failed" };
-  return { kind: "idle", words: "Idle" };
+  return offline ? { kind: "waiting", words: "Waiting for network" } : { kind: "idle", words: "Idle" };
 }
 
-export function teamStatus(seats: SeatDto[], live: LiveState): Status {
+export function teamStatus(seats: SeatDto[], live: LiveState, waiting: ReadonlySet<string> = NONE): Status {
   if (seats.length === 0) return { kind: "idle", words: "No seats yet." };
-  const all = seats.map((s) => seatStatus(s, live).kind);
+  const all = seats.map((s) => seatStatus(s, live, waiting).kind);
   const working = all.filter((k) => k === "running").length;
   if (all.includes("failed")) return { kind: "failed", words: "A step failed" };
   if (working > 0) return { kind: "running", words: `${working} working` };
-  return { kind: "idle", words: "Idle" };
+  return all.includes("waiting") ? { kind: "waiting", words: "Waiting for network" } : { kind: "idle", words: "Idle" };
 }
 
 export interface Money {
