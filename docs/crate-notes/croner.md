@@ -12,7 +12,7 @@ places only:
 
 ## Finding (spike, 2026-11-19): croner's jiff backend is jiff 0.2
 
-croner 4.0.3 depends on `jiff = "0.2.35"`; the workspace pins jiff `=1.0.0`.
+croner 4.0.3 depends on `jiff = "0.2.35"`; the workspace pins jiff `=1.1.1`.
 The two are different crates to the compiler, so croner's `CronDateTime`
 impls are for `jiff 0.2`'s `Zoned` and `civil::DateTime` only. The scheduler
 therefore also depends on `jiff-croner = { package = "jiff", version =

@@ -3,8 +3,8 @@
 //! extracted). Any mismatch marks the extract incomplete and names the
 //! missing pages, or refuses it").
 //!
-//! pdf_oxide 0.3.78's `extract_text` gives an empty page, not an error,
-//! when a page's content stream fails to decode or stops at the Flate
+//! pdf_oxide's `extract_text` gives an empty page, not an error, when a
+//! page's content stream fails to decode or stops at the decompression
 //! limit. The child decodes each page's content first and refuses the file
 //! naming a page that fails (`PageNotDecoded`); a page that decodes but
 //! gives no text (blank, scanned) is named in a `PartialText`. Never a
@@ -309,7 +309,7 @@ async fn an_operator_cap_on_a_later_page_never_names_an_earlier_one() {
     );
 }
 
-// DR-345: pdf_oxide 0.3.78 reports these only through `log::warn!`; the
+// DR-345: pdf_oxide reports these only through `log::warn!`; the
 // child counts those records (owner, 2026-12-13).
 
 /// A Flate content stream cut off mid-way: pdf_oxide's "partial recovery"
@@ -498,9 +498,9 @@ fn kept_and_marked(case: &str, got: Result<Extraction, Refusal>) -> (String, Tex
     }
 }
 
-/// pdf_oxide 0.3.78 `fonts::font_dict` line 4882: a CID the font's
-/// ToUnicode map does not cover "could not be mapped to Unicode"; the
-/// character is dropped and the rest of the text is kept, marked.
+/// A CID the font's ToUnicode map does not cover: pdf_oxide 0.3.82 says so
+/// only in a structured warning. The character is lost and the rest of the
+/// text is kept, marked.
 #[tokio::test]
 async fn a_missing_character_warning_keeps_the_text_and_marks_it() {
     let map = [("0001", "0041"), ("0002", "0042"), ("0003", "0043")];
@@ -518,7 +518,7 @@ async fn a_missing_character_warning_keeps_the_text_and_marks_it() {
     assert_eq!(notice, CHARS_MISSING);
 }
 
-/// pdf_oxide 0.3.78 `fonts::font_dict` line 1091: a Type0 font "has no
+/// pdf_oxide 0.3.82 `fonts::font_dict` line 2620: a Type0 font "has no
 /// ToUnicode entry"; pdf_oxide then reads each CID as a code point, so the
 /// text is kept and marked as possibly inaccurate.
 #[tokio::test]
@@ -597,15 +597,14 @@ async fn a_mark_and_missing_pages_are_said_together() {
 // not have been read" instead of refusing. Keep refusing real resource and
 // truncation failures and the corrupt-object case, and keep the
 // missing-page check. Add the Hindi licence to the test set as an expected
-// "incomplete" read." The warning is pdf_oxide 0.3.78 `object` 291,
-// "Dictionary used where Stream expected, treating as empty stream".
+// "incomplete" read." The warning is pdf_oxide 0.3.82 `object` 337, "is a
+// dictionary where a stream is expected; read as an empty stream". The Hindi
+// licence no longer raises it (story 5.35): it reads whole.
 
 const PART_UNREAD: &str = "incomplete: part of the file may not have been read";
 
 /// A one-page PDF drawing `(Hello world)` in a Type1 font whose /Encoding is
-/// an inline /Differences dictionary, not a stream: pdf_oxide 0.3.78's
-/// writing-mode probe (`fonts::font_dict` ~2347) decodes it as a stream and
-/// logs `object` 291. The Differences still apply, so the text is whole.
+/// an inline /Differences dictionary, not a stream.
 fn differences_encoding_pdf() -> Vec<u8> {
     extract::pdf_of(&[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -616,12 +615,76 @@ fn differences_encoding_pdf() -> Vec<u8> {
     ])
 }
 
-/// The dictionary-as-stream warning keeps the whole text, marked in the
-/// owner's words.
+/// The text of an extract that is whole, with nothing to say about it.
+fn whole(case: &str, got: Result<Extraction, Refusal>) -> String {
+    match got {
+        Ok(ref e @ Extraction::Text(ref part)) => {
+            assert!(e.notice().is_none(), "{case}: {:?}", e.notice());
+            match part.content() {
+                UntrustedContent::Text(t) => t.clone(),
+                other => panic!("{case}: {other:?}"),
+            }
+        }
+        other => panic!("{case}: not whole text: {other:?}"),
+    }
+}
+
+/// pdf_oxide 0.3.82 no longer reads an inline encoding dictionary as a
+/// stream, so the text, which was always whole, is no longer marked.
 #[tokio::test]
-async fn a_dictionary_read_as_a_stream_keeps_the_text_and_marks_it() {
+async fn an_inline_encoding_dictionary_reads_whole() {
     let got = extract_pdf(differences_encoding_pdf()).await;
-    let (text, marks, notice) = kept_and_marked("inline /Differences encoding", got);
+    let text = whole("inline /Differences encoding", got);
+    assert!(text.contains("Hello world"), "{text}");
+}
+
+// Owner, 2026-12-28 (story 5.35): three more warnings keep the text and mark
+// it, instead of refusing. pdf_oxide 0.3.78 did not have two of them (an
+// object with no end, a noncharacter); it had the third (a font's character
+// table), but did not reach it on the ordinary files where 0.3.82 does.
+
+/// `pdf` with the first `from` in it replaced by `to` and spaces, so that no
+/// offset moves.
+fn overwritten(mut pdf: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
+    let at = pdf
+        .windows(from.len())
+        .position(|w| w == from)
+        .expect("the bytes to overwrite");
+    pdf[at..at + from.len()].fill(b' ');
+    pdf[at..at + to.len()].copy_from_slice(to);
+    pdf
+}
+
+/// A code that Unicode reserves as "not a character" is a lost character.
+/// This PDF raises only the structured warning for it, so it passed before
+/// `fonts::unicode_decode` 79 was listed: like 71 beside it, no hand-built
+/// PDF reaches that line, and only the `pdf_log` unit test names it.
+#[tokio::test]
+async fn a_noncharacter_code_keeps_the_text_and_marks_it() {
+    let got = extract_pdf(type0_pdf(None, "004100420043FDD0")).await;
+    let (text, marks, notice) = kept_and_marked("a noncharacter", got);
+    assert!(text.contains("ABC"), "{text}");
+    assert_eq!(
+        marks,
+        TextMarks {
+            chars_missing: true,
+            no_char_map: true,
+            part_unread: false
+        }
+    );
+    assert!(notice.contains(CHARS_MISSING), "{notice}");
+}
+
+/// `document` 9080: an object with no `endobj` is read up to the next
+/// object's header. Its text is kept, marked as maybe not all of the file.
+#[tokio::test]
+async fn an_object_without_its_end_keeps_the_text_and_marks_it() {
+    let pdf = overwritten(
+        one_page(b"BT /Fa 12 Tf 72 720 Td (Hello world) Tj ET", ""),
+        b"/BaseFont /Helvetica >>\nendobj",
+        b"/BaseFont /Helvetica >>",
+    );
+    let (text, marks, notice) = kept_and_marked("no endobj", extract_pdf(pdf).await);
     assert!(text.contains("Hello world"), "{text}");
     assert_eq!(
         marks,
@@ -632,6 +695,260 @@ async fn a_dictionary_read_as_a_stream_keeps_the_text_and_marks_it() {
         }
     );
     assert_eq!(notice, PART_UNREAD);
+}
+
+/// An object cut short inside its dictionary, with the next object's header
+/// after it, is not an object with only its end missing: the file is refused.
+/// The page object loses only its closing marks, so nothing else would
+/// refuse the file if the reader took the open dictionary as whole.
+#[tokio::test]
+async fn an_object_cut_inside_its_dictionary_is_refused() {
+    let pdf = overwritten(
+        one_page(b"BT /Fa 12 Tf 72 720 Td (Hello world) Tj ET", ""),
+        b"/Contents 5 0 R  >>\nendobj",
+        b"/Contents 5 0 R",
+    );
+    let got = extract_pdf(pdf).await;
+    assert!(matches!(got, Err(Refusal::DocumentNotReadWhole)), "{got:?}");
+}
+
+/// `fonts::font_dict` 1220: the character table inside an embedded TrueType
+/// font cannot be read. The text is kept, marked as maybe inaccurate and as
+/// maybe missing characters: with no table, pdf_oxide may read a code as
+/// itself, and a control code as nothing, so a shown word can be lost.
+#[tokio::test]
+async fn a_font_whose_character_table_fails_keeps_the_text_and_marks_it() {
+    // A font file that lists no tables at all.
+    let no_tables = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (case, shown) in [("letters", "(Hello)"), ("control codes", "<010203>")] {
+        let content =
+            format!("BT /Fb 12 Tf 72 720 Td (beside) Tj ET BT /Fa 12 Tf 72 600 Td {shown} Tj ET");
+        let pdf = extract::pdf_of(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 4 0 R /Fb 8 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Plain /FirstChar 32 /LastChar 33 /Widths [500 500] /FontDescriptor 6 0 R >>".to_vec(),
+            extract::stream_obj("", content.as_bytes()),
+            b"<< /Type /FontDescriptor /FontName /ABCDEF+Plain /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>".to_vec(),
+            extract::stream_obj("/Length1 12", &no_tables),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ]);
+        let (text, marks, notice) = kept_and_marked(case, extract_pdf(pdf).await);
+        assert!(text.contains("beside"), "{case}: {text}");
+        assert_eq!(text.contains("Hello"), case == "letters", "{case}: {text}");
+        assert_eq!(
+            marks,
+            TextMarks {
+                chars_missing: true,
+                no_char_map: true,
+                part_unread: false
+            },
+            "{case}"
+        );
+        assert!(notice.contains(CHARS_MISSING), "{case}: {notice}");
+        assert!(notice.contains(NO_CHAR_MAP), "{case}: {notice}");
+    }
+}
+
+/// A one-page PDF whose content stream is `content`, with `page` added to
+/// the page's dictionary (font `Fa` in scope).
+fn one_page(content: &[u8], page: &str) -> Vec<u8> {
+    extract::pdf_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 4 0 R >> >> /Contents 5 0 R {page} >>").into_bytes(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        extract::stream_obj("", content),
+    ])
+}
+
+// Story 5.35: pdf_oxide 0.3.82 reports some losses only in its structured
+// warnings, with no log record. Each one refuses unless it is listed as a
+// mark or as no loss of text.
+
+/// A page's `/Contents` streams together pass the expansion limit:
+/// pdf_oxide 0.3.82 keeps what it read so far and says so only in a
+/// structured warning. The file is refused, naming the page.
+#[tokio::test]
+async fn contents_streams_that_together_pass_the_limit_are_refused_naming_the_page() {
+    let page = |contents: &str| {
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 3 0 R >> >> /Contents {contents} >>").into_bytes()
+    };
+    let pdf = extract::pdf_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        page("6 0 R"),
+        page("[6 0 R 7 0 R 7 0 R 8 0 R]"),
+        extract::stream_obj("", b"BT /Fa 12 Tf 72 720 Td (visible) Tj ET"),
+        extract::stream_obj("/Filter /FlateDecode", &extract::zlib_run(b' ', 40 << 20)),
+        extract::stream_obj("", b"BT /Fa 12 Tf 72 700 Td (lost) Tj ET"),
+    ]);
+    let got = extract_pdf(pdf).await;
+    assert!(
+        matches!(got, Err(Refusal::PageNotReadWhole { page: 2 })),
+        "{got:?}"
+    );
+}
+
+/// Text too small to see is left out by pdf_oxide 0.3.82, again only a
+/// structured warning: never whole text without a word about it.
+#[tokio::test]
+async fn text_left_out_for_its_size_refuses_the_file() {
+    let got = extract_pdf(one_page(
+        b"BT /Fa 12 Tf 72 720 Td (visible) Tj ET BT /Fa 0.001 Tf 72 700 Td (left out) Tj ET",
+        "",
+    ))
+    .await;
+    assert!(matches!(got, Err(Refusal::DocumentNotReadWhole)), "{got:?}");
+}
+
+/// Text outside the clipping path is not shown by a viewer. pdf_oxide 0.3.82
+/// leaves it out by default and says nothing; it is kept, as before.
+#[tokio::test]
+async fn clipped_text_is_kept() {
+    let got = extract_pdf(one_page(
+        b"BT /Fa 12 Tf 72 720 Td (visible) Tj ET q 0 0 10 10 re W n BT /Fa 12 Tf 72 600 Td (clipped) Tj ET Q",
+        "",
+    ))
+    .await;
+    let text = whole("clipped text", got);
+    assert!(
+        text.contains("visible") && text.contains("clipped"),
+        "{text}"
+    );
+}
+
+/// The same for text a form draws outside its own box. pdf_oxide says it
+/// kept it, in a structured warning: no loss, so the file is read whole.
+#[tokio::test]
+async fn text_outside_a_forms_box_is_kept() {
+    let pdf = extract::pdf_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 4 0 R >> /XObject << /F 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        extract::stream_obj("", b"BT /Fa 12 Tf 72 720 Td (visible) Tj ET /F Do"),
+        extract::stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Resources << /Font << /Fa 4 0 R >> >>",
+            b"BT /Fa 12 Tf 72 600 Td (outside) Tj ET",
+        ),
+    ]);
+    let text = whole("text outside a form's box", extract_pdf(pdf).await);
+    assert!(
+        text.contains("visible") && text.contains("outside"),
+        "{text}"
+    );
+}
+
+/// Text in a layer the file turns off, which a reader can switch on in a
+/// viewer. pdf_oxide 0.3.82's `extract_text` leaves it out and says nothing;
+/// it is kept, as before.
+#[tokio::test]
+async fn text_in_a_layer_that_is_off_is_kept() {
+    const GROUP: &str = "<< /Type /OCG /Name (Layer) >>";
+    const VIEW_OFF: &str =
+        "<< /Type /OCG /Name (Layer) /Usage << /View << /ViewState /OFF >> >> >>";
+    let marked = b"BT /Fa 12 Tf 72 720 Td (visible) Tj ET /OC /X BDC BT /Fa 12 Tf 72 600 Td (layered) Tj ET EMC";
+    let drawn = b"BT /Fa 12 Tf 72 720 Td (visible) Tj ET /F Do";
+    for (case, config, group, content) in [
+        ("listed as off", "/OFF [6 0 R]", GROUP, &marked[..]),
+        ("off unless listed", "/BaseState /OFF", GROUP, &marked[..]),
+        (
+            "off for viewing",
+            "/AS [<< /Event /View /Category [/View] /OCGs [6 0 R] >>]",
+            VIEW_OFF,
+            &marked[..],
+        ),
+        ("a form in the layer", "/OFF [6 0 R]", GROUP, &drawn[..]),
+    ] {
+        let pdf = extract::pdf_of(&[
+            format!("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R] /D << {config} >> >> >>").into_bytes(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 4 0 R >> /Properties << /X 6 0 R >> /XObject << /F 7 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            extract::stream_obj("", content),
+            group.as_bytes().to_vec(),
+            extract::stream_obj(
+                "/Type /XObject /Subtype /Form /OC 6 0 R /BBox [0 0 612 792] /Resources << /Font << /Fa 4 0 R >> >>",
+                b"BT /Fa 12 Tf 72 600 Td (layered) Tj ET",
+            ),
+        ]);
+        let text = whole(case, extract_pdf(pdf).await);
+        assert!(
+            text.contains("visible") && text.contains("layered"),
+            "{case}: {text}"
+        );
+    }
+}
+
+/// Text shown because a layer is off (`/AllOff`), which a viewer shows.
+/// Read with every layer on, as the test above needs, it is left out: the
+/// file is refused, never whole text without it. Also when the layer that is
+/// off holds the same letters, or the same words elsewhere on the page.
+#[tokio::test]
+async fn text_shown_while_a_layer_is_off_is_not_lost_without_a_word() {
+    for (case, off) in [
+        ("nothing in the layer", ""),
+        ("the same letters", "(who owns this)"),
+        ("the same words", "(shown)"),
+    ] {
+        let off = if off.is_empty() {
+            String::new()
+        } else {
+            format!(" /OC /X BDC BT /Fa 12 Tf 72 500 Td {off} Tj ET EMC")
+        };
+        let pdf = extract::pdf_of(&[
+            b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R] /D << /OFF [6 0 R] >> >> >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 4 0 R >> /Properties << /M 7 0 R /X 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            extract::stream_obj(
+                "",
+                format!("BT /Fa 12 Tf 72 720 Td (visible) Tj ET /OC /M BDC BT /Fa 12 Tf 72 600 Td (shown) Tj ET EMC{off}").as_bytes(),
+            ),
+            b"<< /Type /OCG /Name (Layer) >>".to_vec(),
+            b"<< /Type /OCMD /OCGs 6 0 R /P /AllOff >>".to_vec(),
+        ]);
+        let got = extract_pdf(pdf).await;
+        assert!(
+            matches!(got, Err(Refusal::DocumentNotReadWhole)),
+            "{case}: {got:?}"
+        );
+    }
+}
+
+/// A link with no usable target loses no text: read whole.
+#[tokio::test]
+async fn a_link_without_a_target_reads_whole() {
+    let got = extract_pdf(one_page(
+        b"BT /Fa 12 Tf 72 720 Td (visible) Tj ET",
+        "/Annots [<< /Type /Annot /Subtype /Link /Rect [70 710 200 740] /A << /S /URI >> >>]",
+    ))
+    .await;
+    let text = whole("link without a target", got);
+    assert!(text.contains("visible"), "{text}");
+}
+
+/// A line repeated at the top of every page is part of the text.
+#[tokio::test]
+async fn a_running_head_is_kept_on_every_page() {
+    let pages: Vec<Vec<u8>> = (1..=6)
+        .map(|n| format!("BT /Fa 12 Tf 72 760 Td (Yearly report page {n}) Tj ET BT /Fa 12 Tf 72 500 Td (body words {n}) Tj ET").into_bytes())
+        .collect();
+    let mut objs = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R 10 0 R 12 0 R 14 0 R] /Count 6 >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+    for content in &pages {
+        let stream = objs.len() + 2;
+        objs.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 3 0 R >> >> /Contents {stream} 0 R >>").into_bytes());
+        objs.push(extract::stream_obj("", content));
+    }
+    let text = whole("running head", extract_pdf(extract::pdf_of(&objs)).await);
+    assert_eq!(text.matches("Yearly report").count(), 6, "{text}");
+    assert_eq!(text.matches("body words").count(), 6, "{text}");
 }
 
 /// A page whose /Contents is a dictionary, not a stream: the same warning
@@ -663,11 +980,13 @@ async fn a_dictionary_page_content_is_marked_and_its_page_named() {
 }
 
 /// The macOS licence in Hindi (its fonts have inline /Differences
-/// encodings) reads as incomplete with that mark, not refused. Apple's PDF
-/// is never copied into the repo: read from the system path when present
-/// (macOS), skipped where absent (Linux CI).
+/// encodings). With pdf_oxide 0.3.78 it carried the "part of the file" mark,
+/// though its text was whole; 0.3.82 reads those encodings without the
+/// warning, so it reads whole. Apple's PDF is never copied into the repo:
+/// read from the system path when present (macOS), skipped where absent
+/// (Linux CI).
 #[tokio::test]
-async fn the_hindi_licence_reads_as_incomplete() {
+async fn the_hindi_licence_reads_whole() {
     let path = std::path::Path::new(
         "/Library/Documentation/License.lpdf/Contents/Resources/hi.lproj/License.pdf",
     );
@@ -675,29 +994,13 @@ async fn the_hindi_licence_reads_as_incomplete() {
         eprintln!("skipped: {} is not present here", path.display());
         return;
     };
-    match extract_pdf(pdf).await {
-        Ok(
-            ref e @ Extraction::PartialText {
-                ref text,
-                ref without_text,
-                marks,
-                ..
-            },
-        ) => {
-            assert!(without_text.is_empty(), "{without_text:?}");
-            let UntrustedContent::Text(t) = text.content() else {
-                panic!("{text:?}");
-            };
-            assert!(
-                t.chars().any(|c| ('\u{900}'..='\u{97f}').contains(&c)),
-                "no Devanagari read"
-            );
-            assert!(marks.part_unread, "{marks:?}");
-            let notice = e.notice().unwrap();
-            assert!(notice.contains(PART_UNREAD), "{notice}");
-        }
-        other => panic!("not an incomplete read: {other:?}"),
-    }
+    let text = whole("Hindi licence", extract_pdf(pdf).await);
+    let devanagari = |c: &char| ('\u{900}'..='\u{97f}').contains(c);
+    assert!(
+        text.chars().filter(devanagari).count() > 10_000,
+        "its Devanagari is read"
+    );
+    assert!(!text.contains('\u{fffd}'), "no character is a stand-in");
 }
 
 /// The marks cross the wire checked: a child's partial answer with a mark

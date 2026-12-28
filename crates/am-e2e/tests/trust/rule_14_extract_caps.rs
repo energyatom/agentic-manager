@@ -677,11 +677,11 @@ async fn a_flate_bomb_is_stopped_in_the_stream_in_every_place_text_extraction_de
     }
 }
 
-// DR-345 (owner, 2026-12-13): pdf_oxide 0.3.78 has no output limit for
-// these filters (its LZWDecode, RunLengthDecode and BrotliDecode read to
-// the end), and no way to pass one. The child's hard heap limit stops them
-// in the stream, before the memory is touched, with the watchdog far above
-// it (rule_14_heap_cap.rs has the rest of the cases).
+// DR-345 (owner, 2026-12-13): pdf_oxide 0.3.78 had no output limit for
+// these filters, so the child's hard heap limit stopped them. 0.3.82's
+// decompression limit covers them (rule_14_heap_cap.rs says which limit
+// stops each). Either way they are stopped in the stream, with the watchdog
+// far above.
 
 #[tokio::test]
 async fn an_lzw_bomb_is_stopped_in_the_stream() {

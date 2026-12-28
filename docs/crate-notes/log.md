@@ -17,7 +17,7 @@ am-extract's `pdf_log` module, in the extract child.
   `log::STATIC_MAX_LEVEL`) would drop warn records. Nothing else in the
   child installs a logger: `agentic-extract` runs only `child::main`.
   `agentic`'s own logger lives in the other binary.
-- DR-351 (owner, 2026-12-14): four pdf_oxide 0.3.78 sites mark the
+- DR-351 (owner, 2026-12-14): three pdf_oxide 0.3.82 sites mark the
   extract instead of refusing it (docs/crate-notes/pdf_oxide.md, "Warnings
   that mark"); they are told apart by `module_path_static()`, `line()`,
   `target()` and `level()` only, static values the macro sets at compile
@@ -70,6 +70,31 @@ the owner had it marked instead, "incomplete: part of the file may not have
 been read" (2026-12-14). Remeasured: 50 read (the Hindi licence kept and
 marked), 1 refused (the ENERGY STAR guide, `document` 3679, a corrupt
 object).
+
+Remeasured 2026-12-28 with pdf_oxide 0.3.82 (story 5.35), after moving the
+listed lines: the same 1 refused, 48 text and 2 no text layer, with 2 of the
+48 marked (Japanese and Korean, no character map). The Chinese (3) and Hindi
+licences read whole and unmarked. No character went missing with the marks:
+0.3.78's codes for the Chinese ones (E9BC, E9AB, E8B5 ...) were the first
+bytes of UTF-8 text it had already decoded and decoded again, and the Hindi
+one was the encoding probe (docs/crate-notes/pdf_oxide.md). So the 2026-12-13
+line above, "a real loss caught", was wrong for the Chinese licences.
+
+A wider set, those 51 and 168 more PDFs that macOS ships (219):
+
+| | 0.3.78 | 0.3.82 |
+|---|---|---|
+| text, unmarked | 111 | 118 |
+| text, marked | 94 | 90 |
+| no text layer | 5 | 5 |
+| refused | 9 | 6 |
+
+0.3.82 raises two warnings on files where 0.3.78 did not: `document` 9080
+"Object N G has no endobj" (21 files; the object is read whole up to the next
+object's header) and `fonts::font_dict` 1220 "TrueType cmap extraction
+failed" (3 files). Unlisted, they refused 24 Apple regulatory sheets that
+0.3.78 read. They mark instead (owner, 2026-12-28), and the 24 give every
+character 0.3.78 gave. No file 0.3.78 read is refused; 3 it refused are read.
 
 ## Do not
 

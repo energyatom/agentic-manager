@@ -1002,6 +1002,16 @@ path = "tests/trust/rule_14_heap_cap.rs"
 name = "rule_14_page_check"
 path = "tests/trust/rule_14_page_check.rs"
 
+# Story 5.35: the child's limits on PDFs of more than 256 pages.
+[[test]]
+name = "rule_14_long_pdfs"
+path = "tests/trust/rule_14_long_pdfs.rs"
+
+# Story 5.35 (DR-490): the PDFs that made the reader panic.
+[[test]]
+name = "rule_14_pdf_crash_inputs"
+path = "tests/trust/rule_14_pdf_crash_inputs.rs"
+
 # Story 4.16 (AD-13): the extract helper inside the macOS App Sandbox
 # (skipped with a named reason off macOS).
 [[test]]

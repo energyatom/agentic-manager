@@ -4,13 +4,19 @@
 //! refused\" with a clear message, never as partial success").
 //!
 //! The memory watchdog is set far above the child's heap limit here, so
-//! what stops each bomb is the heap limit inside the child, before the
-//! memory is touched: PDF expansion that pdf_oxide 0.3.78 does not bound
-//! (many streams under the Flate limit, pages sharing one stream, a long
-//! `/Contents` array, LZW, RunLength, Brotli, filter chains). Every way the
-//! child can die is a worded refusal with no text. Image filters are not
-//! decoded on the text path at all. The child binary these tests start
-//! declares the same allocator and limit as `agentic` does.
+//! what stops a file that passes every limit of pdf_oxide's (one page whose
+//! text needs gigabytes of records) is the heap limit inside the child,
+//! before the memory is touched.
+//!
+//! The other bombs reached the heap limit with pdf_oxide 0.3.78. 0.3.82
+//! stops them itself, in the stream: its decompression limit now covers LZW,
+//! RunLength, Brotli, filter chains and a page's `/Contents` streams taken
+//! together, and it no longer keeps every page's decoded bytes. Each is
+//! still refused in words (or, when its pages truly hold no text, says so).
+//!
+//! Every way the child can die is a worded refusal with no text. Image
+//! filters are not decoded on the text path at all. The child binary these
+//! tests start declares the same allocator and limit as `agentic` does.
 #![forbid(unsafe_code)]
 
 #[path = "support/extract.rs"]
@@ -23,8 +29,9 @@ use extract::{Linked, caps, extractor, shell};
 
 /// The extract child's heap limit (DR-345).
 const HEAP_LIMIT: u64 = 512 << 20;
-/// The memory watchdog, out of the heap limit's way.
-const WATCHDOG_AWAY: u64 = 2 << 30;
+/// The memory watchdog, out of the heap limit's way: more than the child can
+/// be counted as using, however long the system counts blocks it has freed.
+const WATCHDOG_AWAY: u64 = 1 << 40;
 /// Just under the default 64 MiB Flate limit: each stream decodes whole.
 const UNDER_FLATE: u64 = 60 << 20;
 
@@ -45,11 +52,9 @@ fn assert_worded(case: &str, err: &Refusal) {
     assert!(words.contains("nothing was kept"), "{case}: {words}");
 }
 
-/// Extract `pdf` with the default caps and the watchdog out of the way:
-/// the heap limit refuses it, in words, quickly, and the parent stays up.
-/// `aborts`: the bomb's decoders allocate infallibly (LZW, RunLength), so
-/// only the child's abort at the heap limit (`MemoryLimit`) passes.
-async fn assert_heap_refused(case: &str, pdf: Vec<u8>, aborts: bool) {
+/// Extract `pdf` with the default caps and the watchdog out of the way: it
+/// ends quickly, a refusal is worded, and the parent stays up.
+async fn run(case: &str, pdf: Vec<u8>) -> Result<Extraction, Refusal> {
     assert!(pdf.len() as u64 <= caps().max_input_bytes, "{case}: input");
     let linked = Linked::new();
     linked.write("bomb.pdf", &pdf);
@@ -61,28 +66,27 @@ async fn assert_heap_refused(case: &str, pdf: Vec<u8>, aborts: bool) {
     let got = ex
         .extract_file(&linked.root, "bomb.pdf", ExtractKind::PdfText)
         .await;
-    let err = match got {
-        Err(e) => e,
-        Ok(other) => panic!("{case}: not refused: {other}"),
-    };
-    // An allocation past the limit aborts the child (`MemoryLimit`), or,
-    // inside a decoder that reads through `read_to_end` (Flate, Brotli),
-    // fails that page's decode, which the page check refuses
-    // (`PageNotDecoded`). Both stop the stream at the heap limit.
-    match err {
-        Refusal::MemoryLimit { cap } if cap == HEAP_LIMIT => {
-            assert!(err.to_string().contains("memory limit"), "{case}: {err}")
-        }
-        Refusal::PageNotDecoded { .. } if !aborts => {}
-        _ => panic!("{case}: {err:?}"),
+    if let Err(err) = &got {
+        assert_worded(case, err);
     }
-    assert_worded(case, &err);
     assert!(
         started.elapsed() < Duration::from_secs(25),
         "{case}: {:?}",
         started.elapsed()
     );
     still_up(&ex, &linked).await;
+    got
+}
+
+/// Pages that decode to nothing but spaces hold no text, and saying so is
+/// right. The pages together decode to more than the heap limit, so the
+/// answer also shows that no page's bytes are kept for the next.
+fn assert_no_text(case: &str, got: Result<Extraction, Refusal>, all: u32) {
+    assert!(u64::from(all) * UNDER_FLATE > HEAP_LIMIT, "{case}");
+    match got {
+        Ok(Extraction::NoTextLayer { pages, .. }) => assert_eq!(pages, all, "{case}"),
+        other => panic!("{case}: {other:?}"),
+    }
 }
 
 /// One page object per entry of `contents` (each the page's `/Contents`
@@ -124,91 +128,111 @@ fn flate_spaces() -> Vec<u8> {
     )
 }
 
+/// A file that passes no limit of pdf_oxide's and still needs far more than
+/// the heap limit: only the heap limit stops it.
 #[tokio::test]
-async fn many_streams_each_under_the_flate_limit_are_refused_at_the_heap_limit() {
-    let pages = 12;
-    let contents: Vec<String> = (0..pages).map(|i| format!("S{i}")).collect();
-    let streams: Vec<Vec<u8>> = (0..pages).map(|_| flate_spaces()).collect();
-    assert_heap_refused("many streams", pdf_with_pages(&contents, &streams), false).await;
+async fn a_page_whose_text_needs_too_much_memory_is_refused_at_the_heap_limit() {
+    let got = run("one long string", extract::pdf_long_string(60)).await;
+    let Err(err @ Refusal::MemoryLimit { cap: HEAP_LIMIT }) = &got else {
+        panic!("{got:?}");
+    };
+    assert!(err.to_string().contains("memory limit"), "{err}");
 }
 
 #[tokio::test]
-async fn pages_sharing_one_stream_are_refused_at_the_heap_limit() {
-    let contents: Vec<String> = (0..40).map(|_| "S0".to_string()).collect();
-    assert_heap_refused(
+async fn many_streams_each_under_the_limit_give_no_text() {
+    let contents: Vec<String> = (0..12).map(|i| format!("S{i}")).collect();
+    let streams: Vec<Vec<u8>> = (0..12).map(|_| flate_spaces()).collect();
+    let got = run("many streams", pdf_with_pages(&contents, &streams)).await;
+    assert_no_text("many streams", got, 12);
+}
+
+#[tokio::test]
+async fn pages_sharing_one_stream_give_no_text() {
+    let contents: Vec<String> = (0..12).map(|_| "S0".to_string()).collect();
+    let got = run(
         "shared stream",
         pdf_with_pages(&contents, &[flate_spaces()]),
-        false,
     )
     .await;
+    assert_no_text("shared stream", got, 12);
 }
 
 #[tokio::test]
-async fn a_long_contents_array_is_refused_at_the_heap_limit() {
+async fn a_long_contents_array_is_refused_naming_its_page() {
     let array = format!("[{}]", vec!["S0"; 20].join(" "));
-    assert_heap_refused(
+    let got = run(
         "long /Contents",
         pdf_with_pages(&[array], &[flate_spaces()]),
-        false,
     )
     .await;
+    assert!(
+        matches!(got, Err(Refusal::PageNotReadWhole { page: 1 })),
+        "{got:?}"
+    );
 }
 
 #[tokio::test]
-async fn lzw_runlength_and_brotli_are_refused_at_the_heap_limit() {
+async fn lzw_runlength_and_brotli_are_refused_naming_the_page() {
     let lzw = extract::lzw_bomb(400_000);
     let rl = extract::runlength_bomb(12 << 20);
     let br = extract::brotli_bomb(48);
-    for (case, filter, data, aborts) in [
-        ("LZW", "/LZWDecode", &lzw, true),
-        ("RunLength", "/RunLengthDecode", &rl, true),
-        ("Brotli", "/BrotliDecode", &br, false),
+    for (case, filter, data) in [
+        ("LZW", "/LZWDecode", &lzw),
+        ("RunLength", "/RunLengthDecode", &rl),
+        ("Brotli", "/BrotliDecode", &br),
     ] {
         let stream = extract::stream_obj(&format!("/Filter {filter}"), data);
-        assert_heap_refused(case, pdf_with_pages(&["S0".into()], &[stream]), aborts).await;
+        let got = run(case, pdf_with_pages(&["S0".into()], &[stream])).await;
+        assert!(
+            matches!(got, Err(Refusal::PageNotDecoded { page: 1 })),
+            "{case}: {got:?}"
+        );
     }
 }
 
 #[tokio::test]
-async fn filter_chains_are_refused_at_the_heap_limit() {
+async fn filter_chains_are_refused_naming_the_page() {
     let lzw = extract::zlib_stored(&extract::lzw_bomb(400_000));
     let rl = extract::zlib_stored(&extract::runlength_bomb(12 << 20));
     let br = extract::zlib_stored(&extract::brotli_bomb(48));
-    for (case, filter, data, aborts) in [
-        ("Flate then LZW", "[/FlateDecode /LZWDecode]", &lzw, true),
+    for (case, filter, data) in [
+        ("Flate then LZW", "[/FlateDecode /LZWDecode]", &lzw),
         (
             "Flate then RunLength",
             "[/FlateDecode /RunLengthDecode]",
             &rl,
-            true,
         ),
-        (
-            "Flate then Brotli",
-            "[/FlateDecode /BrotliDecode]",
-            &br,
-            false,
-        ),
+        ("Flate then Brotli", "[/FlateDecode /BrotliDecode]", &br),
     ] {
         let stream = extract::stream_obj(&format!("/Filter {filter}"), data);
-        assert_heap_refused(case, pdf_with_pages(&["S0".into()], &[stream]), aborts).await;
+        let got = run(case, pdf_with_pages(&["S0".into()], &[stream])).await;
+        assert!(
+            matches!(got, Err(Refusal::PageNotDecoded { page: 1 })),
+            "{case}: {got:?}"
+        );
     }
 }
 
 #[tokio::test]
-async fn an_lzw_bomb_in_a_form_or_the_xref_stream_is_refused_at_the_heap_limit() {
+async fn an_lzw_bomb_in_a_form_or_the_xref_stream_is_refused() {
     let lzw = extract::lzw_bomb(400_000);
-    assert_heap_refused(
-        "Form XObject",
-        extract::pdf_form_filtered("/LZWDecode", &lzw),
-        true,
-    )
-    .await;
-    assert_heap_refused(
-        "xref stream, decoded at open",
-        extract::pdf_xref_stream("/LZWDecode", &lzw),
-        true,
-    )
-    .await;
+    for (case, pdf) in [
+        (
+            "Form XObject",
+            extract::pdf_form_filtered("/LZWDecode", &lzw),
+        ),
+        (
+            "xref stream, decoded at open",
+            extract::pdf_xref_stream("/LZWDecode", &lzw),
+        ),
+    ] {
+        let got = run(case, pdf).await;
+        assert!(
+            matches!(got, Err(Refusal::DocumentNotReadWhole)),
+            "{case}: {got:?}"
+        );
+    }
 }
 
 /// Every way the child can end without a whole answer and a clean exit is
@@ -351,7 +375,7 @@ fn huge_jpeg() -> Vec<u8> {
     j
 }
 
-/// Image filters are never decoded on the text path (pdf_oxide 0.3.78:
+/// Image filters are never decoded on the text path (pdf_oxide 0.3.82:
 /// text extraction skips image XObjects and inline images): an image that
 /// would take gigabytes to decode is not a refusal, whatever its filter.
 /// A version bump that starts decoding them fails here.
@@ -434,7 +458,7 @@ async fn assert_text_read(case: &str, pdf: Vec<u8>) {
 }
 
 /// The hand-built Flate and Brotli bombs are valid streams, so a refusal
-/// above is the heap limit, not a decode error: the same bombs, small
+/// above is a limit, not a decode error: the same bombs, small
 /// enough to fit, decode whole (16 MiB of zero bytes: no text, not
 /// refused), and a 60 MiB Flate stream of spaces decodes whole too.
 #[tokio::test]

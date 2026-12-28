@@ -457,6 +457,37 @@ pub fn runlength_bomb(pairs: usize) -> Vec<u8> {
     out
 }
 
+/// A page's content (RunLength) that shows one string of `mib` MiB of the
+/// letter "a": about 16 KiB of input for each MiB. Under pdf_oxide's
+/// decompression limit it decodes whole, and the reader then keeps a record
+/// for every character: the memory a PDF can still claim without passing any
+/// limit but the child's heap limit.
+pub fn long_string_content(mib: usize) -> Vec<u8> {
+    let literal = |out: &mut Vec<u8>, bytes: &[u8]| {
+        out.push(bytes.len() as u8 - 1);
+        out.extend_from_slice(bytes);
+    };
+    let mut out = Vec::new();
+    literal(&mut out, b"BT /Fa 1 Tf 72 720 Td (");
+    for _ in 0..mib * 8192 {
+        out.extend_from_slice(&[129, b'a']);
+    }
+    literal(&mut out, b") Tj ET");
+    out.push(128);
+    out
+}
+
+/// One page showing [`long_string_content`].
+pub fn pdf_long_string(mib: usize) -> Vec<u8> {
+    pdf_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("/Filter /RunLengthDecode", &long_string_content(mib)),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ])
+}
+
 /// A PDF of numbered objects (each a body without `obj`/`endobj`), with a
 /// classic xref table and trailer naming object 1 as the catalog.
 pub fn pdf_of(objs: &[Vec<u8>]) -> Vec<u8> {

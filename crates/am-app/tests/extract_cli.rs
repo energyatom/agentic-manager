@@ -228,14 +228,21 @@ fn the_child_is_found_beside_the_real_binary_only() {
 }
 
 /// DR-345 (AD-30): the real `agentic-extract` runs under the hard heap
-/// limit. A RunLength bomb (pdf_oxide 0.3.78 has no limit for RunLength)
-/// that would expand to 768 MiB is refused at the heap limit, with the
-/// memory watchdog far above it, in words.
+/// limit. A page that shows one string of 60 MiB (RunLength, about 1 MB in
+/// the file) passes pdf_oxide 0.3.82's decompression limit, but the records
+/// the reader keeps for its characters do not fit: refused at the heap
+/// limit, with the memory watchdog far above it, in words.
 #[tokio::test]
 async fn the_agentic_child_refuses_a_bomb_at_its_heap_limit() {
-    let mut data = Vec::with_capacity(24 << 20);
-    for _ in 0..(12 << 20) {
-        data.extend_from_slice(&[129, 0]);
+    let mut data = Vec::new();
+    for literal in [b"BT /Fa 1 Tf 72 720 Td (".as_slice(), b") Tj ET"] {
+        data.push(literal.len() as u8 - 1);
+        data.extend_from_slice(literal);
+        if data.len() < 100 {
+            for _ in 0..60 * 8192 {
+                data.extend_from_slice(&[129, b'a']);
+            }
+        }
     }
     data.push(128);
     let mut pdf = b"%PDF-1.4\n".to_vec();
@@ -250,7 +257,7 @@ async fn the_agentic_child_refuses_a_bomb_at_its_heap_limit() {
     let objs: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents 4 0 R >>".to_vec(),
         stream,
     ];
     for (i, body) in objs.iter().enumerate() {
