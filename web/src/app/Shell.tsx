@@ -80,18 +80,22 @@ function Sidebar({ org, route, navigate }: { org: OrgDto; route: AppRoute; navig
   );
 }
 
-function Toolbar({ company, route }: { company: string; route: AppRoute }) {
+/** DESIGN "Toolbar": the company's name, the meter, the breadcrumb, then the actions at the end. */
+function Toolbar({ company, route, meter, actions }: { company: string; route: AppRoute; meter: ReactNode; actions: ReactNode }) {
   return (
     <header className="toolbar" data-slot="toolbar">
       <span className="company-name" data-slot="company-name">
         {company}
       </span>
+      {meter}
       <nav aria-label="Breadcrumb">
         <ol className="breadcrumb">
           <li aria-current="page">{route.label}</li>
         </ol>
       </nav>
-      <div className="toolbar-actions" data-slot="toolbar-actions" />
+      <div className="toolbar-actions" data-slot="toolbar-actions">
+        {actions}
+      </div>
     </header>
   );
 }
@@ -105,12 +109,16 @@ export interface ShellProps {
   route: AppRoute;
   /** Story 5.20: moves to a route inside the page. */
   navigate(path: string): void;
-  /** Story 5.3: the changed-on-disk banner, under the hold banner. */
+  /** Story 5.6: the toolbar's cost meter and Offline pill, after the company's name. */
+  meter?: ReactNode;
+  /** Story 5.6: Stop everything, at the toolbar's end. */
+  actions?: ReactNode;
+  /** Under the hold banner: Stop everything's (5.6), then the changed-on-disk one (5.3). */
   banner?: ReactNode;
   children: ReactNode;
 }
 
-export function Shell({ org, hold, updateWaits, route, navigate, banner, children }: ShellProps) {
+export function Shell({ org, hold, updateWaits, route, navigate, meter, actions, banner, children }: ShellProps) {
   return (
     <div className="app">
       <a className="skip-link" href="#main">
@@ -118,7 +126,7 @@ export function Shell({ org, hold, updateWaits, route, navigate, banner, childre
       </a>
       <Sidebar org={org} route={route} navigate={navigate} />
       <div className="main-column">
-        <Toolbar company={org.company} route={route} />
+        <Toolbar company={org.company} route={route} meter={meter} actions={actions} />
         <div className="hold-banner" data-slot="hold-banner">
           {showBanner(hold.kind !== "clear", route.path) && (
             <HoldBanner hold={hold} updateWaits={updateWaits} navigate={navigate} />

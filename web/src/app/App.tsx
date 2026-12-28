@@ -34,11 +34,14 @@ import {
 } from "../confirm/confirm";
 import { WideningDialog } from "../confirm/WideningDialog";
 import type { UntrustedTextDto } from "../api/generated/UntrustedTextDto";
+import { CostMeter, useSpending } from "../costs/CostMeter";
+import { useOffline } from "../org/network";
 import type { OpenTarget } from "../pages/OrgPage";
 import { DirectionSheet } from "../sheet/DirectionSheet";
 import { EditsStore, inTextField, shortcutOf } from "../sheet/edits";
 import { SeatSheet } from "../sheet/SeatSheet";
 import { UndoToast } from "../sheet/UndoToast";
+import { StopBanner, StopButton, StopDialogs, StopToast, useStop } from "../stop/StopEverything";
 import type { Held, Lost } from "../update/ConfigUpdatePage";
 import { readUpdate, type Trouble } from "../update/update";
 import type { ConfigUpdateDto } from "../api/generated/ConfigUpdateDto";
@@ -162,6 +165,17 @@ function Ready({
   const [confirming, setConfirming] = useState(false);
   const [dialogRefusal, setDialogRefusal] = useState<ConfirmRefusal | null>(null);
   const lastRevision = useRef(snap.revision);
+  // Story 5.6: the week's spend, what runs, and Stop everything.
+  const spending = useSpending(api, bus, snap.revision);
+  const stop = useStop(api, spending.stop, spending.stopRead, spending.readStop);
+  const offline = useOffline();
+  const [toCosts, setToCosts] = useState(false);
+  const onAtCosts = useCallback(() => setToCosts(false), []);
+  const openCosts = () => {
+    setToCosts(true);
+    navigate("/models");
+  };
+  const { refresh } = spending;
 
   const readOutside = useCallback(async () => {
     const answer = await api.get<OutsideDto>("/api/v1/config/outside");
@@ -173,7 +187,12 @@ function Ready({
   // The page asks again every few seconds and when the window is looked at,
   // and then reads the org too: a goal or note may have ended meanwhile (5.8).
   useEffect(() => {
-    const timer = setInterval(() => void readOutside(), OUTSIDE_POLL_MS);
+    const timer = setInterval(() => {
+      void readOutside();
+      // A stop or a release from the terminal sends no event of its own, nor
+      // does a new week; and a figure that could not be read comes back.
+      refresh();
+    }, OUTSIDE_POLL_MS);
     const onFocus = () => {
       void readOutside();
       void readOrg();
@@ -183,7 +202,7 @@ function Ready({
       clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [readOutside, readOrg]);
+  }, [readOutside, readOrg, refresh]);
 
   // An undo, a redo, a Reload or a saved goal or note moved the config: ask again.
   useEffect(() => {
@@ -300,16 +319,26 @@ function Ready({
       updateWaits={update !== null && lost === null}
       route={route}
       navigate={navigate}
+      meter={
+        <>
+          <CostMeter spending={spending} onOpen={openCosts} />
+          {offline && <span className="offline-pill">Offline</span>}
+        </>
+      }
+      actions={<StopButton stop={stop} />}
       banner={
-        // Story 5.33: files that wait for their update are not broken ones,
-        // nor known to be while a held project's files cannot be read.
-        <ConfigBanner
-          outside={hold.kind === "held" && (update !== null || unread) ? null : outside}
-          conflicts={snap.conflicts}
-          busy={busy}
-          refusal={refusal}
-          onReload={() => void reload()}
-        />
+        <>
+          <StopBanner stop={stop} />
+          {/* Story 5.33: files that wait for their update are not broken ones,
+              nor known to be while a held project's files cannot be read. */}
+          <ConfigBanner
+            outside={hold.kind === "held" && (update !== null || unread) ? null : outside}
+            conflicts={snap.conflicts}
+            busy={busy}
+            refusal={refusal}
+            onReload={() => void reload()}
+          />
+        </>
       }
     >
       {route.render({
@@ -339,6 +368,9 @@ function Ready({
           if (written || held.update === null) setOutside(null);
           onRead(held, words, written, failed);
         },
+        budgets: spending.budgets,
+        toCosts,
+        onAtCosts,
       })}
       {showSheet?.kind === "seat" && (
         <SeatSheet
@@ -363,6 +395,8 @@ function Ready({
         />
       )}
       <UndoToast edits={edits} />
+      <StopToast stop={stop} />
+      <StopDialogs stop={stop} waiter={waiter} />
       {review !== null && (
         <WideningDialog
           open

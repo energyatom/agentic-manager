@@ -20,6 +20,9 @@ mod support;
 #[path = "support/budget.rs"]
 mod budget;
 
+#[path = "support/budget_ask.rs"]
+mod budget_ask;
+
 #[path = "support/server.rs"]
 mod server;
 
@@ -125,6 +128,52 @@ fn crossing_eighty_percent_raises_one_budget_alert_notice() {
     spend_to_eighty(&r, NEXT_WEEK);
     assert_eq!(budget_notices(&r.db).len(), 2);
     assert_eq!(r.reader().budget_alerts().unwrap().len(), 2);
+}
+
+/// Story 5.6 (DR-328; owner, 2026-12-13 and the approved table of
+/// 2026-12-21): after a Raise once in the same period, passing 80% of the
+/// raised cap raises one more alert and notice, naming the raised cap, and
+/// no third; a lower cap later in the period never alerts again.
+#[test]
+fn eighty_percent_of_a_raised_cap_raises_its_own_notice_once() {
+    let r = rig();
+    let run = r.run("wf", "manual", &["work"]);
+    let step = r.begin(&run, "work", "seat-a");
+    let spend = |n: u32| {
+        for _ in 0..n {
+            let call = r.reserve(&step, R, WEEK, seat_week()).unwrap();
+            r.settle(&call, None);
+        }
+    };
+    spend(10);
+    assert_eq!(budget_notices(&r.db).len(), 1);
+    let (breach, _) = budget::breach_of(r.reserve(&step, R, WEEK, seat_week()));
+    let item = r.pause_at(&run, &step, breach);
+    r.raise(&item, 2 * CAP).unwrap();
+
+    spend(5);
+    assert_eq!(budget_notices(&r.db).len(), 1, "75% of the raised cap");
+    spend(1);
+    let notices = budget_notices(&r.db);
+    assert_eq!(notices.len(), 2, "80% of the raised cap");
+    let words: Vec<String> = notices.iter().map(|n| n.body.clone()).collect();
+    assert!(
+        words
+            .iter()
+            .any(|w| w.contains("is EUR 2,") && w.contains("EUR 1.6 ")),
+        "{words:#?}"
+    );
+    let caps: Vec<i64> = r
+        .reader()
+        .budget_alerts()
+        .unwrap()
+        .iter()
+        .map(|a| a.cap_micro)
+        .collect();
+    assert_eq!(caps, [CAP, 2 * CAP]);
+
+    spend(3);
+    assert_eq!(budget_notices(&r.db).len(), 2, "once for this cap");
 }
 
 /// A refused reservation (a breach) raises no notice; the alert row and

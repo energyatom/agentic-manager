@@ -1,0 +1,189 @@
+/* Story 5.6: the toolbar's cost meter and Offline pill (DESIGN `cost-meter`)
+   and Models & Costs › Costs. Tokens only. */
+.cost-meter,
+.offline-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: var(--hit-target-min);
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font: var(--weight-regular) var(--callout-size) / var(--callout-line) var(--font-text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cost-meter {
+  padding-left: var(--space-1);
+  cursor: pointer;
+}
+
+.cost-meter strong {
+  font-weight: var(--weight-semibold);
+}
+
+.cost-meter[data-kind="rest"] strong {
+  color: var(--ink);
+}
+
+.cost-meter[data-kind="rest"][data-running="true"] .cost-ring-used {
+  stroke: var(--accent);
+}
+
+.cost-meter[data-kind="amber"] {
+  background: var(--warn-fill);
+  color: var(--warn);
+}
+
+.cost-meter[data-kind="stopped"] {
+  background: var(--err-fill);
+  color: var(--err);
+}
+
+.cost-ring {
+  width: var(--icon-box);
+  height: var(--icon-box);
+  fill: none;
+  stroke-width: var(--focus-ring-width);
+  transform: rotate(-90deg);
+}
+
+.cost-ring-track {
+  stroke: var(--hairline);
+}
+
+.cost-ring-used {
+  stroke: currentColor;
+}
+
+.costs {
+  margin-top: var(--space-8);
+}
+
+.costs-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.costs-head > h2 {
+  margin-right: auto;
+}
+
+.costs-ask {
+  margin-top: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--err-fill);
+  color: var(--err);
+}
+
+.costs-ask p,
+.costs-ask-title {
+  margin: 0;
+  font: var(--weight-regular) var(--body-size) / var(--body-line) var(--font-text);
+  overflow-wrap: anywhere;
+}
+
+.costs-ask .costs-ask-title {
+  font-weight: var(--weight-semibold);
+}
+
+.costs-cards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--grid-gap);
+  margin-top: var(--space-4);
+}
+
+.costs-card {
+  display: flex;
+  flex-direction: column;
+  min-width: var(--seat-card-width);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-raised);
+}
+
+.costs-card-label,
+.costs-card-note,
+.costs-note,
+.costs-here {
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+}
+
+.costs-card-figure {
+  font: var(--weight-semibold) var(--display-size) / var(--display-line) var(--font-display);
+  font-variant-numeric: tabular-nums;
+}
+
+.costs-note {
+  margin: var(--space-2) 0 0;
+}
+
+.costs-scroll {
+  margin-top: var(--space-4);
+  overflow-x: auto;
+}
+
+.costs-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--surface);
+  font-variant-numeric: tabular-nums;
+}
+
+.costs-table caption {
+  padding-bottom: var(--space-2);
+  text-align: left;
+  font-weight: var(--weight-semibold);
+}
+
+.costs-table th,
+.costs-table td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.costs-table th:first-child {
+  text-align: left;
+}
+
+.costs-table thead th {
+  color: var(--ink-2);
+  font: var(--weight-medium) var(--caption-size) / var(--caption-line) var(--font-text);
+}
+
+.costs-table tbody th {
+  font-weight: var(--weight-medium);
+}
+
+.costs-used {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.costs-bar {
+  display: inline-block;
+  width: var(--space-10);
+  height: var(--space-1);
+  overflow: hidden;
+  border-radius: var(--radius-full);
+  background: var(--hairline);
+}
+
+.costs-bar-used {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}

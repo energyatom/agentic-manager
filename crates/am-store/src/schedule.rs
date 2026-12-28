@@ -292,6 +292,24 @@ pub(crate) fn remove(
     Ok(entries)
 }
 
+/// The queued runs [`drop_queued`] cancels: `trigger_id`'s catch-up runs
+/// and (story 4.15, Q7) an event trigger's.
+pub(crate) fn queued_of(
+    conn: &rusqlite::Connection,
+    trigger_id: &str,
+) -> Result<Vec<String>, StoreError> {
+    let mut st = conn.prepare(
+        "SELECT r.id FROM fires f JOIN runs r ON r.id = f.run_id
+         WHERE f.trigger_id = ?1 AND r.status = 'queued' AND r.origin = ?2
+         ORDER BY f.id",
+    )?;
+    let mut queued: Vec<String> = st
+        .query_map(params![trigger_id, ORIGIN_CATCH_UP], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    queued.extend(crate::chains::queued_runs_of(conn, trigger_id)?);
+    Ok(queued)
+}
+
 /// Story 4.5: a paused trigger never catches up, so the catch-up runs of
 /// `trigger_id` still waiting in the queue are cancelled (never started,
 /// nothing spent). Every pause and the removal of a schedule call it.
@@ -300,19 +318,8 @@ pub(crate) fn drop_queued(
     trigger_id: &str,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
-    let mut queued: Vec<String> = {
-        let mut st = tx.prepare(
-            "SELECT r.id FROM fires f JOIN runs r ON r.id = f.run_id
-             WHERE f.trigger_id = ?1 AND r.status = 'queued' AND r.origin = ?2
-             ORDER BY f.id",
-        )?;
-        st.query_map(params![trigger_id, ORIGIN_CATCH_UP], |r| r.get(0))?
-            .collect::<Result<_, _>>()?
-    };
-    // Story 4.15 (Q7): an event trigger's queued runs too.
-    queued.extend(crate::chains::queued_runs_of(tx, trigger_id)?);
     let mut entries = Vec::new();
-    for run_id in queued {
+    for run_id in queued_of(tx, trigger_id)? {
         tx.execute(
             "UPDATE runs SET status = 'cancelled', updated_at = ?2, finished_at = ?2 WHERE id = ?1 AND status = 'queued'",
             params![run_id, now],

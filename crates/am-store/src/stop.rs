@@ -23,10 +23,10 @@
 //!   (AD-25).
 
 use am_domain::Actor;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
-use crate::{Entry, StoreError};
+use crate::{Entry, Reader, StoreError};
 
 /// The call in flight when a stop lands (plan D3): its id, the usage its
 /// provider reported with the cancelled outcome, and whether the engine
@@ -290,8 +290,8 @@ pub(crate) fn stop_run(
 /// on it waits for the engine's apply. Review round 1, item 16: a producer
 /// `waiting_review` waits for a person only when its reviewer is one (as
 /// resume.rs reads it); an AI review is running or interrupted.
-fn waits(tx: &Transaction, run_id: &str) -> Result<bool, StoreError> {
-    Ok(tx.query_row(
+fn waits(conn: &Connection, run_id: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
         &format!(
             "SELECT EXISTS (SELECT 1 FROM step_runs s WHERE s.run_id = ?1 AND (s.status = 'waiting_human'
                 OR (s.status = 'waiting_review' AND EXISTS (SELECT 1 FROM run_hand_offs h
@@ -307,6 +307,21 @@ fn waits(tx: &Transaction, run_id: &str) -> Result<bool, StoreError> {
         params![run_id],
         |r| r.get(0),
     )?)
+}
+
+impl Reader {
+    /// Story 5.6 (DR-248): the ids of the unfinished runs that wait for a
+    /// person, oldest first, by the rule a stop audits `was: waiting` with.
+    /// A run some process still drives in another branch may be among them.
+    pub fn waiting_runs(&self) -> Result<Vec<String>, StoreError> {
+        let mut waiting = Vec::new();
+        for run in self.unfinished_runs()? {
+            if run.status != "queued" && waits(&self.conn, &run.id)? {
+                waiting.push(run.id);
+            }
+        }
+        Ok(waiting)
+    }
 }
 
 /// Story 3.14 (D14): a fan-in Question a person answered and the engine

@@ -29,6 +29,8 @@ export interface OpenTarget {
 export interface OrgPageProps {
   org: OrgDto;
   live: LiveState;
+  /** Story 5.6: the seats whose calls wait for the network, by id. */
+  waiting?: ReadonlySet<string> | undefined;
   budgets: BudgetsDto | null;
   /** Story 5.8: the open Inbox items the hats count; null until they were read. */
   items?: OpenItems | null;
@@ -93,7 +95,7 @@ function modelWords(seat: SeatDto): string {
   return seat.account === null ? seat.model : `${seat.model} on ${seat.account}`;
 }
 
-export function OrgPage({ org, live, budgets, items = null, storage = pageStorage(), onOpen }: OrgPageProps) {
+export function OrgPage({ org, live, waiting, budgets, items = null, storage = pageStorage(), onOpen }: OrgPageProps) {
   const [expanded, setExpanded] = useState<Set<string>>(() => readExpanded(storage, org));
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -303,11 +305,11 @@ export function OrgPage({ org, live, budgets, items = null, storage = pageStorag
         return [s.name, s.role, "you", n.hat?.name, fact].filter((part) => part != null).join(", ");
       }
       const spend = moneyWords(seatSpend(budgets, s.id));
-      return `${s.name}, ${s.role}, ${modelWords(s)}, ${seatStatus(s, live).words}, ${spend} this week`;
+      return `${s.name}, ${s.role}, ${modelWords(s)}, ${seatStatus(s, live, waiting).words}, ${spend} this week`;
     }
     const team = n.team!;
     const seats = seatsOf.get(team.id) ?? [];
-    const status = teamStatus(seats, live);
+    const status = teamStatus(seats, live, waiting);
     const guidance = n.note === null ? "" : `, ${withDays(`${n.note.label}: ${n.note.text}`, n.note)}`;
     if (seats.length === 0) return `${team.name}, ${status.words}${guidance}`;
     const you = seats.filter((s) => s.human).length;
@@ -319,7 +321,7 @@ export function OrgPage({ org, live, budgets, items = null, storage = pageStorag
   const card = (n: ChartNode): ReactNode => {
     if (n.kind === "seat") {
       const s = n.seat!;
-      const status = seatStatus(s, live);
+      const status = seatStatus(s, live, waiting);
       const fact = n.hat === null ? null : hatFact(n.hat, org, items);
       return (
         <div className={`node-card seat-card${s.human ? " seat-card-human" : ""}`}>
@@ -369,7 +371,7 @@ export function OrgPage({ org, live, budgets, items = null, storage = pageStorag
     }
     const team = n.team!;
     const seats = seatsOf.get(team.id) ?? [];
-    const status = teamStatus(seats, live);
+    const status = teamStatus(seats, live, waiting);
     // The glyph that opens or closes a team is drawn by the tree item (CSS), not here.
     const room = seats.length > 0 ? " has-toggle" : "";
     if (n.expanded) {

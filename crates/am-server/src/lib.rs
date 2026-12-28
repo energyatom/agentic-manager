@@ -51,6 +51,7 @@ mod assets;
 mod config_edit;
 mod config_update;
 mod confirm;
+mod costs;
 mod envelope;
 mod events;
 mod fixture;

@@ -3,11 +3,13 @@
 // Page route in crates/am-server/src/routes.rs.
 import type { ReactNode } from "react";
 import type { Api } from "../api/client";
+import type { BudgetsDto } from "../api/generated/BudgetsDto";
 import type { ConfigHoldDto } from "../api/generated/ConfigHoldDto";
 import type { OrgDto } from "../api/generated/OrgDto";
 import type { OutsideDto } from "../api/generated/OutsideDto";
 import type { TokenWaiter } from "../confirm/confirm";
 import type { EventBus } from "../api/events";
+import { Costs } from "../costs/Costs";
 import { AccountsPage } from "../pages/AccountsPage";
 import { HistoryPage } from "../pages/HistoryPage";
 import { HoldPage } from "../pages/HoldPage";
@@ -51,7 +53,13 @@ export interface RouteContext {
   updateSaid: string;
   readAgain: ConfigUpdatePageProps["readAgain"];
   onRead: ConfigUpdatePageProps["onRead"];
+  /** Story 5.6: what the meter last read, and whether it was just pressed. */
+  budgets: BudgetsDto | null;
+  toCosts: boolean;
+  onAtCosts(): void;
 }
+
+const namesOf = (list: Array<{ id: string; name: string }>) => new Map(list.map((one) => [one.id, one.name]));
 
 export interface AppRoute {
   path: string;
@@ -74,13 +82,23 @@ export const ROUTES: AppRoute[] = [
     path: "/models",
     label: "Models & Costs",
     // Read again after a Reload, and when a file changed or was put back.
-    render: ({ api, waiter, edits, outside, refreshHold }) => (
-      <AccountsPage
-        api={api}
-        waiter={waiter}
-        onHold={() => refreshHold()}
-        revision={`${edits.getSnapshot().revision} ${outside?.files.join() ?? ""}`}
-      />
+    // Story 5.6: then Costs.
+    render: ({ api, waiter, edits, outside, refreshHold, org, budgets, toCosts, onAtCosts }) => (
+      <>
+        <AccountsPage
+          api={api}
+          waiter={waiter}
+          onHold={() => refreshHold()}
+          revision={`${edits.getSnapshot().revision} ${outside?.files.join() ?? ""}`}
+        />
+        <Costs
+          api={api}
+          budgets={budgets}
+          names={{ seats: namesOf(org.seats), teams: namesOf(org.teams) }}
+          focus={toCosts}
+          onFocused={onAtCosts}
+        />
+      </>
     ),
   },
   // Story 5.3: Settings, whose first page is History (config changes, Undo, Restore).

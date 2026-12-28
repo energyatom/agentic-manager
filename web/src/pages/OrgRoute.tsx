@@ -3,13 +3,16 @@
 // events socket for step status, and re-reads the budgets when a step or run
 // moves. A read that fails leaves the chart with what it has: idle seats and
 // dashes, never a made-up figure.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ACCOUNTS_PATH } from "../accounts/calls";
 import type { Api } from "../api/client";
 import type { EventBus } from "../api/events";
+import type { AccountsDto } from "../api/generated/AccountsDto";
 import type { BudgetsDto } from "../api/generated/BudgetsDto";
 import type { OrgDto } from "../api/generated/OrgDto";
 import { countOpen, type OpenItems, opensOf } from "../org/hats";
 import { applyEvent, applyRead, EMPTY_LIVE, endRunningBefore, type LiveState } from "../org/live";
+import { cloudSeats, useOffline } from "../org/network";
 import { OrgPage, type OpenTarget } from "./OrgPage";
 
 /** How long after an event the budgets are read again (events come in bursts). */
@@ -113,5 +116,23 @@ export function OrgRoute({ org, api, bus, onOpen }: { org: OrgDto; api: Api; bus
     };
   }, [api, bus, counted]);
 
-  return <OrgPage org={org} live={live} budgets={budgets} items={items} onOpen={onOpen} />;
+  // Story 5.6: which Accounts are on this Mac, read once the browser is offline.
+  const offline = useOffline();
+  const [accounts, setAccounts] = useState<AccountsDto | null>(null);
+  useEffect(() => {
+    if (!offline) return;
+    let open = true;
+    void api.get<AccountsDto>(ACCOUNTS_PATH).then((answer) => {
+      if (open && answer.ok) setAccounts(answer.data);
+    });
+    return () => {
+      open = false;
+    };
+  }, [api, offline]);
+  const waiting = useMemo(
+    () => (offline ? cloudSeats(org.seats, accounts) : undefined),
+    [offline, org.seats, accounts],
+  );
+
+  return <OrgPage org={org} live={live} waiting={waiting} budgets={budgets} items={items} onOpen={onOpen} />;
 }

@@ -4,7 +4,9 @@
 //! - `POST /api/v1/stop` (CLI class: stopping is never widening): the
 //!   persisted global stop flag set as the person, every active schedule
 //!   paused with reason stop, then every run this server drives cancelled
-//!   at its next safe point; the answer says what it stopped.
+//!   at its next safe point, and every run that waits for a person
+//!   cancelled with its Inbox item (story 5.6); the answer says what it
+//!   stopped. `GET` says what that would be, and whether the stop holds.
 //! - `POST /api/v1/stop/release`: only a person's browser session releases
 //!   it. The CLI token is refused in words, with nothing written, as a
 //!   schedule resume is until story 9.6 (owner decision on PR 145, Q5: any
@@ -13,7 +15,7 @@
 //!   release resumes no schedule; each fire missed during the hold is
 //!   skipped and logged.
 
-use am_api::StopDto;
+use am_api::{StopDto, StopStateDto};
 use am_domain::Actor;
 use am_store::Reader;
 use axum::Extension;
@@ -59,50 +61,158 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Response {
     // Story 4.8 (AD-20): an approved external-effect call running now is
     // cancelled too.
     crate::approval::cancel_all(&state);
-    let stopped = match state.run_driver() {
-        Some(driver) => {
-            let driving = u32::try_from(driver.driving().len()).unwrap_or(u32::MAX);
-            driver.cancel_all();
-            driving
-        }
-        None => 0,
+    let driven = driving(&state);
+    if let Some(driver) = state.run_driver() {
+        driver.cancel_all();
+    }
+    let stopped = count(driven.len());
+    let (waiting, complete) = cancel_waiting(&state, None).await;
+    let cancelled = match waiting {
+        0 => String::new(),
+        n => format!(", {} cancelled", plural(n, "waiting run")),
     };
+    if !driven.is_empty() {
+        tokio::spawn(cancel_late_waiting(state.clone(), driven));
+    }
+    let set = set.unwrap_or_else(|e| Err(am_store::StoreError::Invalid(e.to_string())));
     let paused = match set {
-        Ok(Ok(flag)) => flag.map_or(0, |f| f.paused),
-        Ok(Err(e)) => {
+        Ok(flag) => flag.map_or(0, |f| f.paused),
+        Err(e) => {
             tracing::warn!(error = %e, "Stop everything could not be persisted");
             return envelope::error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "stop-not-persisted",
                 &format!(
-                    "The running workflows were stopped ({}), but Stop everything could not be written, so it does not hold across a restart and schedules were not paused.",
+                    "The running workflows were stopped ({}{cancelled}), but Stop everything could not be written, so it does not hold across a restart and schedules were not paused.",
                     plural(stopped, "running workflow")
                 ),
                 Some("Try again, or run `agentic stop` with `agentic serve` stopped."),
             );
         }
-        Err(_) => {
-            return envelope::error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "stop-not-persisted",
-                "The running workflows were stopped, but Stop everything could not be written.",
-                Some("Try again, or run `agentic stop` with `agentic serve` stopped."),
-            );
-        }
+    };
+    if !complete {
+        return envelope::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stop-incomplete",
+            &format!(
+                "Everything is stopped ({}{cancelled}, {} paused), but a run that waits for you could not be cancelled: its Inbox item can still be answered.",
+                plural(stopped, "running workflow"),
+                plural(paused, "schedule")
+            ),
+            Some("Press Stop all again."),
+        );
+    }
+    let cancelled = match waiting {
+        0 => String::new(),
+        n => format!(", cancelled {}", plural(n, "waiting run")),
     };
     redacted::json(
         StatusCode::OK,
         &StopDto {
             held: true,
             stopped_runs: stopped,
+            waiting_runs: waiting,
             paused_schedules: paused,
             words: format!(
-                "Stopped {} and paused {}; nothing starts on its own until Stop everything is released (`agentic stop --release`, or the app's release). A run you start yourself runs, only that run.",
+                "Stopped {}{cancelled} and paused {}; nothing starts on its own until Stop everything is released (`agentic stop --release`, or the app's release). A run you start yourself runs, only that run.",
                 plural(stopped, "running workflow"),
                 plural(paused, "schedule")
             ),
         },
     )
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// The runs this server drives now.
+fn driving(state: &AppState) -> Vec<String> {
+    state.run_driver().map(|d| d.driving()).unwrap_or_default()
+}
+
+/// Story 5.6 (DR-248): the stop of the runs that wait for a person and that
+/// this server does not drive (`am_engine::scheduler::cancel_waiting`);
+/// `only` names the runs to look at (`None`: all). How many were cancelled,
+/// and whether every one was.
+async fn cancel_waiting(state: &AppState, only: Option<Vec<String>>) -> (u32, bool) {
+    let (Some(db), Some(writer)) = (state.project_db(), state.project_writer()) else {
+        return (0, false);
+    };
+    let driven = driving(state);
+    let done = tokio::task::spawn_blocking(move || {
+        let reader = Reader::open(&db)?;
+        am_engine::scheduler::cancel_waiting(&reader, &writer, &owner(), &driven, only.as_deref())
+    })
+    .await;
+    match done {
+        Ok(Ok((cancelled, failed))) => (cancelled, failed == 0),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "the waiting runs could not be read");
+            (0, false)
+        }
+        Err(_) => (0, false),
+    }
+}
+
+/// How often [`cancel_late_waiting`] looks, and how often it tries again.
+const LATE_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+const LATE_TRIES: u32 = 50;
+
+/// A run of `driven` that began to wait for a person just as the stop
+/// landed: the engine leaves it waiting, so it is cancelled here once the
+/// engine let it go, however long that takes. One that cannot be cancelled
+/// is tried again; until it is, `GET /api/v1/stop` counts it as waiting.
+async fn cancel_late_waiting(state: AppState, driven: Vec<String>) {
+    let mut left = driven;
+    let mut tries = 0;
+    while !left.is_empty() {
+        tokio::time::sleep(LATE_LOOK).await;
+        let now = driving(&state);
+        let (still, gone): (Vec<_>, Vec<_>) = left.iter().cloned().partition(|id| now.contains(id));
+        if gone.is_empty() {
+            continue;
+        }
+        let (_, complete) = cancel_waiting(&state, Some(gone)).await;
+        if !complete && tries < LATE_TRIES {
+            tries += 1;
+            continue;
+        }
+        left = still;
+    }
+}
+
+/// `GET /api/v1/stop` (story 5.6, DR-248): whether Stop everything holds,
+/// and what [`stop`] would end now.
+pub(crate) async fn state(State(state): State<AppState>) -> Response {
+    let driven = driving(&state);
+    let approved = count(state.approvals_running().len());
+    let found = crate::runs::read(&state, move |r| {
+        let mut branches = 0;
+        for run in &driven {
+            branches += r
+                .steps(run)?
+                .iter()
+                .filter(|s| s.branch_key.is_some() && s.status == "running")
+                .count();
+        }
+        let waiting = r.waiting_runs()?;
+        Ok(StopStateDto {
+            held: r.global_stop()?.is_some(),
+            running_workflows: count(driven.len()),
+            branches_in_flight: count(branches),
+            waiting_runs: count(waiting.iter().filter(|id| !driven.contains(id)).count()),
+            approved_calls: approved,
+            active_schedules: r.triggers_in(am_store::ACTIVE)?,
+            queued_runs: r.queued_by_active_triggers()?,
+            stopped_schedules: r.triggers_in(am_store::PAUSED_STOP)?,
+        })
+    })
+    .await;
+    match found {
+        Ok(dto) => redacted::json(StatusCode::OK, &dto),
+        Err(refused) => refused(),
+    }
 }
 
 /// `POST /api/v1/stop/release`.
@@ -134,6 +244,7 @@ pub(crate) async fn release(
             &StopDto {
                 held: false,
                 stopped_runs: 0,
+                waiting_runs: 0,
                 paused_schedules: 0,
                 words: format!(
                     "Stop everything released: {} missed during the stop skipped and logged, not caught up; no schedule was resumed.",
