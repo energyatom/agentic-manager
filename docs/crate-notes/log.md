@@ -85,17 +85,16 @@ A wider set, those 51 and 168 more PDFs that macOS ships (219):
 | | 0.3.78 | 0.3.82 |
 |---|---|---|
 | text, unmarked | 111 | 118 |
-| text, marked | 94 | 66 |
+| text, marked | 94 | 90 |
 | no text layer | 5 | 5 |
-| refused | 9 | 30 |
+| refused | 9 | 6 |
 
-24 files that 0.3.78 read (21 of them marked) are now refused, all Apple
-regulatory sheets, for two warnings 0.3.78 did not raise: `document` 9080
+0.3.82 raises two warnings on files where 0.3.78 did not: `document` 9080
 "Object N G has no endobj" (21 files; the object is read whole up to the next
 object's header) and `fonts::font_dict` 1220 "TrueType cmap extraction
-failed" (3 files; their text is there all the same). Both are unlisted, so
-they refuse; whether they should mark instead is an owner question in story
-5.35's PR. 3 files 0.3.78 refused are now read.
+failed" (3 files). Unlisted, they refused 24 Apple regulatory sheets that
+0.3.78 read. They mark instead (owner, 2026-12-28), and the 24 give every
+character 0.3.78 gave. No file 0.3.78 read is refused; 3 it refused are read.
 
 ## Do not
 

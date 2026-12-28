@@ -30,10 +30,11 @@
 //! read ([`Refusal::ReaderWarningsNotWatched`]). Still silent: a loss
 //! pdf_oxide neither returns nor reports (docs/crate-notes/pdf_oxide.md).
 //!
-//! The marks (DR-351; owner, 2026-12-14). A warning that one character
-//! code could not be decoded, that a font has no character map, or that a
-//! dictionary was read as an empty stream where a stream was expected,
-//! does not refuse: the text is kept and the extract is marked
+//! The marks (DR-351; owner, 2026-12-14 and 2026-12-28). A warning that one
+//! character code could not be decoded, that a font has no character map or
+//! one that cannot be read, that a dictionary was read as an empty stream
+//! where a stream was expected, or that an object has no end marker, does
+//! not refuse: the text is kept and the extract is marked
 //! ([`crate::TextMarks`]), at whatever point it was raised. Only those
 //! listed mark; every other warning still refuses as above, and a page that
 //! gave no text is still named.

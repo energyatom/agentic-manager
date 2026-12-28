@@ -18,7 +18,7 @@ context:
   - '{project-root}/docs/crate-notes/pdf_oxide.md'
 warnings: []
 deferred: []
-source_seal: dd277f6315bc98ce09b12b8d3684ebe0382b47dcc58f77e1979f361682ec49df
+source_seal: 1446b1bb2c64ba5651900a7deb5eed667f41aae7039ab702cbc79d068065af43
 ---
 
 <intent-contract>
@@ -81,7 +81,7 @@ Text of each file from the committed code on 0.3.78 against this code on 0.3.82.
 | refused | 1 | 1 | 9 | 30 |
 
 - The 51 are the set of `docs/crate-notes/log.md`; the 219 add the other PDFs macOS ships.
-- 24 files that were read are now refused, none of them among the 51, for two log warnings 0.3.78 did not raise: "Object N G has no endobj" (21) and "TrueType cmap extraction failed" (3). Whether these should mark instead is the owner's decision.
+- 24 files that were read are now refused, none of them among the 51, for two log warnings 0.3.78 did not raise on them: "Object N G has no endobj" (21) and "TrueType cmap extraction failed" (3). Whether these should mark instead is the owner's decision.
 - 3 files that were refused are now read.
 - The four licences that lost their mark lost no characters: 0.3.78 decoded already decoded UTF-8 text again (Chinese), or probed an encoding dictionary as a stream (Hindi).
 - An earlier comparison in this story's scratch notes took 0.3.82 with the old line numbers for 0.3.78 and gave 95 refusals. It was wrong and is not used here.
@@ -217,6 +217,48 @@ shared stream: 28.447737833s
 
 It allowed two endings. On the builder's Mac the 2 GiB memory watch counted freed blocks and stopped the file after 2 seconds; the CI Mac did not count that far, read all 40 pages, and passed the test's 25 second bound. With the watch moved out of the way the full read shows here too (11.9 s). Now the watch cannot end these tests, the only right answer is "no text layer", and the file has 12 pages: still 720 MiB together, over the 512 MiB heap limit, so a reader that kept the pages would be refused. The heap limit, the 25 second bound and the source are unchanged. The Linux job of that run died of a full runner disk while building; no test ran.
 
+### Reopened for the owner's answers (2026-12-28)
+
+The owner answered the open questions: the two newly reported warnings and the noncharacter code mark the text instead of refusing the file, and no file that 0.3.78 accepted may be newly refused. The stray `ET` loss and the odd forms are registered by Sofia and are not part of this story. No new mark or wording: `document` 9080 (no `endobj`) uses "part of the file may not have been read", `fonts::font_dict` 1220 (character table of an embedded font) "text may be inaccurate (font has no character map)" and "some characters couldn't be decoded" (the second after the review below), and `fonts::unicode_decode` 79 "some characters couldn't be decoded".
+
+Red run, before the change under `crates/am-extract/src`:
+
+```
+FAIL [   0.014s] (1/4) am-extract pdf_log::tests::the_three_warnings_new_in_0_3_82_mark_and_their_neighbours_refuse
+  left: (1, 0, 0, 0)
+ right: (0, 1, 0, 0)
+FAIL [   0.699s] (2/4) am-e2e::rule_14_page_check a_font_whose_character_table_fails_keeps_the_text_and_marks_it
+no character table: not kept and marked: Err(DocumentNotReadWhole)
+FAIL [   0.699s] (3/4) am-e2e::rule_14_page_check an_object_without_its_end_keeps_the_text_and_marks_it
+no endobj: not kept and marked: Err(DocumentNotReadWhole)
+Summary [   0.714s] 4 tests run: 1 passed, 3 failed, 1593 skipped
+```
+
+The one that passed, a PDF with a noncharacter code, was already marked through a structured warning. No hand-built PDF reaches line 79, so only the unit test proves it, as for line 71.
+
+After it: 167 extraction tests pass. The 219 ordinary PDFs give 118 text, 90 marked, 5 no text layer, 6 refused; the 6 were refused by 0.3.78 too, and the 24 files now marked give every character 0.3.78 gave. The 51 are unchanged. The 143 inputs: no panic; 99 `DocumentNotReadWhole`, 21 `PageNotDecoded`, 18 `Unreadable`, 4 `PageNotReadWhole`, 1 no text layer.
+
+Verify only (same reviewer), on this change:
+
+- Medium, fixed: `font_dict` 1220 can also lose text (a control code shown in such a font reads as nothing, with no other warning), but the mark said only "may be inaccurate". It now sets both marks. Red run, before the fix:
+
+```
+FAIL [   0.051s] (1/4) am-extract pdf_log::tests::the_three_warnings_of_story_5_35_mark_and_their_neighbours_refuse
+  left: (0, 1, 1, 0)
+ right: (0, 2, 1, 0)
+FAIL [   0.810s] (4/4) am-e2e::rule_14_page_check a_font_whose_character_table_fails_keeps_the_text_and_marks_it
+assertion `left == right` failed: letters
+  left: TextMarks { chars_missing: false, no_char_map: true, part_unread: false }
+ right: TextMarks { chars_missing: true, no_char_map: true, part_unread: false }
+```
+
+- Low, fixed: 1220 is not new in 0.3.82. 0.3.78 had it at line 390, where it refused; a file on which 0.3.78 reached it is now marked. The notes, comments and a test name said otherwise.
+- Closed: the line numbers, and `document` 9080 lets no other loss through. A new test keeps that true: an object cut inside its dictionary is still refused.
+
+After it: 168 extraction tests pass. The 219 and the 143 were run again: the same counts, and 3 of the 219 now carry both marks.
+
+Second pass on these fixes: all closed but one. The first cut-object test also lost the page count, so it would have stayed green if the reader began to accept an open dictionary. It now cuts only the closing marks of the page object. It passed as soon as it was written: it guards what 0.3.82 does today and has no red run. Four wording lows fixed.
+
 ## Auto Run Result
 
 **Summary:** `pdf_oxide` goes from 0.3.78 to 0.3.82, which fixes the one bug behind all 143 crashes, and `jiff` from 1.0.0 to 1.1.1 with it. The reader's warnings are mapped again, its structured warnings are heard as well, it reads on one thread, and text it would now leave out silently (clipped, or in a layer that is off) is kept or refuses the file.
@@ -227,7 +269,7 @@ It allowed two endings. On the builder's Mac the 2 GiB memory watch counted free
 - Tests: `rule_14_pdf_crash_inputs.rs` and `rule_14_long_pdfs.rs` (new) with `support/wrapped_headers.rs` (new); cases in `rule_14_page_check.rs`; `rule_14_heap_cap.rs`, `rule_14_extract_caps.rs`, `sandbox_extract_parses.rs`, `support/extract.rs` and `am-app`'s `extract_cli.rs` for limits that now stop a file sooner.
 - `docs/crate-notes/{pdf_oxide,log,cap,croner}.md` and the fuzzing line of `docs/release-notes/v0.1.0.md`.
 
-**Owner decisions:** the `build.rs` of 0.3.82 is accepted; text under a layer rule that hides it in both readings is accepted as a known silent loss, with a check of our own as a later story due before 11.7. Open, in the PR: whether two newly raised warnings (24 of 219 ordinary files) and the "noncharacter" one should mark instead of refuse, and the older silent losses: odd forms, and a stray `ET` on a page with over 256 KB of contents.
+**Owner decisions:** the `build.rs` of 0.3.82 is accepted; text under a layer rule that hides it in both readings is accepted as a known silent loss, with a check of our own as a later story due before 11.7. Two warnings 0.3.82 raises on 24 of 219 ordinary files, and the "noncharacter" one, mark instead of refusing. The older silent losses (odd forms, and a stray `ET` on a page with over 256 KB of contents) are registered, the second as a must-close story before 11.7. None is open.
 
 **For others:** Winston has the two Stack rows; Sofia has the register rows and the DR-490 note.
 
@@ -237,3 +279,4 @@ It allowed two endings. On the builder's Mac the 2 GiB memory watch counted free
 
 ## Finishes
 - finished 2026-12-28T07:50:52Z, source dd277f6315bc
+- finished 2026-12-28T13:39:56Z, source 1446b1bb2c64

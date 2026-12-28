@@ -286,12 +286,15 @@ pub struct TextMarks {
     /// be decoded".
     pub chars_missing: bool,
     /// A font has no character map (ToUnicode), so its codes were read as
-    /// code points and the text may be wrong. "incomplete: text may be
-    /// inaccurate (font has no character map)".
+    /// code points and the text may be wrong or missing; or the map inside an
+    /// embedded font cannot be read (owner, 2026-12-28), which sets
+    /// `chars_missing` too. "incomplete: text may be inaccurate (font has no
+    /// character map)".
     pub no_char_map: bool,
     /// The reader found a dictionary where it expected a stream and read it
-    /// as an empty stream (owner, 2026-12-14). "incomplete: part of the
-    /// file may not have been read".
+    /// as an empty stream (owner, 2026-12-14), or an object with no end
+    /// marker, read up to the next object (owner, 2026-12-28). "incomplete:
+    /// part of the file may not have been read".
     pub part_unread: bool,
 }
 

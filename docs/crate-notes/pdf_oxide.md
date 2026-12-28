@@ -120,6 +120,10 @@ map)" (both marks can apply). Owner, 2026-12-14, later: "Mark that warning
 "incomplete: part of the file may not have been read" instead of refusing.
 Keep refusing real resource and truncation failures and the corrupt-object
 case, and keep the missing-page check" (a dictionary read as a stream).
+Owner, 2026-12-28 (story 5.35): three more mark, so that no file 0.3.78 read
+is refused for them. Two are new in 0.3.82 (`unicode_decode` 79, `document`
+9080). The third, `font_dict` 1220, was in 0.3.78 at line 390 and refused
+there; 0.3.82 reaches it on ordinary files where 0.3.78 did not.
 
 Log records (`am_extract::pdf_log`) are told apart by static metadata only
 (level Warn, `module_path_static`, `line`, target equal to the module path),
@@ -128,8 +132,11 @@ never by their message:
 | Site in 0.3.82 (0.3.78) | Warning | Class |
 |---|---|---|
 | `fonts::unicode_decode` 71 (194) | a code "is not a valid Unicode code point" ("?" in its place) | missing character |
+| `fonts::unicode_decode` 79 (new) | a code "is a Unicode noncharacter" ("?" in its place) | missing character |
 | `fonts::font_dict` 2620 (1091) | a Type0 font "has no ToUnicode entry!" | no character map |
+| `fonts::font_dict` 1220 (390) | an embedded font's "TrueType cmap extraction failed"; a control code shown in it then reads as nothing | no character map, and missing character |
 | `object` 337 (291) | an object "is a dictionary where a stream is expected; read as an empty stream" | part of the file may not have been read |
+| `document` 9080 (new) | an object "has no endobj"; it is read up to the next object's header | part of the file may not have been read |
 | every other warn, any error | resource, truncation, corrupt object, ... | refuse |
 
 Structured warnings (`am_extract::pdf_warnings`) have no such metadata, so
@@ -150,8 +157,8 @@ end of the message that the file cannot reach. The message is not kept:
 
 On a version bump, re-read these lines and words: a moved line or a changed
 message refuses again (fail closed). `rule_14_page_check`'s mark tests turn
-red for all but `unicode_decode` 71, which no hand-built PDF reaches: only
-the `pdf_log` unit test names it.
+red for all but `unicode_decode` 71 and 79, which no hand-built PDF
+reaches: only the `pdf_log` unit tests name them.
 
 Changed by 0.3.82: a CID that cannot be mapped is no longer logged, only a
 structured warning; and an inline `/Encoding` dictionary is no longer probed

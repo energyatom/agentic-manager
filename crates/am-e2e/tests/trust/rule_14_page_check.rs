@@ -638,6 +638,118 @@ async fn an_inline_encoding_dictionary_reads_whole() {
     assert!(text.contains("Hello world"), "{text}");
 }
 
+// Owner, 2026-12-28 (story 5.35): three more warnings keep the text and mark
+// it, instead of refusing. pdf_oxide 0.3.78 did not have two of them (an
+// object with no end, a noncharacter); it had the third (a font's character
+// table), but did not reach it on the ordinary files where 0.3.82 does.
+
+/// `pdf` with the first `from` in it replaced by `to` and spaces, so that no
+/// offset moves.
+fn overwritten(mut pdf: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
+    let at = pdf
+        .windows(from.len())
+        .position(|w| w == from)
+        .expect("the bytes to overwrite");
+    pdf[at..at + from.len()].fill(b' ');
+    pdf[at..at + to.len()].copy_from_slice(to);
+    pdf
+}
+
+/// A code that Unicode reserves as "not a character" is a lost character.
+/// This PDF raises only the structured warning for it, so it passed before
+/// `fonts::unicode_decode` 79 was listed: like 71 beside it, no hand-built
+/// PDF reaches that line, and only the `pdf_log` unit test names it.
+#[tokio::test]
+async fn a_noncharacter_code_keeps_the_text_and_marks_it() {
+    let got = extract_pdf(type0_pdf(None, "004100420043FDD0")).await;
+    let (text, marks, notice) = kept_and_marked("a noncharacter", got);
+    assert!(text.contains("ABC"), "{text}");
+    assert_eq!(
+        marks,
+        TextMarks {
+            chars_missing: true,
+            no_char_map: true,
+            part_unread: false
+        }
+    );
+    assert!(notice.contains(CHARS_MISSING), "{notice}");
+}
+
+/// `document` 9080: an object with no `endobj` is read up to the next
+/// object's header. Its text is kept, marked as maybe not all of the file.
+#[tokio::test]
+async fn an_object_without_its_end_keeps_the_text_and_marks_it() {
+    let pdf = overwritten(
+        one_page(b"BT /Fa 12 Tf 72 720 Td (Hello world) Tj ET", ""),
+        b"/BaseFont /Helvetica >>\nendobj",
+        b"/BaseFont /Helvetica >>",
+    );
+    let (text, marks, notice) = kept_and_marked("no endobj", extract_pdf(pdf).await);
+    assert!(text.contains("Hello world"), "{text}");
+    assert_eq!(
+        marks,
+        TextMarks {
+            chars_missing: false,
+            no_char_map: false,
+            part_unread: true
+        }
+    );
+    assert_eq!(notice, PART_UNREAD);
+}
+
+/// An object cut short inside its dictionary, with the next object's header
+/// after it, is not an object with only its end missing: the file is refused.
+/// The page object loses only its closing marks, so nothing else would
+/// refuse the file if the reader took the open dictionary as whole.
+#[tokio::test]
+async fn an_object_cut_inside_its_dictionary_is_refused() {
+    let pdf = overwritten(
+        one_page(b"BT /Fa 12 Tf 72 720 Td (Hello world) Tj ET", ""),
+        b"/Contents 5 0 R  >>\nendobj",
+        b"/Contents 5 0 R",
+    );
+    let got = extract_pdf(pdf).await;
+    assert!(matches!(got, Err(Refusal::DocumentNotReadWhole)), "{got:?}");
+}
+
+/// `fonts::font_dict` 1220: the character table inside an embedded TrueType
+/// font cannot be read. The text is kept, marked as maybe inaccurate and as
+/// maybe missing characters: with no table, pdf_oxide may read a code as
+/// itself, and a control code as nothing, so a shown word can be lost.
+#[tokio::test]
+async fn a_font_whose_character_table_fails_keeps_the_text_and_marks_it() {
+    // A font file that lists no tables at all.
+    let no_tables = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (case, shown) in [("letters", "(Hello)"), ("control codes", "<010203>")] {
+        let content =
+            format!("BT /Fb 12 Tf 72 720 Td (beside) Tj ET BT /Fa 12 Tf 72 600 Td {shown} Tj ET");
+        let pdf = extract::pdf_of(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 4 0 R /Fb 8 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Plain /FirstChar 32 /LastChar 33 /Widths [500 500] /FontDescriptor 6 0 R >>".to_vec(),
+            extract::stream_obj("", content.as_bytes()),
+            b"<< /Type /FontDescriptor /FontName /ABCDEF+Plain /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>".to_vec(),
+            extract::stream_obj("/Length1 12", &no_tables),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ]);
+        let (text, marks, notice) = kept_and_marked(case, extract_pdf(pdf).await);
+        assert!(text.contains("beside"), "{case}: {text}");
+        assert_eq!(text.contains("Hello"), case == "letters", "{case}: {text}");
+        assert_eq!(
+            marks,
+            TextMarks {
+                chars_missing: true,
+                no_char_map: true,
+                part_unread: false
+            },
+            "{case}"
+        );
+        assert!(notice.contains(CHARS_MISSING), "{case}: {notice}");
+        assert!(notice.contains(NO_CHAR_MAP), "{case}: {notice}");
+    }
+}
+
 /// A one-page PDF whose content stream is `content`, with `page` added to
 /// the page's dictionary (font `Fa` in scope).
 fn one_page(content: &[u8], page: &str) -> Vec<u8> {

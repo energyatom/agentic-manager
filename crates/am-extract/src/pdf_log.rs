@@ -19,12 +19,15 @@
 //! - [`chars_missing`]: a warning from one of [`CHARS_MISSING_SITES`], the
 //!   pdf_oxide 0.3.82 call sites that say one character code could not be
 //!   turned into a character (a "?" put in its place);
-//! - [`no_char_map`]: a warning from [`NO_CHAR_MAP_SITE`], a Type0 font with
-//!   no ToUnicode map (pdf_oxide then reads each code as a code point, so
-//!   the text may be wrong, not only short);
-//! - [`part_unread`]: a warning from [`DICT_AS_STREAM_SITE`], a dictionary
-//!   found where a stream was expected and read as an empty stream (a page's
-//!   `/Contents` that is a dictionary; what it held may not have been read);
+//! - [`no_char_map`]: a warning from one of [`NO_CHAR_MAP_SITES`], a Type0
+//!   font with no ToUnicode map (pdf_oxide then reads each code as a code
+//!   point, so the text may be wrong, not only short) or an embedded font
+//!   whose character table cannot be read ([`FONT_TABLE_SITE`], which moves
+//!   [`chars_missing`] as well);
+//! - [`part_unread`]: a warning from one of [`PART_UNREAD_SITES`], a
+//!   dictionary found where a stream was expected and read as an empty stream
+//!   (a page's `/Contents` that is a dictionary; what it held may not have
+//!   been read) or an object with no `endobj`, read up to the next object;
 //! - [`refusing`]: every other warn or error record, from pdf_oxide or, more
 //!   conservatively, any other crate (in the child only the parsers run).
 //!
@@ -36,9 +39,10 @@
 //! counts move. A record missing any of these, an `error!`, another line
 //! of the same module, or a target set apart from the module path refuses.
 //! The lines are pdf_oxide 0.3.82's: a version that moves them makes those
-//! warnings refuse again (fail closed); for font_dict 2620 and object 337
-//! the trust tests in `rule_14_page_check` turn red, which forces a re-read
-//! (docs/crate-notes/pdf_oxide.md; no test PDF reaches unicode_decode 71).
+//! warnings refuse again (fail closed); for font_dict 2620 and 1220, object
+//! 337 and document 9080 the trust tests in `rule_14_page_check` turn red,
+//! which forces a re-read (docs/crate-notes/pdf_oxide.md; no test PDF
+//! reaches unicode_decode 71 or 79).
 //!
 //! `crate::pdf` reads the counts around the document's opening and around
 //! each page and refuses the file when the refusing count moved, naming
@@ -61,28 +65,43 @@ use log::{Level, LevelFilter, Log, Metadata, Record};
 /// into a character (module path, line of the `log::warn!`):
 /// `fonts::unicode_decode` 71, "Character code ... is not a valid Unicode
 /// code point" (a "?" takes its place). Owner, 2026-12-14: keep the text,
-/// marked. The other such loss, a CID with no Unicode value, is no longer
-/// logged: [`crate::pdf_warnings`] hears it.
-pub(crate) const CHARS_MISSING_SITES: &[(&str, u32)] = &[("pdf_oxide::fonts::unicode_decode", 71)];
+/// marked. And 79, "Character code ... is a Unicode noncharacter" (a "?"
+/// too; owner, 2026-12-28: mark). The other such loss, a CID with no Unicode
+/// value, is no longer logged: [`crate::pdf_warnings`] hears it.
+pub(crate) const CHARS_MISSING_SITES: &[(&str, u32)] = &[
+    ("pdf_oxide::fonts::unicode_decode", 71),
+    ("pdf_oxide::fonts::unicode_decode", 79),
+];
 
-/// pdf_oxide 0.3.82's warning that a Type0 font "has no ToUnicode entry"
-/// (`fonts::font_dict` 2620). Owner, 2026-12-14: keep the text, marked
-/// "text may be inaccurate (font has no character map)".
-pub(crate) const NO_CHAR_MAP_SITE: (&str, u32) = ("pdf_oxide::fonts::font_dict", 2620);
+/// pdf_oxide 0.3.82's warnings that a font's character map is not there:
+/// a Type0 font "has no ToUnicode entry" (`fonts::font_dict` 2620; owner,
+/// 2026-12-14: keep the text, marked "text may be inaccurate (font has no
+/// character map)"), and [`FONT_TABLE_SITE`].
+pub(crate) const NO_CHAR_MAP_SITES: &[(&str, u32)] =
+    &[("pdf_oxide::fonts::font_dict", 2620), FONT_TABLE_SITE];
 
-/// pdf_oxide 0.3.82's warning that an object "is a dictionary where a stream
-/// is expected; read as an empty stream" (`object` 337). Owner, 2026-12-14:
-/// keep the text, marked "incomplete: part of the file may not have been
-/// read".
-pub(crate) const DICT_AS_STREAM_SITE: (&str, u32) = ("pdf_oxide::object", 337);
+/// pdf_oxide 0.3.82's warning that an embedded font's "TrueType cmap
+/// extraction failed" (`fonts::font_dict` 1220; owner, 2026-12-28: mark).
+/// It counts as a missing character too: with no table a code may be read as
+/// itself, and a control code as nothing, with no other warning.
+pub(crate) const FONT_TABLE_SITE: (&str, u32) = ("pdf_oxide::fonts::font_dict", 1220);
+
+/// pdf_oxide 0.3.82's warnings after which part of the file may not have
+/// been read: an object "is a dictionary where a stream is expected; read as
+/// an empty stream" (`object` 337; owner, 2026-12-14: keep the text, marked
+/// "incomplete: part of the file may not have been read"), and an object
+/// that "has no endobj" and was read up to the next object's header
+/// (`document` 9080; owner, 2026-12-28: mark).
+pub(crate) const PART_UNREAD_SITES: &[(&str, u32)] =
+    &[("pdf_oxide::object", 337), ("pdf_oxide::document", 9080)];
 
 /// Warn and error records that refuse, seen since the process started.
 static REFUSING: AtomicU64 = AtomicU64::new(0);
-/// Records from [`CHARS_MISSING_SITES`].
+/// Records from [`CHARS_MISSING_SITES`] and [`FONT_TABLE_SITE`].
 static CHARS_MISSING: AtomicU64 = AtomicU64::new(0);
-/// Records from [`NO_CHAR_MAP_SITE`].
+/// Records from [`NO_CHAR_MAP_SITES`].
 static NO_CHAR_MAP: AtomicU64 = AtomicU64::new(0);
-/// Records from [`DICT_AS_STREAM_SITE`].
+/// Records from [`PART_UNREAD_SITES`].
 static PART_UNREAD: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `set_logger` installed [`WATCH`] (decided once).
@@ -92,25 +111,28 @@ struct Watch;
 
 static WATCH: Watch = Watch;
 
-/// Which count a warn or error record moves, from its static metadata only.
-fn count_for(record: &Record) -> &'static AtomicU64 {
+/// Which counts a warn or error record moves (one, or two for
+/// [`FONT_TABLE_SITE`]), from its static metadata only.
+fn counts_for(record: &Record) -> (&'static AtomicU64, Option<&'static AtomicU64>) {
     if record.level() != Level::Warn {
-        return &REFUSING;
+        return (&REFUSING, None);
     }
     let (Some(module), Some(line)) = (record.module_path_static(), record.line()) else {
-        return &REFUSING;
+        return (&REFUSING, None);
     };
     if record.target() != module {
-        return &REFUSING;
+        return (&REFUSING, None);
     }
-    if CHARS_MISSING_SITES.contains(&(module, line)) {
-        &CHARS_MISSING
-    } else if (module, line) == NO_CHAR_MAP_SITE {
-        &NO_CHAR_MAP
-    } else if (module, line) == DICT_AS_STREAM_SITE {
-        &PART_UNREAD
+    if (module, line) == FONT_TABLE_SITE {
+        (&NO_CHAR_MAP, Some(&CHARS_MISSING))
+    } else if CHARS_MISSING_SITES.contains(&(module, line)) {
+        (&CHARS_MISSING, None)
+    } else if NO_CHAR_MAP_SITES.contains(&(module, line)) {
+        (&NO_CHAR_MAP, None)
+    } else if PART_UNREAD_SITES.contains(&(module, line)) {
+        (&PART_UNREAD, None)
     } else {
-        &REFUSING
+        (&REFUSING, None)
     }
 }
 
@@ -122,7 +144,11 @@ impl Log for Watch {
     fn log(&self, record: &Record) {
         // Never `record.args()`: the message can quote the file.
         if record.level() <= Level::Warn {
-            count_for(record).fetch_add(1, Ordering::SeqCst);
+            let (count, also) = counts_for(record);
+            count.fetch_add(1, Ordering::SeqCst);
+            if let Some(also) = also {
+                also.fetch_add(1, Ordering::SeqCst);
+            }
         }
     }
 
@@ -158,7 +184,7 @@ pub(crate) fn no_char_map() -> u64 {
     NO_CHAR_MAP.load(Ordering::SeqCst)
 }
 
-/// Dictionary-read-as-a-stream warnings seen so far.
+/// Warnings from [`PART_UNREAD_SITES`] seen so far.
 pub(crate) fn part_unread() -> u64 {
     PART_UNREAD.load(Ordering::SeqCst)
 }
@@ -286,6 +312,32 @@ mod tests {
             (refusing(), chars_missing(), no_char_map(), part_unread()),
             (r + 6, c, n, u + 1)
         );
+    }
+
+    /// Owner, 2026-12-28 (story 5.35): three more warnings mark, each at its
+    /// own line; the lines beside them and an error there refuse. A font
+    /// table that cannot be read sets two marks: its text may be wrong, and
+    /// characters may be missing.
+    #[test]
+    fn the_three_warnings_of_story_5_35_mark_and_their_neighbours_refuse() {
+        assert!(watching());
+        let counts = || (refusing(), chars_missing(), no_char_map(), part_unread());
+        let (r, c, n, u) = counts();
+        let decode = "pdf_oxide::fonts::unicode_decode";
+        let font = "pdf_oxide::fonts::font_dict";
+        let document = "pdf_oxide::document";
+        emit_at(Level::Warn, decode, decode, 79);
+        assert_eq!(counts(), (r, c + 1, n, u));
+        emit_at(Level::Warn, font, font, 1220);
+        assert_eq!(counts(), (r, c + 2, n + 1, u));
+        emit_at(Level::Warn, document, document, 9080);
+        assert_eq!(counts(), (r, c + 2, n + 1, u + 1));
+        for (module, line) in [(decode, 79), (font, 1220), (document, 9080)] {
+            emit_at(Level::Warn, module, module, line - 1);
+            emit_at(Level::Warn, module, module, line + 1);
+            emit_at(Level::Error, module, module, line);
+        }
+        assert_eq!(counts(), (r + 9, c + 2, n + 1, u + 1));
     }
 
     /// The counts are the process's: a record from a thread the reader might
