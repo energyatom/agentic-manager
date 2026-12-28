@@ -25,7 +25,11 @@ macOS's tiny zone, so many tiny allocations can use several times their
 count in resident memory. Non-heap memory (thread stacks, mapped files) is
 not counted either. The memory watchdog (`max_child_memory`) bounds
 resident memory; the heap limit bounds requested bytes, before they are
-touched.
+touched. On macOS `ps` goes on counting large freed blocks as resident: 40
+pages sharing one 60 MiB stream hold 64 MiB live throughout (160 MiB at
+most) while resident memory passes 2 GiB (measured 2026-12-28, pdf_oxide
+0.3.82). So the watchdog can refuse a file the heap limit lets pass, never
+the other way round.
 
 A null return from the global allocator makes Rust's infallible paths
 (`Vec`, `Box`, `String` growth) call `handle_alloc_error`, which writes
@@ -75,8 +79,11 @@ instead.
   allocation by any thread is checked until enough is freed to bring it
   back (in effect the rest of a parse), and `allocated()` spins while it is
   wrapped. The extract
-  child runs its parse on one thread (pdf_oxide 0.3.78's text path,
-  calamine, zip, csv and encoding_rs spawn none; pdf_oxide's `parallel`
+  child runs its parse on one thread (calamine, zip, csv and encoding_rs
+  spawn none; pdf_oxide 0.3.82's text path starts threads of its own from
+  256 pages, one for each 128 pages and at most 8, only while it looks for
+  repeated heads and feet, which `am_extract::pdf` turns off with
+  `RunningArtifacts::Off`, story 5.35; pdf_oxide's `parallel`
   feature, the only rayon path we could reach, is off; jpeg-decoder's rayon
   runs only when images are decoded, which the text path does not do,
   rule_14_heap_cap.rs; `ps -M` sampled during 500-page PDF, 64 MiB zip,
@@ -120,7 +127,9 @@ No stable test is possible for this (timing); the numbers are in the PR.
   owner (Stack pin).
 - Do not set a limit anywhere but `am_extract::child::main`, and do not let
   the child start a thread while the limit is set (the concurrency gap
-  above). Do not enable pdf_oxide's `parallel` feature or call any rayon
-  API in the child.
+  above). Do not enable pdf_oxide's `parallel` feature, set its
+  `RunningArtifacts` to anything but `Off`, or call any rayon API in the
+  child. `rule_14_long_pdfs.rs` reads 300 pages and fails if pages are read
+  ahead.
 - Do not call `child::main` with any `Heap` but the binary's
   `#[global_allocator]` (it fails closed if you do).

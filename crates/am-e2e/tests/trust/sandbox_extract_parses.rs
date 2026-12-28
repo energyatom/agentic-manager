@@ -79,14 +79,7 @@ async fn the_heap_limit_still_stops_a_bomb_in_the_sandbox() {
     if skip() {
         return;
     }
-    let lzw = extract::lzw_bomb(400_000);
-    let stream = extract::stream_obj("/Filter /LZWDecode", &lzw);
-    let pdf = extract::pdf_of(&[
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_vec(),
-        stream,
-    ]);
+    let pdf = extract::pdf_long_string(60);
     let linked = Linked::new();
     linked.write("bomb.pdf", &pdf);
     let signed = helper(true);

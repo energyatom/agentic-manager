@@ -35,6 +35,7 @@ pub mod child;
 mod parent;
 mod pdf;
 mod pdf_log;
+mod pdf_warnings;
 mod sheet;
 mod text;
 
@@ -298,6 +299,13 @@ impl TextMarks {
     /// Whether any mark is set.
     pub fn any(&self) -> bool {
         self.chars_missing || self.no_char_map || self.part_unread
+    }
+
+    /// Set every mark `other` sets as well.
+    pub(crate) fn add(&mut self, other: TextMarks) {
+        self.chars_missing |= other.chars_missing;
+        self.no_char_map |= other.no_char_map;
+        self.part_unread |= other.part_unread;
     }
 }
 
