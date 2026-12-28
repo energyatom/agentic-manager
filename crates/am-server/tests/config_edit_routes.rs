@@ -45,6 +45,8 @@ struct Fake {
     calls: Calls,
     /// A refusal every write gives, when set.
     refuse: Mutex<Option<EditRefusalKind>>,
+    /// Story 5.36: History cannot be read, when set.
+    history_fails: Mutex<bool>,
 }
 
 fn who(a: &Actor) -> String {
@@ -174,6 +176,9 @@ impl ConfigEditor for Fake {
         )
     }
     fn history(&self) -> Result<HistoryDto, String> {
+        if *self.history_fails.lock().unwrap() {
+            return Err("the store did not answer".to_string());
+        }
         Ok(HistoryDto {
             entries: vec![entry("e1", "edit")],
         })
@@ -244,6 +249,7 @@ async fn start(with_editor: bool) -> Served {
     let fake = Arc::new(Fake {
         calls: calls.clone(),
         refuse: Mutex::new(None),
+        history_fails: Mutex::new(false),
     });
     let mut builder = AppState::builder(port);
     if with_editor {
@@ -633,4 +639,67 @@ async fn the_history_page_is_served_as_the_app_page_for_a_reload_there() {
     let s = start(false).await;
     let r = send(s.port, "GET", "/settings/history", &[], "").await;
     assert!(r.status == 200 || r.status == 503, "{}", r.status);
+}
+
+// ---- Story 5.36 (DR-468): the refusals name no terminal command
+
+/// The words the page shows for a refusal: its message and its fix.
+fn shown(v: &Value) -> String {
+    format!(
+        "{} {}",
+        v["message"].as_str().unwrap_or_default(),
+        v["fix"].as_str().unwrap_or_default()
+    )
+}
+
+/// A person at the app's window has no terminal to run anything in.
+fn names_no_command(words: &str) -> bool {
+    let low = words.to_lowercase();
+    !low.contains("agentic ") && !low.contains("terminal") && !low.contains("command")
+}
+
+#[tokio::test]
+async fn no_refusal_of_the_config_routes_names_a_command() {
+    let s = start(true).await;
+    for kind in [
+        EditRefusalKind::NotFound,
+        EditRefusalKind::NotEditable,
+        EditRefusalKind::Changed,
+        EditRefusalKind::Invalid,
+        EditRefusalKind::Refused,
+        EditRefusalKind::NoChange,
+        EditRefusalKind::NothingToUndo,
+        EditRefusalKind::NothingToRedo,
+        EditRefusalKind::Failed,
+    ] {
+        *s.fake.refuse.lock().unwrap() = Some(kind);
+        for (path, body) in [
+            ("/api/v1/config/edit", EDIT),
+            ("/api/v1/config/goal", GOAL),
+            ("/api/v1/config/guidance", GUIDANCE),
+            ("/api/v1/config/undo", "{}"),
+            ("/api/v1/config/redo", "{}"),
+        ] {
+            let v = send(s.port, "POST", path, &s.session, body).await.json();
+            let words = shown(&v);
+            assert!(names_no_command(&words), "{path} {kind:?}: {words}");
+        }
+    }
+    *s.fake.refuse.lock().unwrap() = None;
+    *s.fake.history_fails.lock().unwrap() = true;
+    let r = send(s.port, "GET", "/api/v1/config/history", &s.token, "").await;
+    assert_eq!(r.status, 500, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["code"], "history-unreadable");
+    assert!(names_no_command(&shown(&v)), "{v}");
+}
+
+#[tokio::test]
+async fn a_server_with_no_editor_names_no_command_and_keeps_its_code() {
+    let s = start(false).await;
+    let v = send(s.port, "GET", "/api/v1/config/history", &s.token, "")
+        .await
+        .json();
+    assert_eq!(v["code"], "no-config-editor");
+    assert!(names_no_command(&shown(&v)), "{v}");
 }

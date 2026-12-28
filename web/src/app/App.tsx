@@ -237,7 +237,15 @@ function Ready({
     };
   }, []);
 
+  /** Story 5.36 (DR-492): while older files wait, a goal or note cannot be saved, so its sheet stays shut. */
+  const waitsForUpdate = (kind: string) => update !== null && (kind === "goals" || kind === "guidance");
+
   const openSheet = (target: OpenTarget) => {
+    if (waitsForUpdate(target.kind)) {
+      edits.warn("This project's config files are waiting for an update. Goals and notes can be changed once it is done.");
+      navigate("/hold");
+      return;
+    }
     window.history.pushState(null, "", `#${target.kind}=${encodeURIComponent(target.id)}`);
     card.current = target.card ?? null;
     if (target.kind !== "team") setSheet({ kind: target.kind, id: target.id });
@@ -310,7 +318,7 @@ function Ready({
   };
 
   const current = hold.kind === "held" ? hold.hold : null;
-  const showSheet = route.path === "/" ? sheet : null;
+  const showSheet = route.path === "/" && !(sheet !== null && waitsForUpdate(sheet.kind)) ? sheet : null;
 
   return (
     <Shell
@@ -602,7 +610,10 @@ export function App({ env }: { env: SignInEnv }) {
           if (read.update === null) setTrouble(null);
         }
         const waited = held.update !== null || held.unread === true;
-        if (!written && !(waited && read.update === null && read.unread !== true)) return;
+        // Story 5.36: what was written moves the config, and the revision that
+        // `onRead` bumps reads the org; a second read here would repeat it.
+        if (written) return;
+        if (!(waited && read.update === null && read.unread !== true)) return;
         void readOrgOf(state.api);
       };
       const refreshHold = async (then?: string) => {

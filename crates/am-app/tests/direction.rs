@@ -1011,3 +1011,61 @@ async fn what_does_not_reach_the_seat_is_in_neither_its_prompt_nor_its_sheet() {
         labels(&parts)
     );
 }
+
+// ---- Story 5.36 (DR-492): a project whose older files wait for an update
+
+/// `valid` with every config file written for version 1, a goal and a note in force.
+fn older() -> Env {
+    let env = env("valid", |text| {
+        format!(
+            "{}goals:\n  - {{id: g1, text: {GOAL}, ends: 2026-12-31}}\nguidance:\n  - {{id: n1, text: {NOTE}, team: core, expires: 2027-01-01}}\n",
+            text.replace("schema_version: 2\n", "schema_version: 1\n")
+        )
+    });
+    for file in am_config::grant_files(&env.root).into_keys() {
+        let path = env.root.join(&file);
+        let old = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("schema_version: 2\n", "schema_version: 1\n");
+        std::fs::write(path, old).unwrap();
+    }
+    env
+}
+
+#[test]
+fn the_org_of_a_project_with_older_files_has_its_hats_goals_and_hash() {
+    let env = older();
+    let o = env.open_at(NOW);
+    let org = o.org();
+    assert_eq!(org.company, "Example Project");
+    assert_eq!(
+        org.hats.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+        ["owner", "reviewer"]
+    );
+    assert_eq!(org.goals.len(), 1, "{:?}", org.goals);
+    assert_eq!(org.goals[0].text, GOAL);
+    assert_eq!(org.guidance.len(), 1, "{:?}", org.guidance);
+    assert_eq!(org.guidance[0].text, NOTE);
+    // The hash is of the file as it stands, the old bytes an edit is built on.
+    assert_eq!(
+        org.company_sha256,
+        am_config::sha256_hex(o.text().as_bytes())
+    );
+}
+
+#[test]
+fn a_goal_or_note_on_a_project_with_older_files_is_refused_naming_the_update() {
+    let env = older();
+    let o = env.open_at(NOW);
+    let before = o.text();
+    let words = |r: Result<EditedDto, EditRefusal>| r.unwrap_err().words;
+    for said in [
+        words(o.goal(None, Some(goal("New goal.")))),
+        words(o.note(None, Some(team_note("New note.", "core")))),
+    ] {
+        assert!(said.contains("update"), "{said}");
+        assert!(said.contains("Nothing was written"), "{said}");
+        assert!(!said.contains("does not load"), "{said}");
+    }
+    assert_eq!(o.text(), before);
+}

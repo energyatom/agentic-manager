@@ -4,7 +4,9 @@
 // sign-in, and the last file is put right by hand while the page is open.
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
+import type { EventSocket } from "../api/events";
 import type { SignInEnv } from "../api/session";
+import { hatOrg } from "../org/testOrg";
 import { App } from "./App";
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
@@ -50,20 +52,38 @@ function rig(
   hold: () => unknown,
   updates: () => readonly [number, unknown],
   update: readonly [number, unknown] = CHANGED,
+  /** Story 5.36: when given, the update is two-step, its token arrives on the socket, and this runs at the write. */
+  onWrite?: () => void,
 ) {
   let orgs = 0;
+  let hear: (raw: string) => void = () => {};
+  const socket: EventSocket = {
+    addEventListener: (type, listener) => {
+      if (type === "message") hear = (raw) => listener({ data: raw });
+    },
+    close: () => {},
+  };
   const env: SignInEnv = {
     hash: `#code=${"cd".repeat(32)}`,
     pathname: "/",
     replaceUrl: () => {},
-    fetch: async (input) => {
+    ...(onWrite === undefined ? {} : { openSocket: () => socket, eventsUrl: "ws://example.invalid/events" }),
+    fetch: async (input, init) => {
       const path = String(input);
+      if (path === "/api/v1/config/update" && onWrite !== undefined) {
+        if (!String(init?.body).includes("confirmToken")) {
+          hear(JSON.stringify({ kind: "confirm.token", seq: 1, data: { requestId: "r1", token: "ab".repeat(32) } }));
+          return json(202, { requestId: "r1", words: "" });
+        }
+        onWrite();
+        return json(200, { files: ["seats/a.md"] });
+      }
       if (path === "/api/v1/session") return json(200, { csrf: "csrf-value" });
       if (path === "/api/v1/org") {
         orgs += 1;
         // Another name at each read, so that a test sees which one is shown.
         const company = orgs === 1 ? "Example Co" : `Example Co ${orgs}`;
-        return json(200, { company, teams: [], seats: [], hats: [], goals: [], guidance: [], companySha256: "" });
+        return json(200, { ...hatOrg, company });
       }
       if (path === "/api/v1/config/hold") {
         const answer = hold();
@@ -114,6 +134,42 @@ describe("a held project's files at sign-in", () => {
     // What the shell read of the files before says nothing of them now.
     await screen.findByRole("heading", { level: 1, name: "Org" });
     expect(screen.queryByRole("region", { name: "Config changed on disk" })).toBeNull();
+  });
+
+  it("reads the org once when an update is accepted (story 5.36)", async () => {
+    let written = false;
+    const { orgs } = rig(
+      () => (written ? CLEAR : HELD),
+      () => [200, written ? NONE : WAITING],
+      CHANGED,
+      () => {
+        written = true;
+      },
+    );
+    expect(await screen.findByRole("button", { name: "Update 1 file…" })).toBeTruthy();
+    expect(orgs()).toBe(1);
+    fireEvent.click(screen.getByRole("button", { name: "Update 1 file…" }));
+    fireEvent.click(await within(await screen.findByRole("dialog")).findByRole("button", { name: "Update 1 file" }));
+    await screen.findByRole("heading", { level: 1, name: "Org" });
+    // Let anything still on its way arrive before counting.
+    await new Promise((done) => setTimeout(done, 50));
+    expect(orgs()).toBe(2);
+  });
+
+  it("does not open a goal or note sheet while older files wait, and leads to the update (story 5.36)", async () => {
+    rig(() => HELD, () => [200, WAITING]);
+    await screen.findByRole("button", { name: "Update 1 file…" });
+    fireEvent.click(screen.getByRole("link", { name: /Org/ }));
+    await screen.findByRole("tree", { name: "Org chart" });
+    for (const hat of ["CEO", "Vision Creator"]) {
+      fireEvent.keyDown(screen.getByRole("treeitem", { name: new RegExp(`^Boss, Human seat, you, ${hat}`) }), { key: "Enter" });
+      await screen.findByRole("heading", { level: 1, name: "This project's files need an update" });
+      expect(screen.queryByRole("dialog", { name: /CEO goals|Guidance notes/ })).toBeNull();
+      expect(window.location.hash).toBe("");
+      expect(screen.getByText(/waiting for an update/)).toBeTruthy();
+      fireEvent.click(screen.getByRole("link", { name: /Org/ }));
+      await screen.findByRole("tree", { name: "Org chart" });
+    }
   });
 
   it("keeps what an update came to, and lists no old file, when the person leaves and comes back", async () => {
