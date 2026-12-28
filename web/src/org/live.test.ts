@@ -40,6 +40,8 @@ function budgets(lines: Array<[string, string, number]>, period = THIS_WEEK): Bu
     })),
     alerts: [],
     week: THIS_WEEK,
+    companyWeek: { currency: "INR", settledMicro: 0, reservedMicro: 0, settledMicroUsd: 0, reservedMicroUsd: 0, unchecked: 0 },
+    companyAsk: null,
   };
 }
 
@@ -137,7 +139,7 @@ describe("spend from the budgets read", () => {
     const old = budgets([["seat_week", "a", 5_000_000]], "2026-12-16").caps; // the Wednesday before
     const monday = budgets([["seat_week", "a", 9_000_000]], "2026-12-21").caps; // what a Monday guess would pick
     const current = budgets([["seat_week", "a", 66_000_000]]).caps;
-    const read = (caps: BudgetsDto["caps"]): BudgetsDto => ({ caps, alerts: [], week: THIS_WEEK });
+    const read = (caps: BudgetsDto["caps"]): BudgetsDto => ({ ...budgets([]), caps });
     expect(seatSpend(read([...old, ...monday, ...current]), "a")).toEqual({ micro: 66_000_000, currency: "INR" });
     expect(seatSpend(read([...current, ...monday, ...old]), "a")).toEqual({ micro: 66_000_000, currency: "INR" });
     expect(seatSpend(read([...old, ...monday]), "a")).toBeNull();

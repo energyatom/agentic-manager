@@ -489,6 +489,10 @@
   background: var(--err);
 }
 
+.status-waiting {
+  background: var(--warn-dot);
+}
+
 /* The running dot pulses at 1 Hz (DESIGN.md `motion.pulse`); under reduced
    motion it is declared nowhere, so it is plain. */
 @media (prefers-reduced-motion: no-preference) {

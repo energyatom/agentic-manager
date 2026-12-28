@@ -34,6 +34,8 @@ const SHELL_PAIRS: Array<[string, string]> = [
   ["ink-2", "surface"],
   ["ink-3", "bg"],
   ["ink-3", "surface"],
+  ["ink", "surface-2"],
+  ["ink-2", "surface-2"],
   ["ink-3", "surface-2"],
   ["ink-3", "sidebar"],
   ["ink", "sidebar"],

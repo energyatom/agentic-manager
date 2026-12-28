@@ -81,15 +81,18 @@ impl Answers {
                 .as_str()
                 .unwrap_or("application/json")
                 .to_string(),
+            wait: std::time::Duration::from_millis(answer["wait_ms"].as_u64().unwrap_or(0)),
         })
     }
 }
 
-/// One answer of the file; `kind` is its content type.
+/// One answer of the file; `kind` is its content type, `wait` how long
+/// after its status the body comes (story 5.6: a call in flight).
 struct Answer {
     status: u16,
     body: String,
     kind: String,
+    wait: std::time::Duration,
 }
 
 /// The network: the answers file.
@@ -106,11 +109,20 @@ impl EgressClient for FileNetwork {
         self.0.log(&format!("request {asked}"));
         let answer = self.0.to(&asked, &request.body);
         Box::pin(async move {
-            let Some(Answer { status, body, kind }) = answer else {
+            let Some(Answer {
+                status,
+                body,
+                kind,
+                wait,
+            }) = answer
+            else {
                 return Err(EgressError::Network("no answer in the file".into()));
             };
             let (send, chunks) = tokio::sync::mpsc::channel(1);
-            let _ = send.send(Ok(body.into_bytes())).await;
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let _ = send.send(Ok(body.into_bytes())).await;
+            });
             Ok(HttpResponse {
                 status,
                 headers: vec![("content-type".into(), kind)],

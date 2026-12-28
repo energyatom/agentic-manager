@@ -149,12 +149,16 @@ fn shipped() -> Vec<Route> {
         ),
         // Story 4.4 (R6, AD-20): Stop everything, persisted; its release
         // is a session's only (the handler refuses the CLI token).
+        // Story 5.6 (DR-248): the read says what a stop would end.
+        Route::read("/api/v1/stop", CliClass, stop::state),
         Route::change("/api/v1/stop", CliClass, stop::stop),
         Route::change("/api/v1/stop/release", CliClass, stop::release),
         // Story 4.1, Q8 addendum: the open notices, read only.
         Route::read("/api/v1/notices", CliClass, runs::notices),
         // Story 4.2 (AD-9): every cap's meter and the 80% alerts, read only.
-        Route::read("/api/v1/budgets", CliClass, runs::budgets),
+        Route::read("/api/v1/budgets", CliClass, crate::costs::budgets),
+        // Story 5.6 (R11): the Costs view, read only.
+        Route::read("/api/v1/costs", CliClass, crate::costs::costs),
         // Story 5.1 (AD-14): the company name and teams, read only.
         Route::read("/api/v1/org", CliClass, crate::org::get),
         // Story 4.32 (AD-39): a Local Repository Source's drop folder.

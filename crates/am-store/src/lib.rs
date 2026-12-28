@@ -110,6 +110,7 @@ pub mod audit;
 mod budget;
 mod chains;
 mod config_history;
+mod costs;
 mod documents;
 mod fanout;
 mod fsx;
@@ -144,10 +145,12 @@ pub use approval::{
 pub use audit::{ChainBreak, ChainOk, ConfigNote, verify_jsonl};
 pub use budget::{
     BreachKind, BudgetAlert, BudgetBreachRow, BudgetLine, BudgetRaiseRow, Budgets, CallCaps,
-    CapBreach, CapScope, CapUnit, PAUSED_BUDGET, SeatCaps, WorkflowCaps, raise_once_reach,
+    CapBreach, CapScope, CapUnit, CompanyAsk, CompanyWeek, PAUSED_BUDGET, SeatCaps, WorkflowCaps,
+    raise_once_reach,
 };
 pub use chains::{ChainRow, EventTriggerRow, ORIGIN_TRIGGERED};
 pub use config_history::StoreConfigHistory;
+pub use costs::{SpendSum, spend_by};
 pub use documents::{
     DOCUMENT_MAX_BYTES, DocumentVersionRecord, DocumentWriteReceipt, draft_words, markdown_refusal,
 };
@@ -6647,6 +6650,9 @@ pub struct SpendRow {
     pub seat: Option<String>,
     pub team: Option<String>,
     pub week: Option<String>,
+    /// Story 5.6: the budget month (`YYYY-MM`); `None` on a row from
+    /// before migration 0033.
+    pub month: Option<String>,
     pub local: Option<bool>,
     /// `reserved` or `settled`.
     pub state: String,
@@ -7231,7 +7237,7 @@ impl Reader {
                     l.team, l.week, l.local, l.state, l.currency, l.reserved_micro_usd,
                     l.settled_micro_usd, l.reserved_micro_company, l.settled_micro_company,
                     l.rate_snapshot, l.prices_updated, l.company_micro_per_usd,
-                    c.input_tokens, c.output_tokens, c.created_at, c.settled_at
+                    c.input_tokens, c.output_tokens, c.created_at, c.settled_at, l.month
              FROM model_calls c
              JOIN step_runs s ON s.id = c.step_run_id
              JOIN runs r ON r.id = s.run_id
@@ -7249,6 +7255,7 @@ impl Reader {
                 seat: r.get(6)?,
                 team: r.get(7)?,
                 week: r.get(8)?,
+                month: r.get(23)?,
                 local: r.get::<_, Option<i64>>(9)?.map(|l| l != 0),
                 state: r.get(10)?,
                 currency: r.get(11)?,

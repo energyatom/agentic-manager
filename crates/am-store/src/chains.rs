@@ -779,10 +779,10 @@ fn refuse(
 /// Story 4.15 (Q7): the queued runs `trigger_id` started by an event,
 /// cancelled when it is paused or removed (never started, nothing spent).
 pub(crate) fn queued_runs_of(
-    tx: &Transaction,
+    conn: &rusqlite::Connection,
     trigger_id: &str,
 ) -> Result<Vec<String>, StoreError> {
-    let mut st = tx.prepare(
+    let mut st = conn.prepare(
         "SELECT r.id FROM fires f JOIN runs r ON r.id = f.run_id
          WHERE f.trigger_id = ?1 AND r.status = 'queued' AND r.origin = ?2 ORDER BY f.id",
     )?;

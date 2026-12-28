@@ -98,14 +98,38 @@ pub struct RunStartDto {
 pub struct StopDto {
     pub held: bool,
     pub stopped_runs: u32,
+    /// Story 5.6 (DR-248): the runs that waited for a person, cancelled
+    /// with their Inbox items closed `run_cancelled`.
+    #[serde(default)]
+    pub waiting_runs: u32,
     pub paused_schedules: u32,
     pub words: String,
 }
 
+/// Story 5.6 (DR-248): `GET /api/v1/stop`: whether Stop everything holds,
+/// and what a stop would end now: the runs this server drives, their
+/// branches in flight, the approved calls running now, the runs that wait
+/// for a person, the active schedules and triggers and their queued runs
+/// (cancelled with the pause); `stoppedSchedules` are those a stop paused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StopStateDto {
+    pub held: bool,
+    pub running_workflows: u32,
+    pub branches_in_flight: u32,
+    pub approved_calls: u32,
+    pub waiting_runs: u32,
+    pub active_schedules: u32,
+    pub queued_runs: u32,
+    pub stopped_schedules: u32,
+}
+
 /// Story 4.1 (AD-18): one schedule (`GET /api/v1/schedules`), as `agentic
 /// schedules list` shows it; `resume` is how to resume it while paused.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct ScheduleDto {
     pub id: String,
     pub workflow: String,
@@ -162,6 +186,121 @@ pub struct BudgetsDto {
     /// `period` of every current `*_week` line. A page picks its weekly
     /// figures by this name and never works out a week itself.
     pub week: String,
+    /// Story 5.6: the company's spend this week, with or without a cap.
+    pub company_week: CompanyWeekDto,
+    /// Story 5.6: the open Budget ask of the company's weekly cap, while
+    /// that cap is still the one that stopped the run.
+    pub company_ask: Option<CompanyAskDto>,
+}
+
+/// Story 5.6: the company's spend in the current week, by the sums the
+/// writer checks a company cap with (runs, the Assistant and model checks);
+/// `unchecked` as in [`BudgetLineDto`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanyWeekDto {
+    pub currency: String,
+    #[ts(type = "number")]
+    pub settled_micro: i64,
+    #[ts(type = "number")]
+    pub reserved_micro: i64,
+    #[ts(type = "number")]
+    pub settled_micro_usd: i64,
+    #[ts(type = "number")]
+    pub reserved_micro_usd: i64,
+    #[ts(type = "number")]
+    pub unchecked: i64,
+}
+
+/// Story 5.6: the Budget ask that stops the company: its Inbox item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanyAskDto {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// Story 5.6 (R11): `GET /api/v1/costs`, the Costs view: settled spend by
+/// seat, team, week and run, from the sums `agentic status` prints.
+/// `reserved` is every call not settled yet, apart. `week` and `month` are
+/// the company's current ones.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CostsDto {
+    pub currency: String,
+    pub week: String,
+    pub month: String,
+    pub this_week: PeriodCostsDto,
+    pub this_month: PeriodCostsDto,
+    /// Every week, oldest first, by its first day (`-`: not recorded).
+    pub weeks: Vec<SpendLineDto>,
+    /// Every run, newest first, one with nothing settled included.
+    pub runs: Vec<RunCostDto>,
+    pub reserved: SpendDto,
+}
+
+/// One period's settled spend; a key is a seat's or team's id, `-` for the
+/// calls that recorded none (last).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PeriodCostsDto {
+    pub total: SpendDto,
+    pub seats: Vec<SpendLineDto>,
+    pub teams: Vec<SpendLineDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpendLineDto {
+    pub key: String,
+    pub spend: SpendDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RunCostDto {
+    pub id: String,
+    pub workflow: String,
+    pub status: String,
+    pub created_at: String,
+    pub spend: SpendDto,
+}
+
+/// The sum of a group of calls. `company` holds one amount per company
+/// currency the calls were recorded in (never converted); `unknown` says a
+/// call has no company amount. `local`: every call ran on this Mac.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpendDto {
+    pub company: Vec<AmountDto>,
+    pub unknown: bool,
+    #[ts(type = "number")]
+    pub usd_micro: i64,
+    #[ts(type = "number")]
+    pub input_tokens: i64,
+    #[ts(type = "number")]
+    pub output_tokens: i64,
+    #[ts(type = "number | null")]
+    pub millis: Option<i64>,
+    pub calls: u32,
+    pub local: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AmountDto {
+    pub currency: String,
+    #[ts(type = "number")]
+    pub micro: i64,
 }
 
 /// Story 4.32 (AD-39): `GET /api/v1/sources/{id}/status`, one Local
@@ -222,7 +361,7 @@ pub struct BudgetLineDto {
     pub unchecked: i64,
 }
 
-/// One 80% alert, recorded once per scope, key and period.
+/// One 80% alert, recorded once per scope, key, period and cap.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]

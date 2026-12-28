@@ -72,6 +72,10 @@ fn expected() -> Vec<RouteSpec> {
         // Story 4.4 (R6, AD-20): Stop everything and its release (the
         // release handler refuses the CLI token in words).
         spec("POST", "/api/v1/stop", RouteClass::CliClass, true),
+        // Story 5.6: whether the stop holds and what it would end, and the
+        // Costs view's sums, two reads.
+        spec("GET", "/api/v1/stop", RouteClass::CliClass, false),
+        spec("GET", "/api/v1/costs", RouteClass::CliClass, false),
         spec("POST", "/api/v1/stop/release", RouteClass::CliClass, true),
         // Story 4.1 Q8 addendum: open notices (not tied to a run), a read.
         spec("GET", "/api/v1/notices", RouteClass::CliClass, false),
@@ -404,8 +408,9 @@ async fn no_state_changing_route_accepts_get_or_head() {
         .collect();
     assert_eq!(
         shared,
-        vec!["/api/v1/runs"],
-        "only the run start shares a path"
+        // Story 5.6 (DR-248): `GET /api/v1/stop` reads what a stop would end.
+        vec!["/api/v1/runs", "/api/v1/stop"],
+        "only the run start and the stop share a path"
     );
     for s in all
         .iter()

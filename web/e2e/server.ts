@@ -35,6 +35,8 @@ export interface Answer {
   status: number;
   body: string;
   type?: string;
+  /** Story 5.6: how long the answer takes, so that a call is in flight. */
+  wait_ms?: number;
 }
 
 /**
@@ -285,6 +287,58 @@ function seedOldHosts(project: string): void {
   );
 }
 
+/**
+ * `meter-seats` (story 5.6): a company that pays in INR, with a weekly budget
+ * of ₹1,50,000, where one token the cloud model writes costs ₹100 (made up, so
+ * a few short calls reach the budget). Scout runs on the Account `cloud`,
+ * which this Mac lacks at first, Clerk on this Mac. `ticks` makes six calls of
+ * ₹10,000 at most, `big` one of ₹60,000, `slow` one on this Mac; `early` and
+ * `late` have a schedule each, which a test makes active.
+ */
+const METER_SEATS = "meter-seats";
+
+function seedMeterSeats(project: string): void {
+  writeFileSync(
+    join(project, "company.yaml"),
+    [
+      "schema_version: 2",
+      "name: Meter Co",
+      "description: A synthetic project whose calls spend against a weekly budget.",
+      "timezone: UTC",
+      "currency: INR",
+      "week_start: monday",
+      "budget:",
+      "  per_week: 150000",
+      "teams:",
+      "  - id: desk",
+      "    name: The desk",
+      "",
+    ].join("\n"),
+  );
+  for (const folder of ["seats", "workflows", "models"]) mkdirSync(join(project, folder), { recursive: true });
+  const seat = (name: string, account: string, model: string) =>
+    `---\nschema_version: 2\nname: ${name}\nrole: Analyst\nteam: desk\ncapabilities:\n  folder_access:\n    on: false\nmodel:\n  account: ${account}\n  model: ${model}\n---\nWrite one line.\n`;
+  writeFileSync(join(project, "seats", "scout.md"), seat("Scout", "cloud", "example-large"));
+  writeFileSync(join(project, "seats", "clerk.md"), seat("Clerk", "local-lmstudio", "example-small"));
+  writeFileSync(
+    join(project, "models", "prices.yaml"),
+    "schema_version: 2\nupdated: 2026-12-01\nmodels:\n  - provider: anthropic\n    model: example-large\n    input_usd_per_mtok: 0\n    output_usd_per_mtok: 1000000\nrates:\n  - currency: INR\n    per_usd: 100\n",
+  );
+  const step = (id: string, seat: string, tokens: number) =>
+    `  - id: ${id}\n    seat: ${seat}\n    instruction: Write one line.\n    max_tokens: ${tokens}\n`;
+  const workflow = (id: string, steps: string, triggers = "") =>
+    writeFileSync(
+      join(project, "workflows", `${id}.yaml`),
+      `schema_version: 2\nname: ${id}\nteam: desk\n${triggers}steps:\n${steps}`,
+    );
+  workflow("ticks", [1, 2, 3, 4, 5, 6].map((n) => step(`tick-${n}`, "scout", 100)).join(""));
+  workflow("big", step("only", "scout", 600));
+  workflow("slow", step("wait", "clerk", 50));
+  const yearly = (day: number) => `triggers:\n  - schedule:\n      cron: "0 8 ${day} 1 *"\n      catch_up: once\n`;
+  workflow("early", step("greet", "clerk", 50), yearly(1));
+  workflow("late", step("greet", "clerk", 50), yearly(2));
+}
+
 /** `empty` (story 5.16): a folder with nothing in it. */
 const EMPTY = "empty";
 /** `seats-only` (story 5.16): one seat and no company.yaml. */
@@ -315,9 +369,9 @@ function seedOldAccountsSeats(project: string): void {
   writeFileSync(join(project, "models", "accounts.yaml"), OLD_ACCOUNTS);
 }
 
-/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `empty`, `seats-only`, `thirty-seats`, `sheet-seats`, `hat-seats`, `two-people`, `account-seats`, `model-seats`, `destination-seats`, `old-accounts-seats`, `old-files` or `old-hosts`. */
+/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `empty`, `seats-only`, `thirty-seats`, `sheet-seats`, `hat-seats`, `two-people`, `account-seats`, `model-seats`, `destination-seats`, `old-accounts-seats`, `old-files`, `old-hosts` or `meter-seats`. */
 function projectSource(fixture: string): string {
-  if ([THIRTY, SHEET, HAT_SEATS, TWO_PEOPLE, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS, OLD_ACCOUNTS_SEATS, OLD_FILES, OLD_HOSTS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
+  if ([THIRTY, SHEET, HAT_SEATS, TWO_PEOPLE, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS, OLD_ACCOUNTS_SEATS, OLD_FILES, OLD_HOSTS, METER_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
   return fixture.includes("/") ? join(ROOT, fixture) : join(ROOT, "fixtures/projects", fixture);
 }
 
@@ -346,6 +400,7 @@ export async function start(
   if (fixture === OLD_ACCOUNTS_SEATS) seedOldAccountsSeats(project);
   if (fixture === OLD_FILES) seedOldFiles(project);
   if (fixture === OLD_HOSTS) seedOldHosts(project);
+  if (fixture === METER_SEATS) seedMeterSeats(project);
   const home = join(scratch, "home");
   const dataHome = join(home, "data");
   const answersFile = join(scratch, "answers.json");

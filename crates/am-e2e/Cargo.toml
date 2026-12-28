@@ -926,6 +926,16 @@ path = "tests/trust/rule_11_stop_flag.rs"
 name = "rule_11_stop_route"
 path = "tests/trust/rule_11_stop_route.rs"
 
+# Epic org-seats-ui story 6: what the cost meter, the Costs view and the
+# Stop everything popover read, and the stop of a waiting run.
+[[test]]
+name = "rule_11_stop_waiting"
+path = "tests/trust/rule_11_stop_waiting.rs"
+
+[[test]]
+name = "rule_11_costs_route"
+path = "tests/trust/rule_11_costs_route.rs"
+
 [[test]]
 name = "rule_11_budget_alert_notice"
 path = "tests/trust/rule_11_budget_alert_notice.rs"

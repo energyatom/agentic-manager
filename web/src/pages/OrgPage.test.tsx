@@ -36,6 +36,8 @@ const BUDGETS: BudgetsDto = {
   ],
   alerts: [],
   week: "2026-12-23",
+  companyWeek: { currency: "INR", settledMicro: 0, reservedMicro: 0, settledMicroUsd: 0, reservedMicroUsd: 0, unchecked: 0 },
+  companyAsk: null,
 };
 
 let storage: MemoryStorage;
@@ -90,7 +92,7 @@ describe("the org chart tree", () => {
   });
 
   it("shows no spend as a dash and a zero spend as a figure", () => {
-    render(page(EMPTY_LIVE, { caps: [{ ...BUDGETS.caps[0]!, settledMicro: 0 }], alerts: [], week: BUDGETS.week }));
+    render(page(EMPTY_LIVE, { ...BUDGETS, caps: [{ ...BUDGETS.caps[0]!, settledMicro: 0 }] }));
     fireEvent.click(screen.getByTestId("toggle-core"));
     expect(item(/^M1,/).getAttribute("aria-label")).toMatch(/, [^—]*0[^—]* this week$/);
     expect(item(/^M3,/).getAttribute("aria-label")).toMatch(/, — this week$/);
