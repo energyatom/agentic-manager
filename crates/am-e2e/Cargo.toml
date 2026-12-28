@@ -977,6 +977,12 @@ path = "tests/trust/rule_14_extract_formats.rs"
 name = "rule_14_fuzz_targets"
 path = "tests/trust/rule_14_fuzz_targets.rs"
 
+# Story 5.34 (DR-487, DR-488): the nightly job's setup and verdict, and the
+# `fuzz-status` check's rule.
+[[test]]
+name = "rule_14_fuzz_nightly"
+path = "tests/trust/rule_14_fuzz_nightly.rs"
+
 # DR-345: the extract child's hard heap cap, and the PDF page check.
 [[test]]
 name = "rule_14_heap_cap"
