@@ -39,6 +39,9 @@ import { DirectionSheet } from "../sheet/DirectionSheet";
 import { EditsStore, inTextField, shortcutOf } from "../sheet/edits";
 import { SeatSheet } from "../sheet/SeatSheet";
 import { UndoToast } from "../sheet/UndoToast";
+import type { Held, Lost } from "../update/ConfigUpdatePage";
+import { readUpdate, type Trouble } from "../update/update";
+import type { ConfigUpdateDto } from "../api/generated/ConfigUpdateDto";
 import { FolderRefused, STATUS_PATH, Wizard } from "../wizard/Wizard";
 import { ConfigBanner } from "./ConfigBanner";
 import { type HoldView, holdViewOf } from "./HoldBanner";
@@ -101,6 +104,8 @@ interface Review {
 
 interface ReadyProps {
   org: OrgDto;
+  /** Reads the org again and shows it; the same function at every render. */
+  readOrgOf(api: Api): Promise<void>;
   api: Api;
   edits: EditsStore;
   initialOutside: OutsideDto | null;
@@ -109,13 +114,44 @@ interface ReadyProps {
   navigate(path: string): void;
   bus: EventBus;
   waiter: TokenWaiter;
-  refreshHold(then?: string): void;
+  /** False when the hold or the waiting files could not be read. */
+  refreshHold(then?: string): Promise<boolean>;
+  /** Story 5.33: the config files that wait for an update (null: none). */
+  update: ConfigUpdateDto | null;
+  unread: boolean;
+  trouble: Trouble | null;
+  onTrouble(trouble: Trouble | null): void;
+  lost: Lost | null;
+  onLost(held: Held, lost: Lost): void;
+  updateSaid: string;
+  readAgain(): Promise<Held>;
+  onRead(held: Held, words: string, written: boolean, failed: boolean): void;
 }
 
-function Ready({ org: firstOrg, api, edits, initialOutside, hold, path, navigate, bus, waiter, refreshHold }: ReadyProps) {
+function Ready({
+  org,
+  readOrgOf,
+  api,
+  edits,
+  initialOutside,
+  hold,
+  path,
+  navigate,
+  bus,
+  waiter,
+  refreshHold: readHoldAgain,
+  update,
+  unread,
+  trouble,
+  onTrouble,
+  lost,
+  onLost,
+  updateSaid,
+  readAgain,
+  onRead,
+}: ReadyProps) {
   const route = routeFor(path);
   const snap = useSyncExternalStore(edits.subscribe, edits.getSnapshot);
-  const [org, setOrg] = useState(firstOrg);
   const [outside, setOutside] = useState<OutsideDto | null>(initialOutside);
   const [sheet, setSheet] = useState<OpenSheet | null>(null);
   /** The card the sheet was opened from, when it is not the seat's first (5.8). */
@@ -132,17 +168,7 @@ function Ready({ org: firstOrg, api, edits, initialOutside, hold, path, navigate
     setOutside(answer.ok ? answer.data : null);
   }, [api]);
 
-  /** Counts the reads of the org: an older answer never replaces a newer one. */
-  const orgReads = useRef({ asked: 0, shown: 0 });
-  const readOrg = useCallback(async () => {
-    const reads = orgReads.current;
-    reads.asked += 1;
-    const mine = reads.asked;
-    const answer = await getOrg(api);
-    if (!answer.ok || mine < reads.shown) return;
-    reads.shown = mine;
-    setOrg(answer.data);
-  }, [api]);
+  const readOrg = useCallback(() => readOrgOf(api), [readOrgOf, api]);
 
   // The page asks again every few seconds and when the window is looked at,
   // and then reads the org too: a goal or note may have ended meanwhile (5.8).
@@ -208,10 +234,17 @@ function Ready({ org: firstOrg, api, edits, initialOutside, hold, path, navigate
     (nodes.find((el) => el.dataset.nodeId === from) ?? nodes.find((el) => el.dataset.nodeId === own))?.focus();
   };
 
+  // Story 5.33: what was read while the files could not be says nothing of them now.
+  const refreshHold = async (then?: string) => {
+    const read = await readHoldAgain(then);
+    if (read && unread) setOutside(null);
+    return read;
+  };
+
   const finishReload = () => {
     edits.clearConflicts();
     edits.bump();
-    refreshHold();
+    void refreshHold();
   };
 
   // Answers why nothing was taken in or is to be confirmed, or null: the
@@ -264,11 +297,14 @@ function Ready({ org: firstOrg, api, edits, initialOutside, hold, path, navigate
     <Shell
       org={org}
       hold={hold}
+      updateWaits={update !== null && lost === null}
       route={route}
       navigate={navigate}
       banner={
+        // Story 5.33: files that wait for their update are not broken ones,
+        // nor known to be while a held project's files cannot be read.
         <ConfigBanner
-          outside={outside}
+          outside={hold.kind === "held" && (update !== null || unread) ? null : outside}
           conflicts={snap.conflicts}
           busy={busy}
           refusal={refusal}
@@ -287,6 +323,22 @@ function Ready({ org: firstOrg, api, edits, initialOutside, hold, path, navigate
         edits,
         outside,
         openSheet,
+        update,
+        unread,
+        trouble,
+        onTrouble,
+        lost,
+        onLost: (held, what) => {
+          setOutside(null);
+          onLost(held, what);
+        },
+        updateSaid,
+        readAgain,
+        onRead: (held, words, written, failed) => {
+          // What was read while the files waited says nothing of them now.
+          if (written || held.update === null) setOutside(null);
+          onRead(held, words, written, failed);
+        },
       })}
       {showSheet?.kind === "seat" && (
         <SeatSheet
@@ -330,7 +382,11 @@ function Ready({ org: firstOrg, api, edits, initialOutside, hold, path, navigate
 
 export function App({ env }: { env: SignInEnv }) {
   const [state, setState] = useState<State>({ kind: "signing-in" });
-  const [hold, setHold] = useState<HoldView>({ kind: "clear" });
+  const [held, setHeld] = useState<Held>({ hold: { kind: "clear" }, update: null });
+  /** Story 5.33: what the held page says of an update just made. */
+  const [updateSaid, setUpdateSaid] = useState("");
+  const [trouble, setTrouble] = useState<Trouble | null>(null);
+  const [lost, setLost] = useState<Lost | null>(null);
   const [path, setPath] = useState(env.pathname);
   const started = useRef(false);
   const waiter = useRef(new TokenWaiter());
@@ -341,6 +397,18 @@ export function App({ env }: { env: SignInEnv }) {
   // The Inbox item `agentic open --item` named; the Inbox story shows it.
   const pendingItem = useRef<string | null>(null);
 
+  /** Counts the reads of the org: an older answer never replaces a newer one. */
+  const orgReads = useRef({ asked: 0, shown: 0 });
+  const readOrgOf = useCallback(async (api: Api) => {
+    const reads = orgReads.current;
+    reads.asked += 1;
+    const mine = reads.asked;
+    const answer = await getOrg(api);
+    if (!answer.ok || mine < reads.shown) return;
+    reads.shown = mine;
+    setState((now) => (now.kind === "ready" ? { ...now, org: answer.data } : now));
+  }, []);
+
   const here = useRef(env.pathname);
   here.current = path;
   const navigate = (to: string) => {
@@ -348,6 +416,16 @@ export function App({ env }: { env: SignInEnv }) {
     here.current = to;
     env.pushUrl?.(to);
     setPath(to);
+    setUpdateSaid("");
+  };
+
+  // Story 5.33: the hold and, while held, the config files that wait for an
+  // update. What cannot be read stays as `last` had it.
+  const readHeld = async (api: Api, last: Held["update"]): Promise<Held> => {
+    const hold = holdViewOf(await getHold(api));
+    if (hold.kind === "clear") return { hold, update: null };
+    const update = hold.kind === "unknown" ? "failed" : await readUpdate(api);
+    return update === "failed" ? { hold, update: last, unread: true } : { hold, update };
   };
 
   const signedIn = async (result: SignInResult) => {
@@ -403,16 +481,15 @@ export function App({ env }: { env: SignInEnv }) {
   const openOrg = async (api: Api) => {
     const [answer, read, outside] = await Promise.all([
       getOrg(api),
-      getHold(api),
+      readHeld(api, null),
       api.get<OutsideDto>("/api/v1/config/outside"),
     ]);
     if (!answer.ok) {
       const { message, fix } = answer.error;
       return setState({ kind: "org-failed", refusal: fix ? { message, fix } : { message } });
     }
-    const view = holdViewOf(read);
-    setHold(view);
-    const landing = landingPath(view.kind === "held", env.pathname);
+    setHeld(read);
+    const landing = landingPath(read.hold.kind === "held", env.pathname);
     if (landing !== env.pathname) env.replaceUrl(landing);
     here.current = landing;
     setPath(landing);
@@ -481,24 +558,63 @@ export function App({ env }: { env: SignInEnv }) {
         </main>
       );
     case "ready": {
-      const refreshHold = (then?: string) => {
-        void getHold(state.api).then((read) => {
-          setHold(holdViewOf(read));
-          if (then !== undefined) navigate(then);
-        });
+      // While files wait, the org can lack what they hold: it is read again
+      // once they are written, or the last one was put right by hand.
+      const show = (read: Held, written: boolean) => {
+        setHeld(read);
+        if (read.unread !== true) {
+          setLost(null);
+          // With no file left to update, the page that says it is gone.
+          if (read.update === null) setTrouble(null);
+        }
+        const waited = held.update !== null || held.unread === true;
+        if (!written && !(waited && read.update === null && read.unread !== true)) return;
+        void readOrgOf(state.api);
+      };
+      const refreshHold = async (then?: string) => {
+        const read = await readHeld(state.api, held.update);
+        show(read, false);
+        if (then !== undefined) navigate(then);
+        return read.unread !== true;
+      };
+      const onRead = (read: Held, words: string, written: boolean, failed: boolean) => {
+        show(read, written);
+        if (written) {
+          state.edits.clearConflicts();
+          state.edits.bump();
+        }
+        if (read.update !== null) return;
+        if (read.hold.kind !== "clear") return setUpdateSaid(words);
+        navigate("/");
+        if (failed) state.edits.warn(words);
+        else state.edits.tell(words);
+        document.getElementById("main")?.focus();
       };
       return (
         <Ready
           org={state.org}
+          readOrgOf={readOrgOf}
           api={state.api}
           edits={state.edits}
           initialOutside={state.outside}
-          hold={hold}
+          hold={held.hold}
           path={path}
           navigate={navigate}
           bus={bus.current}
           waiter={waiter.current}
           refreshHold={refreshHold}
+          update={held.update}
+          unread={held.unread === true}
+          trouble={trouble}
+          onTrouble={setTrouble}
+          lost={lost}
+          onLost={(read, what) => {
+            setHeld(read);
+            setLost(what);
+          }}
+          updateSaid={updateSaid}
+          readAgain={() => readHeld(state.api, held.update)}
+          onRead={onRead}
         />
       );
     }

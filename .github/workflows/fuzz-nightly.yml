@@ -7,6 +7,12 @@
 # which is not on the allow-list). A crash or hang found fails the job and
 # its inputs are uploaded. Epic 11 makes this job a release gate. Actions
 # are pinned by commit SHA and the token is read-only.
+# Story 5.34 (DR-487): `cargo install cargo-afl` already builds the AFL++
+# runtime but only warns when that fails, and a second build without
+# `--force` panics; the forced build is what stops a job with no runtime in
+# the setup step. .github/fuzz_verdict.sh judges each job: green needs AFL's
+# own count of executions above zero. The `fuzz-status` check on every pull
+# request (fuzz-status.yml) shows a red or missing night on main.
 name: fuzz-nightly
 
 on:
@@ -26,7 +32,8 @@ env:
   CARGO_HTTP_TIMEOUT: "60"
   RUSTUP_MAX_RETRIES: "10"
   AFL_SKIP_CPUFREQ: "1"
-  AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES: "1"
+  # A seed that crashes a parser is a finding, not a seed to skip.
+  AFL_CRASHING_SEEDS_AS_NEW_CRASH: "1"
   AFL_NO_UI: "1"
   # The same in-stream FlateDecode limit the parent gives the extract child
   # (am_extract::flate_limit_mib of the default 64 MiB expansion cap); the
@@ -51,24 +58,44 @@ jobs:
       - name: cargo-afl (pinned) and AFL++
         run: |
           bash .github/retry.sh cargo install cargo-afl --version "$CARGO_AFL_VERSION" --locked
-          cargo afl config --build
+          cargo afl config --build --force
       - name: Build the fuzz targets
         working-directory: fuzz
         run: cargo afl build --release --locked
+      # The runner pipes core dumps to a handler, and AFL could then take a
+      # crash for a timeout. AFL checks this itself and refuses to start.
+      - name: Core dumps go to a file, as AFL needs
+        run: echo core | sudo tee /proc/sys/kernel/core_pattern
+      # AFL does not make the parent of its output folder. `shell: bash` sets
+      # pipefail, so AFL's own exit code is kept through `tee`.
       - name: Fuzz ${{ matrix.target }} for ${{ env.FUZZ_SECONDS }} s
+        id: fuzz
         working-directory: fuzz
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |
+          mkdir -p out
           seeds="seeds/${TARGET#fuzz_}"
-          cargo afl fuzz -i "$seeds" -o "out/$TARGET" -V "$FUZZ_SECONDS" -t 3000 -m 2048 "target/release/$TARGET"
-          found=$(find "out/$TARGET" -path '*/crashes/id:*' -o -path '*/hangs/id:*' | wc -l)
-          echo "crashes and hangs found: $found"
-          test "$found" -eq 0
+          cargo afl fuzz -i "$seeds" -o "out/$TARGET" -V "$FUZZ_SECONDS" -t 3000 -m 2048 "target/release/$TARGET" 2>&1 | tee "out/$TARGET.log"
+      - name: Verdict (setup failed, an input was found, or green with its executions)
+        id: verdict
+        if: always()
+        env:
+          TARGET: ${{ matrix.target }}
+          OUTCOME: ${{ steps.fuzz.outcome }}
+        run: bash .github/fuzz_verdict.sh "$TARGET" "fuzz/out/$TARGET" "$OUTCOME"
+      # One tar file: AFL names its files `id:...`, and upload-artifact
+      # refuses a path with a colon. On the verdict, not `failure()`, which is
+      # false when the job was cancelled or ran out of time.
+      - name: Pack AFL's output and log
+        if: always() && steps.verdict.outcome == 'failure'
+        run: |
+          if [ -d fuzz/out ]; then tar -czf fuzz-findings.tar.gz fuzz/out; fi
       - name: Upload findings
-        if: failure()
+        if: always() && steps.verdict.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-findings-${{ matrix.target }}
-          path: fuzz/out/${{ matrix.target }}
+          path: fuzz-findings.tar.gz
           if-no-files-found: ignore

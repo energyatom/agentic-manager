@@ -215,9 +215,8 @@ pub fn held_widenings_with(
 ) -> Vec<Widening> {
     let before = match approved {
         None => Some(current.empty_grants()),
-        Some(files) => crate::snapshot_of_files(root, files.clone())
-            .ok()
-            .and_then(|loaded| loaded.snapshot),
+        // Story 5.33: files approved at an older version are read at this one.
+        Some(files) => crate::approved_snapshot(root, files),
     };
     is_widening(before.as_ref(), Some(current), APPROVED_LABEL, patch)
 }

@@ -1,0 +1,177 @@
+/* Story 5.33: the Config update page (mockups/key-config-update.html).
+   DESIGN.md tokens only. */
+.update-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  max-width: calc(var(--seat-card-width) * 4.5);
+}
+
+.update-page > .page-title {
+  margin: 0;
+}
+
+.update-page > .page-title:focus-visible,
+.update-alert:focus-visible {
+  outline-offset: var(--focus-ring-width);
+}
+
+.update-page p {
+  margin: 0;
+}
+
+.update-lead {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  color: var(--ink-2);
+}
+
+.update-group {
+  margin: var(--space-2) 0 0;
+  font: var(--weight-semibold) var(--body-size) / var(--body-line) var(--font-text);
+}
+
+.update-files,
+.update-notes {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.update-files {
+  gap: var(--space-3);
+}
+
+.update-notes {
+  gap: var(--space-1);
+}
+
+.update-file {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-raised);
+  overflow-wrap: anywhere;
+}
+
+.update-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.update-name,
+.update-names,
+.update-diff {
+  font-family: var(--font-mono);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+  overflow-wrap: anywhere;
+}
+
+.update-name {
+  font-weight: var(--weight-semibold);
+}
+
+.update-names {
+  margin: var(--space-2) 0;
+  padding-left: var(--space-5);
+}
+
+.update-versions {
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+  font-variant-numeric: tabular-nums;
+}
+
+.update-pill {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-full);
+  background: var(--warn-fill);
+  color: var(--warn);
+  font: var(--weight-medium) var(--caption-size) / var(--caption-line) var(--font-text);
+}
+
+.update-pill-err {
+  background: var(--err-fill);
+  color: var(--err);
+}
+
+.update-notes li {
+  padding-left: var(--space-2);
+  border-left: var(--focus-ring-width) solid var(--warn-dot);
+}
+
+.update-file summary {
+  width: fit-content;
+  min-height: var(--hit-target-min);
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--hit-target-min);
+  cursor: pointer;
+}
+
+.update-diff {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 var(--hairline-width) var(--hairline);
+}
+
+/* A removed or added line keeps its minus or plus: colour is not the only sign. */
+.update-diff > * {
+  display: block;
+  min-height: var(--callout-line);
+  text-decoration: none;
+  white-space: pre-wrap;
+}
+
+.update-diff del {
+  color: var(--err);
+}
+
+.update-diff ins {
+  color: var(--ok);
+}
+
+.update-alert {
+  padding: var(--space-3) var(--space-4);
+  border-left: var(--focus-ring-width) solid var(--warn-dot);
+  border-radius: var(--radius-xs);
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+
+.update-alert-failed {
+  border-left-color: var(--err);
+}
+
+/* The one action, always in view. */
+.update-foot {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-top: var(--hairline-width) solid var(--hairline);
+  background: var(--surface);
+}
+
+.update-foot-words {
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+}

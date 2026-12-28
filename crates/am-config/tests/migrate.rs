@@ -710,13 +710,14 @@ impl ConfigHistory for EditAfterCommit {
 
 /// Follow-up review: a file edited on disk while the accept runs (after
 /// the first file is written, before the second) is not overwritten: the
-/// accept stops mid-way at it (its cause is `ChangedSince`), the refusal
-/// names the file already migrated, the edit stays, the first file keeps
-/// its entry and no intent is left.
+/// accept stops mid-way at it (its cause is `ChangedSince`), the edit
+/// stays, and (story 5.33) the first file is put back, with one entry for
+/// its migration and one for its return; no intent is left.
 #[test]
 fn migrate_accept_stops_mid_way_at_a_file_edited_during_the_accept() {
     let dir = v0_project();
     let root = dir.path();
+    let seat_before = read(root, SEAT);
     let offers = offers(root);
     let inner = Arc::new(InMemoryConfigHistory::default());
     let history = Arc::new(EditAfterCommit {
@@ -729,7 +730,7 @@ fn migrate_accept_stops_mid_way_at_a_file_edited_during_the_accept() {
     });
     let w = ConfigWriter::open(root, history).unwrap();
 
-    let err = accept_migrations(&w, reviewer(), offers.clone()).unwrap_err();
+    let err = accept_migrations(&w, reviewer(), offers).unwrap_err();
 
     let debug = format!("{err:?}");
     assert!(
@@ -738,18 +739,17 @@ fn migrate_accept_stops_mid_way_at_a_file_edited_during_the_accept() {
     );
     let words = err.to_string();
     assert!(words.contains(&format!("stopped at {WORKFLOW}")), "{words}");
-    assert!(
-        words.contains(&format!("already migrated: {SEAT}")),
-        "{words}"
-    );
+    assert!(words.contains("every file is as it was"), "{words}");
     let text = String::from_utf8(read(root, WORKFLOW)).unwrap();
     assert!(text.contains("name: Daily digest edited"), "{text}");
     assert!(text.contains("schema_version: 0"), "{text}");
-    let seat = offers.iter().find(|o| o.file == SEAT).unwrap();
-    assert_eq!(read(root, SEAT), seat.after, "the first file stays written");
+    assert_eq!(read(root, SEAT), seat_before, "the first file is put back");
     let entries = inner.entries(None).unwrap();
-    let files: Vec<&str> = entries.iter().map(|e| e.file.as_str()).collect();
-    assert_eq!(files, [SEAT]);
+    let of: Vec<_> = entries.iter().map(|e| (e.file.as_str(), e.kind)).collect();
+    assert_eq!(
+        of,
+        [(SEAT, HistoryKind::Migration), (SEAT, HistoryKind::Undo)]
+    );
     assert!(inner.pending_intents().unwrap().is_empty());
 }
 
@@ -1004,62 +1004,16 @@ impl ConfigHistory for FailAfterCommit {
     }
 }
 
-fn system() -> Actor {
-    Actor::System {
-        component: "config-writer".into(),
-    }
-}
-
-/// Last round (medium): a failure after the first file's rename counts that
-/// file as migrated, its History entry recorded at the next start; the
-/// refusal says so, and `reconcile` then records the `migration` entry.
+/// Last round (medium), rewritten for story 5.33: from the second file's
+/// rename on, every write fails after its rename, those that put the files
+/// back included. Each did reach its file, so every file is as it was, with
+/// an entry for its migration and one for its return (faults at each file
+/// in turn: `migrate_put_back.rs`).
 #[test]
-fn migrate_failure_after_the_first_rename_counts_that_file_as_migrated() {
+fn migrate_failures_after_every_rename_still_put_both_files_back() {
     let dir = v0_project();
     let root = dir.path();
-    let offers = offers(root);
-    let (w, history) = writer(root);
-    w.fail_at(Some(FailPoint::AfterRename));
-
-    let err = accept_migrations(&w, reviewer(), offers.clone()).unwrap_err();
-
-    let words = err.to_string();
-    assert!(words.contains(&format!("migrated: {SEAT}")), "{words}");
-    assert!(words.contains("recorded at the next start"), "{words}");
-    let seat = offers.iter().find(|o| o.file == SEAT).unwrap();
-    assert_eq!(
-        read(root, SEAT),
-        seat.after,
-        "the seat holds its migrated bytes"
-    );
-    assert!(
-        String::from_utf8(read(root, WORKFLOW))
-            .unwrap()
-            .contains("schema_version: 0")
-    );
-    assert!(history.entries(None).unwrap().is_empty());
-    let pending: Vec<String> = history
-        .pending_intents()
-        .unwrap()
-        .into_iter()
-        .map(|p| p.intent.file)
-        .collect();
-    assert_eq!(pending, [SEAT]);
-
-    w.fail_at(None);
-    let report = w.reconcile(system()).unwrap();
-    assert_eq!(report.completed.len(), 1);
-    assert_eq!(report.completed[0].file, SEAT);
-    assert_eq!(report.completed[0].kind, HistoryKind::Migration);
-}
-
-/// Last round (medium): a failure after the second file's rename counts
-/// both files as migrated (the first with its entry, the second with its
-/// entry recorded at the next start).
-#[test]
-fn migrate_failure_after_the_second_rename_counts_both_files_as_migrated() {
-    let dir = v0_project();
-    let root = dir.path();
+    let before = all_bytes(root);
     let offers = offers(root);
     let inner = Arc::new(InMemoryConfigHistory::default());
     let history = Arc::new(FailAfterCommit {
@@ -1070,37 +1024,24 @@ fn migrate_failure_after_the_second_rename_counts_both_files_as_migrated() {
     let w = Arc::new(ConfigWriter::open(root, history.clone()).unwrap());
     *history.writer.lock().unwrap() = Arc::downgrade(&w);
 
-    let err = accept_migrations(&w, reviewer(), offers.clone()).unwrap_err();
+    let err = accept_migrations(&w, reviewer(), offers).unwrap_err();
 
     let words = err.to_string();
-    assert!(
-        words.contains(&format!("migrated: {SEAT}, {WORKFLOW}")),
-        "{words}"
+    assert!(words.contains(&format!("stopped at {WORKFLOW}")), "{words}");
+    assert!(words.contains("every file is as it was"), "{words}");
+    assert_eq!(all_bytes(root), before);
+    let entries = inner.entries(None).unwrap();
+    let of: Vec<_> = entries.iter().map(|e| (e.file.as_str(), e.kind)).collect();
+    assert_eq!(
+        of,
+        [
+            (SEAT, HistoryKind::Migration),
+            (WORKFLOW, HistoryKind::Migration),
+            (WORKFLOW, HistoryKind::Undo),
+            (SEAT, HistoryKind::Undo)
+        ]
     );
-    assert!(words.contains("recorded at the next start"), "{words}");
-    for o in &offers {
-        assert_eq!(read(root, &o.file), o.after, "{}", o.file);
-    }
-    let entries: Vec<String> = inner
-        .entries(None)
-        .unwrap()
-        .into_iter()
-        .map(|e| e.file)
-        .collect();
-    assert_eq!(entries, [SEAT]);
-    let pending: Vec<String> = inner
-        .pending_intents()
-        .unwrap()
-        .into_iter()
-        .map(|p| p.intent.file)
-        .collect();
-    assert_eq!(pending, [WORKFLOW]);
-
-    w.fail_at(None);
-    let report = w.reconcile(system()).unwrap();
-    assert_eq!(report.completed.len(), 1);
-    assert_eq!(report.completed[0].file, WORKFLOW);
-    assert_eq!(report.completed[0].kind, HistoryKind::Migration);
+    assert!(inner.pending_intents().unwrap().is_empty());
 }
 
 /// Last round (low): when a parent folder is the link (a linked `seats/`

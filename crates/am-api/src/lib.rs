@@ -592,6 +592,189 @@ pub struct ConfigHoldDto {
     pub words: String,
 }
 
+/// Story 5.33 (AD-7): `GET /api/v1/config/updates`: the project's config
+/// files from an earlier version of the app, as data: the page words it.
+/// `files` can be updated; while `blocked` is not empty none can be
+/// accepted, and `shown` is empty; `no_path` are too old for any update.
+/// `partial`: an earlier update already wrote some of the project's files.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ConfigUpdateDto {
+    #[ts(type = "number")]
+    pub to: i64,
+    pub files: Vec<ConfigUpdateFileDto>,
+    pub blocked: Vec<ConfigUpdateBlockedDto>,
+    pub no_path: Vec<ConfigUpdateNoPathDto>,
+    pub shown: Vec<ConfigUpdateShownDto>,
+    pub partial: bool,
+}
+
+/// One file to update: its version now, its diff (untrusted: the file's own
+/// text) and what the person is told of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ConfigUpdateFileDto {
+    pub file: String,
+    #[ts(type = "number")]
+    pub from: i64,
+    pub diff: UntrustedTextDto,
+    pub notes: Vec<ConfigUpdateNoteDto>,
+}
+
+/// One note of a file's update. Hosts, entries and seats are text from the
+/// project's files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum ConfigUpdateNoteDto {
+    Gains { hosts: Vec<String> },
+    Dropped { entry: String, why: String },
+    DroppedNotHost { holds: String },
+    SeatNotUpdated { seat: String, hosts: Vec<String> },
+    ReachedNoSeat { hosts: Vec<String> },
+}
+
+/// A file a person must fix before any file is updated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ConfigUpdateBlockedDto {
+    pub file: String,
+    pub why: ConfigUpdateBlockedWhyDto,
+}
+
+/// Why a file is blocked: a value that looks like a key (never shown), a
+/// link (`link` is the file or the folder it is in), an `allowed_hosts` that
+/// is no list, or another reason in words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum ConfigUpdateBlockedWhyDto {
+    Secret,
+    Link { link: String },
+    HostsNotAList { holds: String },
+    Other { reason: String },
+}
+
+/// A file too old for any update, and its version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ConfigUpdateNoPathDto {
+    pub file: String,
+    #[ts(type = "number")]
+    pub from: i64,
+}
+
+/// One file the update was worked out from, as it was then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ConfigUpdateShownDto {
+    pub file: String,
+    pub sha256: String,
+}
+
+/// Story 5.33 (AD-15): `POST /api/v1/config/update`'s body: what the page
+/// showed, and on the second call the confirm token. `Debug` never shows
+/// the token.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfigUpdateBody {
+    pub shown: Vec<ConfigUpdateShownDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_token: Option<String>,
+}
+
+impl std::fmt::Debug for ConfigUpdateBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigUpdateBody")
+            .field("shown", &self.shown)
+            .field(
+                "confirm_token",
+                &self.confirm_token.as_ref().map(|_| "<token>"),
+            )
+            .finish()
+    }
+}
+
+/// Story 5.33: the files an accepted update wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ConfigUpdatedDto {
+    pub files: Vec<String>,
+}
+
+/// Story 5.33: a `config-changed` or `config-invalid` refusal's `details`:
+/// the files it is about. Nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ConfigUpdateChangedDto {
+    pub files: Vec<String>,
+}
+
+/// Story 5.33: an `update-not-finished` refusal's `details`: the file that
+/// could not be written and why, and each file not put back, the first that
+/// could not be first. With `left` empty every file is as it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ConfigUpdateUnfinishedDto {
+    pub file: String,
+    pub cause: ConfigUpdateCauseDto,
+    pub left: Vec<ConfigUpdateLeftDto>,
+}
+
+/// Why a write did not go through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum ConfigUpdateCauseDto {
+    DiskFull,
+    NoPermission,
+    ReadOnly,
+    /// The file was saved while the update ran.
+    Changed,
+    /// History could not record it.
+    History,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ConfigUpdateLeftDto {
+    pub file: String,
+    pub why: ConfigUpdateLeftWhyDto,
+}
+
+/// Why a file was not put back: somebody saved it meanwhile, the write was
+/// refused, or putting back stopped at `at` before it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum ConfigUpdateLeftWhyDto {
+    SavedSince,
+    Refused { cause: ConfigUpdateCauseDto },
+    StoppedAt { at: String },
+}
+
 /// Story 4.33a: `POST /api/v1/inbox/{id}/repropose`'s answer: the new
 /// Proposal and its Inbox item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

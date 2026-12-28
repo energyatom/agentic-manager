@@ -31,11 +31,49 @@ pub fn project_org(root: &Path) -> Result<OrgDto, String> {
 /// [`project_org`] at `now`. The old Accounts file alone does not stop it
 /// (story 5.5b): that project is held, and the shell this draws is the way
 /// to the Accounts page's Migrate….
+/// Nor do config files from an earlier version of the app (story 5.33): the
+/// org is then the one the waiting update would give, or, while that cannot
+/// be read either, the company's name alone.
 fn org_at(root: &Path, now: jiff::Timestamp) -> Result<OrgDto, String> {
     // Read before the load: a change in between leaves an old hash, and an
     // edit on an old hash is refused.
     let company_file = std::fs::read(root.join("company.yaml")).unwrap_or_default();
-    let mut loaded = am_config::load(root).map_err(|e| e.to_string())?;
+    let company_sha256 = am_config::sha256_hex(&company_file);
+    let listing = am_config::migration_listing(root).map_err(|e| e.to_string())?;
+    if !listing.waits() {
+        let loaded = am_config::load(root).map_err(|e| e.to_string())?;
+        return loaded_org(root, loaded, now, company_sha256);
+    }
+    let mut files = am_config::grant_files(root);
+    for offer in listing.offers {
+        files.insert(offer.file, offer.after);
+    }
+    for file in listing.no_path {
+        files.remove(&file.file);
+    }
+    files.remove(am_config::LEGACY_ACCOUNTS_FILE);
+    let updated = am_config::snapshot_of_files(root, files).map_err(|e| e.to_string())?;
+    if updated.snapshot.is_some() {
+        return loaded_org(root, updated, now, company_sha256);
+    }
+    let company = am_config::read_company(root).map_err(|e| e.to_string())?;
+    Ok(OrgDto {
+        company: company.name.unwrap_or_default(),
+        teams: Vec::new(),
+        seats: Vec::new(),
+        hats: Vec::new(),
+        goals: Vec::new(),
+        guidance: Vec::new(),
+        company_sha256,
+    })
+}
+
+fn loaded_org(
+    root: &Path,
+    mut loaded: am_config::Loaded,
+    now: jiff::Timestamp,
+    company_sha256: String,
+) -> Result<OrgDto, String> {
     if loaded.snapshot.is_none() {
         let mut files = am_config::grant_files(root);
         if files.remove(am_config::LEGACY_ACCOUNTS_FILE).is_some() {
@@ -143,7 +181,7 @@ fn org_at(root: &Path, now: jiff::Timestamp) -> Result<OrgDto, String> {
                 seat: note.seat,
             })
             .collect(),
-        company_sha256: am_config::sha256_hex(&company_file),
+        company_sha256,
     })
 }
 

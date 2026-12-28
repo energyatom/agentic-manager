@@ -387,14 +387,15 @@ test("a confirm with the CLI token, or with no token, records nothing", async ({
 });
 
 // A destination waits in each of these too, and no confirmation clears them.
-// With one of these two at sign-in the shell shows no page at all ("The teams
-// cannot be shown"), so the hold page meets them when the file changes while
-// it is open: Review is refused, and the page reads the hold again.
+// With a config error at sign-in the shell shows no page at all ("The teams
+// cannot be shown"), so the hold page meets both when the file changes while
+// it is open: Review is refused, and the page reads the hold again. A waiting
+// migration makes it the Config update page (story 5.33).
 const WHILE_OPEN: Array<{ name: string; words: string; from: string; to: string }> = [
   { name: "a config error", words: "The project's config has errors", from: "seat: local", to: "seat: nobody" },
   {
     name: "a waiting migration",
-    words: "waits for a config migration",
+    words: "This project's files need an update",
     from: "schema_version: 2",
     to: "schema_version: 1",
   },

@@ -320,9 +320,7 @@ fn last_owners(
     current: &ConfigSnapshot,
 ) -> Result<BTreeMap<String, LastOwner>, String> {
     let owners_of = |files: &BTreeMap<String, Vec<u8>>| {
-        am_config::snapshot_of_files(root, without_old_file(files.clone()))
-            .ok()
-            .and_then(|l| l.snapshot)
+        am_config::approved_snapshot(root, &without_old_file(files.clone()))
             .map(|s| am_config::document_owners(&s))
     };
     // An approved set that does not load is held as unclassified anyway.

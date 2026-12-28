@@ -1,0 +1,39 @@
+# Story 5.34 (DR-488; owner, 2026-12-27): scheduled jobs run on main, outside
+# every pull request, so a red one is easy to miss. This check, on every pull
+# request, is red when the newest finished fuzz-nightly run on main failed, is
+# missing or is older than 48 hours, and names the run. The rule is
+# .github/fuzz_status.sh. It judges main, not the pull request, and it is not
+# a required check, so it never blocks the pull request that repairs the
+# fuzzing (making it required is the owner's setting). It has its own file, so
+# a red one does not turn the `ci` run red. Its token reads the run list and
+# the repository, and nothing else.
+name: fuzz-status
+
+on:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  fuzz-status:
+    name: fuzz-status
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Three tries for a network blip. An answer that is still an error is
+      # not a run list, and the rule is red for it.
+      - name: The newest finished fuzz-nightly run on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for wait_s in 10 20 0; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/workflows/fuzz-nightly.yml/runs?branch=main&per_page=30" > runs.json; then break; fi
+            sleep "$wait_s"
+          done
+          bash .github/fuzz_status.sh runs.json "$(date +%s)"

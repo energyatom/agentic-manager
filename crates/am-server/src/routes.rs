@@ -192,6 +192,18 @@ fn shipped() -> Vec<Route> {
         // the hold, a read.
         Route::change("/api/v1/config/reload", UiClass, crate::reload::reload),
         Route::read("/api/v1/config/hold", CliClass, crate::reload::hold),
+        // Story 5.33 (AD-7, AD-15): the files from an earlier version of the
+        // app, and a person's update of them.
+        Route::read(
+            "/api/v1/config/updates",
+            CliClass,
+            crate::config_update::read,
+        ),
+        Route::change(
+            "/api/v1/config/update",
+            UiClass,
+            crate::config_update::update,
+        ),
         // Story 5.3 (AD-15): the seat sheet. Reads are CLI class; every
         // write (edit, undo, redo, restore) is UI class, the owner's.
         Route::read("/api/v1/seats/{id}", CliClass, crate::config_edit::seat),

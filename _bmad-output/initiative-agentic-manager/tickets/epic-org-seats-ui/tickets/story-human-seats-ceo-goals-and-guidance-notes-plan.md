@@ -16,7 +16,7 @@ followup_review_recommended: false
 context: ['{project-root}/AGENTS.md']
 warnings: ['oversized']
 deferred: []
-source_seal: 741cb49d539444f23be46aa600c03f7406dc96bf0ba06dcac4931c782efb90d6
+source_seal: b7e92a935cad332941039370d90a144d1dd98cdecc923c4bf5de19a591272ef8
 ---
 
 <intent-contract>
@@ -263,6 +263,20 @@ Later the same day the ticket text for this change (PR #324) arrived. It differs
      Summary [   3.691s] 45 tests run: 41 passed, 4 failed, 0 skipped
 ```
 
+### Red run: the merge of main
+
+2026-12-28, with both sides of `App.tsx` kept as they were. The shell read the org again after the last old file was put right (story 5.33), but the page went on showing the first one, because this story kept its own copy. The case was added to story 5.33's test first.
+
+`npx vitest run src/app`
+
+```
+Expected: "Example Co 2"
+Received: "Example Co"
+ ❯ src/app/AppUpdate.test.tsx:113:99
+ Test Files  1 failed | 3 passed (4)
+      Tests  1 failed | 39 passed (40)
+```
+
 ### How to work in this worktree
 
 - Work only in this worktree. One plain Bash command at a time: `cd <abs worktree> && export CARGO_TARGET_DIR=~/cargo-target/s58 && cargo …`, with that export on every cargo command, `cargo fmt` included. Never `cargo clean`, `just check`, `git commit`, `git push`, `git stash` or `git checkout`.
@@ -275,6 +289,7 @@ Later the same day the ticket text for this change (PR #324) arrived. It differs
 
 - 2026-12-28, after the red run and before any source change: added design decisions 7 to 10 for points the test writer found unsettled, and the working rules above. The intent contract is unchanged.
 - 2026-12-28, after the PR was opened: the owner answered its open question, "yes, a hat names its seat". The plan was reopened, decision 11 and its red run were added, and pass 1's rejected low on this point is now done. The matrix row "Hats declared" now reads: each Human seat has one card for each hat it wears.
+- 2026-12-28, merge of `origin/main` (45d239d, with stories 5.33 and 5.34 and the ticket text of decision 11): reopened to resolve conflicts in `crates/am-app/src/org.rs`, `web/e2e/server.ts` and `web/src/app/App.tsx`. Both sides read the org again, in two places: the page has one org, held by `App`, and one counter that keeps an older answer from replacing a newer one.
 
 ## Review Triage Log
 
@@ -346,6 +361,8 @@ guidance:
 
 **A hat names its seat** (2026-12-28, after the owner's answer; decision 11): `crates/am-config/src/{hats,kinds,entities,refs,lib,widening}.rs`, `HatDto.seat` in `am-api` and `am-app/src/org.rs`, `web/src/org/chart.ts`, the generated types, Company A's `company.yaml`, and the `valid` fixture, which gains the seat `owner`. The whole workspace ran: 5236 of 5242 passed. The six failures were assertions on the fixture's seats and the org route's JSON, and a sample name in a test that the denylist refuses; after the fix the 134 tests of those files passed. `tsc` clean, vitest 519 passed, and the three browser tests on hats passed in Chrome.
 
+**Merge of main** (45d239d): three files conflicted, `crates/am-app/src/org.rs`, `web/e2e/server.ts` and `web/src/app/App.tsx`. `org_at` keeps story 5.33's reading of older files and passes this story's clock and hash through it. `App` holds the one org and `readOrgOf` is the one way to read it again. After it: clippy and `tsc` clean, vitest 542 passed, and 134 Rust tests of the files both stories touch passed. The full Playwright suite in Chrome passed, 156 of 156, once the test server `agentic-e2e` was rebuilt. A first run had 9 failures: eight came from that old binary, and the ninth (`org.spec.ts`, the 1 Hz pulse) then passed 12 of 12 repeats.
+
 **Residual risks:**
 - A page left in view past the company's midnight shows an ended goal or note until the window is looked at again or the config changes. Prompts and server reads are right at once.
 - Editing a note opened before midnight and saved after it moves its expiry a day later; a hand-written expiry over 3650 days away must be shortened before its text can be changed.
@@ -357,3 +374,4 @@ guidance:
 
 - finished 2026-12-27T23:24:08Z, source d78064255667
 - finished 2026-12-28T04:09:54Z, source 741cb49d5394
+- finished 2026-12-28T05:08:44Z, source b7e92a935cad
