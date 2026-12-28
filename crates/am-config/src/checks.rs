@@ -5,7 +5,7 @@ use crate::finding::Report;
 use crate::node::{Key, Kind, Node};
 
 /// The only config schema version this app reads (AD-7, R4).
-pub(crate) const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 2;
 
 pub(crate) const COMMENT_MESSAGE: &str = "comments are not kept when the app saves this file";
 const COMMENT_FIX: &str =

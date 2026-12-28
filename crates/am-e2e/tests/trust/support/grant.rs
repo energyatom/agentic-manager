@@ -258,6 +258,11 @@ pub async fn served_on(cli: Cli, root: PathBuf) -> Served {
         .project_db(db.clone())
         .project_writer(store.writer())
         .run_driver(driver.clone())
+        .config_updater(am_app::config_update::updater(
+            &root,
+            &store,
+            reloader.clone(),
+        ))
         .config_reloader(reloader)
         .build();
     let fixture = FixtureRoute::new();

@@ -6,7 +6,7 @@
 // review round 1), and one "Review N changes…" opens the one
 // confirmation dialog. Confirming is the UI-class Reload with the confirm
 // token; nothing else on this page writes anything.
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Api } from "../api/client";
 import type { ConfigHoldDto } from "../api/generated/ConfigHoldDto";
 import type { UntrustedTextDto } from "../api/generated/UntrustedTextDto";
@@ -24,12 +24,16 @@ import { WideningDialog } from "../confirm/WideningDialog";
 
 export interface HoldPageProps {
   hold: ConfigHoldDto;
+  /** Story 5.33: what an update of the config files, just made, came to; "" for none. */
+  said: string;
+  /** Story 5.33: whether config files wait for an update could not be read. */
+  unread: boolean;
   api: Api;
   waiter: TokenWaiter;
   /** The hold was confirmed: the shell reads it again and opens Org. */
   onConfirmed(): void;
-  /** Something may have changed (a refusal): the shell reads the hold again. */
-  onRefresh(): void;
+  /** Something may have changed (a refusal): the shell reads the hold again. False when it could not. */
+  onRefresh(): Promise<boolean>;
   navigate(path: string): void;
 }
 
@@ -49,11 +53,48 @@ type Phase =
 
 const KEPT = "Nothing changed. The project stays held, and nothing runs until you review it.";
 
-export function HoldPage({ hold, api, waiter, onConfirmed, onRefresh, navigate }: HoldPageProps) {
+export function HoldPage({ hold, said, unread, api, waiter, onConfirmed, onRefresh, navigate }: HoldPageProps) {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [refusal, setRefusal] = useState<Refusal | null>(null);
-  const [note, setNote] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(said === "" ? null : said);
   const busy = useRef(false);
+  const title = useRef<HTMLHeadingElement>(null);
+  // The update's button is gone: focus goes to what took the page's place.
+  useEffect(() => {
+    if (said !== "") title.current?.focus();
+  }, [said]);
+
+  const checkAgain = async () => {
+    if (busy.current) return;
+    busy.current = true;
+    setNote(null);
+    const read = await onRefresh();
+    busy.current = false;
+    if (!read) setNote("The app still could not read the files. Try again.");
+  };
+
+  const again = (
+    <div className="hold-actions">
+      <button type="button" className="button-secondary" onClick={() => void checkAgain()}>
+        Check again
+      </button>
+    </div>
+  );
+
+  // Story 5.33: a hold that could not be read is not "nothing is held".
+  if (!hold.held && unread) {
+    return (
+      <section className="hold-page" aria-labelledby="hold-title">
+        <h1 id="hold-title" ref={title} className="page-title" tabIndex={-1}>
+          The app could not tell whether this project is held
+        </h1>
+        {again}
+        <p className="hold-note" role="status">
+          {note}
+        </p>
+      </section>
+    );
+  }
 
   if (!hold.held) {
     return (
@@ -91,7 +132,7 @@ export function HoldPage({ hold, api, waiter, onConfirmed, onRefresh, navigate }
     } else {
       setPhase({ kind: "idle" });
       setRefusal(started.fix === undefined ? { message: started.message } : { message: started.message, fix: started.fix });
-      onRefresh();
+      void onRefresh();
     }
   };
 
@@ -114,14 +155,14 @@ export function HoldPage({ hold, api, waiter, onConfirmed, onRefresh, navigate }
       return;
     }
     setRefusal(out.fix === undefined ? { message: out.message } : { message: out.message, fix: out.fix });
-    onRefresh();
+    void onRefresh();
   };
 
   const dialogOpen = phase.kind === "open" || phase.kind === "confirming";
 
   return (
     <section className="hold-page" aria-labelledby="hold-title">
-      <h1 id="hold-title" className="page-title">
+      <h1 id="hold-title" ref={title} className="page-title" tabIndex={-1}>
         This project is held
       </h1>
       <p className="hold-lead">
@@ -139,6 +180,11 @@ export function HoldPage({ hold, api, waiter, onConfirmed, onRefresh, navigate }
           listClass="hold-list"
           itemClass="hold-item"
         />
+      ) : unread ? (
+        <>
+          <p className="hold-item">The app could not read this project's config files, so it cannot say what they wait for.</p>
+          {again}
+        </>
       ) : (
         <p className="hold-item">{hold.words}</p>
       )}

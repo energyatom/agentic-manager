@@ -23,7 +23,16 @@ export function holdViewOf(answer: Answer<ConfigHoldDto>): HoldView {
   return answer.data.held ? { kind: "held", hold: answer.data } : { kind: "clear" };
 }
 
-export function HoldBanner({ hold, navigate }: { hold: HoldView; navigate(path: string): void }) {
+/** `updateWaits` (story 5.33): config files from an earlier version wait on the held page. */
+export function HoldBanner({
+  hold,
+  updateWaits,
+  navigate,
+}: {
+  hold: HoldView;
+  updateWaits: boolean;
+  navigate(path: string): void;
+}) {
   if (hold.kind === "clear") return null;
   if (hold.kind === "unknown") {
     return (
@@ -40,14 +49,20 @@ export function HoldBanner({ hold, navigate }: { hold: HoldView; navigate(path: 
     <section className="hold-box" aria-label="Project hold">
       <p className="hold-text">
         <strong>This project is held.</strong>{" "}
-        {hold.hold.firstLoad
-          ? "It was opened from its files for the first time on this Mac."
-          : hold.hold.changedFiles.length > 0
-            ? "Its files changed outside the app since you last approved them on this Mac."
-            : count > 0
-              ? "What it may do now goes beyond what you last approved on this Mac."
-              : ""}{" "}
-        {count === 0 ? "Nothing runs until this is settled." : "Nothing runs until it is confirmed."}{" "}
+        {updateWaits ? (
+          "Its files are from an earlier version of the app. Nothing runs until they are updated."
+        ) : (
+          <>
+            {hold.hold.firstLoad
+              ? "It was opened from its files for the first time on this Mac."
+              : hold.hold.changedFiles.length > 0
+                ? "Its files changed outside the app since you last approved them on this Mac."
+                : count > 0
+                  ? "What it may do now goes beyond what you last approved on this Mac."
+                  : ""}{" "}
+            {count === 0 ? "Nothing runs until this is settled." : "Nothing runs until it is confirmed."}
+          </>
+        )}{" "}
         <a
           className="hold-banner-link"
           href={HOLD_PATH}
@@ -56,7 +71,7 @@ export function HoldBanner({ hold, navigate }: { hold: HoldView; navigate(path: 
             navigate(HOLD_PATH);
           }}
         >
-          {count === 0 ? "See why…" : reviewLabel(count)}
+          {updateWaits ? "See the update…" : count === 0 ? "See why…" : reviewLabel(count)}
         </a>
       </p>
     </section>

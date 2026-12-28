@@ -212,6 +212,46 @@ function seedDestinationSeats(project: string): void {
   );
 }
 
+/**
+ * `old-files` (story 5.33): four files at version 1 that grant nothing, with a
+ * workflow on a seat whose model runs on this Mac. `old-hosts` adds a
+ * tools.yaml whose `egress_hosts` one seat, which can fetch, is given.
+ */
+const OLD_FILES = "old-files";
+const OLD_HOSTS = "old-hosts";
+
+function seedOldFiles(project: string): void {
+  writeFileSync(
+    join(project, "company.yaml"),
+    "schema_version: 1\nname: Older Co\ntimezone: UTC\ncurrency: EUR\nweek_start: monday\nteams:\n  - id: desk\n    name: The desk\n",
+  );
+  mkdirSync(join(project, "seats"), { recursive: true });
+  mkdirSync(join(project, "workflows"), { recursive: true });
+  writeFileSync(
+    join(project, "seats", "lead.md"),
+    "---\nschema_version: 1\nname: Lead\nrole: Head\nteam: desk\ncapabilities:\n  folder_access:\n    on: false\n---\nLead the desk.\n",
+  );
+  writeFileSync(
+    join(project, "seats", "scout.md"),
+    "---\n# who reads the items\nschema_version: 1\nname: Scout\nrole: Analyst\nteam: desk\nreports_to: lead\ncapabilities:\n  folder_access:\n    on: false\nmodel:\n  account: local-lmstudio\n  model: example-small\n---\nRead the new items.\n",
+  );
+  writeFileSync(
+    join(project, "workflows", "hello.yaml"),
+    "schema_version: 1\nname: Hello\nteam: desk\nsteps:\n  - id: only\n    seat: scout\n    instruction: Say hello.\n",
+  );
+}
+
+function seedOldHosts(project: string): void {
+  seedOldFiles(project);
+  const lead = join(project, "seats", "lead.md");
+  const fetches = "capabilities:\n  web_search:\n    on: true\n";
+  writeFileSync(lead, readFileSync(lead, "utf8").replace("capabilities:\n", fetches));
+  writeFileSync(
+    join(project, "tools.yaml"),
+    "schema_version: 1\n# sites the desk reads\negress_hosts:\n  - site-b.example\n  - http://site-c.example/feed\nsearch:\n  provider: builtin\n",
+  );
+}
+
 /** `empty` (story 5.16): a folder with nothing in it. */
 const EMPTY = "empty";
 /** `seats-only` (story 5.16): one seat and no company.yaml. */
@@ -242,9 +282,9 @@ function seedOldAccountsSeats(project: string): void {
   writeFileSync(join(project, "models", "accounts.yaml"), OLD_ACCOUNTS);
 }
 
-/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `empty`, `seats-only`, `thirty-seats`, `sheet-seats`, `account-seats`, `model-seats`, `destination-seats` or `old-accounts-seats`. */
+/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `empty`, `seats-only`, `thirty-seats`, `sheet-seats`, `account-seats`, `model-seats`, `destination-seats`, `old-accounts-seats`, `old-files` or `old-hosts`. */
 function projectSource(fixture: string): string {
-  if ([THIRTY, SHEET, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS, OLD_ACCOUNTS_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
+  if ([THIRTY, SHEET, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS, OLD_ACCOUNTS_SEATS, OLD_FILES, OLD_HOSTS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
   return fixture.includes("/") ? join(ROOT, fixture) : join(ROOT, "fixtures/projects", fixture);
 }
 
@@ -269,6 +309,8 @@ export async function start(
   if (fixture === MODEL_SEATS) seedModelSeats(project);
   if (fixture === DESTINATION_SEATS) seedDestinationSeats(project);
   if (fixture === OLD_ACCOUNTS_SEATS) seedOldAccountsSeats(project);
+  if (fixture === OLD_FILES) seedOldFiles(project);
+  if (fixture === OLD_HOSTS) seedOldHosts(project);
   const home = join(scratch, "home");
   const dataHome = join(home, "data");
   const answersFile = join(scratch, "answers.json");

@@ -785,10 +785,15 @@ impl ConfigEditor for Editor {
                 let is_latest = latest.get(e.file.as_str()) == Some(&e.seq);
                 let kind_ok = UNDOABLE.contains(&e.kind);
                 let now = std::fs::read(self.root.join(&e.file)).unwrap_or_default();
-                let can_undo =
-                    is_latest && kind_ok && !changes_identity(&e.file, &e.after, &e.before);
-                let can_restore =
-                    !is_latest && kind_ok && !changes_identity(&e.file, &now, &e.after);
+                // Story 5.33: a file's version changes only with the others'.
+                let can_undo = is_latest
+                    && kind_ok
+                    && !changes_identity(&e.file, &e.after, &e.before)
+                    && !am_config::updates(&e.file, &e.after, &e.before);
+                let can_restore = !is_latest
+                    && kind_ok
+                    && !changes_identity(&e.file, &now, &e.after)
+                    && !am_config::updates(&e.file, &now, &e.after);
                 entry_dto(e, can_undo, can_restore)
             })
             .collect();

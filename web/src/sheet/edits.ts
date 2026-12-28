@@ -150,6 +150,11 @@ export class EditsStore {
     this.#say({ kind: "refused", text });
   }
 
+  /** Story 5.33: says what was done elsewhere, with no Undo. */
+  tell(text: string): void {
+    this.#say({ kind: "ok", text });
+  }
+
   /** Puts back what the last undo took away. */
   async redo(): Promise<void> {
     const answer = await this.#api.post<UndoneDto>(REDO_PATH, {});

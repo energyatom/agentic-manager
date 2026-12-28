@@ -49,6 +49,7 @@ mod accounts;
 mod approval;
 mod assets;
 mod config_edit;
+mod config_update;
 mod confirm;
 mod envelope;
 mod events;
@@ -84,6 +85,7 @@ pub use accounts::{
     ReplaceAsk, ReplacePlanned,
 };
 pub use config_edit::{ConfigEditor, EditRefusal, EditRefusalKind};
+pub use config_update::{ConfigUpdater, UpdateRefusal};
 pub use events::{EventLog, watch_runs};
 pub use fixture::*;
 pub use import::{ImportApplier, ImportApplyRefusal, ImportPreview, ImportRefusalKind};

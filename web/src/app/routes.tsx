@@ -14,6 +14,8 @@ import { HoldPage } from "../pages/HoldPage";
 import type { OpenTarget } from "../pages/OrgPage";
 import { OrgRoute } from "../pages/OrgRoute";
 import type { EditsStore } from "../sheet/edits";
+import type { ConfigUpdateDto } from "../api/generated/ConfigUpdateDto";
+import { ConfigUpdatePage, type ConfigUpdatePageProps, type Held, type Lost } from "../update/ConfigUpdatePage";
 
 export interface RouteContext {
   /** Story 5.25: what the banner shows (null when it could not be read). */
@@ -34,8 +36,21 @@ export interface RouteContext {
   /** Story 5.20: the confirm tokens this page holds, in memory only. */
   waiter: TokenWaiter;
   navigate(path: string): void;
-  /** Story 5.20: reads the hold again; `then` is where to go after. */
-  refreshHold(then?: string): void;
+  /** Story 5.20: reads the hold again; `then` is where to go after. False when it could not be read. */
+  refreshHold(then?: string): Promise<boolean>;
+  /** Story 5.33: the config files that wait for an update, and what the held page says of one just done. */
+  update: ConfigUpdateDto | null;
+  /** Story 5.33: whether files wait could not be read. */
+  unread: boolean;
+  /** Story 5.33: why the last update did not go through. */
+  trouble: ConfigUpdatePageProps["trouble"];
+  onTrouble: ConfigUpdatePageProps["onTrouble"];
+  /** Story 5.33: what an update came to while the files could not be read after it. */
+  lost: Lost | null;
+  onLost(held: Held, lost: Lost): void;
+  updateSaid: string;
+  readAgain: ConfigUpdatePageProps["readAgain"];
+  onRead: ConfigUpdatePageProps["onRead"];
 }
 
 export interface AppRoute {
@@ -78,9 +93,24 @@ export const ROUTES: AppRoute[] = [
   {
     path: "/hold",
     label: "Held project",
-    render: ({ hold, api, waiter, navigate, refreshHold }) => (
+    render: ({ hold, api, waiter, navigate, refreshHold, update, trouble, onTrouble, lost, unread, updateSaid, readAgain, onRead, onLost }) =>
+      update !== null ? (
+        <ConfigUpdatePage
+          update={update}
+          trouble={trouble}
+          onTrouble={onTrouble}
+          lost={lost}
+          onLost={onLost}
+          api={api}
+          waiter={waiter}
+          readAgain={readAgain}
+          onRead={onRead}
+        />
+      ) : (
         <HoldPage
           hold={hold ?? NOT_HELD}
+          said={updateSaid}
+          unread={unread}
           api={api}
           waiter={waiter}
           navigate={navigate}

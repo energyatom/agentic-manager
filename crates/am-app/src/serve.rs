@@ -300,6 +300,13 @@ impl Host {
         // Story 4.18c: the Inbox says why too (one open notice).
         crate::grant_hold::announce_hold(reloader.as_ref(), &o.store, &mut |line| say(line));
         let builder = (self.extend)(builder.run_driver(driver), places, project, &o.store)
+            // Story 5.33 (AD-7, AD-15): a person updates the config files
+            // from an earlier version, through the UI-class route only.
+            .config_updater(crate::config_update::updater(
+                project,
+                &o.store,
+                reloader.clone(),
+            ))
             .config_reloader(reloader)
             // Story 3.4: the Inbox's resolve records a person's decision and
             // applies it through the project's one writer, and runs `agentic

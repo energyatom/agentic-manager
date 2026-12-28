@@ -67,6 +67,8 @@ struct Shared {
     proposal_applier: Mutex<Option<Arc<dyn crate::proposal::ProposalApplier>>>,
     /// Story 4.18a: am-app's config reloader, released with the writer.
     config_reloader: Mutex<Option<Arc<dyn crate::reload::ConfigReloader>>>,
+    /// Story 5.33: am-app's config updater, released with the writer.
+    config_updater: Mutex<Option<Arc<dyn crate::config_update::ConfigUpdater>>>,
     /// Story 4.11b: am-app's import applier, released with the writer.
     import_applier: Mutex<Option<Arc<dyn crate::import::ImportApplier>>>,
     /// Story 5.3: am-app's seat sheet editor, released with the writer.
@@ -120,6 +122,7 @@ pub struct AppStateBuilder {
     pin_check: Option<Arc<dyn PinCheck>>,
     proposal_applier: Option<Arc<dyn crate::proposal::ProposalApplier>>,
     config_reloader: Option<Arc<dyn crate::reload::ConfigReloader>>,
+    config_updater: Option<Arc<dyn crate::config_update::ConfigUpdater>>,
     import_applier: Option<Arc<dyn crate::import::ImportApplier>>,
     config_editor: Option<Arc<dyn crate::config_edit::ConfigEditor>>,
     accounts_desk: Option<Arc<dyn crate::accounts::AccountsDesk>>,
@@ -272,6 +275,14 @@ impl AppStateBuilder {
         self
     }
 
+    /// Story 5.33 (AD-7, AD-15): am-app's config updater, the one way the
+    /// UI-class update route accepts config migrations, and the source of
+    /// `GET /api/v1/config/updates`. Without one, both refuse in words.
+    pub fn config_updater(mut self, updater: Arc<dyn crate::config_update::ConfigUpdater>) -> Self {
+        self.config_updater = Some(updater);
+        self
+    }
+
     /// Story 4.11b (AD-15, AD-16, AD-38): am-app's import applier, the one
     /// way the UI-class import apply route writes an import Proposal, and
     /// the source of `GET /api/v1/imports`. Without one, both refuse in
@@ -332,6 +343,7 @@ impl AppStateBuilder {
                 pin_check: Mutex::new(self.pin_check),
                 proposal_applier: Mutex::new(self.proposal_applier),
                 config_reloader: Mutex::new(self.config_reloader),
+                config_updater: Mutex::new(self.config_updater),
                 import_applier: Mutex::new(self.import_applier),
                 config_editor: Mutex::new(self.config_editor),
                 accounts_desk: Mutex::new(self.accounts_desk),
@@ -372,6 +384,7 @@ impl AppState {
             pin_check: None,
             proposal_applier: None,
             config_reloader: None,
+            config_updater: None,
             import_applier: None,
             config_editor: None,
             accounts_desk: None,
@@ -487,6 +500,7 @@ impl AppState {
         install(&s.pin_check, parts.pin_check);
         install(&s.proposal_applier, parts.proposal_applier);
         install(&s.config_reloader, parts.config_reloader);
+        install(&s.config_updater, parts.config_updater);
         install(&s.import_applier, parts.import_applier);
         install(&s.config_editor, parts.config_editor);
         install(&s.accounts_desk, parts.accounts_desk);
@@ -567,6 +581,15 @@ impl AppState {
             .clone()
     }
 
+    /// Story 5.33: the config updater, if the server was given one.
+    pub(crate) fn config_updater(&self) -> Option<Arc<dyn crate::config_update::ConfigUpdater>> {
+        self.shared
+            .config_updater
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Story 4.11b: the import applier, if the server was given one.
     pub(crate) fn import_applier(&self) -> Option<Arc<dyn crate::import::ImportApplier>> {
         self.shared
@@ -628,6 +651,12 @@ impl AppState {
         // Story 4.18a: so does the config reloader.
         self.shared
             .config_reloader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        // Story 5.33: so does the config updater.
+        self.shared
+            .config_updater
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();

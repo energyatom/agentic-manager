@@ -36,6 +36,7 @@ pub mod accounts;
 pub mod budgets;
 pub mod cli;
 pub mod config_edit;
+pub mod config_update;
 pub mod department;
 pub mod drop_watch;
 pub mod egress;

@@ -100,9 +100,13 @@ pub use base_url::{
     COMPATIBLE_BASE_URL_FORMS, CompatibleBaseUrl, base_url_path_is_plain, compatible_base_url,
     ollama_base_url_is_root,
 };
+pub use checks::SCHEMA_VERSION;
 pub use entities::*;
 pub use finding::{Finding, Severity};
-pub use migrate::{MigrationOffer, accept_migrations, migration_offers};
+pub use migrate::{
+    BlockedFile, BlockedWhy, MigrationListing, MigrationNote, MigrationOffer, NoPathFile,
+    accept_migrations, migration_listing, migration_offers, updates,
+};
 pub use new_company::{NewCompany, new_company};
 pub use session::{
     ConfigEvent, ConfigSession, FileChange, ReloadError, SessionError, file_changes,
@@ -122,8 +126,9 @@ pub use writer::FailPoint;
 pub use writer::create_project_from_template_with;
 pub use writer::{
     ConfigCreate, ConfigEdit, ConfigIdentityAssign, ConfigWriter, EditOp, LocalAccounts,
-    ReconcileReport, SAID, WriteError, canonical_bytes, config_files, create_project_from_template,
-    seed_project_id, set_every_seat_model, set_seat_models, sha256_hex,
+    NotPutBack, NotPutBackWhy, ReconcileReport, SAID, WriteError, canonical_bytes, config_files,
+    create_project_from_template, seed_project_id, set_every_seat_model, set_seat_models,
+    sha256_hex,
 };
 
 use finding::Report;
@@ -503,6 +508,16 @@ pub fn snapshot_of_files(
     files: BTreeMap<String, Vec<u8>>,
 ) -> Result<Loaded, LoadError> {
     load_exact(root, files, LoadOptions::default())
+}
+
+/// Story 5.33 (AD-15, AD-16): what the config files a person approved on
+/// this Mac grant, read at this app's `schema_version` when they are older,
+/// for the comparison with what the project grants now. `None` when they do
+/// not load (the comparison then fails closed).
+pub fn approved_snapshot(root: &Path, files: &BTreeMap<String, Vec<u8>>) -> Option<ConfigSnapshot> {
+    snapshot_of_files(root, migrate::at_current_version(files))
+        .ok()?
+        .snapshot
 }
 
 /// [`load_in`] from an exact file map (story 1.9): every tracked file (see
@@ -1104,6 +1119,8 @@ fn body_first_line(text: &str, body: &str) -> u32 {
 /// What [`read_company`] found in `company.yaml` before a project opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompanyHead {
+    /// Story 5.33: its `name`, unchecked; `None` when it holds no text.
+    pub name: Option<String>,
     pub project_id: Option<am_domain::ProjectId>,
     /// The line holding `project_id`, when there is one.
     pub project_id_line: Option<u32>,
@@ -1197,8 +1214,13 @@ pub(crate) fn company_head(text: &str) -> Result<CompanyHead, CompanyRefusal> {
             known: checks::SCHEMA_VERSION,
         });
     }
+    let name = match get("name").map(|v| &v.kind) {
+        Some(node::Kind::Str(s)) => Some(s.clone()),
+        _ => None,
+    };
     let Some(v) = get("project_id") else {
         return Ok(CompanyHead {
+            name,
             project_id: None,
             project_id_line: None,
         });
@@ -1209,6 +1231,7 @@ pub(crate) fn company_head(text: &str) -> Result<CompanyHead, CompanyRefusal> {
     };
     match am_domain::ProjectId::parse(&value) {
         Some(id) => Ok(CompanyHead {
+            name,
             project_id: Some(id),
             project_id_line: Some(v.line),
         }),

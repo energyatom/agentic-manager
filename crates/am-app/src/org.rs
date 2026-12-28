@@ -10,8 +10,35 @@ use am_api::{OrgDto, SeatDto, TeamDto};
 /// The org of the project at `root`, or why its config cannot be read. The
 /// old Accounts file alone does not stop it (story 5.5b): that project is
 /// held, and the shell this draws is the way to the Accounts page's Migrate….
+/// Nor do config files from an earlier version of the app (story 5.33): the
+/// org is then the one the waiting update would give, or, while that cannot
+/// be read either, the company's name alone.
 pub fn project_org(root: &Path) -> Result<OrgDto, String> {
-    let mut loaded = am_config::load(root).map_err(|e| e.to_string())?;
+    let listing = am_config::migration_listing(root).map_err(|e| e.to_string())?;
+    if !listing.waits() {
+        return loaded_org(root, am_config::load(root).map_err(|e| e.to_string())?);
+    }
+    let mut files = am_config::grant_files(root);
+    for offer in listing.offers {
+        files.insert(offer.file, offer.after);
+    }
+    for file in listing.no_path {
+        files.remove(&file.file);
+    }
+    files.remove(am_config::LEGACY_ACCOUNTS_FILE);
+    let updated = am_config::snapshot_of_files(root, files).map_err(|e| e.to_string())?;
+    if updated.snapshot.is_some() {
+        return loaded_org(root, updated);
+    }
+    let company = am_config::read_company(root).map_err(|e| e.to_string())?;
+    Ok(OrgDto {
+        company: company.name.unwrap_or_default(),
+        teams: Vec::new(),
+        seats: Vec::new(),
+    })
+}
+
+fn loaded_org(root: &Path, mut loaded: am_config::Loaded) -> Result<OrgDto, String> {
     if loaded.snapshot.is_none() {
         let mut files = am_config::grant_files(root);
         if files.remove(am_config::LEGACY_ACCOUNTS_FILE).is_some() {
