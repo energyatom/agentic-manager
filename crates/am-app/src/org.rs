@@ -113,6 +113,7 @@ fn org_at(root: &Path, now: jiff::Timestamp) -> Result<OrgDto, String> {
             .map(|hat| HatDto {
                 id: hat.id.clone(),
                 name: hat.name.clone(),
+                seat: snapshot.hat_seat(hat),
             })
             .collect(),
         goals: snapshot

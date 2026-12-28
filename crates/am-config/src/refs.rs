@@ -134,6 +134,9 @@ pub(crate) struct Refs {
     /// Story 4.32: each step's `source:<id>` input, for the check against
     /// the Sources (`crate::step_sources`).
     pub step_sources: Vec<StepSourceLine>,
+    /// Story 5.8: each hat and the seat it names, for the check against the
+    /// seats (`crate::hats`).
+    pub hat_lines: Vec<crate::hats::HatLine>,
 }
 
 /// Story 4.32: a step's `source:<id>` input and where it is written.

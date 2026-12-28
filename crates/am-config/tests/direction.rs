@@ -443,6 +443,134 @@ fn a_goal_lasts_to_the_end_of_its_ends_day_in_the_company_zone() {
     assert_eq!(goal_seats(&s, "g2", after).len(), 7);
 }
 
+// ---- a hat names its seat (owner, 2026-12-28)
+
+const HATS: &str = "hats:
+  - {id: ceo, name: CEO, seat: boss}
+  - {id: chair, name: Chair, seat: deputy}
+  - {id: scribe, name: Scribe}
+";
+
+/// [`project`] with a second person's seat, `deputy`.
+fn two_people(lists: &str) -> tempfile::TempDir {
+    let p = project(lists);
+    write(
+        p.path(),
+        "seats/deputy.md",
+        "---\nschema_version: 2\nname: deputy\nrole: Human seat\nteam: far\n---\nDo the work.\n",
+    );
+    p
+}
+
+/// Each hat and the seat that wears it.
+fn worn(s: &ConfigSnapshot) -> Vec<(String, Option<String>)> {
+    s.company()
+        .hats
+        .iter()
+        .map(|h| (h.id.clone(), s.hat_seat(h)))
+        .collect()
+}
+
+fn pairs(want: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+    want.iter()
+        .map(|(hat, seat)| (hat.to_string(), seat.map(Into::into)))
+        .collect()
+}
+
+#[test]
+fn a_hat_is_worn_by_the_seat_it_names_and_with_several_people_else_by_nobody() {
+    let s = snapshot(two_people(HATS).path());
+    assert_eq!(s.company().hats[0].seat.as_deref(), Some("boss"));
+    assert_eq!(s.company().hats[2].seat, None);
+    assert_eq!(
+        worn(&s),
+        pairs(&[
+            ("ceo", Some("boss")),
+            ("chair", Some("deputy")),
+            ("scribe", None)
+        ])
+    );
+}
+
+#[test]
+fn a_hat_that_names_no_seat_is_the_only_persons_and_nobodys_where_there_is_none() {
+    let hats = "hats:\n  - {id: ceo, name: CEO}\n";
+    let p = project(hats);
+    assert_eq!(worn(&snapshot(p.path())), pairs(&[("ceo", Some("boss"))]));
+    assert!(findings(p.path()).iter().all(|f| f.file != COMPANY));
+
+    write(
+        p.path(),
+        "seats/boss.md",
+        "---\nschema_version: 2\nname: boss\nrole: Analyst\nteam: top\n---\nDo the work.\n",
+    );
+    assert_eq!(worn(&snapshot(p.path())), pairs(&[("ceo", None)]));
+}
+
+#[test]
+fn with_several_people_a_hat_that_names_no_seat_is_a_warning_at_its_line() {
+    let p = two_people(HATS);
+    let found = findings(p.path());
+    let line = u32::try_from(TEAMS.lines().count()).unwrap() + 4;
+    let f = at(&found, COMPANY, line, "hat 'scribe'");
+    assert!(common::warnings(&found).contains(&f), "{f:?}");
+    assert!(f.message.contains("no card"), "nobody: {}", f.message);
+    assert!(
+        f.fix.contains("seat:") && f.fix.contains("deputy"),
+        "{}",
+        f.fix
+    );
+    let mine = found.iter().filter(|f| f.file == COMPANY).count();
+    assert_eq!(mine, 1, "the hats that name a seat are fine: {found:#?}");
+}
+
+#[test]
+fn a_hat_on_an_unknown_seat_or_on_an_ai_seat_is_an_error_at_its_line() {
+    refused(
+        "hats",
+        "{id: ceo, name: CEO, seat: nobody}",
+        "unknown seat 'nobody'",
+    );
+    refused(
+        "hats",
+        "{id: ceo, name: CEO, seat: left-a}",
+        "seat 'left-a' is not a Human seat",
+    );
+}
+
+#[test]
+fn adding_changing_or_removing_a_hats_seat_is_not_widening() {
+    let set = |hat: &str| EditOp::Set {
+        path: vec!["hats".into(), hat.into(), "seat".into()],
+        value: json!("deputy"),
+    };
+    let remove = EditOp::Remove {
+        path: vec!["hats".into(), "0".into(), "seat".into()],
+    };
+    for (what, op) in [("add", set("2")), ("change", set("0")), ("remove", remove)] {
+        let p = two_people(HATS);
+        let found = ConfigWriter::open(p.path(), Arc::new(InMemoryConfigHistory::default()))
+            .unwrap()
+            .classify_edit(&ConfigEdit {
+                file: COMPANY.into(),
+                ops: vec![op],
+                body: None,
+            })
+            .unwrap();
+        assert!(found.is_empty(), "{what}: {found:?}");
+    }
+}
+
+#[test]
+fn every_hat_of_the_valid_fixture_names_its_seat() {
+    let s = snapshot(&common::fixture("valid"));
+    let hats = &s.company().hats;
+    assert_eq!(hats.len(), 2);
+    for h in hats {
+        assert_eq!(h.seat.as_deref(), Some("owner"), "{}", h.id);
+    }
+}
+
 // ---- words that grant nothing (AD-15)
 
 #[test]

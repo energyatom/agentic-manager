@@ -16,7 +16,7 @@ followup_review_recommended: false
 context: ['{project-root}/AGENTS.md']
 warnings: ['oversized']
 deferred: []
-source_seal: d7806425566756d223931bf065b02e196af6a5e500793b0f5e2091c18c21e57d
+source_seal: 741cb49d539444f23be46aa600c03f7406dc96bf0ba06dcac4931c782efb90d6
 ---
 
 <intent-contract>
@@ -215,6 +215,54 @@ error: could not compile `am-app` (test "direction") due to 45 previous errors
   4 passed (13.0m)
 ```
 
+### Red run: a hat names its seat
+
+2026-12-28, after the owner's answer (Design Notes, decision 11). Tests only, nothing under any `src/` changed since commit 47e3433. Excerpts, as above.
+
+`cargo nextest run --no-fail-fast -p am-config --test direction`
+
+```
+error[E0599]: no method named `hat_seat` found for reference `&ConfigSnapshot` in the current scope
+   --> crates/am-config/tests/direction.rs:470:35
+error[E0609]: no field `seat` on type `Hat`
+   --> crates/am-config/tests/direction.rs:483:36
+error: could not compile `am-config` (test "direction") due to 3 previous errors
+```
+
+`cargo nextest run --no-fail-fast -p am-app --test direction`
+
+```
+error[E0609]: no field `seat` on type `&HatDto`
+   --> crates/am-app/tests/direction.rs:244:53
+error: could not compile `am-app` (test "direction") due to 1 previous error
+```
+
+`npx playwright test human-seats -g "two people"`: the project is refused, because `seat` is not a key a hat may have; the page says "The teams cannot be shown".
+
+```
+  ✘  1 [local-chrome] › e2e/human-seats.spec.ts:406:3 › two people › each hat shows on the seat that wears it, and on no other (7.6s)
+    Error: expect(locator).toBeVisible() failed
+    Locator: locator('[data-slot=\'company-name\']')
+  1 failed
+```
+
+Later the same day the ticket text for this change (PR #324) arrived. It differs from what was then built in one case: with several Human seats, a hat that names no seat is on no card. The sample and the `valid` fixture also name the seat. The tests were changed first and run against that first version:
+
+`cargo nextest run --no-fail-fast --status-level fail -p am-config -p am-app --test direction`
+
+```
+        FAIL [   0.102s] (14/45) am-config::direction a_hat_is_worn_by_the_seat_it_names_and_with_several_people_else_by_nobody
+      left: [("ceo", Some("boss")), ("chair", Some("deputy")), ("scribe", Some("boss"))]
+     right: [("ceo", Some("boss")), ("chair", Some("deputy")), ("scribe", None)]
+        FAIL [   0.027s] (31/45) am-config::direction every_hat_of_the_sample_and_of_the_valid_fixture_names_its_seat
+      left: None
+     right: Some("owner")
+        FAIL [   0.022s] (35/45) am-config::direction with_several_people_a_hat_that_names_no_seat_is_a_warning_at_its_line
+    nobody: hat 'scribe' does not say which Human seat wears it; it shows on 'boss'
+        FAIL [   0.847s] (38/45) am-app::direction the_org_names_the_hats_and_the_hash_of_the_company_file
+     Summary [   3.691s] 45 tests run: 41 passed, 4 failed, 0 skipped
+```
+
 ### How to work in this worktree
 
 - Work only in this worktree. One plain Bash command at a time: `cd <abs worktree> && export CARGO_TARGET_DIR=~/cargo-target/s58 && cargo …`, with that export on every cargo command, `cargo fmt` included. Never `cargo clean`, `just check`, `git commit`, `git push`, `git stash` or `git checkout`.
@@ -226,6 +274,7 @@ error: could not compile `am-app` (test "direction") due to 45 previous errors
 ## Plan Change Log
 
 - 2026-12-28, after the red run and before any source change: added design decisions 7 to 10 for points the test writer found unsettled, and the working rules above. The intent contract is unchanged.
+- 2026-12-28, after the PR was opened: the owner answered its open question, "yes, a hat names its seat". The plan was reopened, decision 11 and its red run were added, and pass 1's rejected low on this point is now done. The matrix row "Hats declared" now reads: each Human seat has one card for each hat it wears.
 
 ## Review Triage Log
 
@@ -267,7 +316,7 @@ guidance:
 
 **Chart:** the first hat's node keeps the id `seat:<id>` and its children; the others are `seat:<id>/hat:<hat id>`, drawn beside it and siblings to the arrow keys; Down from any of them goes to the first one's children. Name: "Owner, Human seat, you, CEO, Goal G1 · this quarter: <text>". Facts: CEO as above, "2 goals", or "No goal yet"; Vision Creator "1 guidance note" or "No guidance notes"; Reviewer counts open `review` Inbox items ("2 to review", "Nothing to review yet"); Developer counts open `proposal` items ("1 proposal waiting", "No proposals waiting"); any other hat has none and opens the seat sheet. A team box shows the newest active note on that team as "◇ text · 30 days left"; an expanded team shows the pill "◇ Note N1 · 30 days left"; the team's accessible name ends with the note.
 
-**Decisions:** (1) The mockup shows one "CEO · 4 hats" card; the ticket and spine say one card per hat, so they win. (2) The Inbox and Proposals pages do not exist, so Reviewer and Developer say in the hint line that the page opens here once it is built. (3) `expires` is the first day without the note; `ends` is the goal's last day. A run already going keeps the goals it was planned with. (4) Both sheets have a Save button, because a new entry has no field to blur; Esc saves a complete entry and closes, and a refusal keeps the sheet open with the text. Each sheet also links to the owner's seat sheet, which Return on those cards no longer opens. (5) `org.spec.ts` asserted one Owner card; those lines change to the hat cards on purpose. (6) A browser test cannot move the server's clock, so expiry is proved in Rust with FakeClock. (7) A seat with no `reports_to` reports to its team's Head, if the team has one and it is another seat; the walk up the chain stops at a seat already visited. Add a test for both. (8) A note on a human seat reaches the seats that report up to it, never that seat. (9) Two goals, or two notes, with one id are a load error, as two hats are; add a test. (10) A target with no period reads "Target: 40."; add a test.
+**Decisions:** (1) The mockup shows one "CEO · 4 hats" card; the ticket and spine say one card per hat, so they win. (2) The Inbox and Proposals pages do not exist, so Reviewer and Developer say in the hint line that the page opens here once it is built. (3) `expires` is the first day without the note; `ends` is the goal's last day. A run already going keeps the goals it was planned with. (4) Both sheets have a Save button, because a new entry has no field to blur; Esc saves a complete entry and closes, and a refusal keeps the sheet open with the text. Each sheet also links to the owner's seat sheet, which Return on those cards no longer opens. (5) `org.spec.ts` asserted one Owner card; those lines change to the hat cards on purpose. (6) A browser test cannot move the server's clock, so expiry is proved in Rust with FakeClock. (7) A seat with no `reports_to` reports to its team's Head, if the team has one and it is another seat; the walk up the chain stops at a seat already visited. Add a test for both. (8) A note on a human seat reaches the seats that report up to it, never that seat. (9) Two goals, or two notes, with one id are a load error, as two hats are; add a test. (10) A target with no period reads "Target: 40."; add a test. (11) Owner, 2026-12-28: a hat names its seat. An item of `hats:` takes an optional `seat: <seat id>`. An unknown seat, or one that is not a Human seat, is a load error at its line. A hat with no `seat:` (an assumption of the ticket, not yet confirmed by the owner) is worn by the project's only Human seat; where there are several it is on no card, with a warning that asks for `seat:`, so existing projects still load. With no Human seat nobody wears it. Every hat of Company A and of the `valid` fixture names its seat; `valid` had no Human seat, so it gains one, `owner`. `ConfigSnapshot::hat_seat` decides this once; `HatDto.seat` carries the wearer (or null) and the chart draws a hat only on that seat. A Human seat that wears none keeps its one plain card. The key grants nothing: not widening.
 
 **Sheets:** each lists the active entries with "Edit" and "Remove" buttons that name the entry ("Edit Goal G2"), above one form. Accessible names the browser tests use: dialog names holding "goal" or "guidance"; fields "Goal", "Note", "Period", "For", "Days …"; a "Save" button; refusals in a `role="alert"`. Editing a note keeps its expiry: the days field starts at the days left, and an untouched save writes nothing. A failed Remove or a lost connection also says so in the alert.
 
@@ -295,13 +344,16 @@ guidance:
 
 **Verification** (2026-12-28): nextest on `am-config`, `am-api`, `am-server`, `am-app` and `xtask` 2305 passed before the review 2 fixes, and `am-server`, the only crate they changed, 101 passed after them. After all fixes: clippy, `cargo fmt --check` and the denylist clean; `tsc` clean and vitest 518 passed; the full Playwright suite in Chrome 148 passed.
 
+**A hat names its seat** (2026-12-28, after the owner's answer; decision 11): `crates/am-config/src/{hats,kinds,entities,refs,lib,widening}.rs`, `HatDto.seat` in `am-api` and `am-app/src/org.rs`, `web/src/org/chart.ts`, the generated types, Company A's `company.yaml`, and the `valid` fixture, which gains the seat `owner`. The whole workspace ran: 5236 of 5242 passed. The six failures were assertions on the fixture's seats and the org route's JSON, and a sample name in a test that the denylist refuses; after the fix the 134 tests of those files passed. `tsc` clean, vitest 519 passed, and the three browser tests on hats passed in Chrome.
+
 **Residual risks:**
 - A page left in view past the company's midnight shows an ended goal or note until the window is looked at again or the config changes. Prompts and server reads are right at once.
 - Editing a note opened before midnight and saved after it moves its expiry a day later; a hand-written expiry over 3650 days away must be shortened before its text can be changed.
 - Text typed while a save is out is lost without a notice if the page is left by Back before the answer comes.
 - The half-typed number and date case is proved in the unit-test DOM with the browser's flag set by hand, not in a real browser.
-- Every Human seat shows all the hats, as the config does not say who wears one.
+- What a hat without `seat:` means (decision 11) is an assumption the owner has not yet confirmed.
 
 ## Finishes
 
 - finished 2026-12-27T23:24:08Z, source d78064255667
+- finished 2026-12-28T04:09:54Z, source 741cb49d5394

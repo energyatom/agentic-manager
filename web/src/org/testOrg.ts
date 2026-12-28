@@ -47,11 +47,11 @@ export const sampleOrg: OrgDto = {
 export const hatOrg: OrgDto = {
   ...sampleOrg,
   hats: [
-    { id: "ceo", name: "CEO" },
-    { id: "vision-creator", name: "Vision Creator" },
-    { id: "reviewer", name: "Reviewer" },
-    { id: "developer", name: "Developer" },
-    { id: "chair", name: "Chair" },
+    { id: "ceo", name: "CEO", seat: "boss" },
+    { id: "vision-creator", name: "Vision Creator", seat: "boss" },
+    { id: "reviewer", name: "Reviewer", seat: "boss" },
+    { id: "developer", name: "Developer", seat: "boss" },
+    { id: "chair", name: "Chair", seat: "boss" },
   ],
 };
 

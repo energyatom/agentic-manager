@@ -71,6 +71,9 @@ pub struct Hat {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    /// Story 5.8: the Human seat that wears it, when it names one;
+    /// `ConfigSnapshot::hat_seat` says who does when it names none.
+    pub seat: Option<String>,
 }
 
 /// Story 5.8 (R7): a CEO goal in `company.yaml`: the owner's words, and

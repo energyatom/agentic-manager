@@ -3,4 +3,8 @@
 /**
  * One hat of [`OrgDto`] (story 5.8).
  */
-export type HatDto = { id: string, name: string, };
+export type HatDto = { id: string, name: string, 
+/**
+ * The Human seat that wears it; `null` when the config leaves it open.
+ */
+seat: string | null, };

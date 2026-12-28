@@ -238,12 +238,19 @@ fn the_org_names_the_hats_and_the_hash_of_the_company_file() {
     let env = valid();
     let o = env.open_at(NOW);
     let org = o.org();
-    let hats: Vec<(&str, &str)> = org
+    let hats: Vec<(&str, &str, Option<&str>)> = org
         .hats
         .iter()
-        .map(|h| (h.id.as_str(), h.name.as_str()))
+        .map(|h| (h.id.as_str(), h.name.as_str(), h.seat.as_deref()))
         .collect();
-    assert_eq!(hats, [("owner", "Owner"), ("reviewer", "Reviewer")]);
+    assert_eq!(
+        hats,
+        [
+            ("owner", "Owner", Some("owner")),
+            ("reviewer", "Reviewer", Some("owner"))
+        ],
+        "each with the seat that wears it"
+    );
     assert!(org.goals.is_empty() && org.guidance.is_empty());
     assert_eq!(
         org.company_sha256,

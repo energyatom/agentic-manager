@@ -31,7 +31,7 @@ fn the_valid_project_names_its_company_and_teams() {
     assert_eq!(
         teams,
         vec![
-            ("core", "Core team", None, 1),
+            ("core", "Core team", None, 2),
             ("support", "Support team", Some("core"), 1),
         ]
     );
@@ -58,6 +58,7 @@ fn the_org_names_each_seat_with_its_model_and_its_steps() {
         vec![
             r#"alpha|Analyst|core|None|false|Some("example-local")|["gather"]"#,
             r#"beta|Reviewer|support|Some("alpha")|false|Some("example-local")|["summarise"]"#,
+            "owner|Human seat|core|None|true|None|[]",
         ]
     );
     assert_eq!(org.seats[0].account.as_deref(), Some("local-lmstudio"));

@@ -281,6 +281,14 @@ fn sample_validates_and_holds_its_people_and_teams() {
     assert_eq!(o.team, s(&e["owner_team"]), "the Owner's own unit");
     let hats: Vec<String> = snap.company().hats.iter().map(|h| h.name.clone()).collect();
     assert_eq!(hats, strs(&e["hats"]), "the Owner's hats");
+    for hat in &snap.company().hats {
+        assert_eq!(
+            hat.seat.as_deref(),
+            Some(owner),
+            "{} names its seat",
+            hat.id
+        );
+    }
 
     let teams = &snap.company().teams;
     let want_teams = e["teams"].as_array().unwrap();

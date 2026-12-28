@@ -16,5 +16,7 @@ teams:
 hats:
   - id: owner
     name: Owner
+    seat: owner
   - id: reviewer
     name: Reviewer
+    seat: owner

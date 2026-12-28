@@ -16,8 +16,8 @@ export type OrgDto = { company: string, teams: Array<TeamDto>,
  */
 seats: Array<SeatDto>, 
 /**
- * Story 5.8: the hats the owner wears, in file order; the chart draws
- * one card for each.
+ * Story 5.8: the hats, in file order; the chart draws one card for each
+ * beside the seat that wears it.
  */
 hats: Array<HatDto>, 
 /**

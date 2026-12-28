@@ -47,16 +47,30 @@ describe("the hats in the chart", () => {
     expect(buildChart(sampleOrg, new Set())[0]!.hat).toBeNull();
   });
 
-  it("stand beside a person inside a team too", () => {
+  it("show only on the seat that wears them, inside a team too", () => {
     const org: OrgDto = {
       ...hatOrg,
       seats: [...hatOrg.seats, seat("me", { name: "Me", role: "Human seat", team: "core", reportsTo: "lead", human: true })],
+      hats: hatOrg.hats.map((hat) => (["reviewer", "chair"].includes(hat.id) ? { ...hat, seat: "me" } : hat)),
     };
-    const core = buildChart(org, new Set(["core"]))[0]!.children[0]!;
-    expect(core.inner[0]!.children.map((n) => n.id).filter((id) => id.startsWith("seat:me"))).toHaveLength(5);
+    const roots = buildChart(org, new Set(["core"]));
+    expect(roots.map((n) => n.hat?.id ?? null)).toEqual(["ceo", "vision-creator", "developer", null]);
+    const core = roots[0]!.children[0]!;
+    const cards = core.inner[0]!.children.filter((n) => n.seat?.id === "me");
+    expect(cards.map((n) => [n.id, n.hat?.id])).toEqual([
+      ["seat:me", "reviewer"],
+      ["seat:me/hat:chair", "chair"],
+    ]);
     const { boxes } = arrange(buildChart(org, new Set(["core"])), GAP_ROW);
     const mine = [...boxes].filter(([id]) => id.startsWith("seat:me"));
     expect(new Set(mine.map(([, box]) => box.y)).size, "never wrapped apart").toBe(1);
+  });
+
+  it("leave a person who wears none with one plain card, and a hat nobody wears is not drawn", () => {
+    const org: OrgDto = { ...hatOrg, hats: hatOrg.hats.map((hat) => ({ ...hat, seat: null })) };
+    const roots = buildChart(org, new Set());
+    expect(roots.map((n) => n.id)).toEqual(["seat:boss", "team:empty"]);
+    expect(roots[0]!.hat).toBeNull();
   });
 
   it("are laid next to each other in one row, whatever is below them, each as tall as what it says", () => {

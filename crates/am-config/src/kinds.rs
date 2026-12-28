@@ -21,6 +21,7 @@ use crate::direction::{GOAL_PERIODS, is_target, parse_day};
 use crate::entities::*;
 use crate::fields::{Fields, Text, fields, parse_duration, unique};
 use crate::finding::Report;
+use crate::hats::HatLine;
 use crate::node::{self, Kind, Node};
 use crate::refs::{HostTarget, RESERVED_ACCOUNTS, RefKind, Refs, StepWrites, Tree};
 
@@ -560,13 +561,24 @@ pub(crate) fn company(
         let Some(h) = fields(rep, item, "hat") else {
             continue;
         };
-        h.allow(rep, &["id", "name", "description"]);
+        h.allow(rep, &["id", "name", "description", "seat"]);
+        let seat = h.id(rep, "seat");
+        if let Some(s) = &seat {
+            refs.push(rep, s.line, RefKind::Seat, &s.value);
+        }
         if let (Some(id), Some(name)) = (h.req_id(rep, "id"), h.req_text(rep, "name", "Hat name")) {
             hat_ids.push(id.clone());
+            refs.hat_lines.push(HatLine {
+                file: rep.file.clone(),
+                hat: id.value.clone(),
+                line: seat.as_ref().map_or(id.line, |s| s.line),
+                seat: seat.as_ref().map(|s| s.value.clone()),
+            });
             hats.push(Hat {
                 id: id.value,
                 name: name.value,
                 description: value(h.text(rep, "description")),
+                seat: value(seat),
             });
         }
     }

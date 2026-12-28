@@ -498,11 +498,13 @@ impl Cx<'_> {
             }
         }
         for hat in hats {
-            // A hat names how a person acts; it grants nothing.
+            // A hat names how a person acts, and which person's seat shows
+            // it; it grants nothing.
             let Hat {
                 id: _,
                 name: _,
                 description: _,
+                seat: _,
             } = hat;
         }
         // Story 5.8: the owner's words, whom they are for and when they end.

@@ -94,6 +94,7 @@ fn sample() -> OrgDto {
         hats: vec![HatDto {
             id: "ceo".to_string(),
             name: "CEO".to_string(),
+            seat: Some("scout".to_string()),
         }],
         goals: vec![GoalDto {
             id: "g1".to_string(),
@@ -266,7 +267,7 @@ async fn the_org_route_answers_in_camel_case() {
                     "model": "example-local", "tint": "steel", "stepKeys": ["gather"]
                 }
             ],
-            "hats": [{ "id": "ceo", "name": "CEO" }],
+            "hats": [{ "id": "ceo", "name": "CEO", "seat": "scout" }],
             "goals": [
                 {
                     "id": "g1", "label": "Goal G1", "text": "Ship it.", "team": null,

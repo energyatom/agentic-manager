@@ -399,6 +399,21 @@ test.describe("a hat of the project's own", () => {
   });
 });
 
+// Owner, 2026-12-28: a hat names its seat.
+test.describe("two people", () => {
+  test.use({ project: "two-people" });
+
+  test("each hat shows on the seat that wears it, and on no other", async ({ page, served }) => {
+    await openOrg(page, served);
+    await expect(treeItem(page, /^Boss,/)).toHaveCount(1);
+    await expect(treeItem(page, /^Boss,/)).toHaveAccessibleName("Boss, Human seat, you, CEO, No goal yet");
+    await expect(treeItem(page, /^Deputy,/)).toHaveCount(1);
+    await expect(treeItem(page, /^Deputy,/)).toHaveAccessibleName("Deputy, Human seat, you, Chair");
+    // The third hat names no seat, so it is on nobody's card.
+    await expect(page.getByText("Scribe")).toHaveCount(0);
+  });
+});
+
 test.describe("no hats declared", () => {
   test.use({ project: "thirty-seats" });
 

@@ -783,8 +783,8 @@ pub struct OrgDto {
     pub teams: Vec<TeamDto>,
     /// Story 5.2: the seats the org chart draws.
     pub seats: Vec<SeatDto>,
-    /// Story 5.8: the hats the owner wears, in file order; the chart draws
-    /// one card for each.
+    /// Story 5.8: the hats, in file order; the chart draws one card for each
+    /// beside the seat that wears it.
     pub hats: Vec<HatDto>,
     /// Story 5.8: the CEO goals still running, oldest first.
     pub goals: Vec<GoalDto>,
@@ -802,6 +802,8 @@ pub struct OrgDto {
 pub struct HatDto {
     pub id: String,
     pub name: String,
+    /// The Human seat that wears it; `null` when the config leaves it open.
+    pub seat: Option<String>,
 }
 
 /// One CEO goal of [`OrgDto`] (story 5.8; R7): the owner's words, the team

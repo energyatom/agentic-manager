@@ -7,9 +7,9 @@
 // when collapsed and a container of its seat tree when expanded; the teams
 // that hang below it stay below it.
 //
-// Story 5.8: a Human seat is one card for each hat the company declares. The
-// first keeps the seat's id and what hangs below it; the others stand beside
-// it, as its siblings. With no hats it is the one card it was.
+// Story 5.8: a Human seat is one card for each hat it wears (a hat names its
+// seat). The first keeps the seat's id and what hangs below it; the others
+// stand beside it, as its siblings. With no hats it is the one card it was.
 import type { GuidanceDto } from "../api/generated/GuidanceDto";
 import type { HatDto } from "../api/generated/HatDto";
 import type { OrgDto } from "../api/generated/OrgDto";
@@ -40,10 +40,11 @@ function node(kind: ChartNode["kind"], key: string, seat: SeatDto | null, team: 
   return { id: `${kind}:${key}`, kind, seat, team, hat: null, note: null, expanded: false, inner: [], children: [] };
 }
 
-/** `n`, then a card for each hat after the first when a person fills the seat. */
+/** `n`, then a card for each hat its seat wears after the first. */
 function withHats(n: ChartNode, hats: HatDto[]): ChartNode[] {
-  const [first, ...rest] = hats;
-  if (n.seat?.human !== true || first === undefined) return [n];
+  if (n.seat?.human !== true) return [n];
+  const [first, ...rest] = hats.filter((hat) => hat.seat === n.seat!.id);
+  if (first === undefined) return [n];
   n.hat = first;
   return [n, ...rest.map((hat) => ({ ...node("seat", `${n.seat!.id}/hat:${hat.id}`, n.seat, null), hat }))];
 }

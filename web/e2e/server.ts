@@ -173,6 +173,23 @@ function seedHatSeats(project: string): void {
   writeFileSync(lead, readFileSync(lead, "utf8").replace("team: desk\n", "team: desk\nreports_to: boss\n"));
 }
 
+/** `two-people` (story 5.8): `hat-seats` with a second person's seat, `deputy`, who wears the project's own hat, and a hat that names no seat. */
+const TWO_PEOPLE = "two-people";
+
+function seedTwoPeople(project: string): void {
+  seedHatSeats(project);
+  const company = join(project, "company.yaml");
+  const text = readFileSync(company, "utf8")
+    .replace("name: CEO\n", "name: CEO\n    seat: boss\n")
+    .replace("name: Chair\n", "name: Chair\n    seat: deputy\n  - id: scribe\n    name: Scribe\n")
+    .replace("hats:\n", "  - id: side\n    name: The side\nhats:\n");
+  writeFileSync(company, text);
+  writeFileSync(
+    join(project, "seats", "deputy.md"),
+    "---\nschema_version: 2\nname: Deputy\nrole: Human seat\nteam: side\n---\nA person fills this seat.\n",
+  );
+}
+
 /** `account-seats` (story 5.5a): `sheet-seats`, with both seats on an Account `cloud` that this Mac lacks at first. */
 const ACCOUNT_SEATS = "account-seats";
 
@@ -258,9 +275,9 @@ function seedOldAccountsSeats(project: string): void {
   writeFileSync(join(project, "models", "accounts.yaml"), OLD_ACCOUNTS);
 }
 
-/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `empty`, `seats-only`, `thirty-seats`, `sheet-seats`, `hat-seats`, `account-seats`, `model-seats`, `destination-seats` or `old-accounts-seats`. */
+/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `empty`, `seats-only`, `thirty-seats`, `sheet-seats`, `hat-seats`, `two-people`, `account-seats`, `model-seats`, `destination-seats` or `old-accounts-seats`. */
 function projectSource(fixture: string): string {
-  if ([THIRTY, SHEET, HAT_SEATS, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS, OLD_ACCOUNTS_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
+  if ([THIRTY, SHEET, HAT_SEATS, TWO_PEOPLE, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS, OLD_ACCOUNTS_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
   return fixture.includes("/") ? join(ROOT, fixture) : join(ROOT, "fixtures/projects", fixture);
 }
 
@@ -282,6 +299,7 @@ export async function start(
   if (fixture === THIRTY) seedThirtySeats(project);
   if (fixture === SHEET) seedSheetSeats(project);
   if (fixture === HAT_SEATS) seedHatSeats(project);
+  if (fixture === TWO_PEOPLE) seedTwoPeople(project);
   if (fixture === ACCOUNT_SEATS) seedAccountSeats(project);
   if (fixture === MODEL_SEATS) seedModelSeats(project);
   if (fixture === DESTINATION_SEATS) seedDestinationSeats(project);
