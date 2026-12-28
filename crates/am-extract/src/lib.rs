@@ -35,6 +35,7 @@ pub mod child;
 mod parent;
 mod pdf;
 mod pdf_log;
+mod pdf_mend;
 mod pdf_warnings;
 mod sheet;
 mod text;

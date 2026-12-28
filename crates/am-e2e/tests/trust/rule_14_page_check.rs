@@ -883,9 +883,9 @@ async fn text_in_a_layer_that_is_off_is_kept() {
 }
 
 /// Text shown because a layer is off (`/AllOff`), which a viewer shows.
-/// Read with every layer on, as the test above needs, it is left out: the
-/// file is refused, never whole text without it. Also when the layer that is
-/// off holds the same letters, or the same words elsewhere on the page.
+/// The library, with every layer on as the test above needs, leaves it out;
+/// the file is mended first (story 5.37), so it is read, beside the text of
+/// the layer that is off.
 #[tokio::test]
 async fn text_shown_while_a_layer_is_off_is_not_lost_without_a_word() {
     for (case, off) in [
@@ -910,11 +910,11 @@ async fn text_shown_while_a_layer_is_off_is_not_lost_without_a_word() {
             b"<< /Type /OCG /Name (Layer) >>".to_vec(),
             b"<< /Type /OCMD /OCGs 6 0 R /P /AllOff >>".to_vec(),
         ]);
-        let got = extract_pdf(pdf).await;
-        assert!(
-            matches!(got, Err(Refusal::DocumentNotReadWhole)),
-            "{case}: {got:?}"
-        );
+        let text = whole(case, extract_pdf(pdf).await);
+        let shown = if case == "the same words" { 2 } else { 1 };
+        assert_eq!(text.matches("shown").count(), shown, "{case}: {text}");
+        let layered = case != "the same letters" || text.contains("who owns this");
+        assert!(text.contains("visible") && layered, "{case}: {text}");
     }
 }
 
