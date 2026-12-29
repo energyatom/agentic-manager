@@ -77,8 +77,10 @@ Test code only (`git diff --stat` shows nothing under `crates/*/src`), on macOS 
 **Commands:**
 - `cargo nextest run -p am-e2e --test proposal_journal_atomic --test widening_account_key_replace` and `cargo nextest run -p am-config --test session` -- expected: all pass
 - each of the three with `--stress-count 50 --retries 0`, alone, and `--stress-count 20` while the rest of the suite runs
-- on trial, the engine races the raise against the deadline (`run_admitted`): the new test fails; the change is not kept
+- on trial, the engine races the raise against the deadline (`run_admitted`): the new test does NOT fail (see Tried: `ToolGate::run` does the raise at once, `toolgate.rs:1010-1012`); the change was not kept. OWNER DECISION (low): accept or amend the ticket's criterion.
+- gaps against the ticket: the load for "20 in a row while the rest of the suite runs" was 18 `yes` processes, not the suite itself; no old-test loop count for (2); the sibling `a_change_while_the_key_is_checked_stops_it` was switched to the same `arrival` wait (same assertions; 20 of 20 alone; no mutation trial, by reasoning: only the wait changed).
 
 ## Finishes
 
 - finished 2026-12-29T18:34:21Z, source c99060f111ea
+- finished 2026-12-29T19:05:56Z, source c99060f111ea

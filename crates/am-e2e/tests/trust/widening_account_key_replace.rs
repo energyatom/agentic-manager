@@ -305,6 +305,7 @@ async fn a_change_while_the_key_is_checked_stops_it() {
     wire.transport
         .on(ANTHROPIC_MODELS, Reply::ok(r#"{"data":[]}"#));
     let answer = wire.transport.hold(ANTHROPIC_MODELS);
+    let asked = wire.transport.arrival(ANTHROPIC_MODELS);
     let app = serve(&env, &keychain, &wire, None).await;
     let mut me = app.browser().await;
     let ask = replacement(ACCOUNT_A);
@@ -312,14 +313,12 @@ async fn a_change_while_the_key_is_checked_stops_it() {
     let whole = second(&ask, &token);
 
     let meanwhile = async {
-        let asked = async {
-            while away(&wire).is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(10), asked)
+        // Story 5.45 (DR-537, same wait as its sibling below): the request
+        // is the event; 120 s is only the last resort.
+        tokio::time::timeout(Duration::from_secs(120), asked.notified())
             .await
             .expect("the provider is asked about the key");
+        assert!(!away(&wire).is_empty(), "the request is on the wire");
         replaced_elsewhere(&env, &keychain, &wire).await;
         let changed = state(&env);
         answer.notify_one();
