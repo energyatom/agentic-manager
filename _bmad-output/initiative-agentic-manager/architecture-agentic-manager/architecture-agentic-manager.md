@@ -7,7 +7,7 @@ paradigm: 'Hexagonal modular monolith (ports and adapters) in one Cargo workspac
 scope: 'The whole Agentic Manager v1 on macOS Apple Silicon: Rust core (engine, loopback HTTP/WebSocket server, scheduler, SQLite store), embedded React + TypeScript UI, `agentic` CLI, Tauri 2 desktop shell, release pipeline; Windows and Linux are v1.x (AD-47)'
 status: final
 created: '2026-11-18'
-updated: '2026-12-24'
+updated: '2026-12-29'
 binds: [R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18, R19, R20, R21, R22, R23, R24, R25, R26, R27, R28, R29, R30, R31, R32, R33, R34, R35, R36, R37, R38, R39, R40, R41, R42, R43, R44, R45, R46, R47, R48, R49, R50, R51, R52, R53, R54, R55, R56, R57, R58, R59, R60, R61, R62, R63, R64, R65, R66, R67, R68, R69, R70, R71, R72, R73, R74, R75, R76, R77, R78, R79, R80, R81, R82, R83, R84]
 sources:
   - _bmad-output/initiative-agentic-manager/initiative-agentic-manager.md
@@ -487,7 +487,7 @@ stateDiagram-v2
 | rusqlite (bundled SQLite; migrations by am-store's own `user_version` migrator, AD-7; `rusqlite_migration` is not linked, amended 2026-11-20, architect REPLAN) | 0.43.0 |
 | croner (jiff backend, on jiff 0.2; `default-features = false`) | 4.0.3 |
 | jiff 0.2 as `jiff-croner` (package rename; croner's backend at the scheduler's next-fire boundary only, AD-18; amended 2026-11-20, architect REPLAN) | 0.2.46 |
-| jiff | 1.0.0 |
+| jiff (the workspace pin, `=1.1.1`; moved from 1.0.0 with pdf_oxide 0.3.82 by epic 5 story 35; the scheduler's `jiff-croner` pin above is separate and unchanged; amended 2026-12-29, owner) | 1.1.1 |
 | rmcp (client, transport-child-process, transport-streamable-http-client; no reqwest feature: HTTP goes through EgressClient, AD-26; amended 2026-11-20, architect REPLAN) | 3.11.0 |
 | sse-stream (SSE decoding for rmcp's HTTP transport over EgressClient) | 0.2.6 |
 | nix (feature `term` only: terminal echo off for the interim CLI Account edit's key prompt, AD-15; MIT, already in the graph through process-wrap; checked in Cargo.lock and on crates.io 2026-11-22) | 0.31.4 |
@@ -505,7 +505,7 @@ stateDiagram-v2
 | ammonia | 4.2.5 |
 | calamine (xlsx read for table imports and Local Repository table loads, R40; not a reader for models, 2026-11-19; MIT; 0.40.0 for RUSTSEC-2026-0628, with its MIT dependency cfb; only the xlsx reader is used, and the xls, xlsb and ods readers are switched off if the crate allows it; amended 2026-12-13, owner) | 0.40.0 |
 | rust_xlsxwriter (xlsx write) | 0.102.0 |
-| pdf_oxide (PDF text layer for the text fallback, AD-30; pdfium-render dropped 2026-11-19 with OCR) | 0.3.78 |
+| pdf_oxide (PDF text layer for the text fallback, AD-30; pdfium-render dropped 2026-11-19 with OCR; bumped from 0.3.78 by epic 5 story 35, owner-approved 2026-12-28 after a supply-chain check whose limits are DR-504; read on one thread, clipped text kept, a file that declares layers read through the library's layer filter with nothing excluded; the silent text losses DR-499 (layer membership rules), DR-500 (a stray `ET`) and DR-501 (forms) stay open until epic 5 story 37 merges, which mends such rules and forms in memory before the read; amended 2026-12-29, owner) | 0.3.82 |
 | log (the extract child counts every warn and error record the PDF reader logs during an extraction and refuses the file, naming the page when it can; one logger, messages never formatted; no `max_level_*` features, AD-30; MIT OR Apache-2.0; owner-approved 2026-12-13, DR-345; already in the graph through pdf_oxide) | 0.4.35 |
 | cap (the counting global allocator with a hard limit: declared only by the `agentic-extract` binary, limit set only there; the `agentic` binary keeps the system allocator (amended 2026-12-13, owner), AD-30; MIT OR Apache-2.0; owner-approved 2026-12-13, DR-345) | 0.1.2 |
 | zip | 9.6.1 |
