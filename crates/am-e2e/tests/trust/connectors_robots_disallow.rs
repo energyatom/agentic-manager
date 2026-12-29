@@ -90,10 +90,92 @@ async fn every_request_carries_the_product_user_agent() {
     assert_eq!(hops.len(), 2);
     for hop in hops {
         let agent = hop.header("user-agent").expect("a user agent");
-        assert!(agent.starts_with("AgenticManager/"), "{agent}");
-        assert!(!agent.contains("Mozilla"), "{agent}");
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            agent,
+            format!("AgenticManager/{version} (+https://github.com/energyatom/agentic-manager)")
+        );
         assert!(!hop.carries_a_credential());
     }
+}
+
+/// Owner, 2026-12-29: the repository in the user agent is named and never
+/// contacted. The name would resolve and the transport would answer, so
+/// what stops a request is am-net's refusal, for every kind of caller, by a
+/// redirect, and through the Fetcher: no lookup and no connection.
+#[tokio::test]
+async fn the_host_named_in_the_user_agent_is_never_contacted() {
+    use am_connectors::fetcher::{Hosts, HttpFetcher, USER_AGENT};
+    use am_domain::{Caller, FetchRefused, Fetcher, PageRequest};
+    use egress::{
+        ANTHROPIC, DOCS_IP, MCP, OTHER_SEAT, Rig, SEAT, account, blocked, get, mcp, seat,
+    };
+
+    let repository = USER_AGENT
+        .split_once("(+")
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .expect("a repository URL");
+    let host = "github.com";
+    assert!(repository.starts_with(&format!("https://{host}/")));
+    let rig = Rig::standard();
+    for name in [host, "api.github.com", "codeload.github.com"] {
+        rig.resolver.answer(name, &[DOCS_IP]);
+    }
+
+    let tainted = Some(Caller::TaintedSeat {
+        seat: SEAT.into(),
+        recorded_urls: vec![repository.into()],
+    });
+    for caller in [
+        seat(SEAT),
+        seat(OTHER_SEAT),
+        tainted,
+        account(ANTHROPIC),
+        account(egress::LOCAL_OLLAMA),
+        mcp(MCP),
+        None,
+    ] {
+        let what = format!("{caller:?}");
+        let words = blocked(rig.send(get(caller.clone(), repository)).await, &what);
+        assert!(!words.contains("energyatom"), "no path: {words}");
+    }
+    for url in ["https://api.github.com/", "https://codeload.github.com/"] {
+        blocked(rig.send(get(seat(SEAT), url)).await, url);
+    }
+    assert!(rig.transport.hops().is_empty(), "nothing is sent");
+
+    // Through a redirect of an allowed host: only the first hop is made.
+    let from = "https://docs.example.org/moved";
+    rig.transport.on(from, Reply::redirect(302, repository));
+    blocked(rig.send(get(seat(SEAT), from)).await, "a redirect");
+    assert_eq!(rig.transport.hops().len(), 1);
+
+    // Through the Fetcher: not even its robots.txt.
+    let egress = std::sync::Arc::new(rig.egress);
+    let hosts = std::sync::Arc::new(Hosts::default());
+    let fetcher = HttpFetcher::new(egress, rig.audit.clone(), hosts);
+    let got = fetcher
+        .fetch(PageRequest {
+            source: "listing".into(),
+            seat: SEAT.into(),
+            url: repository.into(),
+            hosts: vec![],
+            max_bytes: 1 << 20,
+            min_interval_ms: 0,
+        })
+        .await;
+    match got {
+        Err(FetchRefused::Blocked(words)) => {
+            assert!(
+                words.contains(host) && words.contains("allowed hosts"),
+                "{words}"
+            )
+        }
+        other => panic!("not refused: {other:?}"),
+    }
+    assert_eq!(rig.transport.hops().len(), 1, "no request to {host}");
+    let looked_up = rig.resolver.all_lookups();
+    assert!(!looked_up.iter().any(|h| h.contains(host)), "{looked_up:?}");
 }
 
 /// A redirect is a new request: its own robots.txt check and its own host.

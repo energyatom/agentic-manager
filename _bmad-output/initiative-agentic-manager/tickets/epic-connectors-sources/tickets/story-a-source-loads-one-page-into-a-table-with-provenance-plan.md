@@ -21,7 +21,7 @@ context:
   - '{project-root}/docs/crate-notes/htmd.md'
 warnings: []
 deferred: []
-source_seal: d8ac03b308c20bc70d250c3fa40f5b6f593680f186d98d9a21e5cd082f7a11d9
+source_seal: 1eb760fcaa5c65a0dd0848ac037336cee2d729eb8307f869f85fe302128d4664
 ---
 
 <intent-contract>
@@ -85,7 +85,7 @@ Nothing surprising was found, so the build went on.
 
 ### robots.txt
 
-- Agent name `AgenticManager`; user agent `AgenticManager/<version>`. It carries no contact address: the repository's holds the owner's account name, and whether websites are sent that is the owner's to say.
+- Agent name `AgenticManager`; user agent `AgenticManager/<version> (+https://github.com/energyatom/agentic-manager)`: product, version and public repository (AD-39; owner, 2026-12-29), and never a contact, name, host or path of the person or the Mac.
 - Rules that end in `$` past a cost of 1,000 (one each, more for a `*` or a long rule) disallow the host: the crate compiles each to a regular expression, and this file is read in the app itself.
 - Read once per origin (scheme, host, port) and kept 24 h. 2xx: its rules. 4xx: all allowed. 5xx, a network error, a redirect that ends nowhere, or any other status: all disallowed, and that answer is kept 10 minutes rather than 24 h, so a short outage does not stop a Source for a day.
 - **A rule that is not UTF-8.** The crate drops it without a word, which would be a silent allow. So the text is checked first: if any line has bytes that are not UTF-8 outside its comment, the whole host is disallowed. A comment in Latin-1 changes nothing.
@@ -294,6 +294,60 @@ The owner approved round 1's open item for this story: shipped code names `Commi
      Summary [   0.321s] 1 test run: 0 passed, 1 failed, 65 skipped
 ```
 
+### After the pull request (2026-12-29; the plan was reopened for it)
+
+The owner decided that the user agent names the public repository, as AD-39 says, and nothing of a person or a Mac. An independent review of the first commit found 0 high, 0 medium and 2 low. Before the changes:
+
+```text
+        FAIL am-connectors::fetcher the_user_agent_is_product_version_and_repository_only
+    AgenticManager/0.1.0
+     Summary [   0.068s] 17 tests run: 16 passed, 1 failed, 0 skipped
+        FAIL [   5.032s] am-e2e::connectors_robots_disallow every_request_carries_the_product_user_agent
+      left: "AgenticManager/0.1.0"
+     right: "AgenticManager/0.1.0 (+https://github.com/energyatom/agentic-manager)"
+        FAIL [  53.536s] am-e2e::connectors_web_desk stop_everything_ends_a_running_test
+    the test is ended: Some(SourceTestDto { page: SourceTestPageDto { url: "https://docs.example.org/list", outcome: "read", ...
+     Summary [  53.548s] 14 tests run: 12 passed, 2 failed, 0 skipped
+```
+
+The `fixed-hosts` check refused the repository's host. The owner approved listing `github.com` on 443 ("named in the user agent, never contacted"), with a new rule that only `crates/am-connectors/src/fetcher.rs` may name it, and a test that it is never contacted. `api.github.com` and `codeload.github.com` stay refused. Before the entry, then with the entry and no rule:
+
+```text
+        FAIL xtask::fixed_hosts github_is_named_only_in_the_website_readers_user_agent
+    the user agent: crates/am-connectors/src/fetcher.rs:1: the fixed host github.com is not on the list of hosts the app may name (AD-12: no telemetry); ...
+        FAIL xtask::fixed_hosts the_repository_names_only_listed_hosts
+     Summary [   2.241s] 11 tests run: 9 passed, 2 failed, 0 skipped
+
+        FAIL xtask::fixed_hosts github_is_named_only_in_the_website_readers_user_agent
+    crates/am-connectors/src/robots.rs:  (+https://github.com/energyatom/agentic-manager) must fail
+     Summary [   2.263s] 11 tests run: 10 passed, 1 failed, 0 skipped
+```
+
+am-net already refuses the host, so `the_host_named_in_the_user_agent_is_never_contacted` passed at once. It was proven by a mutation, since undone: with am-net's seat check letting `github.com` through, it failed.
+
+```text
+        FAIL am-e2e::connectors_robots_disallow the_host_named_in_the_user_agent_is_never_contacted
+    Some(Seat { seat: "s1" }): expected Blocked, got HTTP 200
+     Summary [   4.702s] 5 tests run: 4 passed, 1 failed, 0 skipped
+```
+
+The refusal is the ordinary allow-list's. A person who puts `github.com` in a seat's own `allowed_hosts` lets that seat read it, as with any website; the app itself never does.
+
+Both Linux jobs failed on the first commit: `a_parser_that_is_not_isolated_means_no_request` expected macOS's words from the real check. The desk's test seam now takes the check's answer, so both refusals are tried on every platform, for a load and a test; the real check is still run, whatever its words. The red on Linux, then here with the changed test before the source:
+
+```text
+        FAIL [   0.987s] (2220/5520) am-e2e::connectors_web_desk a_parser_that_is_not_isolated_means_no_request
+    panicked at crates/am-e2e/tests/trust/connectors_web_desk.rs:258:5:
+    the text extractor .../agentic-extract is missing; text extraction is off until agentic is reinstalled. Nothing was loaded
+     Summary 2223/5520 tests run: 2222 passed, 1 failed, 8 skipped
+
+error[E0308]: mismatched types: expected `IsolatedCommand`, found `Result<_, String>`
+error: could not compile `am-e2e` (test "connectors_web_desk") due to 2 previous errors
+```
+
+- **Low, fixed.** Stop everything ends a running `sources test` too, over the API and from the terminal.
+- **Low, open.** The wait between two requests to a host is kept in one process's memory. A load or test from the terminal takes the project's lock, so it is refused while `agentic serve` has that project open. What is left: two projects that read one host at the same time, and two processes one right after the other, can ask it less than 1 s apart.
+
 ## Plan Change Log
 
 - The full run found three faults in the story's own tests, now right: the golden test spelled a sample id and could be left out on a platform, and the desk's second load was refused only while the first was still running, which a busy machine did not keep to.
@@ -315,3 +369,4 @@ The owner approved round 1's open item for this story: shipped code names `Commi
 ## Finishes
 
 - finished 2026-12-29T13:58:46Z, source d8ac03b308c2
+- finished 2026-12-29T16:31:07Z, source 1eb760fcaa5c

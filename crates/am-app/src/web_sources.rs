@@ -326,9 +326,9 @@ pub struct ProjectSources {
     hosts: Arc<Hosts>,
     /// The loads running now; `None` once the project closes.
     loads: Arc<Mutex<Option<JoinSet<()>>>>,
-    /// Tests only: the parser in place of the one the self-test passes.
+    /// Tests only: what the self-test answers, in place of running it.
     #[cfg(feature = "test-support")]
-    pub parser: Option<IsolatedCommand>,
+    pub parser: Option<Result<IsolatedCommand, String>>,
 }
 
 /// A Source ready to be read.
@@ -354,7 +354,7 @@ impl ProjectSources {
     async fn parser(&self) -> Result<IsolatedCommand, String> {
         #[cfg(feature = "test-support")]
         if let Some(parser) = &self.parser {
-            return Ok(parser.clone());
+            return parser.clone();
         }
         isolated(&self.places).await
     }
@@ -471,10 +471,11 @@ impl am_server::SourceDesk for ProjectSources {
             };
             // A request of the app's own is held meanwhile, and a closing
             // server waits for it.
-            match tokio::time::timeout(TEST_MAX, web_load::test_page(&plan.spec, &connector)).await
-            {
-                Ok(Some(tested)) => Ok(Some(test_dto(tested))),
-                Ok(None) => Err(SourceRefusal::Refused(format!(
+            let test = web_load::test_page(&this.store, &plan.spec, &connector);
+            match tokio::time::timeout(TEST_MAX, test).await {
+                Ok(Ok(Some(tested))) => Ok(Some(test_dto(tested))),
+                Ok(Err(e)) => Err(SourceRefusal::Refused(format!("{e}. Nothing was stored"))),
+                Ok(Ok(None)) => Err(SourceRefusal::Refused(format!(
                     "Source {id} names no page. Nothing was read"
                 ))),
                 Err(_) => Err(SourceRefusal::Refused(format!(

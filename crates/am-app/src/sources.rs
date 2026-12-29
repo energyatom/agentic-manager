@@ -261,8 +261,9 @@ pub(crate) async fn test(
     }
     let (plan, connector) = web_source(&snapshot, source, &root, &opened, &ctx)
         .map_err(|e| format!("{e}. {NOT_READ}"))?;
-    let tested = am_engine::web_load::test_page(&plan.spec, &connector)
+    let tested = am_engine::web_load::test_page(&opened.store, &plan.spec, &connector)
         .await
+        .map_err(|e| format!("{e}. Nothing was stored"))?
         .ok_or_else(|| format!("Source {id} names no page. {NOT_READ}"))?;
     for line in crate::web_sources::test_lines(&tested) {
         let _ = writeln!(out, "{line}");

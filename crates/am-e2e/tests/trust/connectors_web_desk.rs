@@ -38,7 +38,7 @@ fn desk(w: &Web) -> (ProjectSources, am_app::runtime::Opened) {
         Arc::new(opened.store.handle()),
         egress_over(&w.transport),
     );
-    desk.parser = Some(drop_rig::isolated(&w.env.helper));
+    desk.parser = Some(Ok(drop_rig::isolated(&w.env.helper)));
     (desk, opened)
 }
 
@@ -226,6 +226,29 @@ async fn stop_everything_ends_a_running_load() {
     desk.close().await;
 }
 
+/// AD-20: and a running test, which has no run to end.
+#[tokio::test]
+async fn stop_everything_ends_a_running_test() {
+    let w = Web::new();
+    w.transport.on(LIST, html(&page("listing.html")));
+    // Its page waits this long after robots.txt.
+    let robots = egress::Reply::ok("User-agent: *\nCrawl-delay: 50");
+    w.transport.on(DOCS_ROBOTS, robots);
+    let (desk, opened) = desk(&w);
+    let test = tokio::spawn(desk.test("listing".into()));
+    for _ in 0..600 {
+        if !w.requested().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stop = WriteCommand::SetGlobalStop { nonce: None };
+    opened.store.writer().exec(owner(), stop).unwrap();
+    let refusal = words(test.await.unwrap().expect_err("the test is ended"));
+    assert!(refusal.contains("Stop everything was pressed"), "{refusal}");
+    assert_eq!(w.requested(), [DOCS_ROBOTS]);
+}
+
 /// The page waits a second after its host's robots.txt, so the load is
 /// still running when the project closes.
 #[tokio::test]
@@ -252,11 +275,24 @@ async fn a_parser_that_is_not_isolated_means_no_request() {
     let w = Web::new();
     w.transport.on(LIST, html(&page("listing.html")));
     let (mut desk, _opened) = desk(&w);
-    // The real self-test, which this test's own binary cannot pass.
+    // A failed self-test, and a missing helper: each platform's own words.
+    let refusals = [
+        format!("{} (the canary was read)", am_app::extract::PAUSED),
+        "the text extractor is missing; text extraction is off".to_string(),
+    ];
+    for refusal in refusals {
+        desk.parser = Some(Err(refusal.clone()));
+        let why = words(desk.load("listing".into()).await.unwrap_err());
+        assert!(why.starts_with(&refusal), "{why}");
+        assert!(why.ends_with("Nothing was loaded"), "{why}");
+        let why = words(desk.test("listing".into()).await.unwrap_err());
+        assert!(why.starts_with(&refusal), "{why}");
+    }
+    // The real check: this test's own binary has no helper beside it, which
+    // macOS and Linux say in different words.
     desk.parser = None;
     let why = words(desk.load("listing".into()).await.unwrap_err());
-    assert!(why.contains(am_app::extract::PAUSED), "{why}");
-    assert!(why.contains("Nothing was loaded"), "{why}");
+    assert!(why.ends_with("Nothing was loaded"), "{why}");
     assert!(w.requested().is_empty());
     assert!(w.env.reader().load_runs("listing").unwrap().is_empty());
 }

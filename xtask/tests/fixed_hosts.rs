@@ -89,6 +89,53 @@ fn hosts_not_yet_listed_fail() {
     }
 }
 
+/// Story 12.1 (owner, 2026-12-29): `github.com` is named in the website
+/// reader's user agent and never contacted, so only `fetcher.rs` may name
+/// it, on 443; the skill-import hosts stay refused there too.
+#[test]
+fn github_is_named_only_in_the_website_readers_user_agent() {
+    const FETCHER: &str = "crates/am-connectors/src/fetcher.rs";
+    let scan_of = |file: &str, literal: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            file,
+            &format!("pub const U: &str = \"{literal}\";\n"),
+        );
+        let out = scan(tmp.path());
+        (out.status.success(), stderr(&out))
+    };
+    let agent = " (+https://github.com/energyatom/agentic-manager)";
+    let (passes, err) = scan_of(FETCHER, agent);
+    assert!(passes, "the user agent: {err}");
+
+    for file in [
+        "crates/am-connectors/src/robots.rs",
+        "crates/am-connectors/src/web/fetcher.rs",
+        "crates/am-net/src/lib.rs",
+        "crates/x/crates/am-connectors/src/fetcher.rs",
+    ] {
+        for literal in [agent, "github.com", "https://GitHub.com/x"] {
+            let (passes, err) = scan_of(file, literal);
+            assert!(!passes, "{file}: {literal} must fail");
+            for part in [file, "github.com", FETCHER] {
+                assert!(err.contains(part), "{file}: names {part}: {err}");
+            }
+        }
+    }
+    for literal in [
+        "https://api.github.com/repos",
+        "codeload.github.com",
+        "https://www.github.com/",
+        "https://github.com:8443/",
+        "http://github.com/",
+    ] {
+        let (passes, err) = scan_of(FETCHER, literal);
+        assert!(!passes, "{literal} must fail");
+        assert!(err.contains("is not on the list"), "{literal}: {err}");
+    }
+}
+
 /// The listed hosts pass, as URLs and bare names; so do hosts in comments,
 /// in a crate's tests/ folder and in a `#[cfg(test)]` module, and file
 /// names that are not hosts.

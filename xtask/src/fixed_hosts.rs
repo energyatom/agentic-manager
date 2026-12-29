@@ -57,11 +57,20 @@ const LISTED: &[(&str, Option<u16>, &str)] = &[
         "the JSON Schema reference named in the words of a schema fix (am-config); never contacted",
     ),
     (
+        "github.com",
+        Some(443),
+        "the public repository, named in the user agent, never contacted (AD-39; owner, 2026-12-29); only am-connectors' fetcher.rs may name it",
+    ),
+    (
         "effect.invalid",
         None,
         "story 4.8: the host am-testkit's external-effect test tool (ExternalTool, a dev-dependency) names in its manifest; a reserved `.invalid` name (RFC 6761), never resolved or contacted, and no built-in tool names it",
     ),
 ];
+
+/// Listed hosts that one file alone may name (story 12.1; owner,
+/// 2026-12-29).
+const ONLY_IN: &[(&str, &str)] = &[("github.com", "crates/am-connectors/src/fetcher.rs")];
 
 /// Top-level domains a bare name is read as a host by: the common generic
 /// ones and every two-letter country code but those that are common file
@@ -382,6 +391,15 @@ pub fn run(root: &Path) -> Result<String, Failure> {
                         "{}:{line}: the fixed host {} is not on the list of hosts the app may name (AD-12: no telemetry); a provider or service endpoint belongs in config, or on this list in xtask/src/fixed_hosts.rs with its reason",
                         source.name,
                         found.shown()
+                    ));
+                }
+                if let Some((host, file)) = ONLY_IN
+                    .iter()
+                    .find(|(host, file)| *host == found.host && *file != source.name)
+                {
+                    findings.push(format!(
+                        "{}:{line}: the fixed host {host} may be named only in {file} (AD-12: no telemetry)",
+                        source.name
                     ));
                 }
             }

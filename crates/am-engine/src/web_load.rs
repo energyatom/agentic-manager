@@ -166,11 +166,26 @@ pub struct Tested {
 }
 
 /// Reads the Source's first page as a load does, and stores nothing (AD-39:
-/// a test is one item). `None`: the Source names no page.
-pub async fn test_page(spec: &SourceSpec, connector: &Arc<dyn PageConnector>) -> Option<Tested> {
+/// a test is one item). `None`: the Source names no page. `Err`: Stop
+/// everything was pressed meanwhile (`store` says so).
+pub async fn test_page(
+    store: &Store,
+    spec: &SourceSpec,
+    connector: &Arc<dyn PageConnector>,
+) -> Result<Option<Tested>, String> {
+    let mark = store
+        .reader()
+        .and_then(|r| r.audit_mark())
+        .map_err(|e| e.to_string())?;
     let mut pages = Pages::of(connector, &spec.limits);
     let named = pages.urls.len();
-    let (url, read) = pages.next().await?;
+    let next = tokio::select! {
+        next = pages.next() => next,
+        why = stopped(store, mark) => return Err(why),
+    };
+    let Some((url, read)) = next else {
+        return Ok(None);
+    };
     let page = match read {
         Ok(page) => TestedPage {
             url,
@@ -190,7 +205,7 @@ pub async fn test_page(spec: &SourceSpec, connector: &Arc<dyn PageConnector>) ->
             }
         }
     };
-    Some(Tested { page, named })
+    Ok(Some(Tested { page, named }))
 }
 
 /// Starts a load run of `spec` by `by`; [`finish_load`] reads its pages.
@@ -264,7 +279,7 @@ pub async fn finish_load(
     outcome
 }
 
-/// How often a load looks whether Stop everything was pressed.
+/// How often a load or a test looks whether Stop everything was pressed.
 const STOP_LOOK: Duration = Duration::from_millis(500);
 
 /// Ends once Stop everything is pressed, in this process or another (AD-20).

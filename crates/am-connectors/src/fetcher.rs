@@ -21,8 +21,14 @@ use url::Url;
 
 use crate::robots::{self, Robots};
 
-/// The product user agent of every website request.
-pub const USER_AGENT: &str = concat!("AgenticManager/", env!("CARGO_PKG_VERSION"));
+/// The product user agent of every website request: product, version and
+/// public repository (AD-39), and never anything of the person or the Mac
+/// (owner, 2026-12-29).
+pub const USER_AGENT: &str = concat!(
+    "AgenticManager/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/energyatom/agentic-manager)"
+);
 
 const LEAST_WAIT: Duration = Duration::from_secs(1);
 /// A `Crawl-delay` longer than this skips the host instead.

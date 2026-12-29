@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use am_connectors::fetcher::{Hosts, HttpFetcher};
+use am_connectors::fetcher::{Hosts, HttpFetcher, USER_AGENT};
 use am_domain::{
     AuditEvent, AuditSink, BodyChunks, BoxFuture, Caller, EgressClient, EgressError, FetchRefused,
     FetchedPage, Fetcher, HostPattern, HttpRequest, HttpResponse, PageRequest,
@@ -188,7 +188,23 @@ async fn robots_is_read_once_a_day_and_as_the_owner_seat() {
             .find(|(k, _)| k == "user-agent")
             .unwrap()
             .1;
-        assert!(agent.starts_with("AgenticManager/"), "{agent}");
+        assert_eq!(agent, USER_AGENT);
+    }
+}
+
+/// Owner, 2026-12-29: the product, its version and the public repository,
+/// and nothing of the person or the Mac: no contact, name, host or path.
+#[test]
+fn the_user_agent_is_product_version_and_repository_only() {
+    let version = USER_AGENT
+        .strip_prefix("AgenticManager/")
+        .and_then(|rest| rest.strip_suffix(" (+https://github.com/energyatom/agentic-manager)"))
+        .unwrap_or_else(|| panic!("{USER_AGENT}"));
+    assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    let parts: Vec<&str> = version.split('.').collect();
+    assert_eq!(parts.len(), 3, "{version}");
+    for part in parts {
+        assert!(part.parse::<u32>().is_ok(), "{version}");
     }
 }
 
