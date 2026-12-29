@@ -838,15 +838,35 @@ pub fn cancel_waiting(
     driven: &[String],
     only: Option<&[String]>,
 ) -> Result<(u32, u32), StoreError> {
-    let (mut cancelled, mut failed) = (0, 0);
+    let (cancelled, failed) = cancel_waiting_report(reader, writer, by, driven, only, &[])?;
+    for (_, why) in &failed {
+        tracing::warn!(error = %why, "Stop everything could not cancel a waiting run");
+    }
+    Ok((cancelled, u32::try_from(failed.len()).unwrap_or(u32::MAX)))
+}
+
+/// Story 5.38 (DR-494): [`cancel_waiting`] that logs nothing and names each
+/// run it could not cancel, with why, and leaves the runs in `skip` alone.
+pub fn cancel_waiting_report(
+    reader: &Reader,
+    writer: &Writer,
+    by: &Actor,
+    driven: &[String],
+    only: Option<&[String]>,
+    skip: &[String],
+) -> Result<(u32, Vec<(String, String)>), StoreError> {
+    let (mut cancelled, mut failed) = (0, Vec::new());
     for run_id in reader.waiting_runs()? {
-        if driven.contains(&run_id) || only.is_some_and(|o| !o.contains(&run_id)) {
+        if driven.contains(&run_id)
+            || skip.contains(&run_id)
+            || only.is_some_and(|o| !o.contains(&run_id))
+        {
             continue;
         }
         let done = writer.exec(
             by.clone(),
             WriteCommand::StopRun {
-                run_id,
+                run_id: run_id.clone(),
                 calls: vec![],
                 by: am_store::StopBy::Direct,
                 nonce: None,
@@ -854,14 +874,15 @@ pub fn cancel_waiting(
         );
         match done {
             Ok(()) => cancelled += 1,
-            Err(e) => {
-                tracing::warn!(error = %e, "Stop everything could not cancel a waiting run");
-                failed += 1;
-            }
+            Err(e) => failed.push((run_id, e.to_string())),
         }
     }
     Ok((cancelled, failed))
 }
+
+/// Story 5.38 (DR-494): how many times the loop tries to cancel one waiting
+/// run before it gives up and says so, once.
+pub const CANCEL_TRIES: u32 = 5;
 
 /// The resume of the schedule `trigger_id` by `by` at `now`: `active`, its
 /// next fire computed from `now` (the paused time is not caught up). Only a
@@ -1006,6 +1027,13 @@ pub struct ScheduleLoop {
     stopping: Vec<String>,
     /// Story 5.6: the last stop has not read the waiting runs yet.
     waiting_owed: bool,
+    /// Story 5.38: the persisted flag has been read once since this loop
+    /// began; one found set then owes the waiting runs their cancel.
+    looked: bool,
+    /// Story 5.38: how many times each run's cancel failed during this
+    /// hold, and the runs given up on.
+    tries: std::collections::HashMap<String, u32>,
+    given_up: Vec<String>,
     /// The config last synced into the triggers table: an unchanged config
     /// is not synced again.
     synced: Option<ScheduleConfig>,
@@ -1025,6 +1053,9 @@ impl ScheduleLoop {
             unpersisted: false,
             stopping: Vec::new(),
             waiting_owed: false,
+            looked: false,
+            tries: std::collections::HashMap::new(),
+            given_up: Vec::new(),
             synced: None,
             warned: std::collections::HashSet::new(),
         }
@@ -1040,7 +1071,17 @@ impl ScheduleLoop {
     /// (fails closed).
     fn read_hold(&mut self) {
         let persisted = match self.parts.store.reader().and_then(|r| r.global_stop()) {
-            Ok(flag) => flag.is_some(),
+            Ok(flag) => {
+                // DR-494: a server that starts while the stop holds still
+                // owes the waiting runs their cancel (it was owed in
+                // memory only). Only this first look: a run that begins to
+                // wait later is a person's own start.
+                if !self.looked {
+                    self.looked = true;
+                    self.waiting_owed |= flag.is_some();
+                }
+                flag.is_some()
+            }
             Err(e) => {
                 self.warn_once(format!(
                     "the stop flag cannot be read ({e}), so the loop starts nothing this tick"
@@ -1156,6 +1197,11 @@ impl ScheduleLoop {
         self.parts.driver.cancel_all();
         self.held = true;
         self.stopping = driven;
+        // A second stop is a fresh request (DR-494): what the first gave up
+        // on is tried again, and its failures are logged again.
+        self.tries.clear();
+        self.given_up.clear();
+        self.warned.retain(|w| !w.starts_with("agentic stop:"));
         self.waiting_owed = true;
         self.cancel_owed(&owner);
     }
@@ -1165,28 +1211,66 @@ impl ScheduleLoop {
     /// be cancelled is tried again with the late ones.
     fn cancel_owed(&mut self, owner: &Actor) {
         let driven = self.parts.driver.driving();
-        if self.cancel_waiting(owner, &driven, None) {
-            self.waiting_owed = false;
-            return;
+        match self.cancel_waiting(owner, &driven, None) {
+            Ok(retry) => {
+                self.waiting_owed = false;
+                self.keep_trying(retry);
+            }
+            // The runs cannot be read: owed again at the next tick, a
+            // limited number of times.
+            Err(()) => self.waiting_owed = self.may_retry(""),
         }
-        let left = self.parts.store.reader().and_then(|r| r.waiting_runs());
-        if let Ok(left) = left {
-            self.waiting_owed = false;
-            self.stopping.extend(left);
+    }
+
+    fn keep_trying(&mut self, runs: Vec<String>) {
+        for id in runs {
+            if !self.stopping.contains(&id) {
+                self.stopping.push(id);
+            }
         }
+    }
+
+    /// Counts a failure of `id`'s cancel (the empty id: the waiting runs
+    /// could not be read); whether it is tried again. At the limit it is
+    /// given up on, with one line saying so.
+    fn may_retry(&mut self, id: &str) -> bool {
+        let tries = self.tries.entry(id.to_string()).or_insert(0);
+        *tries += 1;
+        if *tries < CANCEL_TRIES {
+            return true;
+        }
+        if !self.given_up.iter().any(|g| g == id) {
+            self.given_up.push(id.to_string());
+            let what = if id.is_empty() {
+                "the waiting runs".to_string()
+            } else {
+                format!("waiting run {id}")
+            };
+            self.warn_once(format!(
+                "agentic stop: gave up cancelling {what} after {CANCEL_TRIES} tries; a run that waits for you can still be answered from its Inbox item until you stop again"
+            ));
+        }
+        false
     }
 
     /// Story 5.6: a run the stop found driven, let go since: cancelled if it
     /// waits for a person now. One that could not be is tried again.
     fn cancel_let_go(&mut self) {
+        // Not after a release (DR-494): a run that waits since is not the
+        // stop's, so nothing it still owed is tried again.
+        if !self.held {
+            self.waiting_owed = false;
+            self.stopping.clear();
+            self.tries.clear();
+            self.given_up.clear();
+            return;
+        }
         if self.stopping.is_empty() && !self.waiting_owed {
             return;
         }
         let Some(owner) = self.parts.stop.as_ref().map(|w| w.owner.clone()) else {
             return;
         };
-        // Not after a release: a run that waits since is not the stop's.
-        self.waiting_owed &= self.held;
         if self.waiting_owed {
             self.cancel_owed(&owner);
         }
@@ -1195,24 +1279,49 @@ impl ScheduleLoop {
             .into_iter()
             .partition(|id| driving.contains(id));
         self.stopping = still;
-        if !gone.is_empty() && !self.cancel_waiting(&owner, &driving, Some(&gone)) {
-            self.stopping.extend(gone);
+        if !gone.is_empty() {
+            match self.cancel_waiting(&owner, &driving, Some(&gone)) {
+                Ok(retry) => self.keep_trying(retry),
+                Err(()) => {
+                    if self.may_retry("") {
+                        self.keep_trying(gone);
+                    }
+                }
+            }
         }
     }
 
-    /// [`cancel_waiting`] on this loop's store: whether every one was.
-    fn cancel_waiting(&mut self, by: &Actor, driven: &[String], only: Option<&[String]>) -> bool {
+    /// [`cancel_waiting_report`] on this loop's store: the runs that could
+    /// not be cancelled and are to be tried again (each failure counted,
+    /// the first logged), or `Err` when the waiting runs cannot be read.
+    fn cancel_waiting(
+        &mut self,
+        by: &Actor,
+        driven: &[String],
+        only: Option<&[String]>,
+    ) -> Result<Vec<String>, ()> {
         let store = &self.parts.store;
-        let done = store
-            .reader()
-            .and_then(|r| cancel_waiting(&r, &store.writer(), by, driven, only));
+        let done = store.reader().and_then(|r| {
+            cancel_waiting_report(&r, &store.writer(), by, driven, only, &self.given_up)
+        });
         match done {
-            Ok((_, failed)) => failed == 0,
+            Ok((_, failed)) => {
+                let mut retry = Vec::new();
+                for (id, why) in failed {
+                    self.warn_once(format!(
+                        "agentic stop: the waiting run {id} could not be cancelled ({why})"
+                    ));
+                    if self.may_retry(&id) {
+                        retry.push(id);
+                    }
+                }
+                Ok(retry)
+            }
             Err(e) => {
                 self.warn_once(format!(
                     "agentic stop: the waiting runs cannot be read ({e})"
                 ));
-                false
+                Err(())
             }
         }
     }

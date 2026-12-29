@@ -19,8 +19,6 @@ const USD = "USD";
 const DASH = "—";
 /** The key of the calls that recorded none. */
 const NONE = "-";
-/** The most runs listed. */
-const RUNS_SHOWN = 100;
 /** How often the view reads by itself while it is open. */
 const POLL_MS = 4000;
 
@@ -285,7 +283,8 @@ function Period({
 }) {
   const { locale } = look;
   if (tab === "runs") {
-    const runs = costs.runs.slice(0, RUNS_SHOWN);
+    // The server lists the newest runs only (DR-495) and says how many there are.
+    const runs = costs.runs;
     const started = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
     return (
       <>
@@ -305,8 +304,8 @@ function Period({
           }))}
           look={look}
         />
-        {costs.runs.length > runs.length && (
-          <p className="costs-note">{`The newest ${RUNS_SHOWN} of ${costs.runs.length.toLocaleString(locale)} runs.`}</p>
+        {costs.runsTotal > runs.length && (
+          <p className="costs-note">{`The newest ${runs.length.toLocaleString(locale)} of ${costs.runsTotal.toLocaleString(locale)} runs.`}</p>
         )}
       </>
     );

@@ -16,6 +16,12 @@ export type CostsDto = { currency: string, week: string, month: string, thisWeek
  */
 weeks: Array<SpendLineDto>, 
 /**
- * Every run, newest first, one with nothing settled included.
+ * The newest runs, newest first, one with nothing settled included; at
+ * most the server's limit (story 5.38, DR-495). The sums above cover
+ * every run.
  */
-runs: Array<RunCostDto>, reserved: SpendDto, };
+runs: Array<RunCostDto>, 
+/**
+ * How many runs there are, those in `runs` and the older ones.
+ */
+runsTotal: number, reserved: SpendDto, };
