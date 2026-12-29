@@ -372,6 +372,14 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
     </li>
   );
 
+  /** A place to drop says so when a drag enters it and while it is over, and
+      asks for what the row allows: a copy. Else the drop may be refused. */
+  const takeDrag = (event: React.DragEvent) => {
+    if (dragged.current === null) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  };
+
   const chips = access.groups.flatMap((g) => g.chips);
   const detailed = chips.find((c) => c.id === detail) ?? null;
   const lines = touchLines(touch);
@@ -383,13 +391,8 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
         <section
           className="sheet-section"
           aria-label="Tools & connectors"
-          // A place to drop says so when a drag enters it and while it is over.
-          onDragEnter={(event) => {
-            if (dragged.current !== null) event.preventDefault();
-          }}
-          onDragOver={(event) => {
-            if (dragged.current !== null) event.preventDefault();
-          }}
+          onDragEnter={takeDrag}
+          onDragOver={takeDrag}
           onDrop={(event) => {
             const row = dragged.current;
             dragged.current = null;
@@ -646,6 +649,8 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
             open
             sentences={review.sentences}
             words={review.words}
+            // One of a list may give nothing more.
+            listLead="Taken together, these changes widen what this seat can touch. They apply together, or not at all."
             sourceIdsToType={[]}
             pageCount={review.sentences.length}
             busy={saving > 0}

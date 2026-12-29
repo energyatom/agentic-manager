@@ -223,6 +223,8 @@ const CONSENT_SITES: [(&str, &[&str]); 2] = [
             // Story 5.4: the seat's model route, after its confirm token.
             "crates/am-server/src/models.rs",
             // Story 5.9: the seat's access route, after its confirm token.
+            // TEMPORARY (owner, 2026-12-29): story 5.44 has the token's
+            // `take` return the consent and removes this entry.
             "crates/am-server/src/seat_access.rs",
         ],
     ),

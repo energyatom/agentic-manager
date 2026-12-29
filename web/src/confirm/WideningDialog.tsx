@@ -39,6 +39,8 @@ export interface WideningDialogProps {
   refusal: Refusal | null;
   /** Story 5.9: the widening button's words, naming the effect; else the shell's own. */
   confirmWords?: string;
+  /** Story 5.9: the lead over a list whose changes do not all widen; else the shell's own. */
+  listLead?: string;
   onKeep(): void;
   /** Confirms, with the Source ids as the person typed them. */
   onConfirm(typedSourceIds: string[]): void;
@@ -53,6 +55,7 @@ export function WideningDialog({
   busy,
   refusal,
   confirmWords,
+  listLead = "Each one widens what the project's seats can touch. They apply together, or not at all.",
   onKeep,
   onConfirm,
 }: WideningDialogProps) {
@@ -126,9 +129,7 @@ export function WideningDialog({
           {dialogTitle(count)}
         </h2>
         <p id={leadId} className="widening-lead">
-          {count === 1
-            ? "This widens what the project's seats can touch."
-            : "Each one widens what the project's seats can touch. They apply together, or not at all."}
+          {count === 1 ? "This widens what the project's seats can touch." : listLead}
         </p>
         {count !== pageCount && (
           <p className="widening-changed">

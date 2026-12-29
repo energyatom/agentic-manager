@@ -30,6 +30,7 @@ notes = [
   "texting_robots, from the check: a `Crawl-delay` of `inf` is clamped before it becomes a Duration; a rule that is not UTF-8 is dropped by the crate without a word, so the plan says how such a file is noticed and does not become a silent allow; one oversized rule with `$` makes the whole file fail, and any such error counts as disallow; the text is cut off at 500 KiB, and the plan says what a longer file means; the agent name passed to it is `AgenticManager`. Each of these has a test, written first.",
   "Fuzzing: a sixth target, `fuzz_html`, in `fuzz/` and in `fuzz-nightly`, built like the five others (same limits, 600 seconds, its own hand-written seeds). The owner approved this change of the workflow for this story, and the target list pinned in `crates/am-e2e/tests/trust/rule_14_fuzz_nightly.rs` gains only this name. `fuzz-nightly` dispatched on the branch before the merge is green in all six jobs, with `fuzz_html` above zero executions. A fault it finds stops the story and is reported; raw crash inputs stay CI artifacts.",
   "Hostile tables, written first, failing: a page of deeply nested tables and one with a very large table go through the real helper. Each is either read whole or stopped cleanly by the helper's time or memory cap, with a message in plain words that says which limit was met; at least one test input of each kind meets a cap. No row is written from a stopped page, the app keeps running, and the next good page is read.",
+  "A new check, approved by the owner on 2026-12-29 (relayed by the manager) as part of this story: `cargo xtask check-deps` allows the names `CommitPage` (of `LoadCommand`) and `NewLoadPage`, the write of a loaded page's rows, in shipped code only under `crates/am-store/src/` and in `crates/am-engine/src/web_load.rs`. It has a failing-first test, ships in this story's pull request and is named in its text.",
 ]
 
 [[entry]]
@@ -64,6 +65,9 @@ covers = ["R2", "R3", "R16", "R18"]
 after = [1, 18, "4.8", "4.9", "6.2"]
 hitl = false
 risk = "medium"
+notes = [
+  "Owner, 2026-12-29 (PR 349, relayed by the manager): when both are set, the seat's search provider wins over the project's (`tools.yaml`). This story builds the first search and story 19 the choice of an Account, so both follow this rule, each with a test. Any change of either setting goes through the widening confirmation.",
+]
 
 [[entry]]
 id = 4

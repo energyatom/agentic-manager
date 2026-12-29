@@ -239,11 +239,24 @@ test("the keyboard alone adds, reviews and removes", async ({ page, served }) =>
 test("a tool is dragged from the library, and a host is removed at once", async ({ page, served }) => {
   const sheet = await openSheet(page, served);
   await tools(sheet).getByRole("button", { name: "Add tool" }).click();
-  // One move only starts the drag in WebKit and Firefox: the section is told
-  // of it by the moves after that, as by a hand's.
+  // What the browser sent, so that a failure says how far the drag came.
+  const drag = await page.evaluateHandle(() => {
+    const seen: string[] = [];
+    for (const type of ["dragstart", "dragenter", "dragover", "drop", "dragend"]) {
+      window.addEventListener(type, (event) => {
+        const on = event.target instanceof Element ? event.target.tagName : "?";
+        const line = `${type} ${on}${event.defaultPrevented ? " taken" : ""}`;
+        if (seen.at(-1) !== line) seen.push(line);
+      });
+    }
+    return seen;
+  });
+  // One move only starts the drag in WebKit: the section is told of it by
+  // the moves after that, as by a hand's.
   const target = tools(sheet).getByRole("heading", { name: "Tools & connectors" });
   await option(page, /^Tables/).dragTo(target, { steps: 10 });
-  await expect(reviewButton(sheet, 1)).toBeVisible();
+  const came = (await drag.jsonValue()).join(", ");
+  await expect(reviewButton(sheet, 1), `the drag: ${came}`).toBeVisible();
   await tools(sheet).getByRole("button", { name: "Remove site-b.example" }).click();
   await expect.poll(() => text(served)).not.toContain("site-b.example");
   await expect(reviewButton(sheet, 1), "what waits still waits").toBeVisible();

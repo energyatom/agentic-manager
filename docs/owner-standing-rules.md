@@ -6,6 +6,7 @@
 - Picking the recommended option when it is a pure engineering call.
 - Test timing limits and flaky-test fixes, with the cause recorded.
 - Merging a story whose CI is green on BOTH jobs, after review findings are triaged.
+- Tightening an xtask check (check-deps, register, seam-guard and similar): adding a rule or narrowing an allowance, with a failing-first test and a note in the PR (owner, 2026-12-29).
 
 ## Always stop and ask the owner
 - Money: spending, budgets, caps, anything touching the ledger.
@@ -16,6 +17,8 @@
 - Anything irreversible, or anything that publishes (repo visibility, releases).
 - Merging when CI is not green on both jobs.
 - A tests-first breach (no logged red run before src/ changes).
+- Loosening or removing an xtask check (owner, 2026-12-29).
+- Any change to the hook files, tightening included: `.claude/hooks/`, `.githooks/`, `ref_gate.py` and the `justfile`'s gate recipes. They stay the owner's in every case (owner, 2026-12-29).
 
 ## Always (unchanged)
 - Plan size estimates report code lines and test lines separately. The overrun stop is about 4,000 lines of code (owner, 2026-11-24): a story whose code estimate or actual code nears or passes that stops and is reported, never split without the owner.

@@ -2,7 +2,7 @@
 // Story 5.9: the sheet's Tools & connectors, Budget and touch panel with a
 // scripted API. The browser spec seat-access.spec.ts covers them end to end;
 // here are the words, the amounts and the answers a real server gives rarely.
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Answer, Api } from "../api/client";
 import type { SeatAccessDto } from "../api/generated/SeatAccessDto";
@@ -210,6 +210,10 @@ describe("the access sections", () => {
     await add(/^Web search, by paid/);
     await add(/^Tables/);
     fireEvent.click(screen.getByRole("button", { name: "Review 2 changes…" }));
+    // One of a list may give nothing more, so no claim is made of each.
+    const lead = "Taken together, these changes widen what this seat can touch. They apply together, or not at all.";
+    expect(await screen.findByText(lead)).toBeTruthy();
+    expect(screen.queryByText(/Each one widens/)).toBeNull();
     fireEvent.click(await screen.findByRole("button", { name: "Make these 2 changes" }));
     await waitFor(() => expect(posts).toHaveLength(2));
     const changes = [ACCESS.library[2]?.change, ACCESS.library[0]?.change];
@@ -229,10 +233,21 @@ describe("the access sections", () => {
     expect(fireEvent.dragEnter(heading), "not a row").toBe(true);
     expect(fireEvent.dragOver(heading), "not a row").toBe(true);
     fireEvent.click(within(tools).getByRole("button", { name: "Add tool" }));
-    const data = { dataTransfer: { setData: () => {}, effectAllowed: "" } };
-    fireEvent.dragStart(screen.getByRole("option", { name: /^Tables/ }), data);
-    expect(fireEvent.dragEnter(heading), "the row enters").toBe(false);
-    expect(fireEvent.dragOver(heading), "the row is over").toBe(false);
+    const given: string[] = [];
+    const row = screen.getByRole("option", { name: /^Tables/ });
+    const start = createEvent.dragStart(row, {
+      dataTransfer: { setData: (type: string) => given.push(type), effectAllowed: "" },
+    }) as DragEvent;
+    fireEvent(row, start);
+    expect(given, "Firefox starts no drag without data").toEqual(["text/plain"]);
+    // The row allows a copy only, so the section must ask for a copy: a
+    // browser refuses a drop whose two sides disagree.
+    expect(start.dataTransfer?.effectAllowed).toBe("copy");
+    for (const make of [createEvent.dragEnter, createEvent.dragOver]) {
+      const event = make(heading, { dataTransfer: { dropEffect: "move" } }) as DragEvent;
+      expect(fireEvent(heading, event), event.type).toBe(false);
+      expect(event.dataTransfer?.dropEffect, event.type).toBe("copy");
+    }
     fireEvent.drop(heading);
     expect(await screen.findByRole("button", { name: "Review 1 change…" })).toBeTruthy();
   });

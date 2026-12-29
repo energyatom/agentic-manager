@@ -16,7 +16,7 @@ followup_review_recommended: false
 context: ['{project-root}/AGENTS.md', '{project-root}/docs/owner-standing-rules.md']
 warnings: []
 deferred: []
-source_seal: ceac85fd4878192940e032af7801c46f8eb5f91c6e82e5388adcfee109f3b9d2
+source_seal: 7bb89f0aa21beaaa0202ec6653e34c55fd1716ff77eb88216de27b547d275a4f
 ---
 
 <intent-contract>
@@ -198,6 +198,19 @@ AssertionError: the row enters: expected true to be false // Object.is equality
       Tests  1 failed | 15 passed (16)
 ```
 
+CI on 5ff6bca (run 52544626043): with ten moves WebKit passes and Firefox still fails, so one move was not the whole cause. The row allows only a copy and the section never asked for one; a browser refuses a drop whose two sides disagree. With that, the review's note on the dialog's lead for a mixed list; `npm test -- src/sheet/AccessSection.test.tsx`:
+
+```
+  1) [firefox] › e2e/seat-access.spec.ts:239:1 › a tool is dragged from the library, and a host is removed at once
+     Error: expect(locator).toBeVisible() failed
+
+ FAIL  src/sheet/AccessSection.test.tsx > the access sections > keeps one choice of provider, and confirms everything by one token
+TestingLibraryElementError: Unable to find an element with the text: Taken together, these changes widen what this seat can touch. They apply together, or not at all.
+ FAIL  src/sheet/AccessSection.test.tsx > the access sections > takes a row dragged from the library, and no other drag
+AssertionError: dragenter: expected 'move' to be 'copy' // Object.is equality
+      Tests  2 failed | 14 passed (16)
+```
+
 `npm run build` in `web/` (the browser spec `e2e/seat-access.spec.ts`)
 
 ```
@@ -209,3 +222,4 @@ e2e/seat-access.spec.ts(18,36): error TS2307: Cannot find module '../src/api/gen
 - finished 2026-12-29T13:15:05Z, source 920e68d32945
 - finished 2026-12-29T14:22:46Z, source 53b0fb031d9b
 - finished 2026-12-29T14:27:22Z, source ceac85fd4878
+- finished 2026-12-29T16:17:25Z, source 7bb89f0aa21b
