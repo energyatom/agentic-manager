@@ -239,15 +239,15 @@ test("the keyboard alone adds, reviews and removes", async ({ page, served }) =>
 test("a tool is dragged from the library, and a host is removed at once", async ({ page, served }) => {
   const sheet = await openSheet(page, served);
   await tools(sheet).getByRole("button", { name: "Add tool" }).click();
-  // The drag's own events, sent to the app in every browser: Playwright's
-  // mouse starts no native drag on the row in Firefox. The list says which
-  // of them the app took; a browser drops only where it takes the dragover.
+  // The drag events that came, and which of them the app took: a browser
+  // drops only where it takes the dragover.
   const drag = await page.evaluateHandle(() => {
     const seen: string[] = [];
     for (const type of ["dragstart", "dragenter", "dragover", "drop", "dragend"]) {
       window.addEventListener(type, (event) => {
         const on = event.target instanceof Element ? event.target.tagName : "?";
-        seen.push(`${type} ${on}${event.defaultPrevented ? " taken" : ""}`);
+        const line = `${type} ${on}${event.defaultPrevented ? " taken" : ""}`;
+        if (seen.at(-1) !== line) seen.push(line);
       });
     }
     return seen;
@@ -255,10 +255,19 @@ test("a tool is dragged from the library, and a host is removed at once", async 
   const row = option(page, /^Tables/);
   await expect(row).toHaveAttribute("draggable", "true");
   const target = tools(sheet).getByRole("heading", { name: "Tools & connectors" });
-  const dataTransfer = await page.evaluateHandle(() => new DataTransfer());
-  await row.dispatchEvent("dragstart", { dataTransfer });
-  for (const type of ["dragenter", "dragover", "drop"]) await target.dispatchEvent(type, { dataTransfer });
-  expect(await drag.jsonValue()).toEqual(["dragstart DIV", "dragenter H3 taken", "dragover H3 taken", "drop H3 taken"]);
+  if (test.info().project.name === "firefox") {
+    // A substitute, in Firefox only: Playwright's mouse starts no native drag
+    // on the row there, so the test sends the drag's events itself. It does
+    // not show that a drag by hand works in Firefox.
+    const dataTransfer = await page.evaluateHandle(() => new DataTransfer());
+    await row.dispatchEvent("dragstart", { dataTransfer });
+    for (const type of ["dragenter", "dragover", "drop"]) await target.dispatchEvent(type, { dataTransfer });
+  } else {
+    // One move only starts the drag in WebKit: the section is told of it by
+    // the moves after that, as by a hand's.
+    await row.dragTo(target, { steps: 10 });
+  }
+  expect((await drag.jsonValue()).join(", ")).toMatch(/^dragstart .*dragover \S+ taken, drop \S+ taken/);
   await expect(reviewButton(sheet, 1)).toBeVisible();
   await tools(sheet).getByRole("button", { name: "Remove site-b.example" }).click();
   await expect.poll(() => text(served)).not.toContain("site-b.example");
