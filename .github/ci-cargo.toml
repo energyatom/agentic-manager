@@ -1,0 +1,8 @@
+# Story 5.39 (DR-481): the macOS CI job appends this to the runner's own cargo
+# config. The dev profile compiles SQLite and every other dependency
+# unoptimised, and the store's tests spend most of their time there. "*" means
+# every crate that is not ours (macros and build scripts included): our crates
+# keep the dev profile, and debug assertions and overflow checks stay on. A
+# package named in Cargo.toml (pdf_oxide, zlib-rs) keeps its own level.
+[profile.dev.package."*"]
+opt-level = 2
