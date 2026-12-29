@@ -344,6 +344,21 @@ pub fn file_extract(
     }
 }
 
+/// Story 12.1 (AD-13): the parser of the pages a load of the project at
+/// `root` fetches, built from `isolated` through
+/// [`IsolatedCommand::checked_for`], or its refusal.
+pub fn page_extract(
+    isolated: &IsolatedCommand,
+    root: &Path,
+) -> Result<std::sync::Arc<dyn am_domain::PageExtract>, String> {
+    Ok(std::sync::Arc::new(ChildExtract {
+        extractor: std::sync::Arc::new(am_extract::Extractor::new(
+            isolated.checked_for(root)?,
+            am_extract::ExtractCaps::default(),
+        )),
+    }))
+}
+
 /// Story 4.11 (AD-30, AD-13): the file entries of the zip at `zip`, read
 /// only by the extract child built from `isolated` through
 /// [`IsolatedCommand::checked_for`] the zip's folder, under `caps`: each
@@ -413,27 +428,7 @@ impl am_domain::FileExtract for ChildExtract {
             let got = extractor
                 .extract_untrusted(&input, as_kind)
                 .await
-                .map_err(|refusal| am_domain::ExtractRefused {
-                    words: refusal.to_string(),
-                    // Counted only when the child ran with the file's input; a
-                    // launch failure is the Mac's and retried without limit.
-                    start_failed: matches!(
-                        refusal,
-                        am_extract::Refusal::NotStarted { launched: true, .. }
-                    ),
-                    // The parser never began on the file (its input could
-                    // not be handed over, or it ended before its mark):
-                    // nothing was learnt of the file, so a later load tries
-                    // again (owner, 2026-12-14). A child that stopped after
-                    // it began may have been stopped by the file (a crash, a
-                    // garbled answer), so that content is not parsed again.
-                    retry: matches!(
-                        refusal,
-                        am_extract::Refusal::Path(_)
-                            | am_extract::Refusal::NotAFile { .. }
-                            | am_extract::Refusal::NotStarted { .. }
-                    ),
-                })?;
+                .map_err(refused)?;
             let notice = got.notice();
             let text = match got {
                 am_extract::Extraction::Text(t)
@@ -451,6 +446,47 @@ impl am_domain::FileExtract for ChildExtract {
             };
             Ok(am_domain::Extracted { text, notice })
         })
+    }
+}
+
+impl am_domain::PageExtract for ChildExtract {
+    fn extract_page(
+        &self,
+        label: String,
+        charset: Option<String>,
+        bytes: Vec<u8>,
+    ) -> am_domain::BoxFuture<Result<am_domain::UntrustedData, am_domain::ExtractRefused>> {
+        let extractor = self.extractor.clone();
+        Box::pin(async move {
+            extractor
+                .extract_page(&label, charset, bytes)
+                .await
+                .map_err(refused)
+        })
+    }
+}
+
+/// The child's refusal as a load reads it.
+fn refused(refusal: am_extract::Refusal) -> am_domain::ExtractRefused {
+    am_domain::ExtractRefused {
+        words: refusal.to_string(),
+        // Counted only when the child ran with the file's input; a launch
+        // failure is the Mac's and retried without limit.
+        start_failed: matches!(
+            refusal,
+            am_extract::Refusal::NotStarted { launched: true, .. }
+        ),
+        // The parser never began on the file (its input could not be handed
+        // over, or it ended before its mark): nothing was learnt of the
+        // file, so a later load tries again (owner, 2026-12-14). A child
+        // that stopped after it began may have been stopped by the file (a
+        // crash, a garbled answer), so that content is not parsed again.
+        retry: matches!(
+            refusal,
+            am_extract::Refusal::Path(_)
+                | am_extract::Refusal::NotAFile { .. }
+                | am_extract::Refusal::NotStarted { .. }
+        ),
     }
 }
 

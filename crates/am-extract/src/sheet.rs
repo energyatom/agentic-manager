@@ -126,7 +126,7 @@ pub(crate) const SHEET_COST: u64 = 4 * CELL_COST;
 /// The longest sheet name kept (Excel's own limit is 31 characters).
 pub(crate) const MAX_SHEET_NAME: usize = 255;
 
-struct Budget {
+pub(crate) struct Budget {
     rows: u64,
     bytes: u64,
     max_rows: u64,
@@ -134,7 +134,7 @@ struct Budget {
 }
 
 impl Budget {
-    fn new(caps: &ExtractCaps) -> Budget {
+    pub(crate) fn new(caps: &ExtractCaps) -> Budget {
         Budget {
             rows: 0,
             bytes: 0,
@@ -142,7 +142,7 @@ impl Budget {
             max_bytes: caps.max_expanded_bytes,
         }
     }
-    fn row(&mut self) -> Result<(), Refusal> {
+    pub(crate) fn row(&mut self) -> Result<(), Refusal> {
         self.rows += 1;
         if self.rows > self.max_rows {
             return Err(Refusal::TooManyRows { cap: self.max_rows });
@@ -157,10 +157,10 @@ impl Budget {
         }
         self.charge(SHEET_COST + name.len() as u64)
     }
-    fn cell(&mut self, len: usize) -> Result<(), Refusal> {
+    pub(crate) fn cell(&mut self, len: usize) -> Result<(), Refusal> {
         self.charge(len as u64 + CELL_COST)
     }
-    fn charge(&mut self, cost: u64) -> Result<(), Refusal> {
+    pub(crate) fn charge(&mut self, cost: u64) -> Result<(), Refusal> {
         self.bytes += cost;
         if self.bytes > self.max_bytes {
             return Err(Refusal::ExpandedTooLarge {

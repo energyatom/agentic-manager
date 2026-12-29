@@ -1,0 +1,17 @@
+schema_version: 2
+name: Entries
+team: core
+description: One row per entry read from a page.
+key: ref
+columns:
+  - id: ref
+    type: text
+    required: true
+  - id: title
+    type: text
+  - id: amount
+    type: integer
+  - id: link
+    type: url
+  - id: note
+    type: text

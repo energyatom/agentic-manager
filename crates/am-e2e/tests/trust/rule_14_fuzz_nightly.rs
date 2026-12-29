@@ -102,7 +102,7 @@ fn the_pins_time_and_limits_are_unchanged() {
         "RUST_TOOLCHAIN: \"1.100.0\"",
         "CARGO_AFL_VERSION: \"0.19.2\"",
         "FUZZ_SECONDS: \"600\"",
-        "target: [fuzz_text, fuzz_pdf, fuzz_csv, fuzz_xlsx, fuzz_zip]",
+        "target: [fuzz_text, fuzz_pdf, fuzz_csv, fuzz_xlsx, fuzz_zip, fuzz_html]",
     ] {
         assert!(job.lines().any(|l| l.trim() == line), "missing: {line}");
     }

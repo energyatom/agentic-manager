@@ -640,7 +640,7 @@ fn issued_call(conn: &Connection, write: &RowWrite) -> Result<(), StoreError> {
 }
 
 /// The row's data, version and taint, as committed.
-fn current(
+pub(crate) fn current(
     conn: &Connection,
     table_id: &str,
     row_id: &str,
@@ -659,7 +659,7 @@ fn current(
 /// an object, or an object that repeats a key at any depth (review T2:
 /// SQLite keeps both, and readers would disagree on which counts), is
 /// refused without echoing it.
-fn object(conn: &Connection, text: &str, what: &str) -> Result<String, StoreError> {
+pub(crate) fn object(conn: &Connection, text: &str, what: &str) -> Result<String, StoreError> {
     let refuse = || refused(format!("{what} is not a JSON object of columns"));
     let valid: bool = conn.query_row("SELECT json_valid(?1)", params![text], |r| r.get(0))?;
     if !valid {
@@ -697,7 +697,7 @@ fn columns_of(conn: &Connection, text: &str) -> Result<i64, StoreError> {
 /// `data` with `patch`'s top-level keys merged in SQL (review R9): each
 /// key's value replaces the column (`json_set`, its text as written), and
 /// a `null` removes it (`json_remove`); the other columns are kept.
-fn merged(conn: &Connection, data: String, patch: &str) -> Result<String, StoreError> {
+pub(crate) fn merged(conn: &Connection, data: String, patch: &str) -> Result<String, StoreError> {
     let mut st = conn.prepare("SELECT fullkey, type, ?1 -> fullkey FROM json_each(?1)")?;
     let members: Vec<(String, String, Option<String>)> = st
         .query_map(params![patch], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -724,7 +724,11 @@ fn merged(conn: &Connection, data: String, patch: &str) -> Result<String, StoreE
 /// (`patch`: its patch's byte length) name the caps and the patch's own
 /// size, never a size of the merged or the stored row, which the seat
 /// cannot read (the ToolGate slice's review round 2, T3).
-fn within_caps(conn: &Connection, data: &str, patch: Option<usize>) -> Result<i64, StoreError> {
+pub(crate) fn within_caps(
+    conn: &Connection,
+    data: &str,
+    patch: Option<usize>,
+) -> Result<i64, StoreError> {
     let over_bytes = data.len() > ROW_MAX_BYTES;
     let columns = if over_bytes {
         0

@@ -91,6 +91,7 @@ async fn refused_load(cli: &Cli, root: &Path, source: &str) {
         identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
         terminal: Box::new(FakeTerminal::new()),
         extract: Err("this test has no extract helper".into()),
+        egress: Arc::new(|_, _, _| panic!("a drop folder's load makes no request")),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = am_app::cli::sources(&argv, ctx, &mut out, &mut err).await;

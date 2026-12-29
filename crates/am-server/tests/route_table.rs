@@ -101,6 +101,21 @@ fn expected() -> Vec<RouteSpec> {
             RouteClass::CliClass,
             true,
         ),
+        // Story 12.1 (AD-39): the project's Sources, a read; a test and a
+        // load, which make requests to a website, by a session only.
+        spec("GET", "/api/v1/sources", RouteClass::CliClass, false),
+        spec(
+            "POST",
+            "/api/v1/sources/{id}/test",
+            RouteClass::UiClass,
+            true,
+        ),
+        spec(
+            "POST",
+            "/api/v1/sources/{id}/load",
+            RouteClass::UiClass,
+            true,
+        ),
         spec("GET", "/api/v1/runs/{id}", RouteClass::CliClass, false),
         spec("GET", "/api/v1/events", RouteClass::CliClass, false),
         // Story 3.17: the lineage of an output, computed from the journal.

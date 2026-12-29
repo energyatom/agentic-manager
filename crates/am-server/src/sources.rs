@@ -1,5 +1,6 @@
 //! Story 4.32 (AD-39): a Local Repository Source's drop-folder status, and
-//! the refusal of a held-file release over the API.
+//! the refusal of a held-file release over the API. Story 12.1: the list of
+//! Sources, and a person's test and load of one.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -7,7 +8,70 @@ use axum::response::Response;
 
 use crate::envelope;
 use crate::redacted;
-use crate::state::AppState;
+use crate::state::{AppState, SourceRefusal};
+
+fn no_desk() -> Response {
+    envelope::error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no-source-desk",
+        "this server has no open project whose Sources it can read",
+        Some("open a project with `agentic serve --project <folder>`"),
+    )
+}
+
+/// `GET /api/v1/sources`: every Source of the project, with its last load.
+pub(crate) async fn list(State(state): State<AppState>) -> Response {
+    let Some(desk) = state.source_desk() else {
+        return no_desk();
+    };
+    match tokio::task::spawn_blocking(move || desk.list()).await {
+        Ok(Ok(sources)) => {
+            redacted::json(StatusCode::OK, &serde_json::json!({ "sources": sources }))
+        }
+        Ok(Err(why)) => envelope::error(
+            StatusCode::CONFLICT,
+            "sources-unreadable",
+            &redacted::text(&format!("the Sources cannot be shown: {why}")),
+            Some("fix the project's config (`agentic validate`), then ask again"),
+        ),
+        Err(_) => envelope::internal(),
+    }
+}
+
+/// `POST /api/v1/sources/{id}/test`: the rows a load would take now.
+pub(crate) async fn test(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(desk) = state.source_desk() else {
+        return no_desk();
+    };
+    match desk.test(id).await {
+        Ok(Some(tested)) => redacted::json(StatusCode::OK, &tested),
+        Ok(None) => envelope::not_found(),
+        Err(refusal) => refused(refusal),
+    }
+}
+
+/// `POST /api/v1/sources/{id}/load`: starts a load and answers its run.
+pub(crate) async fn load(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(desk) = state.source_desk() else {
+        return no_desk();
+    };
+    match desk.load(id).await {
+        Ok(Some(run_id)) => redacted::json(
+            StatusCode::ACCEPTED,
+            &serde_json::json!({ "runId": run_id }),
+        ),
+        Ok(None) => envelope::not_found(),
+        Err(refusal) => refused(refusal),
+    }
+}
+
+fn refused(refusal: SourceRefusal) -> Response {
+    let (status, code, why) = match refusal {
+        SourceRefusal::Terminal(why) => (StatusCode::FORBIDDEN, "terminal-required", why),
+        SourceRefusal::Refused(why) => (StatusCode::CONFLICT, "source-refused", why),
+    };
+    envelope::error(status, code, &redacted::text(&why), None)
+}
 
 /// `GET /api/v1/sources/{id}/status`: files waiting, held files, leftover
 /// hidden files and the last load, through am-app's [`crate::SourceStatus`].

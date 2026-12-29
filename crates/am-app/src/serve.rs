@@ -105,6 +105,7 @@ pub(crate) struct Host {
 struct Engines {
     egress: am_net::NetEgress,
     schedules: am_engine::scheduler::ScheduleLoop,
+    sources: crate::web_sources::ProjectSources,
 }
 
 /// An open project and everything that runs on it. [`Running::stop`] ends
@@ -116,6 +117,7 @@ pub(crate) struct Running {
     drop_stop: tokio_util::sync::CancellationToken,
     drop_watch: JoinHandle<()>,
     schedules: JoinHandle<()>,
+    sources: crate::web_sources::ProjectSources,
     egress: am_net::NetEgress,
     pub(crate) opened: Opened,
 }
@@ -129,6 +131,9 @@ impl Running {
         // before the project is dropped.
         self.drop_stop.cancel();
         let _ = self.drop_watch.await;
+        // Story 12.1: then the loads a person started, which hold the store.
+        self.sources.close().await;
+        drop(self.sources);
         // Story 4.1: the loop (and with it its store handle and driver) ends
         // before the project is dropped.
         self.schedules.abort();
@@ -300,6 +305,20 @@ impl Host {
             crate::grant_hold::reloader(places, project, Arc::new(o.store.handle()), &o.project_id);
         // Story 4.18c: the Inbox says why too (one open notice).
         crate::grant_hold::announce_hold(reloader.as_ref(), &o.store, &mut |line| say(line));
+        // Story 12.1 (AD-39): the project's Sources. The loads a process
+        // that is gone left running end here, before the drop folders'
+        // watch or a person can start one.
+        if let Err(e) = am_engine::sources::end_interrupted_loads(&o.store) {
+            say(&format!(
+                "agentic: the loads the last process left running could not be ended: {e}"
+            ));
+        }
+        let sources = crate::web_sources::ProjectSources::new(
+            places.clone(),
+            root.clone(),
+            Arc::new(o.store.handle()),
+            self.egress.clone(),
+        );
         // DR-058 (AD-30): the other projects this Mac has opened.
         let recent = crate::cli::other_recorded_roots(places, project);
         let builder = (self.extend)(builder.run_driver(driver), places, project, &o.store)
@@ -348,8 +367,16 @@ impl Host {
                 root,
                 o.layout.clone(),
                 o.store.handle(),
-            )));
-        Ok((builder, Engines { egress, schedules }))
+            )))
+            .source_desk(Arc::new(sources.clone()));
+        Ok((
+            builder,
+            Engines {
+                egress,
+                schedules,
+                sources,
+            },
+        ))
     }
 
     /// Sets going what runs on the project `opened`, whose part is in
@@ -379,6 +406,7 @@ impl Host {
             drop_stop,
             drop_watch,
             schedules: am_server::run_schedules(engines.schedules),
+            sources: engines.sources,
             egress: engines.egress,
             opened,
         }

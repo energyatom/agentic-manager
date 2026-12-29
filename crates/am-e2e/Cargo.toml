@@ -499,6 +499,12 @@ path = "tests/golden/golden_so_far.rs"
 name = "golden_chain"
 path = "tests/golden/golden_chain.rs"
 
+# Story 12.1: a row a web Source loaded taints the step that reads it in the
+# golden flow's hand-off.
+[[test]]
+name = "golden_web_rows"
+path = "tests/golden/golden_web_rows.rs"
+
 # Story 2.5: RULE-12, keys never leave the keychain (AD-17). A
 # `SecretString` cannot be printed, serialised or cloned; the
 # `SecretStore` contract on every store; one redaction layer on logs,
@@ -1033,6 +1039,12 @@ path = "tests/trust/rule_14_pdf_crash_inputs.rs"
 name = "rule_14_silent_losses"
 path = "tests/trust/rule_14_silent_losses.rs"
 
+# Story 12.1 (AD-13): a web page read in the extract child: its text, tables
+# and links, its character set, its caps, and no JSON-LD.
+[[test]]
+name = "rule_14_web_pages"
+path = "tests/trust/rule_14_web_pages.rs"
+
 # Story 4.16 (AD-13): the extract helper inside the macOS App Sandbox
 # (skipped with a named reason off macOS).
 [[test]]
@@ -1168,6 +1180,33 @@ path = "tests/trust/connectors_watch.rs"
 [[test]]
 name = "connectors_retry_held"
 path = "tests/trust/connectors_retry_held.rs"
+
+# Story 12.1 (AD-39, AD-10, AD-13): a Source loads one page into a table:
+# provenance and the ingest report, robots.txt, taint and a poisoned page,
+# hostile pages through the real helper, and who may parse HTML.
+[[test]]
+name = "connectors_web_load"
+path = "tests/trust/connectors_web_load.rs"
+
+[[test]]
+name = "connectors_web_desk"
+path = "tests/trust/connectors_web_desk.rs"
+
+[[test]]
+name = "connectors_robots_disallow"
+path = "tests/trust/connectors_robots_disallow.rs"
+
+[[test]]
+name = "connectors_web_untrusted"
+path = "tests/trust/connectors_web_untrusted.rs"
+
+[[test]]
+name = "connectors_web_hostile"
+path = "tests/trust/connectors_web_hostile.rs"
+
+[[test]]
+name = "connectors_html_crates"
+path = "tests/trust/connectors_html_crates.rs"
 
 # Story 4.18a (R18; AD-15, AD-16): the approved grant set, the hold on every
 # start path, the Reload's two-step confirmation and the first-load hold.

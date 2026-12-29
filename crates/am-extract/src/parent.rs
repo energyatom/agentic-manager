@@ -59,6 +59,8 @@ pub enum Extraction {
     Sheets(Vec<UntrustedData>),
     /// One file part per archive entry, named by its path in the archive.
     Entries(Vec<UntrustedData>),
+    /// A web page: the JSON text of an [`am_domain::PageContent`].
+    Page(UntrustedData),
 }
 
 impl fmt::Display for Extraction {
@@ -92,6 +94,7 @@ impl fmt::Display for Extraction {
             Extraction::NoTextLayer { .. } => write!(f, "no text layer"),
             Extraction::Sheets(s) => write!(f, "{} sheets", s.len()),
             Extraction::Entries(e) => write!(f, "{} entries", e.len()),
+            Extraction::Page(_) => write!(f, "a web page"),
         }
     }
 }
@@ -136,7 +139,10 @@ impl Extraction {
                 parts.push(pages_words);
                 parts.join("; ")
             }),
-            Extraction::Text(_) | Extraction::Sheets(_) | Extraction::Entries(_) => None,
+            Extraction::Text(_)
+            | Extraction::Sheets(_)
+            | Extraction::Entries(_)
+            | Extraction::Page(_) => None,
         }
     }
 }
@@ -320,9 +326,14 @@ fn json_strings(line: &[u8]) -> u64 {
 
 /// The most strings an honest answer can hold under these caps: every cell
 /// and sheet costs the child at least `CELL_COST` of its expansion budget,
-/// and an archive entry is four strings.
-fn max_strings(caps: &ExtractCaps) -> u64 {
-    (caps.max_expanded_bytes / crate::sheet::CELL_COST).max(u64::from(caps.max_entries) * 4) + 64
+/// and an archive entry is four strings, as is a web page's cell or link.
+fn max_strings(kind: ExtractKind, caps: &ExtractCaps) -> u64 {
+    let cells = caps.max_expanded_bytes / crate::sheet::CELL_COST;
+    let cells = match kind {
+        ExtractKind::Html => cells.saturating_mul(4),
+        _ => cells,
+    };
+    cells.max(u64::from(caps.max_entries) * 4) + 64
 }
 
 fn not_understood() -> Refusal {
@@ -424,6 +435,15 @@ fn check_answer(output: &Output, kind: ExtractKind, caps: &ExtractCaps) -> Resul
                 crate::archive::check_name(&e.path, caps).map_err(|p| p.at(index))?;
             }
         }
+        (ExtractKind::Html, Output::Page(page)) => {
+            let rows: u64 = page.tables.iter().map(|t| t.rows.len() as u64).sum();
+            if rows > caps.max_rows {
+                return Err(Refusal::TooManyRows { cap: caps.max_rows });
+            }
+            if crate::html::cost(page) > caps.max_expanded_bytes {
+                return Err(too_big());
+            }
+        }
         _ => return Err(not_understood()),
     }
     Ok(())
@@ -450,6 +470,9 @@ fn from_child(refusal: Refusal, kind: ExtractKind, caps: &ExtractCaps) -> Refusa
         | Refusal::TextMayBeMissing {
             why: MissingText::Encrypted | MissingText::Damaged | MissingText::LargeAnnotation,
         }) if pdf => r,
+        Refusal::NestedTooDeep { .. } if kind == ExtractKind::Html => Refusal::NestedTooDeep {
+            cap: crate::html::MAX_DEPTH,
+        },
         r @ (Refusal::TooLarge { .. }
         | Refusal::ExpandedTooLarge { .. }
         | Refusal::TooManyEntries { .. }
@@ -467,6 +490,7 @@ fn from_child(refusal: Refusal, kind: ExtractKind, caps: &ExtractCaps) -> Refusa
                 ExtractKind::Csv | ExtractKind::Tsv => "its rows could not be read",
                 ExtractKind::Xlsx => "the workbook could not be read",
                 ExtractKind::Zip => "it is not a zip archive this app can read",
+                ExtractKind::Html => "it is not a web page this app can read",
             }
             .into(),
         },
@@ -647,8 +671,33 @@ impl Extractor {
             path.relative(),
             hex::encode(Sha256::digest(&bytes))
         );
-        let output = self.run(kind, bytes, deadline).await?;
+        let output = self.run(kind, None, bytes, deadline).await?;
         Ok(label_output(&label, output))
+    }
+
+    /// Read a web page's bytes (story 12.1): the JSON text of an
+    /// [`am_domain::PageContent`], labelled `label`. `charset` is the one
+    /// its response header named.
+    pub async fn extract_page(
+        &self,
+        label: &str,
+        charset: Option<String>,
+        bytes: Vec<u8>,
+    ) -> Result<UntrustedData, Refusal> {
+        if bytes.len() as u64 > self.caps.max_input_bytes {
+            return Err(Refusal::TooLarge {
+                bytes: bytes.len() as u64,
+                cap: self.caps.max_input_bytes,
+            });
+        }
+        // A longer name is no charset's, and must not fill the header line.
+        let charset = charset.filter(|c| c.len() <= 64);
+        let deadline = tokio::time::Instant::now() + self.caps.time_limit;
+        let output = self.run(ExtractKind::Html, charset, bytes, deadline);
+        match label_output(label, output.await?) {
+            Extraction::Page(page) => Ok(page),
+            _ => Err(not_understood()),
+        }
     }
 
     /// Extract bytes already held as an untrusted file part (an archive
@@ -670,7 +719,7 @@ impl Extractor {
             });
         }
         let deadline = tokio::time::Instant::now() + self.caps.time_limit;
-        let output = self.run(kind, file.bytes.clone(), deadline).await?;
+        let output = self.run(kind, None, file.bytes.clone(), deadline).await?;
         Ok(label_output(data.label(), output))
     }
 
@@ -678,6 +727,7 @@ impl Extractor {
     async fn run(
         &self,
         kind: ExtractKind,
+        charset: Option<String>,
         bytes: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> Result<Output, Refusal> {
@@ -718,6 +768,7 @@ impl Extractor {
             kind,
             caps: self.caps,
             len: bytes.len() as u64,
+            charset,
         };
         let mut request = serde_json::to_vec(&header)
             .map_err(|e| not_launched(format!("the request could not be written: {e}")))?;
@@ -866,7 +917,7 @@ impl Extractor {
         if line.contains(&b'\n') {
             return Err(failed("its answer was not understood".into()));
         }
-        if json_strings(line) > max_strings(&self.caps) {
+        if json_strings(line) > max_strings(kind, &self.caps) {
             return Err(failed("its answer was not understood".into()));
         }
         match serde_json::from_slice::<Answer>(line) {
@@ -1072,6 +1123,10 @@ fn label_output(label: &str, output: Output) -> Extraction {
             marks,
         },
         Output::NoTextLayer { pages, marks } => Extraction::NoTextLayer { pages, marks },
+        Output::Page(page) => Extraction::Page(UntrustedData::text(
+            label,
+            serde_json::to_string(&page).unwrap_or_else(|_| "{}".into()),
+        )),
         Output::Sheets(sheets) => Extraction::Sheets(
             sheets
                 .into_iter()

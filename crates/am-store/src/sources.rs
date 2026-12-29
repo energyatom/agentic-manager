@@ -112,6 +112,18 @@ pub enum LoadCommand {
     /// [`START_FAILURES_MAX`] start failures are counted. 4.7's count is
     /// never reset or deleted. Human only.
     ReleaseHeld { source_id: String },
+    /// Story 12.1: a page's rows and its line in the ingest report, in one
+    /// transaction. The Source's own `Actor::Import` only.
+    CommitPage { page: Box<crate::NewLoadPage> },
+    /// Story 12.1: a page that gave nothing: `skipped` (robots.txt) or
+    /// failed, and why, in words that hold nothing of the page.
+    PageNotLoaded {
+        run_id: String,
+        source_id: String,
+        url: String,
+        skipped: bool,
+        why: String,
+    },
 }
 
 /// Story 4.32, review round 1: where a trace through the journal starts
@@ -207,11 +219,11 @@ pub const NOTICE_LOAD_DUPLICATE_LEFT: &str = "load_duplicate_left";
 /// 2026-12-14).
 pub const START_FAILURES_MAX: u32 = 3;
 
-fn refused(why: String) -> StoreError {
+pub(crate) fn refused(why: String) -> StoreError {
     StoreError::Invalid(format!("refused: {why}; nothing was written"))
 }
 
-fn system_only(actor: &Actor, what: &str) -> Result<(), StoreError> {
+pub(crate) fn system_only(actor: &Actor, what: &str) -> Result<(), StoreError> {
     if matches!(actor, Actor::System { .. }) {
         Ok(())
     } else {
@@ -222,7 +234,7 @@ fn system_only(actor: &Actor, what: &str) -> Result<(), StoreError> {
     }
 }
 
-fn hash_ok(h: &str) -> Result<(), StoreError> {
+pub(crate) fn hash_ok(h: &str) -> Result<(), StoreError> {
     if crate::is_sha256_hex(h) {
         Ok(())
     } else {
@@ -233,7 +245,11 @@ fn hash_ok(h: &str) -> Result<(), StoreError> {
 }
 
 /// The running load run `run_id` of `source_id`.
-fn running_load(tx: &Transaction, run_id: &str, source_id: &str) -> Result<(), StoreError> {
+pub(crate) fn running_load(
+    tx: &Transaction,
+    run_id: &str,
+    source_id: &str,
+) -> Result<(), StoreError> {
     let found: Option<(String, Option<String>, String)> = tx
         .query_row(
             "SELECT kind, source_id, status FROM runs WHERE id = ?1",
@@ -453,16 +469,13 @@ pub(crate) fn apply(
                     run_id
                 ],
             )?;
-            tx.execute(
-                "INSERT INTO source_items (source_id, item_key, sha256, last_load_run, first_seen_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-                 ON CONFLICT (source_id, item_key) DO UPDATE SET sha256 = excluded.sha256, last_load_run = excluded.last_load_run, last_seen_at = excluded.last_seen_at",
-                params![
-                    record.source_id,
-                    format!("file:{}", record.file_name),
-                    record.sha256,
-                    run_id,
-                    now
-                ],
+            see_item(
+                tx,
+                &record.source_id,
+                &format!("file:{}", record.file_name),
+                &record.sha256,
+                run_id,
+                now,
             )?;
             Ok(vec![(
                 "load.record_stored".into(),
@@ -719,7 +732,32 @@ pub(crate) fn apply(
             }
             Ok(entries)
         }
+        LoadCommand::CommitPage { page } => crate::pages::commit(tx, actor, page, now),
+        LoadCommand::PageNotLoaded {
+            run_id,
+            source_id,
+            url,
+            skipped,
+            why,
+        } => crate::pages::not_loaded(tx, actor, (run_id, source_id, url), *skipped, why, now),
     }
+}
+
+/// Records what the load `run_id` saw of an item.
+pub(crate) fn see_item(
+    tx: &Transaction,
+    source_id: &str,
+    item_key: &str,
+    sha256: &str,
+    run_id: &str,
+    now: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO source_items (source_id, item_key, sha256, last_load_run, first_seen_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+         ON CONFLICT (source_id, item_key) DO UPDATE SET sha256 = excluded.sha256, last_load_run = excluded.last_load_run, last_seen_at = excluded.last_seen_at",
+        params![source_id, item_key, sha256, run_id, now],
+    )?;
+    Ok(())
 }
 
 /// A `start_failures` row `f` (with `?2` = [`START_FAILURES_MAX`]) that is

@@ -919,7 +919,8 @@ pub fn schedules(
 /// <folder>]` (story 4.32 adds `--retry-held`): 0 when the
 /// load succeeded, 1 for a load that left files and for every refusal, 2
 /// for bad usage. Prints one line per file, then `load <run-id> <status>:
-/// <counts>`.
+/// <counts>`. Story 12.1: `test <source-id>` (1 when a page failed), `list`
+/// and `status <source-id>`.
 pub async fn sources(
     args: &[String],
     ctx: crate::sources::SourcesContext,
@@ -928,17 +929,35 @@ pub async fn sources(
 ) -> i32 {
     let mut out = crate::logging::Redacting::new(out);
     let mut err = crate::logging::Redacting::new(err);
-    if args.first().map(String::as_str) != Some("load") {
+    let verb = args.first().map_or("", String::as_str);
+    if !["load", "test", "list", "status"].contains(&verb) {
         return crate::run::usage(
             &mut err,
             crate::sources::SOURCES_USAGE,
-            "give `load <source-id>`",
+            "give `load <source-id>`, `test <source-id>`, `list` or `status <source-id>`",
         );
     }
-    // Story 4.32: `--retry-held`, once, anywhere after `load`.
     let mut rest: Vec<String> = args[1..].to_vec();
+    if verb == "list" {
+        let project = match crate::run::parse(&rest) {
+            Ok((positional, project)) if positional.is_empty() => project,
+            Ok(_) => {
+                return crate::run::usage(
+                    &mut err,
+                    crate::sources::SOURCES_USAGE,
+                    "`list` takes no word",
+                );
+            }
+            Err(why) => return crate::run::usage(&mut err, crate::sources::SOURCES_USAGE, &why),
+        };
+        let listed = crate::sources::list(&project, &ctx.places, &mut out);
+        return ended(listed.map(|()| true), &mut err);
+    }
+    // Story 4.32: `--retry-held`, once, anywhere after `load`.
     let before = rest.len();
-    rest.retain(|a| a != crate::sources::RETRY_HELD);
+    if verb == "load" {
+        rest.retain(|a| a != crate::sources::RETRY_HELD);
+    }
     let retry_held = rest.len() < before;
     if before - rest.len() > 1 {
         return crate::run::usage(
@@ -960,28 +979,41 @@ pub async fn sources(
         },
         Err(why) => return crate::run::usage(&mut err, crate::sources::SOURCES_USAGE, &why),
     };
+    match verb {
+        "test" => {
+            let tested = crate::sources::test(&id, &project, ctx, &mut out).await;
+            return ended(tested, &mut err);
+        }
+        "status" => {
+            let shown = crate::sources::status(&id, &project, &ctx.places, &mut out);
+            return ended(shown.map(|()| true), &mut err);
+        }
+        _ => {}
+    }
     match crate::sources::load(&id, &project, retry_held, ctx, &mut out).await {
         Ok(outcome) => {
             let _ = writeln!(
                 out,
-                "load {} {}: {} loaded, {} skipped, {} failed, {} left for later",
-                outcome.run_id,
-                outcome.status,
-                outcome.loaded,
-                outcome.skipped,
-                outcome.failed,
-                outcome.left
+                "load {} {}: {}",
+                outcome.run_id, outcome.status, outcome.counts
             );
             if outcome.status == "succeeded" {
                 EXIT_OK
             } else {
-                let _ = writeln!(
-                    err,
-                    "agentic: the load left files in the drop folder; its Failure item names each and why"
-                );
+                let _ = writeln!(err, "agentic: {}", outcome.failed);
                 EXIT_ERRORS
             }
         }
+        Err(words) => ended(Err(words), &mut err),
+    }
+}
+
+/// The exit code of a command that ended well or not, or was refused in
+/// words.
+fn ended(result: Result<bool, String>, err: &mut dyn Write) -> i32 {
+    match result {
+        Ok(true) => EXIT_OK,
+        Ok(false) => EXIT_ERRORS,
         Err(words) => {
             let _ = writeln!(err, "agentic: {words}");
             EXIT_ERRORS

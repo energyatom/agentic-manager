@@ -1,0 +1,16 @@
+schema_version: 2
+name: Whole pages as rows
+type: http-reader
+owner_seat: keeper
+scope:
+  seeds:
+    - https://docs.example.org/deep
+    - https://docs.example.org/article
+output:
+  table: pages
+  key: address
+  mapping:
+    address: url
+    title: title
+    body: text
+terms_checked: 2026-12-01

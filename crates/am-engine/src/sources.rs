@@ -55,7 +55,7 @@ pub struct LoadOutcome {
     pub left: u32,
 }
 
-fn system() -> Actor {
+pub(crate) fn system() -> Actor {
     Actor::System {
         component: "loader".into(),
     }
@@ -279,27 +279,17 @@ async fn cleanup(
     }
 }
 
-/// One load of `spec` by `by` (a person's `agentic sources load`, or the
-/// app for a trigger).
-pub async fn run_load(
-    store: &Store,
-    by: Actor,
-    spec: &SourceSpec,
-    deps: &LoadDeps,
-) -> Result<LoadOutcome, String> {
+/// A load run that has started.
+pub struct Begun {
+    pub run_id: String,
+    pub(crate) step_run_id: String,
+    /// The newest audit entry before it: a stop after this ends the load.
+    pub(crate) audit_mark: i64,
+}
+
+/// Starts a load run of `spec`, within its loads a day.
+pub(crate) fn begin(store: &Store, by: Actor, spec: &SourceSpec) -> Result<Begun, String> {
     let id = &spec.id;
-    if spec.table_output {
-        return Err(format!(
-            "Source {id} writes to a table, and table loads come later (epic 12); nothing was loaded"
-        ));
-    }
-    if spec.connector != "local-repository" || deps.connector.kind() != spec.connector {
-        return Err(format!(
-            "Source {id} is a {} Source; only local-repository Sources load in this version, so nothing was loaded",
-            spec.connector
-        ));
-    }
-    let states = am_store::StoreSourceState::new(store);
     if let Some(max) = spec.limits.max_loads_per_day {
         let since = am_store::ts(am_store::now() - jiff::SignedDuration::from_hours(24));
         let n = store
@@ -317,19 +307,56 @@ pub async fn run_load(
     } else {
         "trigger"
     };
+    let begun = Begun {
+        run_id: am_store::new_id(),
+        step_run_id: am_store::new_id(),
+        audit_mark: store
+            .reader()
+            .and_then(|r| r.audit_mark())
+            .map_err(|e| e.to_string())?,
+    };
+    store
+        .writer()
+        .exec(
+            by,
+            WriteCommand::Load(LoadCommand::Begin {
+                run_id: begun.run_id.clone(),
+                step_run_id: begun.step_run_id.clone(),
+                source_id: id.clone(),
+                origin: origin.into(),
+            }),
+        )
+        .map_err(|e| format!("the load of Source {id} did not start: {e}"))?;
+    Ok(begun)
+}
+
+/// One load of `spec` by `by` (a person's `agentic sources load`, or the
+/// app for a trigger).
+pub async fn run_load(
+    store: &Store,
+    by: Actor,
+    spec: &SourceSpec,
+    deps: &LoadDeps,
+) -> Result<LoadOutcome, String> {
+    let id = &spec.id;
+    if spec.table_output {
+        return Err(format!(
+            "Source {id} writes to a table, and table loads come later (epic 12); nothing was loaded"
+        ));
+    }
+    if spec.connector != "local-repository" || deps.connector.kind() != spec.connector {
+        return Err(format!(
+            "Source {id} is a {} Source; only local-repository and http-reader Sources load in this version, so nothing was loaded",
+            spec.connector
+        ));
+    }
+    let states = am_store::StoreSourceState::new(store);
+    let Begun {
+        run_id,
+        step_run_id,
+        ..
+    } = begin(store, by, spec)?;
     let w = store.writer();
-    let run_id = am_store::new_id();
-    let step_run_id = am_store::new_id();
-    w.exec(
-        by,
-        WriteCommand::Load(LoadCommand::Begin {
-            run_id: run_id.clone(),
-            step_run_id: step_run_id.clone(),
-            source_id: id.clone(),
-            origin: origin.into(),
-        }),
-    )
-    .map_err(|e| format!("the load of Source {id} did not start: {e}"))?;
     let exec = |cmd: LoadCommand| w.exec(system(), WriteCommand::Load(cmd));
 
     let mut out = LoadOutcome {

@@ -1,5 +1,5 @@
 # Story 4.6 (AD-30; owner 2026-12-13): every night, each fuzz target in
-# fuzz/ (one per parser of the extract child: text, pdf, csv, xlsx, zip)
+# fuzz/ (one per parser of the extract child: text, pdf, csv, xlsx, zip, html)
 # runs under AFL++ through cargo-afl, seeded from fuzz/seeds/<target>/,
 # with the extract child's limits (default caps, the same Flate limit).
 # fuzz/ is its own crate outside the workspace, dev-only and never shipped;
@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [fuzz_text, fuzz_pdf, fuzz_csv, fuzz_xlsx, fuzz_zip]
+        target: [fuzz_text, fuzz_pdf, fuzz_csv, fuzz_xlsx, fuzz_zip, fuzz_html]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
