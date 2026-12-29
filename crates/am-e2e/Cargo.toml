@@ -1012,6 +1012,11 @@ path = "tests/trust/rule_14_long_pdfs.rs"
 name = "rule_14_pdf_crash_inputs"
 path = "tests/trust/rule_14_pdf_crash_inputs.rs"
 
+# Story 5.37 (DR-499, DR-500, DR-501): text the PDF library drops silently.
+[[test]]
+name = "rule_14_silent_losses"
+path = "tests/trust/rule_14_silent_losses.rs"
+
 # Story 4.16 (AD-13): the extract helper inside the macOS App Sandbox
 # (skipped with a named reason off macOS).
 [[test]]
