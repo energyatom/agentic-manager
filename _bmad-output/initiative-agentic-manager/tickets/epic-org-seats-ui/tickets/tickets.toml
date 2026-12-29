@@ -393,6 +393,8 @@ notes = [
   "To fix before the merge: 'Never: email, posts' does not show on a seat that has an external-effect connector tool. The panel says what the seat can really do, with a test.",
   "Undo after lowering a cap keeps its refusal, because it would widen without a confirmation. Sally (`bmad-ux`) corrects EXPERIENCE.md.",
   "It merges after the verify-only review of the fixes and all-green CI.",
+  "Built for (6), 2026-12-29: moving a seat's search from an Account back to built-in now widens too (`crates/am-config/src/widening.rs`), so Undo of choosing a search Account is refused in words. AD-15 and AD-46 do not say this yet (see the epic's Notes). What the panel cannot tell about built-in search is DR-535.",
+  "CI, 2026-12-29: 'a tool is dragged from the library' (`web/e2e/seat-access.spec.ts`) failed in WebKit and Firefox on the first commit. The builder's reading: Playwright's `dragTo` sends one mouse move, which only starts the drag there. The test now moves in 10 steps and the section cancels `dragenter`. On 5ff6bca WebKit passes, but Firefox still fails at the same check (run 52544626043), so the cause there is not settled. It is this story's own test: settle it before the merge.",
 ]
 
 # 2026-12-29 (owner: at the front of the queue): it builds next after 9, before everything below it.
