@@ -11,8 +11,8 @@
 //! (the persisted flag, story 4.4) a scheduled or queued start is refused;
 //! a person's manual start runs only that run and never clears the flag
 //! (owner, 2026-12-12; the writer refuses every other start in the hold).
-//! A manual start's idempotency key is recorded only once its run row
-//! exists: a refused start leaves no key.
+//! A manual start's idempotency key commits with its run's row: a refused
+//! start leaves no key, and no run is left without its key.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -22,9 +22,9 @@ use am_domain::{
     Actor, BoxFuture, Clock, RawStreamSink, RunDriver, RunDriverError, RunStartRequest, RunStarted,
 };
 use am_engine::limits::ExecLimits;
-use am_engine::run::{RunError, RunPlan};
+use am_engine::run::{RunError, RunPlan, StartKey};
 use am_engine::stop::{StopAsk, StopBy};
-use am_store::{Store, WriteCommand};
+use am_store::Store;
 use tokio_util::sync::CancellationToken;
 
 use crate::run::{Planned, ProvidersFactory, RunContext, planned_on};
@@ -172,6 +172,7 @@ impl Inner {
         plan: RunPlan,
         run_id: String,
         seen: u64,
+        key: Option<StartKey>,
     ) -> Result<RunStarted, RunDriverError> {
         let cancel = self.register(&run_id, seen)?;
         let (store, drives) = (self.store.clone(), self.drives.clone());
@@ -179,7 +180,7 @@ impl Inner {
         let task = tokio::spawn(async move {
             let out = am_engine::stop::asked_through(
                 ask,
-                am_engine::run::run_plan_as(&store, by, origin, &plan, cancel, id.clone()),
+                am_engine::run::run_plan_as(&store, by, origin, &plan, cancel, id.clone(), key),
             )
             .await;
             Inner::ended(&drives, &id);
@@ -225,6 +226,8 @@ impl Inner {
         workflow: String,
         key: String,
         by: Actor,
+        from_app: bool,
+        seen: u64,
     ) -> Result<RunStarted, RunDriverError> {
         // Held across the lookup, the drive and the claim: one key, one run.
         let _one = self.starting.lock().await;
@@ -245,33 +248,18 @@ impl Inner {
         }
         // Story 4.4 (owner, 2026-12-12): a person's start runs while Stop
         // everything holds, only that run, and leaves the flag set; one in
-        // flight across a stop is refused.
-        let seen = self.stops();
+        // flight across a stop (`seen` was read when it was asked, before
+        // its turn came) is refused.
         let plan = self.plan(&workflow, NOT_STARTED).await?;
-        let run_id = am_store::new_id();
-        let started = self
-            .drive(
-                by.clone(),
-                crate::run::ORIGIN_MANUAL,
-                plan,
-                run_id.clone(),
-                seen,
-            )
-            .await?;
-        // The run row exists: the key now names it (a refused start, with
-        // no row, left no key). Manual starts are one at a time here.
-        self.store
-            .writer()
-            .exec(
-                by,
-                WriteCommand::ClaimRunStartKey {
-                    key,
-                    workflow,
-                    run_id,
-                },
-            )
-            .map_err(|e| RunDriverError(e.to_string()))?;
-        Ok(started)
+        self.drive(
+            by,
+            crate::run::ORIGIN_MANUAL,
+            plan,
+            am_store::new_id(),
+            seen,
+            Some(StartKey { key, from_app }),
+        )
+        .await
     }
 }
 
@@ -281,8 +269,22 @@ impl RunDriver for ServeDriver {
         Box::pin(async move {
             let this = &this;
             let (workflow, origin) = match request {
-                RunStartRequest::Manual { workflow, key, by } => {
-                    return this.manual(workflow, key, by).await;
+                RunStartRequest::Manual {
+                    workflow,
+                    key,
+                    by,
+                    from_app,
+                } => {
+                    // In a task of its own: a caller that goes away (a page
+                    // reload drops the request) does not end the wait for the
+                    // run's row, so its retry finds the key instead of racing
+                    // it.
+                    let (inner, seen) = (this.clone(), this.stops());
+                    let start =
+                        async move { inner.manual(workflow, key, by, from_app, seen).await };
+                    return tokio::spawn(start).await.unwrap_or_else(|e| {
+                        Err(RunDriverError(format!("the run's start failed: {e}")))
+                    });
                 }
                 RunStartRequest::Scheduled { workflow, .. } => {
                     (workflow, am_store::ORIGIN_SCHEDULED)
@@ -295,7 +297,7 @@ impl RunDriver for ServeDriver {
             let scheduler = Actor::System {
                 component: "scheduler".into(),
             };
-            this.drive(scheduler, origin, plan, am_store::new_id(), seen)
+            this.drive(scheduler, origin, plan, am_store::new_id(), seen, None)
                 .await
                 .map_err(|e| {
                     // Review round 1, finding 6: the writer's hold

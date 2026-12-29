@@ -79,6 +79,7 @@ pub mod stop_hold;
 pub mod stop_watch;
 pub mod terminal;
 pub mod user;
+pub mod workflows;
 
 use std::sync::Arc;
 

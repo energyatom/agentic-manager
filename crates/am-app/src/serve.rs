@@ -332,6 +332,13 @@ impl Host {
                 project.to_path_buf(),
                 crate::cli::system_clock(),
             )))
+            // Epic org-seats-ui story 7: the Workflows list's estimates.
+            .workflow_source(Arc::new(crate::workflows::ProjectWorkflows::new(
+                places.clone(),
+                root.clone(),
+                Arc::new(o.store.handle()),
+                crate::cli::system_clock(),
+            )))
             // Story 5.1 (AD-14): the company name and teams the app shell's
             // Org route lists, from the project's current config.
             .org_source(Arc::new(crate::org::ProjectOrg::new(project.to_path_buf())))

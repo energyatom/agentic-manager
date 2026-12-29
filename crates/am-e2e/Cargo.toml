@@ -936,6 +936,16 @@ path = "tests/trust/rule_11_stop_waiting.rs"
 name = "rule_11_costs_route"
 path = "tests/trust/rule_11_costs_route.rs"
 
+# Epic org-seats-ui story 7: the estimate before a run, in the engine and
+# through the Workflows list's route.
+[[test]]
+name = "estimate"
+path = "tests/engine/estimate.rs"
+
+[[test]]
+name = "rule_11_estimate"
+path = "tests/trust/rule_11_estimate.rs"
+
 [[test]]
 name = "rule_11_budget_alert_notice"
 path = "tests/trust/rule_11_budget_alert_notice.rs"

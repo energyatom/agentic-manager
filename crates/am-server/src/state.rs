@@ -79,6 +79,7 @@ struct Shared {
     model_desk: Mutex<Option<Arc<dyn crate::models::ModelDesk>>>,
     run_driver: Mutex<Option<Arc<dyn am_domain::RunDriver>>>,
     budget_source: Mutex<Option<Arc<dyn BudgetSource>>>,
+    workflow_source: Mutex<Option<Arc<dyn WorkflowSource>>>,
     source_status: Mutex<Option<Arc<dyn SourceStatus>>>,
     org_source: Mutex<Option<Arc<dyn OrgSource>>>,
     events: EventLog,
@@ -129,6 +130,7 @@ pub struct AppStateBuilder {
     model_desk: Option<Arc<dyn crate::models::ModelDesk>>,
     run_driver: Option<Arc<dyn am_domain::RunDriver>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
+    workflow_source: Option<Arc<dyn WorkflowSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
     org_source: Option<Arc<dyn OrgSource>>,
     approval_tools: am_engine::approval::ApprovalTools,
@@ -143,6 +145,15 @@ pub struct AppStateBuilder {
 pub trait BudgetSource: Send + Sync {
     /// `(caps, currency, week, month)`, or why the config cannot be read.
     fn budgets(&self) -> Result<(am_store::Budgets, String, String, String), String>;
+}
+
+/// Epic org-seats-ui story 7: the project's workflows as its current config
+/// declares them, each with what a run may cost now, for `GET
+/// /api/v1/workflows`. am-app implements it; without one, the route refuses
+/// in words.
+pub trait WorkflowSource: Send + Sync {
+    /// The workflows by id, or why the config cannot be read.
+    fn workflows(&self) -> am_domain::BoxFuture<Result<Vec<am_api::WorkflowDto>, String>>;
 }
 
 /// Story 4.32 (AD-39): one Local Repository Source's drop-folder status,
@@ -213,6 +224,12 @@ impl AppStateBuilder {
     /// Story 4.2: the source of the project's caps for the budgets route.
     pub fn budget_source(mut self, source: Arc<dyn BudgetSource>) -> Self {
         self.budget_source = Some(source);
+        self
+    }
+
+    /// Epic org-seats-ui story 7: the workflows and their estimates.
+    pub fn workflow_source(mut self, source: Arc<dyn WorkflowSource>) -> Self {
+        self.workflow_source = Some(source);
         self
     }
 
@@ -350,6 +367,7 @@ impl AppStateBuilder {
                 model_desk: Mutex::new(self.model_desk),
                 run_driver: Mutex::new(self.run_driver),
                 budget_source: Mutex::new(self.budget_source),
+                workflow_source: Mutex::new(self.workflow_source),
                 source_status: Mutex::new(self.source_status),
                 org_source: Mutex::new(self.org_source),
                 events: EventLog::new(self.event_window),
@@ -391,6 +409,7 @@ impl AppState {
             model_desk: None,
             run_driver: None,
             budget_source: None,
+            workflow_source: None,
             source_status: None,
             org_source: None,
             approval_tools: am_engine::approval::ApprovalTools::shipped(),
@@ -507,6 +526,7 @@ impl AppState {
         install(&s.model_desk, parts.model_desk);
         install(&s.run_driver, parts.run_driver);
         install(&s.budget_source, parts.budget_source);
+        install(&s.workflow_source, parts.workflow_source);
         install(&s.source_status, parts.source_status);
         install(&s.org_source, parts.org_source);
         s.pre_open.store(false, Ordering::SeqCst);
@@ -545,6 +565,10 @@ impl AppState {
 
     pub(crate) fn budget_source(&self) -> Option<Arc<dyn BudgetSource>> {
         held(&self.shared.budget_source)
+    }
+
+    pub(crate) fn workflow_source(&self) -> Option<Arc<dyn WorkflowSource>> {
+        held(&self.shared.workflow_source)
     }
 
     pub(crate) fn source_status(&self) -> Option<Arc<dyn SourceStatus>> {
@@ -687,6 +711,8 @@ impl AppState {
         // Story 5.16: so do the opener and the drop folders' status.
         install(&self.shared.project_opener, None);
         install(&self.shared.source_status, None);
+        // Epic org-seats-ui story 7: and the workflows' source.
+        install(&self.shared.workflow_source, None);
         // Story 4.1: the run driver holds a handle on the store too.
         self.shared
             .run_driver

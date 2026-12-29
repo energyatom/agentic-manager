@@ -6,6 +6,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Answer, Api } from "../api/client";
+import type { AppStartDto } from "../api/generated/AppStartDto";
 import type { HistoryDto } from "../api/generated/HistoryDto";
 import type { HistoryEntryDto } from "../api/generated/HistoryEntryDto";
 import { EditsStore } from "../sheet/edits";
@@ -29,12 +30,12 @@ const NEWEST = entry({ id: "e3", seq: 3, canUndo: true });
 const OLDER = entry({ id: "e2", seq: 2, at: "2026-12-24T09:00:00.000Z", who: "You", canRestore: true });
 const OUTSIDE = entry({ id: "e1", seq: 1, who: "System (reload)", kind: "outside_edit", file: "company.yaml", canRestore: false });
 
-function rig(entries: HistoryEntryDto[], post: (path: string, body: unknown) => Answer<unknown> = () => ({ ok: true, status: 200, data: { entry: { id: "n" }, label: "Goal" } })) {
+function rig(entries: HistoryEntryDto[], post: (path: string, body: unknown) => Answer<unknown> = () => ({ ok: true, status: 200, data: { entry: { id: "n" }, label: "Goal" } }), starts: AppStartDto[] = []) {
   const posts: Array<{ path: string; body: unknown }> = [];
   let list = entries;
   const api: Api = {
     get: async <T,>(path: string) => {
-      if (path === "/api/v1/config/history") return { ok: true, status: 200, data: { entries: list } satisfies HistoryDto } as Answer<T>;
+      if (path === "/api/v1/config/history") return { ok: true, status: 200, data: { entries: list, starts } satisfies HistoryDto } as Answer<T>;
       return { ok: false, error: { code: "x", message: "x" } as never };
     },
     post: async <T,>(path: string, body: unknown) => {
@@ -61,6 +62,18 @@ describe("Settings › History", () => {
     expect(items[2]!.textContent).toContain("System (reload)");
     expect(items[2]!.textContent).toContain("Changed outside the app");
     expect(items[0]!.querySelector("time")?.getAttribute("datetime")).toBe("2026-12-24T10:15:00.000Z");
+  });
+
+  it("shows a run started from the app among them, by time, with nothing to undo", async () => {
+    rig([NEWEST, OLDER], undefined, [
+      { runId: "r1", workflow: "weekly", at: "2026-12-24T09:30:00.000Z", who: "You" },
+    ]);
+    const items = within(await screen.findByRole("list", { name: "History" })).getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+    expect(items[1]!.textContent).toContain("Run started from the app");
+    expect(items[1]!.textContent).toContain("weekly");
+    expect(items[1]!.textContent).toContain("You");
+    expect(within(items[1]!).queryByRole("button")).toBeNull();
   });
 
   it("names each kind in words", async () => {

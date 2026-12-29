@@ -112,6 +112,7 @@ mod chains;
 mod config_history;
 mod costs;
 mod documents;
+mod estimates;
 mod fanout;
 mod fsx;
 mod grant_set;
@@ -154,6 +155,7 @@ pub use costs::{SpendSum, spend_by};
 pub use documents::{
     DOCUMENT_MAX_BYTES, DocumentVersionRecord, DocumentWriteReceipt, draft_words, markdown_refusal,
 };
+pub use estimates::{LastRun, PastCall, PastRun, RunEstimate};
 pub use fanout::{BranchCancel, JoinEnd, NewBranch, OnBranchFailure};
 pub use fsx::stream_copy;
 pub use grant_set::{
@@ -189,8 +191,9 @@ pub use rows::{
     RowSnapshot,
 };
 pub use schedule::{
-    ACTIVE, CatchUpRun, DroppedFires, DueBranch, DueJoin, ORIGIN_CATCH_UP, ORIGIN_SCHEDULED,
-    PAUSED_INVALID, PAUSED_OWNER, ScheduleRow, is_scheduler_origin, valid_start_key,
+    ACTIVE, AppStart, CatchUpRun, DroppedFires, DueBranch, DueJoin, ORIGIN_CATCH_UP,
+    ORIGIN_SCHEDULED, PAUSED_INVALID, PAUSED_OWNER, ScheduleRow, is_scheduler_origin,
+    valid_start_key,
 };
 pub use sources::{
     ABOUT_PREFIX, HeldFileRow, LOAD_STEP, LoadCommand, LoadFailure, NOTICE_LOAD_CLEANUP_FAILED,
@@ -936,6 +939,14 @@ pub enum WriteCommand {
         /// Story 3.15: as for [`WriteCommand::CreateRun`].
         hand_offs: Vec<NewHandOff>,
     },
+    /// Epic org-seats-ui story 7 (R12, AD-9): `start` (one of the three
+    /// commands above that start a run), with what the run was estimated at,
+    /// in one transaction. Audited as `start` is, with nothing of its own.
+    /// Refused around any other command.
+    StartEstimated {
+        start: Box<WriteCommand>,
+        estimate: RunEstimate,
+    },
     /// Story 3.15 (AD-41, D8, D11): a pending delivery into another
     /// workflow becomes one queued run `run_id` (`origin = handoff`, its
     /// `parent_run` and `handoff_id`), once: a delivered one changes
@@ -1379,14 +1390,20 @@ pub enum WriteCommand {
         run_id: String,
         item: NewInboxItem,
     },
-    /// Story 4.1 (owner answer 5): a person's run start's idempotency key
-    /// names `run_id` of `workflow`, recorded once that run exists (a
-    /// refused start leaves no key); a key recorded already is refused.
-    /// Audited `run.start_key` (the key's sha256 only).
+    /// Story 4.1 (owner answer 5): `start` (a person's run start, created or
+    /// queued) with its idempotency key, which names `run_id` of `workflow`,
+    /// in one transaction (epic org-seats-ui story 7): a refused start
+    /// leaves no key, and a key recorded already refuses the start, so one
+    /// key never starts two runs. Audited as `start` is, then
+    /// `run.start_key` (the key's sha256 only); with `from_app` also
+    /// `run.started_from_app`, which Settings › History shows
+    /// ([`Reader::app_starts`]).
     ClaimRunStartKey {
+        start: Box<WriteCommand>,
         key: String,
         workflow: String,
         run_id: String,
+        from_app: bool,
     },
     /// Story 4.1, Q8 addendum (AD-10, AD-28): a notice not tied to a run,
     /// raised by the app; its detail is stored marked untrusted. System
@@ -1558,6 +1575,7 @@ impl WriteCommand {
             | WriteCommand::PauseWithNotice { .. }
             | WriteCommand::DismissNotice { .. }
             | WriteCommand::CloseHeldNotice
+            | WriteCommand::StartEstimated { .. }
             | WriteCommand::Load(_) => return None,
             WriteCommand::RecordOfferedTools { step_run_id, tools } => {
                 let mut names = tools.clone();
@@ -2726,6 +2744,24 @@ pub(crate) fn execute(
     actor: &Actor,
     cmd: &WriteCommand,
 ) -> Result<(), StoreError> {
+    if let WriteCommand::StartEstimated { start, estimate } = cmd {
+        let run_id = estimates::run_started(start)?;
+        execute(tx, actor, start)?;
+        return estimates::insert(tx, run_id, estimate, &now_ts());
+    }
+    if let WriteCommand::ClaimRunStartKey { start, .. } = cmd {
+        if !matches!(
+            **start,
+            WriteCommand::CreateRun { .. }
+                | WriteCommand::QueueRun { .. }
+                | WriteCommand::StartEstimated { .. }
+        ) {
+            return Err(StoreError::Invalid(
+                "refused key: only a run's start carries one; nothing was written".into(),
+            ));
+        }
+        execute(tx, actor, start)?;
+    }
     // A `config.*` entry comes only with a config intent (its History
     // entry and the notes it carried, in one transaction): a free audit
     // entry cannot write one, so none can pass for an owner's confirmation.
@@ -2844,6 +2880,8 @@ pub(crate) fn execute(
     // Set by a command that was a safe repeat and changed no row (3.18).
     let mut no_change = false;
     match cmd {
+        // Its start ran as a command of its own, above.
+        WriteCommand::StartEstimated { .. } => {}
         WriteCommand::CreateRun {
             run_id,
             workflow,
@@ -4062,14 +4100,20 @@ pub(crate) fn execute(
         } => {
             built = Some(schedule::notice(tx, actor, trigger_id, run_id, item, &now)?);
         }
+        // Its start ran above, in this transaction.
         WriteCommand::ClaimRunStartKey {
+            start: _,
             key,
             workflow,
             run_id,
+            from_app,
         } => {
-            built = Some(vec![schedule::claim_key(
-                tx, actor, key, workflow, run_id, &now,
-            )?]);
+            let claimed = schedule::claim_key(tx, actor, key, workflow, run_id, &now)?;
+            let mut entries = vec![claimed];
+            if *from_app {
+                entries.push(schedule::app_start(run_id, workflow));
+            }
+            built = Some(entries);
         }
         WriteCommand::RaiseNotice { notice } => {
             built = Some(vec![notice::raise(tx, actor, notice, &now)?]);

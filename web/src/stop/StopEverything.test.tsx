@@ -44,6 +44,7 @@ function rig(start: StopStateDto, answers: Answers = {}) {
   const schedules = [schedule("s1", "hello"), schedule("s2", "report"), schedule("s3", "other", "paused:owner")];
   const waiter = new TokenWaiter();
   const posts: Array<[string, unknown]> = [];
+  const went: string[] = [];
   const api: Api = {
     get: async <T,>(path: string) =>
       ({ ok: true, status: 200, data: path === "/api/v1/schedules" ? [...schedules] : state }) as Answer<T>,
@@ -73,14 +74,14 @@ function rig(start: StopStateDto, answers: Answers = {}) {
         <input aria-label="A field" />
         <StopButton stop={stop} />
         <StopBanner stop={stop} />
-        <StopToast stop={stop} />
+        <StopToast stop={stop} onOpenWorkflows={() => went.push("workflows")} />
         <StopDialogs stop={stop} waiter={waiter} />
         <DialogRoot />
       </>
     );
   }
   render(<Page />);
-  return { posts, waiter, unread, become: (next: StopStateDto) => (state = next) };
+  return { posts, waiter, went, unread, become: (next: StopStateDto) => (state = next) };
 }
 
 const period = (at: Element = document.body) => fireEvent.keyDown(at, { key: ".", metaKey: true });
@@ -275,16 +276,24 @@ describe("Release", () => {
     expect(posts).toEqual([]);
   });
 
-  it("releases: the banner goes, no schedule resumes, and the toast still offers them", async () => {
-    const { posts } = rig(HELD);
+  it("releases: the banner goes, no schedule resumes, and the toast says where they are resumed", async () => {
+    const { posts, went } = rig(HELD);
     fireEvent.click(within(await open()).getByRole("button", { name: "Release" }));
     await waitFor(() => expect(banner()).toBeNull());
     expect(posts).toEqual([["/api/v1/stop/release", {}]]);
-    await screen.findByText("Stop everything is released. 2 schedules are still paused.");
-    fireEvent.click(screen.getByRole("button", { name: "Resume schedules…" }));
-    const dialog = await screen.findByRole("dialog", { name: "Resume schedules" });
-    expect(dialog.textContent).toContain("Each one resumes on its own.");
-    expect(dialog.textContent).not.toContain("only after you release");
+    await screen.findByText("Stop everything is released. 2 schedules are still paused. Resume them in Workflows.");
+    fireEvent.click(screen.getByRole("button", { name: "Open Workflows" }));
+    expect(went).toEqual(["workflows"]);
+    expect(screen.queryByText(/still paused/)).toBeNull();
+  });
+
+  it("with none paused, the toast offers nothing to resume", async () => {
+    const { become } = rig({ ...HELD, stoppedSchedules: 0 });
+    const dialog = await open();
+    become({ ...NOTHING, held: true });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Release" }));
+    await screen.findByText("Stop everything is released.");
+    expect(screen.queryByRole("button", { name: "Open Workflows" })).toBeNull();
   });
 
   it("a release that fails stays open and the banner stays", async () => {

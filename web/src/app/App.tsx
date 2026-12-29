@@ -312,7 +312,8 @@ function Ready({
   };
 
   const current = hold.kind === "held" ? hold.hold : null;
-  const showSheet = route.path === "/" ? sheet : null;
+  // Over the Workflows list too: a model changed there moves its estimates.
+  const showSheet = route.path === "/" || route.path === "/workflows" ? sheet : null;
 
   return (
     <Shell
@@ -373,6 +374,7 @@ function Ready({
         budgets: spending.budgets,
         toCosts,
         onAtCosts,
+        stop,
       })}
       {showSheet?.kind === "seat" && (
         <SeatSheet
@@ -397,7 +399,7 @@ function Ready({
         />
       )}
       <UndoToast edits={edits} />
-      <StopToast stop={stop} />
+      <StopToast stop={stop} onOpenWorkflows={() => navigate("/workflows")} />
       <StopDialogs stop={stop} waiter={waiter} />
       {review !== null && (
         <WideningDialog

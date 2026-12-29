@@ -31,6 +31,14 @@ pub fn project_budgets(
             problems.join("; ")
         });
     };
+    budgets_of(&snapshot, now)
+}
+
+/// [`project_budgets`] of a config already loaded.
+pub(crate) fn budgets_of(
+    snapshot: &am_config::ConfigSnapshot,
+    now: jiff::Timestamp,
+) -> Result<(Budgets, String, String, String), String> {
     let company = snapshot.company();
     let tz = jiff::tz::TimeZone::get(&company.timezone).map_err(|e| {
         format!(
@@ -45,7 +53,7 @@ pub fn project_budgets(
         )
     })?;
     Ok((
-        crate::prices::budgets(&snapshot),
+        crate::prices::budgets(snapshot),
         company.currency.clone(),
         am_domain::week::budget_week(now, &tz, week_start).key(),
         am_domain::week::budget_month(now, &tz),

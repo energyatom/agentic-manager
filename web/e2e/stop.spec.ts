@@ -96,10 +96,12 @@ test("Cmd+. then Return stops the running step, shows the banner on every page a
   await expect(banner(page)).toHaveCount(0);
   expect(await schedules(request, served)).toEqual({ early: "active", late: "paused:stop" });
 
-  // The one still paused resumes on its own after the release.
-  await expect(page.getByText("Stop everything is released. 1 schedule is still paused.")).toBeVisible();
-  await page.getByRole("button", { name: "Resume schedules…" }).click();
-  await resume.getByRole("button", { name: /^Resume late/ }).click();
+  // The one still paused resumes on its own after the release, in Workflows (5.7).
+  await expect(
+    page.getByText("Stop everything is released. 1 schedule is still paused. Resume it in Workflows."),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Open Workflows" }).click();
+  await page.getByRole("button", { name: /^Resume late/ }).click();
   await expect.poll(() => schedules(request, served)).toEqual({ early: "active", late: "active" });
 });
 

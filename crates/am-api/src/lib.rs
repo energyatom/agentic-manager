@@ -74,8 +74,9 @@ pub struct RunDto {
 /// Story 4.1 (owner answer 5): `POST /api/v1/runs`'s body: the workflow to
 /// start and the caller's idempotency key (the same key again names the run
 /// it started).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct RunStartBody {
     pub workflow: String,
     pub idempotency_key: String,
@@ -83,11 +84,89 @@ pub struct RunStartBody {
 
 /// Story 4.1: the run a start created: `running`, or `queued` behind the
 /// workflow's active run (AD-19).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct RunStartDto {
     pub run_id: String,
     pub status: String,
+}
+
+/// Epic org-seats-ui story 7 (R12): what a run may cost, a range in
+/// micro-units of `currency`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct EstimateDto {
+    #[ts(type = "number")]
+    pub low_micro: i64,
+    #[ts(type = "number")]
+    pub high_micro: i64,
+    pub currency: String,
+    /// How many past runs it is drawn from; 0: from the plan alone.
+    pub based_on_runs: u32,
+}
+
+/// Story 7: the cap the top of an estimate passes. It only warns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CapWarningDto {
+    /// As [`BudgetLineDto::scope`].
+    pub scope: String,
+    /// The seat's or workflow's id; empty for the run's and the company's.
+    pub key: String,
+    #[ts(type = "number")]
+    pub cap_micro: i64,
+    /// What the cap leaves now; the whole cap for a cap of one run.
+    #[ts(type = "number")]
+    pub left_micro: i64,
+}
+
+/// Story 7: a workflow's latest finished run: what it was estimated at when
+/// it started, and what it cost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LastRunDto {
+    pub id: String,
+    /// `succeeded`, `failed` or `cancelled`.
+    pub status: String,
+    pub finished_at: Option<String>,
+    pub estimate: Option<EstimateDto>,
+    /// `None` when a call recorded no company-currency cost.
+    #[ts(type = "number | null")]
+    pub actual_micro: Option<i64>,
+    pub currency: Option<String>,
+}
+
+/// Story 7: a workflow's unfinished run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ActiveRunDto {
+    pub id: String,
+    pub status: String,
+}
+
+/// `GET /api/v1/workflows` (story 7): one row of the Workflows list. Its
+/// schedules come from `GET /api/v1/schedules`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowDto {
+    pub id: String,
+    pub name: String,
+    /// The team's id.
+    pub team: String,
+    /// `None` when none can be worked out.
+    pub estimate: Option<EstimateDto>,
+    /// Why a run of it cannot start now, in words.
+    pub problem: Option<String>,
+    pub cap_warning: Option<CapWarningDto>,
+    pub last_run: Option<LastRunDto>,
+    /// Its running run, else the first of its queue.
+    pub active: Option<ActiveRunDto>,
 }
 
 /// Story 4.4 (R6, AD-20): what `POST /api/v1/stop` stopped, or what
@@ -1358,12 +1437,27 @@ pub struct HistoryEntryDto {
     pub can_restore: bool,
 }
 
-/// `GET /api/v1/config/history`: every entry, newest first.
+/// Epic org-seats-ui story 7: a run a person started in the app's own
+/// window, as Settings › History shows it beside the config changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AppStartDto {
+    pub run_id: String,
+    pub workflow: String,
+    pub at: String,
+    /// As [`HistoryEntryDto::who`].
+    pub who: String,
+}
+
+/// `GET /api/v1/config/history`: every entry, and every run started from
+/// the app, each newest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct HistoryDto {
     pub entries: Vec<HistoryEntryDto>,
+    pub starts: Vec<AppStartDto>,
 }
 
 /// `POST /api/v1/config/edit`'s answer: the entry written, the new hash of

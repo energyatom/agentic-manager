@@ -6,11 +6,11 @@
 //!
 //! Story 4.1 (AD-14, AD-15, AD-19; owner answer 5): `POST /api/v1/runs`
 //! starts a run as the owner through the process's run driver, with the CLI
-//! token only (a browser session is refused here, in the handler) and an
-//! idempotency key; `GET /api/v1/schedules` lists the schedules as `agentic
-//! schedules list` does. Its Q8 addendum: `GET /api/v1/notices` lists the
-//! open notices (not tied to a run), read only, their untrusted detail
-//! redacted and marked untrusted.
+//! token or the app's session, and an idempotency key; `GET
+//! /api/v1/schedules` lists the schedules as `agentic schedules list` does.
+//! Its Q8 addendum: `GET /api/v1/notices` lists the open notices (not tied
+//! to a run), read only, their untrusted detail redacted and marked
+//! untrusted.
 
 use am_api::{NoticeDto, RunDetailDto, RunDto, RunStartBody, RunStartDto, ScheduleDto, StepDto};
 use am_domain::{Actor, RunStartRequest, RunStarted};
@@ -109,22 +109,28 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
     }
 }
 
-/// `POST /api/v1/runs` (story 4.1): CLI token only; `{workflow,
-/// idempotencyKey}`; the run started as the owner, `running` or `queued`;
-/// the same key again answers the run it started. A refusal writes nothing.
+/// `POST /api/v1/runs` (story 4.1): `{workflow, idempotencyKey}` with the
+/// CLI token or, for the app's Run now, the signed-in session (epic
+/// org-seats-ui story 7; owner, 2026-12-29); the run started as the owner,
+/// `running` or `queued`; the same key again answers the run it started. A
+/// refusal starts nothing.
 pub(crate) async fn start(
     State(state): State<AppState>,
     authed: Option<Extension<Authed>>,
     body: Bytes,
 ) -> Response {
-    if !matches!(authed.as_deref(), Some(Authed::Token)) {
-        return envelope::error(
-            StatusCode::FORBIDDEN,
-            "cli-token-required",
-            "A run starts over the API only with this launch's CLI token: starting a run is the owner's decision. Nothing was started.",
-            Some("Start it with `agentic run`, or call the API with the CLI token."),
-        );
-    }
+    let from_app = match authed.as_deref() {
+        Some(Authed::Token) => false,
+        Some(Authed::Session { .. }) => true,
+        None => {
+            return envelope::error(
+                StatusCode::FORBIDDEN,
+                "credential-required",
+                "A run starts only from the signed-in app or with this launch's CLI token: starting a run is the owner's decision. Nothing was started.",
+                Some("Open the app with `agentic open`, or start it with `agentic run`."),
+            );
+        }
+    };
     let Ok(body) = serde_json::from_slice::<RunStartBody>(&body) else {
         return envelope::bad_request(
             "The body must be JSON {\"workflow\": \"<id>\", \"idempotencyKey\": \"<key>\"}. Nothing was started.",
@@ -146,6 +152,7 @@ pub(crate) async fn start(
                 person: "owner".into(),
                 hat: "Owner".into(),
             },
+            from_app,
         })
         .await;
     match started {

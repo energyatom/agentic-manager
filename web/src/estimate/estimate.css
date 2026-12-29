@@ -1,0 +1,25 @@
+/* Epic org-seats-ui story 7: the Estimate line (DESIGN `estimate-line`) and
+   Estimate vs actual. Tokens only. */
+.estimate-line,
+.estimate-actual,
+.estimate-verdict {
+  margin: 0;
+  color: var(--ink-2);
+  font: var(--weight-regular) var(--callout-size) / var(--callout-line) var(--font-text);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.estimate-range {
+  color: var(--ink);
+  font-weight: var(--weight-semibold);
+}
+
+.estimate-cap {
+  display: block;
+  color: var(--warn);
+}
+
+.estimate-actual {
+  color: var(--ink);
+}

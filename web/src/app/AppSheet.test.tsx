@@ -50,6 +50,7 @@ const CHANGED = {
   problems: [],
 };
 const HISTORY = {
+  starts: [],
   entries: [
     {
       id: "e1",
@@ -164,6 +165,33 @@ describe("the sheet in the app", () => {
     org = { ...hatOrg, goals: [{ id: "g1", label: "Goal G1", text: "Ship.", team: null, target: null, period: null, ends: null }] };
     fireEvent.keyDown(document.body, { key: "z", metaKey: true });
     await waitFor(() => expect(card("CEO").getAttribute("aria-label")).toBe("Boss, Human seat, you, CEO, Goal G1: Ship."));
+  });
+});
+
+describe("the sheet over the Workflows list (epic org-seats-ui story 7)", () => {
+  it("a saved edit reads the estimates again at once, not with the next poll", async () => {
+    const { env, gets } = rig();
+    const first = env.fetch;
+    env.fetch = async (input, init) => {
+      const path = String(input);
+      if (path === "/api/v1/workflows" || path === "/api/v1/schedules") {
+        gets.push(path);
+        return json(200, []);
+      }
+      if (path === "/api/v1/config/edit") return json(200, { entry: { id: "n" }, sha256: SHA, label: "Instructions" });
+      return first(input, init);
+    };
+    window.history.replaceState(null, "", "/workflows");
+    env.pathname = "/workflows";
+    render(<App env={env} />);
+    await screen.findByText(/^No workflows yet/);
+    await openSeat();
+    const field = await screen.findByRole("textbox", { name: "Instructions" });
+    const reads = () => gets.filter((path) => path === "/api/v1/workflows").length;
+    const before = reads();
+    fireEvent.change(field, { target: { value: "Do it well." } });
+    fireEvent.blur(field);
+    await waitFor(() => expect(reads()).toBeGreaterThan(before), { timeout: 300 });
   });
 });
 

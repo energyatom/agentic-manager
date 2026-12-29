@@ -1,0 +1,68 @@
+/* Epic org-seats-ui story 7: the Workflows list. Tokens only. */
+.workflows-page {
+  padding: var(--space-6);
+}
+
+.workflows-empty {
+  margin-top: var(--space-4);
+}
+
+.workflow-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.workflow-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(var(--seat-card-width), 100%), 1fr));
+  gap: var(--space-4);
+  padding: var(--space-4);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+.workflow-name {
+  margin: 0;
+  font: var(--weight-semibold) var(--body-size) / var(--body-line) var(--font-text);
+}
+
+.workflow-note,
+.workflow-words,
+.workflow-active,
+.workflow-problem {
+  margin: 0;
+  font: var(--weight-regular) var(--callout-size) / var(--callout-line) var(--font-text);
+}
+
+.workflow-note {
+  color: var(--ink-2);
+}
+
+.workflow-active {
+  font-weight: var(--weight-semibold);
+}
+
+.workflow-problem {
+  color: var(--err);
+}
+
+.workflow-schedule {
+  margin-top: var(--space-2);
+}
+
+.workflow-run > .estimate-line,
+.workflow-run > .workflow-problem {
+  margin-top: var(--space-2);
+}
+
+.workflow-run > .button-primary[aria-disabled="true"] {
+  background: var(--surface);
+  color: var(--ink-2);
+  box-shadow: inset 0 0 0 var(--hairline-width) var(--hairline);
+}

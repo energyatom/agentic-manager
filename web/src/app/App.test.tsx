@@ -177,8 +177,8 @@ describe("the app shell", () => {
     await screen.findByText("Example Co", { selector: "[data-slot='company-name']" });
     const main = screen.getByRole("navigation", { name: "Main" });
     // Story 5.3: Settings is built (its History page), so it is a link; story
-    // 5.5a: so is Models & Costs (its Accounts).
-    const notBuilt = ["Inbox", "Runs", "Workflows", "Tables", "Connectors", "Dashboards"];
+    // 5.5a: so is Models & Costs (its Accounts); story 5.7: so is Workflows.
+    const notBuilt = ["Inbox", "Runs", "Tables", "Connectors", "Dashboards"];
     for (const label of notBuilt) {
       const item = within(main).getByText(label).closest("[aria-disabled='true']") as HTMLElement;
       expect(item, label).toBeTruthy();
@@ -195,6 +195,7 @@ describe("the app shell", () => {
     expect(org.className).not.toContain("nav-item-disabled");
     expect(within(main).getAllByRole("link").map((a) => a.textContent)).toEqual([
       org.textContent,
+      within(main).getByText("Workflows").closest("a")!.textContent,
       within(main).getByText("Models & Costs").closest("a")!.textContent,
       within(main).getByText("Settings").closest("a")!.textContent,
     ]);
