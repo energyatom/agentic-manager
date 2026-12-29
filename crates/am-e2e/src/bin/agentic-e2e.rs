@@ -13,6 +13,10 @@
 //! `AGENTIC_E2E_LOCALE` and `AGENTIC_E2E_TIMEZONE` are this Mac's region
 //! settings to the first-run wizard (story 5.16); without them it has none.
 //!
+//! `AGENTIC_E2E_DISK` names a file, read again at each look (story 5.19):
+//! `away` has every recorded disk not connected, `fails` has the tool that
+//! names a disk fail; anything else, or no file, is this Mac as it is.
+//!
 //! It runs only on a home folder in the temporary folder, so never on the
 //! owner's own. It is built only with am-e2e's feature `e2e-server`, never in a release,
 //! and it is no part of `agentic` (`no_test_server.rs`, `release_deps.rs`).
@@ -31,8 +35,8 @@ use am_app::runtime::Places;
 use am_app::serve::{ServeOutput, ServeParts, serve};
 use am_domain::net::HttpMethod;
 use am_domain::{
-    BoxFuture, EgressClient, EgressError, HttpRequest, HttpResponse, SecretError, SecretStore,
-    SecretString,
+    BoxFuture, EgressClient, EgressError, HttpRequest, HttpResponse, IdentityError,
+    ProjectIdentity, RootIdentity, SecretError, SecretStore, SecretString, VolumeState,
 };
 use am_testkit::FakeSecretStore;
 
@@ -161,6 +165,40 @@ impl SecretStore for LoggedKeys {
     }
 }
 
+/// This Mac's disks, but for what the disk file says now (story 5.19).
+struct FileDisk {
+    mac: Arc<dyn ProjectIdentity>,
+    file: Option<PathBuf>,
+}
+
+impl FileDisk {
+    fn says(&self, what: &str) -> bool {
+        let read = self.file.as_ref().map(std::fs::read_to_string);
+        read.is_some_and(|text| text.is_ok_and(|t| t.trim() == what))
+    }
+}
+
+impl ProjectIdentity for FileDisk {
+    fn root(&self, root: &Path) -> Result<RootIdentity, IdentityError> {
+        if self.says("fails") {
+            return Err(IdentityError::Tool {
+                tool: "the test server's disk tool".into(),
+                output: "nothing".into(),
+            });
+        }
+        self.mac.root(root)
+    }
+    fn locate(&self, recorded: &RootIdentity) -> Result<VolumeState, IdentityError> {
+        if self.says("away") {
+            return Ok(VolumeState::Unmounted);
+        }
+        self.mac.locate(recorded)
+    }
+    fn mac_name(&self) -> Result<String, IdentityError> {
+        self.mac.mac_name()
+    }
+}
+
 /// The environment's `name`; missing or empty, this Mac does not say it.
 fn said(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -190,7 +228,10 @@ async fn main() {
     let parts = ServeParts {
         owner: OwnerSide {
             places,
-            identity: am_app::identity::system(),
+            identity: Arc::new(FileDisk {
+                mac: am_app::identity::system(),
+                file: std::env::var_os("AGENTIC_E2E_DISK").map(PathBuf::from),
+            }),
             terminal: Box::new(am_app::terminal::OwnerTerminal::new()),
         },
         secrets: Arc::new(LoggedKeys {

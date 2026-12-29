@@ -24,13 +24,16 @@ use am_server::{ConfigReloader, ConfigUpdater, UpdateRefusal};
 use am_store::{Store, StoreConfigHistory};
 
 /// The updater of the project at `root`; after an accept the hold's Inbox
-/// notice is settled through `reloader`.
+/// notice is settled through `reloader`. `recent_roots`: the other projects
+/// this Mac has opened (DR-058).
 pub fn updater(
     root: &Path,
     store: &Store,
     reloader: Arc<dyn ConfigReloader>,
+    recent_roots: Vec<PathBuf>,
 ) -> Arc<dyn ConfigUpdater> {
     Arc::new(Updater {
+        recent_roots,
         root: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
         store: store.handle(),
         reloader,
@@ -41,6 +44,7 @@ struct Updater {
     root: PathBuf,
     store: Store,
     reloader: Arc<dyn ConfigReloader>,
+    recent_roots: Vec<PathBuf>,
 }
 
 fn note(n: MigrationNote) -> ConfigUpdateNoteDto {
@@ -272,6 +276,7 @@ impl ConfigUpdater for Updater {
         let writer = self
             .history()
             .and_then(|h| ConfigWriter::open(&self.root, h).map_err(|e| e.to_string()))
+            .map(|writer| writer.with_recent_roots(self.recent_roots.clone()))
             .map_err(|e| {
                 UpdateRefusal::Failed(format!(
                     "The files were not updated ({e}). Nothing was written."

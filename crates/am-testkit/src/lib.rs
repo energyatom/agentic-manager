@@ -1575,6 +1575,20 @@ impl am_domain::ConfigHistory for InMemoryConfigHistory {
         Ok(id)
     }
 
+    /// Story 5.19: the decision's notes stand from here on, and stay when
+    /// the intent is dropped.
+    fn begin_decided_intent(
+        &self,
+        by: am_domain::Actor,
+        intent: am_domain::NewIntent,
+        decided: Vec<am_domain::AuditNote>,
+    ) -> Result<String, am_domain::HistoryError> {
+        let id = self.begin_intent(by, intent)?;
+        let notes = decided.into_iter().map(|note| (id.clone(), note));
+        self.state()?.audits.extend(notes);
+        Ok(id)
+    }
+
     fn commit_entry(
         &self,
         _actor: am_domain::Actor,

@@ -28,7 +28,8 @@ use crate::locale::SystemLocale;
 use crate::model_desk;
 use crate::opener::{Folder, FolderOpener};
 use crate::runtime::{
-    OpenRequest, Opened, Places, PreOpen, Refusal, TerminalPrompt, open_project, pre_open,
+    Held, Look, OpenRequest, Opened, Places, PreOpen, Refusal, TerminalPrompt, open_or_hold,
+    pre_open,
 };
 
 /// What `serve` takes from the program that runs it.
@@ -299,6 +300,8 @@ impl Host {
             crate::grant_hold::reloader(places, project, Arc::new(o.store.handle()), &o.project_id);
         // Story 4.18c: the Inbox says why too (one open notice).
         crate::grant_hold::announce_hold(reloader.as_ref(), &o.store, &mut |line| say(line));
+        // DR-058 (AD-30): the other projects this Mac has opened.
+        let recent = crate::cli::other_recorded_roots(places, project);
         let builder = (self.extend)(builder.run_driver(driver), places, project, &o.store)
             // Story 5.33 (AD-7, AD-15): a person updates the config files
             // from an earlier version, through the UI-class route only.
@@ -306,6 +309,7 @@ impl Host {
                 project,
                 &o.store,
                 reloader.clone(),
+                recent.clone(),
             ))
             .config_reloader(reloader)
             // Story 3.4: the Inbox's resolve records a person's decision and
@@ -320,6 +324,7 @@ impl Host {
                 project,
                 &o.store,
                 o.layout.knowledge_dir(),
+                recent.clone(),
             ))
             // Story 4.2 (AD-9): the caps the budgets route shows, from the
             // project's current config.
@@ -372,8 +377,12 @@ impl Host {
         }
     }
 
-    /// Story 5.16 (AD-32): opens the project the wizard just created in the
-    /// running server, as a start on it would: the holder's mark, the
+    pub(crate) fn identity(&self) -> &dyn ProjectIdentity {
+        self.identity.as_ref()
+    }
+
+    /// Story 5.16 (AD-32): opens the project the wizard just created, or a
+    /// person's decision just opened (story 5.19), in the running server, as a start on it would: the holder's mark, the
     /// owner-only check, its port record and its parts, then its loops. In
     /// words why not; `opened` is closed then.
     pub(crate) fn hand_over(
@@ -420,10 +429,22 @@ enum Served {
     Project(Opened),
     /// Story 5.16: no `company.yaml` in it yet.
     Waiting(PreOpen),
+    /// Story 5.19: its project stays closed; the page says why, and a person
+    /// decides there when a decision settles it.
+    Held(Box<Held>),
+}
+
+/// The server's line on a folder whose project stays closed.
+pub(crate) fn closed_line(held: &Held) -> String {
+    format!(
+        "agentic: the project {} stays closed: {}. The app's page shows it",
+        held.root().display(),
+        held.words()
+    )
 }
 
 /// Holds the folder of `req` for the wizard when it has no `company.yaml`,
-/// and opens its project otherwise.
+/// and opens its project otherwise, or holds it closed for the page.
 fn open_folder(
     places: &Places,
     identity: &dyn ProjectIdentity,
@@ -437,7 +458,12 @@ fn open_folder(
     if no_company {
         return pre_open(places, identity, &req.root).map(Served::Waiting);
     }
-    open_project(places, identity, req, &mut TerminalPrompt).map(Served::Project)
+    Ok(
+        match open_or_hold(places, identity, req, &mut TerminalPrompt)? {
+            Look::Open(opened) => Served::Project(*opened),
+            Look::Held(held) => Served::Held(held),
+        },
+    )
 }
 
 // ------------------------------------------------------------- the server
@@ -513,6 +539,7 @@ pub async fn serve(args: &[String], parts: ServeParts) -> i32 {
             "agentic: {} holds no company yet; the app's page sets one up",
             p.display()
         )),
+        Some((Served::Held(held), _)) => warn(&closed_line(held)),
         None => {}
     }
     if let Err(e) = owner_only {
@@ -563,12 +590,16 @@ pub async fn serve(args: &[String], parts: ServeParts) -> i32 {
         .accounts_desk(host.accounts(None));
     let mut project = None;
     let mut opener = None;
-    let waiting = matches!(served, Some((Served::Waiting(_), _)));
+    let waiting = matches!(served, Some((Served::Waiting(_) | Served::Held(_), _)));
     if let Some((folder, path)) = served {
         let folder = match folder {
             Served::Waiting(held) => {
                 builder = builder.pre_open(true);
                 Folder::PreOpen(Box::new(held))
+            }
+            Served::Held(held) => {
+                builder = builder.pre_open(true);
+                Folder::Held(held)
             }
             Served::Project(opened) => match host.attach(builder, &opened, &path) {
                 Ok((with_project, engines)) => {
@@ -609,8 +640,8 @@ pub async fn serve(args: &[String], parts: ServeParts) -> i32 {
         "agentic: the CLI token for this launch is in {} (owner-only; removed at exit)",
         token_file.display()
     ));
-    // Beside serving. A folder waiting for its company starts no child
-    // process (AD-32): there it runs at the hand-over.
+    // Beside serving. A folder waiting for its company, or for a decision,
+    // starts no child process (AD-32): there it runs at the hand-over.
     if !waiting {
         host.self_test();
     }

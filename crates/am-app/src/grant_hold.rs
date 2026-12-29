@@ -708,7 +708,10 @@ impl View<'_> {
             .map_err(|e| e.to_string());
         let mut outside = am_config::outside_changes(self.root, self.history).map_err(failed)?;
         outside.retain(|file| file != old);
-        let snapshot = match am_config::snapshot_of_files(self.root, files.clone()) {
+        // DR-058 (AD-30): a folder of another project opened here is refused.
+        let others = crate::cli::other_recorded_roots(self.places, self.root);
+        let loaded = am_config::snapshot_of_files_beside(self.root, files.clone(), others);
+        let snapshot = match loaded {
             Ok(loaded) => match loaded.snapshot {
                 Some(s) => Ok(s),
                 None => {

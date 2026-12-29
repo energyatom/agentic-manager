@@ -40,6 +40,9 @@
 //! - story 5.16: a server whose folder holds no project yet answers every
 //!   project route `project_not_open` until the first-run wizard's create,
 //!   through am-app's [`ProjectOpener`], opens one in it.
+//! - story 5.19: so does one whose project stays closed for a reason a
+//!   person can settle, until their decision under `/api/v1/project/` (UI
+//!   class) opens it.
 //!
 //! Session ids, CSRF values, launch and pairing codes and the CLI token are
 //! held in memory only, compared in constant time, and never logged.
@@ -52,6 +55,7 @@ mod config_edit;
 mod config_update;
 mod confirm;
 mod costs;
+mod decide;
 mod envelope;
 mod events;
 mod fixture;

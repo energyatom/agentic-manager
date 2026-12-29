@@ -150,7 +150,10 @@ fn plural(n: usize, word: &str) -> String {
 /// The root of every project recorded in this Mac's runtime base except
 /// `root` itself (paths compared canonicalised, or as written when one
 /// cannot be).
-fn other_recorded_roots(places: &crate::runtime::Places, root: &Path) -> Vec<std::path::PathBuf> {
+pub(crate) fn other_recorded_roots(
+    places: &crate::runtime::Places,
+    root: &Path,
+) -> Vec<std::path::PathBuf> {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let own = canonical(root);
     crate::runtime::records(&places.base)

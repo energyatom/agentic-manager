@@ -78,12 +78,12 @@ export function Wizard({ api, waiter, step, onStatus }: WizardProps) {
   );
 }
 
-/** The served folder cannot be made a company: why, and nothing to press. */
+/** The served folder holds nothing that can be opened: why, and nothing to press. */
 export function FolderRefused({ words }: { words: string }) {
   return (
     <main className="panel-page">
       <div className="panel" role="alert">
-        <h1 className="panel-title">This folder cannot be opened</h1>
+        <h1 className="panel-title">This project cannot be opened.</h1>
         <p className="panel-text">{words}</p>
       </div>
     </main>

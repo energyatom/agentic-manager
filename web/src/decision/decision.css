@@ -1,0 +1,66 @@
+/* Story 5.19 (mockups/key-states-keyboard.html §5): the open decision page,
+   in the wizard's panel, and the open report's .gitignore offer. DESIGN.md
+   tokens only. */
+.decision-lead {
+  margin: 0;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.decision-facts {
+  margin: 0;
+}
+
+.decision-facts > div + div {
+  padding-top: var(--space-2);
+  border-top: var(--hairline-width) solid var(--hairline);
+}
+
+.decision-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.decision-path {
+  font-family: var(--font-mono);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+}
+
+.decision-foot {
+  flex-wrap: wrap;
+}
+
+.decision-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.decision-alert {
+  padding: var(--space-3) var(--space-4);
+  border-left: var(--focus-ring-width) solid var(--warn-dot);
+  border-radius: var(--radius-xs);
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+
+.decision-alert p,
+.ignore-offer p {
+  margin: 0;
+}
+
+.ignore-offer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-raised);
+}
+
+.ignore-title {
+  font-weight: var(--weight-semibold);
+}

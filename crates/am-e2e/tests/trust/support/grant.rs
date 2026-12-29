@@ -262,6 +262,7 @@ pub async fn served_on(cli: Cli, root: PathBuf) -> Served {
             &root,
             &store,
             reloader.clone(),
+            Vec::new(),
         ))
         .config_reloader(reloader)
         .build();

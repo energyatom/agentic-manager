@@ -10,6 +10,7 @@ import type { EventBus } from "../api/events";
 import type { AccountsDto } from "../api/generated/AccountsDto";
 import type { BudgetsDto } from "../api/generated/BudgetsDto";
 import type { OrgDto } from "../api/generated/OrgDto";
+import { IgnoreOffer } from "../decision/IgnoreOffer";
 import { countOpen, type OpenItems, opensOf } from "../org/hats";
 import { applyEvent, applyRead, EMPTY_LIVE, endRunningBefore, type LiveState } from "../org/live";
 import { cloudSeats, useOffline } from "../org/network";
@@ -134,5 +135,10 @@ export function OrgRoute({ org, api, bus, onOpen }: { org: OrgDto; api: Api; bus
     [offline, org.seats, accounts],
   );
 
-  return <OrgPage org={org} live={live} waiting={waiting} budgets={budgets} items={items} onOpen={onOpen} />;
+  return (
+    <>
+      <IgnoreOffer api={api} />
+      <OrgPage org={org} live={live} waiting={waiting} budgets={budgets} items={items} onOpen={onOpen} />
+    </>
+  );
 }

@@ -45,10 +45,12 @@ const KEPT: &str = "Nothing was written, and the item stays as it was";
 /// read as the server's pin check reads it.
 pub fn applier(places: &Places, root: &Path, store: &Store) -> Arc<dyn ProposalApplier> {
     let pin = crate::serving::pin_check(places, root, store);
+    let recent = crate::cli::other_recorded_roots(places, root);
     let places = places.clone();
     build(
         root,
         store,
+        recent,
         Arc::new(move || pin.current_snapshot()),
         // Story 5.5b (DR-400): a keyless Account on this Mac is no way off it.
         Some(Arc::new(move || crate::key_use::local_accounts(&places))),
@@ -58,12 +60,13 @@ pub fn applier(places: &Places, root: &Path, store: &Store) -> Arc<dyn ProposalA
 /// [`applier`] with the snapshot read by `snapshot` (tests give a fake), and
 /// every listed Account taken as off this Mac.
 pub fn applier_with(root: &Path, store: &Store, snapshot: Snapshot) -> Arc<dyn ProposalApplier> {
-    build(root, store, snapshot, None)
+    build(root, store, Vec::new(), snapshot, None)
 }
 
 fn build(
     root: &Path,
     store: &Store,
+    recent: Vec<PathBuf>,
     snapshot: Snapshot,
     local: Option<am_config::LocalAccounts>,
 ) -> Arc<dyn ProposalApplier> {
@@ -73,6 +76,7 @@ fn build(
         .map_err(|e| e.to_string());
     let writer = match &history {
         Ok(h) => ConfigWriter::open(&root, h.clone())
+            .map(|writer| writer.with_recent_roots(recent))
             .map(|writer| match local {
                 Some(ids) => writer.with_local_accounts(ids),
                 None => writer,
