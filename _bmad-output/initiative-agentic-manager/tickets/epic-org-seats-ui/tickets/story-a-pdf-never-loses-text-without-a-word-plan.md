@@ -18,7 +18,7 @@ context:
   - '{project-root}/docs/crate-notes/pdf_oxide.md'
 warnings: []
 deferred: []
-source_seal: a5168633ae061b4ba6b91cb52f97572dc0de39d9ab90494fd1c79d3959af4c8b
+source_seal: 665d040e58242400981919711e85a176986adb8091117c5f878b1fee03b86024
 ---
 
 <intent-contract>
@@ -165,7 +165,44 @@ Each file has the same outcome, and all 219 texts are the same byte for byte. No
   - `[low]` `[patch in part]` One large resources object shared by many forms is copied for each. The writing now checks the deadline; the heap limit bounds the rest (a crafted file only; not run in the real helper).
 - these last two patches were checked by the tests and the 219 files, not by another review.
 
+### 2026-12-29 — Reopened after CI
+- The Linux job failed two tests of the helper's limits, `many_streams_each_under_the_limit_give_no_text` and `pages_sharing_one_stream_give_no_text`: over 30 s, where 25 s is allowed (16 s in the local gate). Their pages decode to 60 MiB of spaces, which this story's checks scanned and read more often.
+- `[patch]` Content that holds no `T`, `D`, `'` or `"` can neither show text nor draw a form, so it is not read a second way; content with no `B` holds no `BDC`, so it is not searched for one. The heap limit tests are unchanged.
+- Review pass 4 (verify only): `D` was missing from those bytes at first (N-4), so a long form that only sets a font and draws another form was not read a second way, and the text came in the wrong font. The new case, run without the `D`, was red:
+
+```
+form read in the wrong font, drawn by a form over 256 KB: Ok(Text(UntrustedData { label: "file:work/case.pdf@59e37472…", content: Text("visible\n\n\nabcd"), row: None }))
+Summary [   1.845s] 4 tests run: 3 passed, 1 failed, 0 skipped
+```
+
+  Two earlier tries at the case were refused with and without the `D`, so they showed nothing and were dropped.
+- `[kept]` N-3 stays a known limit: a crafted file whose many forms share one very large resources object needs much memory and time; the helper's limits end it.
+
+### 2026-12-29 — Reopened for the owner's answer: refusals name their reason
+The owner accepted the refusals below, and asked that each names its reason in plain words (encrypted, damaged page, too large), with a test for the wording. This story's own checks get a refusal of their own with those reasons. What the library itself reports keeps its words.
+
+Red before any source change (the tests now compare the whole sentence):
+
+```
+rule named by reference in the page's content: Err(PageNotReadWhole { page: 1 })
+rule named by reference, with a NUL: Err(PageNotReadWhole { page: 1 })
+form read in the wrong font, drawn by a form over 256 KB: Err(DocumentNotReadWhole)
+rule written in the page's content: Err(PageNotReadWhole { page: 1 })
+rule written in a form's content: Err(DocumentNotReadWhole)
+ET in a stamp: Err(DocumentNotReadWhole)
+ET in a field: Err(DocumentNotReadWhole)
+Summary [  11.226s] 173 tests run: 172 passed, 1 failed, 0 skipped
+
+FAIL am-extract pdf_mend::tests::a_file_with_no_table_to_add_to_is_refused
+FAIL am-extract pdf_mend::tests::an_encrypted_file_is_mended_or_refused
+Summary [   0.149s] 4 tests run: 2 passed, 2 failed, 17 skipped
+```
+
+The first of these two went back to the words it had: the library reports that damage itself, so the refusal is not new. "Damaged" is tested by the cases with a rule in a page's or a form's content.
+
 ### Owner decision
+
+**Accepted by the owner, 2026-12-29**, with the wording asked for above.
 
 None of the 219 files is refused that was read before. By design, though, these rarer files, read today, would be refused:
 1. a page over 256 KB so malformed that the full parse lacks text the search finds (a string never closed). No text is known to be missing from it today;
@@ -192,7 +229,7 @@ Where a membership rule is named, one that names no layer is put in its place, w
 
 ## Auto Run Result
 
-**Summary:** each of the three losses is read whole, or the file is refused in the words that exist. A look before the read (`pdf_mend.rs`) mends rules and forms in memory; a page with a stream over 256 KB is read a second way (`pdf.rs`).
+**Summary:** each of the three losses is read whole, or the file is refused in words that name the reason (owner, 2026-12-29). A look before the read (`pdf_mend.rs`) mends rules and forms in memory; a page with a stream over 256 KB is read a second way (`pdf.rs`).
 
 **Files:** `crates/am-extract/src/{pdf_mend.rs (new), pdf.rs, lib.rs}`, `crates/am-e2e/tests/trust/{rule_14_silent_losses.rs (new), support/silent_losses.rs (new), rule_14_page_check.rs}`, `crates/am-e2e/Cargo.toml` (the test's entry), `docs/crate-notes/pdf_oxide.md`, `docs/release-notes/v0.1.0.md`.
 
@@ -207,3 +244,5 @@ Where a membership rule is named, one that names no layer is put in its place, w
 ## Finishes
 
 - finished 2026-12-28T23:05:20Z, source a5168633ae06
+- finished 2026-12-29T00:11:55Z, source 01114dab1eef
+- finished 2026-12-29T00:39:32Z, source 665d040e5824

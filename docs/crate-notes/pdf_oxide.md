@@ -170,7 +170,8 @@ files (it did on any font with inline `/Differences`).
 
 pdf_oxide 0.3.82 leaves this text out with no error, log record or structured
 warning. `am_extract::pdf_mend` looks for it before the file is read, and
-`am_extract::pdf` reads it whole or refuses the file. Each case has a
+`am_extract::pdf` reads it whole or refuses the file, naming the reason
+(`Refusal::TextMayBeMissing`: encrypted, damaged, too large). Each case has a
 hand-built PDF in `rule_14_silent_losses`.
 
 | What is lost | Why | What we do |

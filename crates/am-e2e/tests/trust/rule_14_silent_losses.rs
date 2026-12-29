@@ -39,13 +39,15 @@ async fn text_the_library_drops_is_read_or_the_file_is_refused() {
     let mut wrong = Vec::new();
     for case in cases() {
         let got = read(&linked, &case.pdf).await;
-        let kept = whole(&got).is_some_and(|t| t.contains("visible") && t.contains("kept"));
-        // Refused because text may be missing, not as a broken file.
-        let refused = matches!(
-            got,
-            Err(Refusal::DocumentNotReadWhole | Refusal::PageNotReadWhole { .. })
-        );
-        if !(kept || (case.may_refuse && refused)) {
+        let right = match (case.refused, &got) {
+            (None, _) => whole(&got).is_some_and(|t| t.contains("visible") && t.contains("kept")),
+            // Owner, 2026-12-29: a refusal names its reason in plain words.
+            (Some(why), Err(refusal)) => {
+                refusal.to_string() == format!("the file was refused: {why}; nothing was kept")
+            }
+            (Some(_), Ok(_)) => false,
+        };
+        if !right {
             wrong.push(format!("{}: {got:?}", case.name));
         }
     }

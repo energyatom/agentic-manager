@@ -41,7 +41,7 @@ use pdf_oxide::lexer::name_token;
 use pdf_oxide::object::{Object, ObjectRef};
 use pdf_oxide::optional_content::check_ocg_excluded;
 
-use crate::{Deadline, ExtractCaps, Refusal, TextMarks, pdf_log, pdf_warnings};
+use crate::{Deadline, ExtractCaps, MissingText, Refusal, TextMarks, pdf_log, pdf_warnings};
 
 /// Over this many bytes pdf_oxide 0.3.82 searches a content stream for `BT`
 /// and `ET` instead of parsing it (`content::parser`,
@@ -98,7 +98,14 @@ pub(crate) fn readable(
     drop(doc);
     let (doc, marks) = heard(&input, changed.keys().chain(&replaced))?;
     let mended = updated(&input, &doc, &changed, deadline)?;
-    let mended = mended.ok_or(Refusal::DocumentNotReadWhole)?;
+    let not_mended = missing(if doc.is_encrypted() {
+        MissingText::Encrypted
+    } else {
+        MissingText::Damaged
+    });
+    let Some(mended) = mended else {
+        return Err(not_mended);
+    };
     drop(doc);
     drop(input);
     let mended = Arc::new(mended);
@@ -115,8 +122,12 @@ pub(crate) fn readable(
                 marks,
             })
         }
-        _ => Err(Refusal::DocumentNotReadWhole),
+        _ => Err(not_mended),
     }
+}
+
+fn missing(why: MissingText) -> Refusal {
+    Refusal::TextMayBeMissing { why }
 }
 
 /// A new reader of `input`, and the marks for what it says as it opens and
@@ -136,7 +147,7 @@ fn heard<'a>(
         ]
     };
     let (refusing, before) = (pdf_log::refusing(), counts());
-    let lost = |_| Refusal::DocumentNotReadWhole;
+    let lost = |_| missing(MissingText::Damaged);
     let doc = PdfDocument::from_bytes(input.clone()).map_err(lost)?;
     for (id, generation) in objects {
         doc.load_object(ObjectRef::new(*id, *generation))
@@ -175,7 +186,8 @@ pub(crate) fn hidden_in_content(
             b"\0\t\n\x0c\r ".contains(&w[0]) && w[1] == b'R' && !w[2].is_ascii_alphanumeric()
         })
     };
-    if !(has(b"BDC") && (dictionary() || reference())) {
+    // One byte is found much faster than a word, and content can be very long.
+    if !(content.contains(&b'B') && has(b"BDC") && (dictionary() || reference())) {
         return Ok(false);
     }
     // Content that cannot be parsed fails the same way when it is read.
@@ -460,7 +472,7 @@ impl Look<'_> {
         };
         if dict.contains_key("Subtype") {
             // A form in a list that is read as rules too.
-            return Err(Refusal::DocumentNotReadWhole);
+            return Err(missing(MissingText::Damaged));
         }
         self.replaced(value);
         // It names no layer.
@@ -556,17 +568,24 @@ impl Look<'_> {
             self.changed.insert((at.id, at.r#gen), form);
         }
         if hidden_in_content(self.doc, &content, self.deadline)? {
-            return Err(Refusal::DocumentNotReadWhole);
+            return Err(missing(MissingText::Damaged));
         }
-        if content.len() > LONG_STREAM {
+        if only_searched(&content) {
             if !self.apart {
                 self.long_form = true;
             } else if has_stray_end(&content) {
-                return Err(Refusal::DocumentNotReadWhole);
+                return Err(missing(MissingText::LargeAnnotation));
             }
         }
         Ok(())
     }
+}
+
+/// Whether the reader may lose text of `content` because it only searches it.
+/// Every operator that begins or shows text has one of these bytes, and so has
+/// `Do`: the search may pass over the font set for the form it draws.
+pub(crate) fn only_searched(content: &[u8]) -> bool {
+    content.len() > LONG_STREAM && b"TD'\"".iter().any(|b| content.contains(b))
 }
 
 /// Whether `content` shows any text. An empty form field shows an empty
@@ -797,6 +816,11 @@ mod tests {
         readable(pdf, &caps, &Deadline::after(Duration::from_secs(30)))
     }
 
+    /// The words `pdf` is refused with.
+    fn why(pdf: &[u8]) -> String {
+        read(pdf).map(|_| ()).unwrap_err().to_string()
+    }
+
     fn text(input: Arc<Vec<u8>>) -> String {
         let doc = PdfDocument::from_bytes(input).unwrap();
         doc.extract_text(0).unwrap()
@@ -834,7 +858,10 @@ mod tests {
         let plain = b"/Subtype /Form/Type /XObject";
         let at = odd.windows(plain.len()).position(|w| w == plain).unwrap();
         odd[at..at + plain.len()].copy_from_slice(b"/Subtype/F#6frm/Type/XObject");
-        assert!(matches!(read(&odd), Err(Refusal::DocumentNotReadWhole)));
+        assert_eq!(
+            why(&odd),
+            "the file was refused: the PDF is encrypted, which keeps this app from reading all of it, so part of its text may be missing; nothing was kept"
+        );
     }
 
     /// The reader finds the objects of such a file by searching for them.
@@ -842,9 +869,7 @@ mod tests {
     fn a_file_with_no_table_to_add_to_is_refused() {
         let pdf = pdf(PLAIN, RULE);
         let end = pdf.windows(9).rposition(|w| w == b"startxref").unwrap();
-        assert!(matches!(
-            read(&pdf[..end]),
-            Err(Refusal::DocumentNotReadWhole)
-        ));
+        // The reader reports this damage itself.
+        assert_eq!(why(&pdf[..end]), Refusal::DocumentNotReadWhole.to_string());
     }
 }

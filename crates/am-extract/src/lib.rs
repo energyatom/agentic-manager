@@ -179,6 +179,10 @@ pub enum Refusal {
         "the file was refused: the PDF reader reported a problem reading the document outside any one page, so part of its text may be missing; nothing was kept"
     )]
     DocumentNotReadWhole,
+    /// Found by our own checks: the PDF reader leaves text out and reports
+    /// nothing (story 5.37). The reason is named (owner, 2026-12-29).
+    #[error("the file was refused: {why}, so part of its text may be missing; nothing was kept")]
+    TextMayBeMissing { why: MissingText },
     #[error(
         "the file was refused: the PDF reader's problem reports cannot be watched in this process, so missing text could go unseen; nothing was kept"
     )]
@@ -225,6 +229,21 @@ pub enum Refusal {
         "the file was refused: the parser's answer passed the {cap}-byte limit and was stopped; nothing was kept"
     )]
     OutputTooLarge { cap: u64 },
+}
+
+/// Why a PDF's text may be missing though its reader reported nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum MissingText {
+    #[error("the PDF is encrypted, which keeps this app from reading all of it")]
+    Encrypted,
+    #[error("the PDF is damaged")]
+    Damaged,
+    #[error("page {page} is damaged")]
+    DamagedPage { page: u32 },
+    #[error("page {page} holds content too large or too damaged to read whole")]
+    LargePage { page: u32 },
+    #[error("a comment or form field is too large to read whole")]
+    LargeAnnotation,
 }
 
 /// Why an archive entry was refused. Fixed words only: an entry's name is

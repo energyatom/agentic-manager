@@ -248,6 +248,21 @@ async fn a_lying_child_page_refusal_is_not_believed() {
             r#"{"refused":"DocumentNotReadWhole"}"#,
         ),
         (
+            "text may be missing on page zero",
+            ExtractKind::PdfText,
+            r#"{"refused":{"TextMayBeMissing":{"why":{"DamagedPage":{"page":0}}}}}"#,
+        ),
+        (
+            "text may be missing past the page cap",
+            ExtractKind::PdfText,
+            r#"{"refused":{"TextMayBeMissing":{"why":{"LargePage":{"page":501}}}}}"#,
+        ),
+        (
+            "text may be missing, not a PDF",
+            ExtractKind::Text,
+            r#"{"refused":{"TextMayBeMissing":{"why":"Encrypted"}}}"#,
+        ),
+        (
             "watch, not a PDF",
             ExtractKind::Zip,
             r#"{"refused":"ReaderWarningsNotWatched"}"#,
@@ -276,6 +291,28 @@ async fn a_lying_child_page_refusal_is_not_believed() {
         .await
         .unwrap_err();
     assert_eq!(err, Refusal::PageNotReadWhole { page: 2 });
+}
+
+/// Story 5.37 (owner, 2026-12-29): the reason an encrypted PDF is refused
+/// for reaches the person in plain words.
+#[tokio::test]
+async fn an_encrypted_pdf_that_may_miss_text_is_refused_saying_so() {
+    let linked = Linked::new();
+    linked.write("a.pdf", b"%PDF");
+    let ex = Extractor::new(
+        shell(
+            r#"cat >/dev/null; printf '%s\n' '{"refused":{"TextMayBeMissing":{"why":"Encrypted"}}}'"#,
+        ),
+        ExtractCaps::default(),
+    );
+    let err = ex
+        .extract_file(&linked.root, "a.pdf", ExtractKind::PdfText)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "the file was refused: the PDF is encrypted, which keeps this app from reading all of it, so part of its text may be missing; nothing was kept"
+    );
 }
 
 /// Review round 2: pdf_oxide's first text call reads every page (its

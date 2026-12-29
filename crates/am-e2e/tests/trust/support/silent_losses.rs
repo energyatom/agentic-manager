@@ -8,9 +8,16 @@ use crate::extract::{pdf_of, stream_obj};
 pub struct Case {
     pub name: &'static str,
     pub pdf: Vec<u8>,
-    /// Refused in words is a right answer too: there is no whole reading.
-    pub may_refuse: bool,
+    /// There is no whole reading: the file is refused, for this reason.
+    pub refused: Option<&'static str>,
 }
+
+/// The library's own warning (it met the damage itself).
+const REPORTED: &str = "the PDF reader reported a problem reading the document outside any one page, so part of its text may be missing";
+const DAMAGED_PAGE: &str = "page 1 is damaged, so part of its text may be missing";
+const LARGE_PAGE: &str = "page 1 holds content too large or too damaged to read whole, so part of its text may be missing";
+const LARGE_ANNOTATION: &str =
+    "a comment or form field is too large to read whole, so part of its text may be missing";
 
 const VISIBLE: &str = "BT /Fa 12 Tf 72 720 Td (visible) Tj ET";
 const KEPT: &str = "BT /Fa 12 Tf 72 600 Td (kept) Tj ET";
@@ -157,15 +164,11 @@ fn annotations(names: [&'static str; 3], subtype: &str) -> [Case; 3] {
         &[],
     );
     let [a, b, c] = names;
-    let case = |name, pdf, may_refuse| Case {
-        name,
-        pdf,
-        may_refuse,
-    };
+    let case = |name, pdf, refused| Case { name, pdf, refused };
     [
-        case(a, rule, false),
-        case(b, form, false),
-        case(c, stray, true),
+        case(a, rule, None),
+        case(b, form, None),
+        case(c, stray, Some(LARGE_ANNOTATION)),
     ]
 }
 
@@ -206,17 +209,18 @@ pub fn cases() -> Vec<Case> {
     let reads = |name, pdf| Case {
         name,
         pdf,
-        may_refuse: false,
+        refused: None,
     };
-    let refuses = |name, pdf| Case {
+    let refuses = |why, name, pdf| Case {
         name,
         pdf,
-        may_refuse: true,
+        refused: Some(why),
     };
     let odd = format!("/Type /XObject /Subtype /F#6frm {OWN_FONT}");
     let mut all = vec![
         // Found in review: the same losses in less usual places.
         refuses(
+            DAMAGED_PAGE,
             "rule named by reference in the page's content",
             page(
                 "",
@@ -229,6 +233,7 @@ pub fn cases() -> Vec<Case> {
             ),
         ),
         refuses(
+            DAMAGED_PAGE,
             "rule named by reference, with a NUL",
             page(
                 "",
@@ -306,8 +311,31 @@ pub fn cases() -> Vec<Case> {
                 &[stream_obj("/ExtGState << /G << /Font [4 0 R 12] >> >>", b"")],
             ),
         ),
-        refuses("odd form with a wrong /Length", damaged_form()),
+        refuses(REPORTED, "odd form with a wrong /Length", damaged_form()),
+        // The long form shows no text itself. The search passes over the font
+        // it sets, in which "abcd" is "kept".
         refuses(
+            LARGE_PAGE,
+            "form read in the wrong font, drawn by a form over 256 KB",
+            page(
+                "",
+                "/XObject << /Fx 6 0 R >>",
+                &format!("{VISIBLE} /Fa 12 Tf /Fx Do"),
+                &[
+                    stream_obj(
+                        &format!("{FORM} /BBox [0 0 612 792] /Resources << /XObject << /Fy 7 0 R >> /ExtGState << /G << /Font [8 0 R 12] >> >> >>"),
+                        format!("/G gs\n{}/Fy Do", padding()).as_bytes(),
+                    ),
+                    stream_obj(
+                        &format!("{FORM} /BBox [0 0 612 792] /Resources << /Font << >> >>"),
+                        b"BT 72 600 Td (abcd) Tj ET",
+                    ),
+                    b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /Differences [97 /k /e /p /t] >> >>".to_vec(),
+                ],
+            ),
+        ),
+        refuses(
+            REPORTED,
             "form with damaged resources behind two references",
             form(
                 &format!("{FORM} /BBox [0 0 612 792] /Resources 7 0 R"),
@@ -379,18 +407,25 @@ pub fn cases() -> Vec<Case> {
         ),
         reads("rule packed in an object stream", packed()),
         // Not allowed by the format, and nowhere to write it again.
-        Case {
-            may_refuse: true,
-            ..reads(
-                "rule written in the page's content",
-                page(
-                    "",
-                    "",
-                    &format!("{VISIBLE} /OC << /Type /OCMD /VE [/Or] >> BDC {KEPT} EMC"),
-                    &[],
-                ),
-            )
-        },
+        refuses(
+            DAMAGED_PAGE,
+            "rule written in the page's content",
+            page(
+                "",
+                "",
+                &format!("{VISIBLE} /OC << /Type /OCMD /VE [/Or] >> BDC {KEPT} EMC"),
+                &[],
+            ),
+        ),
+        refuses(
+            "the PDF is damaged, so part of its text may be missing",
+            "rule written in a form's content",
+            form(
+                &format!("{FORM} {OWN_FONT}"),
+                &format!("/OC << /Type /OCMD /VE [/Or] >> BDC {KEPT} EMC"),
+                &[],
+            ),
+        ),
         // DR-500: the letters `ET` on a page over 256 KB.
         reads(
             "ET in a string",

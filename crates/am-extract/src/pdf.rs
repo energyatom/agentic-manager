@@ -31,7 +31,8 @@
 //!
 //! Losses pdf_oxide does not report (story 5.37). [`crate::pdf_mend`] looks
 //! for those we know before the file is read, and hands back a file the
-//! library reads whole, or a refusal. The one it cannot mend, an `ET` that is
+//! library reads whole, or a refusal that names its reason
+//! ([`Refusal::TextMayBeMissing`]). The one it cannot mend, an `ET` that is
 //! no operator in a long stream, is met in [`page_text`]. What is still
 //! silent is listed in docs/crate-notes/pdf_oxide.md.
 //!
@@ -49,7 +50,9 @@ use std::collections::{HashMap, HashSet};
 use pdf_oxide::document::ReadingOrder;
 use pdf_oxide::page_read_options::{ClippedText, PageReadOptions, RunningArtifacts};
 
-use crate::{Deadline, ExtractCaps, Output, Refusal, TextMarks, pdf_log, pdf_mend, pdf_warnings};
+use crate::{
+    Deadline, ExtractCaps, MissingText, Output, Refusal, TextMarks, pdf_log, pdf_mend, pdf_warnings,
+};
 
 /// How pages are read.
 ///
@@ -108,7 +111,9 @@ fn page_text(
             return if holds_all(&parsed, &searched) {
                 Ok(parsed)
             } else {
-                Err(Refusal::DocumentNotReadWhole)
+                let page = index as u32 + 1;
+                let why = MissingText::LargePage { page };
+                Err(Refusal::TextMayBeMissing { why })
             };
         }
     }
@@ -230,14 +235,15 @@ pub(crate) fn text_layer(
         let Ok(content) = doc.get_page_content_data(index) else {
             return Err(Refusal::PageNotDecoded { page });
         };
-        long.push(readable.long_form || content.len() > pdf_mend::LONG_STREAM);
+        long.push(readable.long_form || pdf_mend::only_searched(&content));
         let heard = pdf_warnings::hear(&doc.take_structured_warnings());
         if pdf_log::refusing() != before || heard.refuses || heard.cut_short {
             return Err(Refusal::PageNotReadWhole { page });
         }
         heard_marks.add(heard.marks);
         if pdf_mend::hidden_in_content(&doc, &content, deadline)? {
-            return Err(Refusal::PageNotReadWhole { page });
+            let why = MissingText::DamagedPage { page };
+            return Err(Refusal::TextMayBeMissing { why });
         }
         // What that check's own parse said; the text pass says its own.
         doc.take_structured_warnings();

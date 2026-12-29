@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::child::{Answer, Header, VERSION};
-use crate::{ExtractCaps, ExtractKind, Output, Refusal, TextMarks, timed_out};
+use crate::{ExtractCaps, ExtractKind, MissingText, Output, Refusal, TextMarks, timed_out};
 
 /// The program and arguments that start the child. am-app gives
 /// `agentic __exec-clean <dir>/agentic-extract __extract` (story 4.16 signs
@@ -442,7 +442,14 @@ fn from_child(refusal: Refusal, kind: ExtractKind, caps: &ExtractCaps) -> Refusa
         {
             r
         }
-        r @ (Refusal::DocumentNotReadWhole | Refusal::ReaderWarningsNotWatched) if pdf => r,
+        r @ Refusal::TextMayBeMissing {
+            why: MissingText::DamagedPage { page } | MissingText::LargePage { page },
+        } if page_ok(page) => r,
+        r @ (Refusal::DocumentNotReadWhole
+        | Refusal::ReaderWarningsNotWatched
+        | Refusal::TextMayBeMissing {
+            why: MissingText::Encrypted | MissingText::Damaged | MissingText::LargeAnnotation,
+        }) if pdf => r,
         r @ (Refusal::TooLarge { .. }
         | Refusal::ExpandedTooLarge { .. }
         | Refusal::TooManyEntries { .. }
