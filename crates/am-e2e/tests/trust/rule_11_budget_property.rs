@@ -69,6 +69,7 @@ fn random_budgets(rng: &mut Rng) -> Budgets {
                 per_week: rng.cap(),
                 per_month: rng.cap(),
                 workflows: vec![WF.into()],
+                ..Default::default()
             },
         );
     }

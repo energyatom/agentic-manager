@@ -148,7 +148,10 @@ reasoning tokens as output. Each reservation is also checked against every
 spend cap set (story 4.2): `company.yaml` `budget.per_week`, a workflow's
 `caps` (`per_run`, `scheduled_per_run`, `per_week`, `per_month`) and a seat's
 `budget`. A call that would pass one is not made, and its step waits on a
-Budget ask.
+Budget ask. A seat's `scheduled_per_run` holds a run nobody started by hand;
+with `per_run` set too, the lower one counts. A seat with `on_breach: stop`
+gets no ask at its own caps: its step fails with a Failure item (story 5.9);
+every other cap still asks.
 
 `templates/prices.yaml` is the shipped starting copy (the providers'
 published prices, with its `updated:` date and its sources in comments); it
@@ -228,7 +231,7 @@ Find new items and add them to the list.
 | `links` | no | `{ title, url, group? }`: `url` is http or https; a link the seat's `allowed_hosts` does not admit is a warning |
 | `allowed_hosts` | no | host patterns this seat's tools, readers, link lists and Sources may reach, below |
 | `tools` | no | built-in tools of no capability (`draft_message`, `propose_change`) and MCP tools as `<server-id>/<tool-name>`; `read_skill_file` comes with an attached skill and is an error when listed without one |
-| `budget` | no | `{ per_run, per_week, per_month }` in the company currency |
+| `budget` | no | `{ per_run, scheduled_per_run, per_week, per_month }` in the company currency, and `on_breach`: `ask` (default) or `stop` |
 
 ### Capabilities
 
@@ -422,6 +425,10 @@ it (stories 3.15 and 3.16), are checked and run; a `review:` on the step
 itself is an error. `over_folder`, `routes` and `files` are accepted and not
 yet checked, and `agentic run` refuses them. A step with `seats` or
 `over_folder` may leave out `seat`.
+
+A step's `limits` may set `max_records` (story 5.9), 1 to 10,000: the most
+Source records its input takes in one run, over all its `sources`, the oldest
+first. Raising it, or taking it out, asks for the two-step confirmation.
 
 A step may declare `table: <id>`, the one table it writes rows of with the
 built-in `table_write` (story 3.6). The table must exist, belong to the

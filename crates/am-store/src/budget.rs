@@ -153,6 +153,9 @@ pub struct CallCaps {
     /// Any other run's cap (the lower of this and `run` applies).
     pub scheduled_run: Option<i64>,
     pub seat_run: Option<i64>,
+    /// Story 5.9: the seat's cap in a run no person started (the lower of
+    /// this and `seat_run` applies).
+    pub seat_scheduled_run: Option<i64>,
     pub seat_week: Option<i64>,
     pub seat_month: Option<i64>,
     pub workflow_week: Option<i64>,
@@ -181,6 +184,7 @@ impl CallCaps {
             run: None,
             scheduled_run: None,
             seat_run: None,
+            seat_scheduled_run: None,
             seat_week: None,
             seat_month: None,
             workflow_week: None,
@@ -304,6 +308,11 @@ pub struct SeatCaps {
     pub per_week: Option<i64>,
     pub per_month: Option<i64>,
     pub workflows: Vec<String>,
+    /// Story 5.9: the cap of a run no person started.
+    pub scheduled_per_run: Option<i64>,
+    /// Story 5.9: reaching one of these caps ends the step with a Failure
+    /// item, where the default is a Budget ask.
+    pub stop_on_breach: bool,
 }
 
 /// Every configured cap of a project (the default: none).
@@ -331,6 +340,7 @@ impl Budgets {
             run: wf.per_run,
             scheduled_run: wf.scheduled_per_run,
             seat_run: st.per_run,
+            seat_scheduled_run: st.scheduled_per_run,
             seat_week: st.per_week,
             seat_month: st.per_month,
             workflow_week: wf.per_week,
@@ -890,7 +900,7 @@ pub(crate) fn check_call(
     let seat_caps: [(CapScope, Option<i64>, &str, Option<Filter>); 3] = [
         (
             CapScope::SeatRun,
-            caps.seat_run,
+            run_cap(&a.origin, caps.seat_run, caps.seat_scheduled_run),
             run,
             seat.map(|seat| Filter::SeatRun { seat, run }),
         ),
@@ -1921,7 +1931,10 @@ impl Reader {
                     .collect::<Result<_, _>>()?
             };
             for seat in &seats {
-                if let Some(cap) = budgets.seats.get(seat).and_then(|s| s.per_run) {
+                let caps = budgets.seats.get(seat);
+                if let Some(cap) =
+                    caps.and_then(|s| run_cap(origin, s.per_run, s.scheduled_per_run))
+                {
                     let f = Filter::SeatRun { seat, run };
                     line(CapScope::SeatRun, seat, run, cap, f)?;
                 }
@@ -2480,6 +2493,60 @@ pub(crate) fn stop_again(
             first.item_id
         )));
     }
+    end_at_budget(tx, step_run_id, breach, item, Some(&first.id), now)
+}
+
+/// [`crate::WriteCommand::StopAtBudget`] (story 5.9): the attempt's first
+/// breach, of a cap of a seat that stops there: as [`stop_again`], with no
+/// Budget ask before it. Engine only, and only at a seat's own cap.
+pub(crate) fn stop(
+    tx: &Transaction,
+    actor: &Actor,
+    step_run_id: &str,
+    breach: &CapBreach,
+    item: &NewInboxItem,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    if !matches!(actor, Actor::System { .. }) {
+        return Err(refused(format!(
+            "only the app's engine stops a step at its budget (AD-28); {} cannot",
+            actor.describe()
+        )));
+    }
+    if item.kind != InboxKind::Failure || item.payload.is_some() || item.max_returns.is_some() {
+        return Err(refused(
+            "a seat that stops at its cap raises a Failure item on its own attempt, with no payload"
+                .into(),
+        ));
+    }
+    if !matches!(
+        breach.scope,
+        CapScope::SeatRun | CapScope::SeatWeek | CapScope::SeatMonth
+    ) {
+        return Err(refused(format!(
+            "only a seat's own cap stops a step without asking; the {} asks",
+            breach.cap_words()
+        )));
+    }
+    if breach_of_attempt(tx, step_run_id)?.is_some() {
+        return Err(refused(format!(
+            "step run {step_run_id} waited at its budget before, so this is its second breach"
+        )));
+    }
+    end_at_budget(tx, step_run_id, breach, item, None, now)
+}
+
+/// Ends a `running` attempt at its budget with its Failure item and pauses
+/// the schedules the cap covers. `first`: the breach its answered Budget
+/// ask was for, on a second one.
+fn end_at_budget(
+    tx: &Transaction,
+    step_run_id: &str,
+    breach: &CapBreach,
+    item: &NewInboxItem,
+    first: Option<&str>,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
     let step = crate::step_of(tx, step_run_id)?;
     crate::require(&step, &[StepStatus::Running], "stops at its budget")?;
     crate::finish_step(tx, step_run_id, "failed", &None, now)?;
@@ -2492,9 +2559,9 @@ pub(crate) fn stop_again(
     entries.push(create_item_with(tx, &attempt, item, None, now)?);
     entries.push((
         "budget.breached".into(),
-        first.id.clone(),
+        first.unwrap_or(step_run_id).to_string(),
         Some(json!({
-            "again": true,
+            "again": first.is_some(),
             "cap_micro": breach.cap_micro,
             "currency": breach.currency,
             "item": item.id,

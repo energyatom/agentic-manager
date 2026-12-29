@@ -13,6 +13,7 @@ import type { ConfigEditBody } from "../api/generated/ConfigEditBody";
 import type { EditedDto } from "../api/generated/EditedDto";
 import type { SeatSheetDto } from "../api/generated/SeatSheetDto";
 import { DialogPortal } from "../app/DialogRoot";
+import { AccessSection } from "./AccessSection";
 import { type EditsStore, fieldLabel } from "./edits";
 import { type BrainProps, type Change, ModelSection } from "./ModelSection";
 import { heldApi } from "./press";
@@ -464,6 +465,9 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
             )}
             {brain !== undefined && (
               <ModelSection api={api} seatId={seatId} edits={edits} change={change} {...brain} />
+            )}
+            {brain !== undefined && (
+              <AccessSection api={api} seatId={seatId} edits={edits} change={change} waiter={brain.waiter} />
             )}
             <section className="sheet-section">
               <h3 className="sheet-heading">Drop folder</h3>

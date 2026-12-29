@@ -37,6 +37,8 @@ export interface WideningDialogProps {
   busy: boolean;
   /** Why the last confirm did not go through, in the server's words. */
   refusal: Refusal | null;
+  /** Story 5.9: the widening button's words, naming the effect; else the shell's own. */
+  confirmWords?: string;
   onKeep(): void;
   /** Confirms, with the Source ids as the person typed them. */
   onConfirm(typedSourceIds: string[]): void;
@@ -50,6 +52,7 @@ export function WideningDialog({
   pageCount,
   busy,
   refusal,
+  confirmWords,
   onKeep,
   onConfirm,
 }: WideningDialogProps) {
@@ -187,7 +190,7 @@ export function WideningDialog({
               if (!busy && allTyped) onConfirm([...typed]);
             }}
           >
-            {confirmLabel(count)}
+            {confirmWords ?? confirmLabel(count)}
           </button>
         </div>
         <p className="widening-foot">

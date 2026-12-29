@@ -235,6 +235,8 @@ fn call_caps_come_from_the_workflow_the_seat_and_the_company() {
                 per_week: Some(6),
                 per_month: Some(7),
                 workflows: vec![WF.into(), "wf-other".into()],
+                scheduled_per_run: Some(8),
+                stop_on_breach: true,
             },
         )]),
         chain: None,
@@ -248,6 +250,7 @@ fn call_caps_come_from_the_workflow_the_seat_and_the_company() {
         (c.seat_run, c.seat_week, c.seat_month),
         (Some(5), Some(6), Some(7))
     );
+    assert_eq!(c.seat_scheduled_run, Some(8));
     assert_eq!(c.company_week, Some(9));
     assert_eq!(
         c.seat_workflows,

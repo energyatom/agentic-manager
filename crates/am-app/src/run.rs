@@ -779,6 +779,7 @@ fn source_inputs_of(
     Ok(Some(am_engine::run::SourceInputs {
         sources: step.sources.clone(),
         files: Arc::new(am_connectors::RecordCopies::new(&layout)),
+        max_records: step.limits.max_records,
     }))
 }
 

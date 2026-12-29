@@ -277,6 +277,16 @@ fn shipped() -> Vec<Route> {
         // "Test this model". The read asks this Mac's local servers.
         Route::read("/api/v1/seats/{id}/models", UiClass, crate::models::models),
         Route::change("/api/v1/seats/{id}/model", UiClass, crate::models::set),
+        Route::read(
+            "/api/v1/seats/{id}/access",
+            UiClass,
+            crate::seat_access::access,
+        ),
+        Route::change(
+            "/api/v1/seats/{id}/access",
+            UiClass,
+            crate::seat_access::set,
+        ),
         Route::change(
             "/api/v1/seats/{id}/test-model",
             UiClass,

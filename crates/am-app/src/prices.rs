@@ -301,6 +301,8 @@ pub(crate) fn budgets(snapshot: &ConfigSnapshot) -> am_store::Budgets {
                             per_week: b.per_week,
                             per_month: b.per_month,
                             workflows: uses.get(id.as_str()).cloned().unwrap_or_default(),
+                            scheduled_per_run: b.scheduled_per_run,
+                            stop_on_breach: b.on_breach == am_config::OnBreach::Stop,
                         },
                     )
                 })

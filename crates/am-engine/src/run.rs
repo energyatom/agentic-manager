@@ -350,6 +350,9 @@ pub struct SourceInputs {
     /// Source ids, in config order.
     pub sources: Vec<String>,
     pub files: Arc<dyn am_domain::RecordFiles>,
+    /// Story 5.9 (DR-361): the most records one attempt reads, over all the
+    /// Sources; `None`: every unread one.
+    pub max_records: Option<u32>,
 }
 
 /// Story 3.8 (AD-19; owner Q1): one Account › Model link of a seat's
@@ -5987,6 +5990,51 @@ impl Run<'_> {
             }
             progress.finishing = Some("failed");
             self.finish_run("failed")?;
+            return Ok(StepEnd::Failed);
+        }
+        // Story 5.9: a seat whose `on_breach` is `stop` ends the step at its
+        // own cap, with a Failure item and no Budget ask.
+        let own_cap = matches!(
+            breach.scope,
+            am_store::CapScope::SeatRun
+                | am_store::CapScope::SeatWeek
+                | am_store::CapScope::SeatMonth
+        );
+        let caps = self.plan.money.budgets.seats.get(&step.seat);
+        if own_cap && caps.is_some_and(|c| c.stop_on_breach) {
+            let ended = body
+                .replacen(
+                    " Nothing was called.",
+                    " This seat is set to stop at its budget, so the step failed and nobody was asked. Nothing was called.",
+                    1,
+                )
+                .replace(" until you decide.", "; resume them when you are ready.");
+            progress.reason = Some(format!(
+                "step `{}` failed: the {} stopped it",
+                step.key,
+                breach.cap_words()
+            ));
+            self.exec(
+                engine(),
+                WriteCommand::StopAtBudget {
+                    step_run_id: row.id.clone(),
+                    breach: breach.clone(),
+                    item: NewInboxItem {
+                        id: new_id(),
+                        kind: InboxKind::Failure,
+                        payload: None,
+                        taint: carry,
+                        title: format!("Step {} stopped at its budget", step.key),
+                        body: ended,
+                        max_returns: None,
+                    },
+                },
+            )?;
+            progress.open_step = None;
+            if !self.branch {
+                progress.finishing = Some("failed");
+                self.finish_run("failed")?;
+            }
             return Ok(StepEnd::Failed);
         }
         let item = NewInboxItem {

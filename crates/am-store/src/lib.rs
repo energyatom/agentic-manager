@@ -575,6 +575,16 @@ pub enum WriteCommand {
         breach: CapBreach,
         item: NewInboxItem,
     },
+    /// Story 5.9 (AD-8, AD-9, AD-28): the engine's stop of a `running`
+    /// attempt at its first breach of a cap of its own seat, when the seat's
+    /// `budget.on_breach` is `stop`: as `StopAtBudgetAgain`, with no Budget
+    /// ask (`"again": false`). Only an `Actor::System` sends it; refused,
+    /// with nothing written, at any other scope's cap.
+    StopAtBudget {
+        step_run_id: String,
+        breach: CapBreach,
+        item: NewInboxItem,
+    },
     /// Story 4.2 (AD-9): the Assistant's call (no seat, no run), reserved
     /// in `assistant_spend` after the call cap and the company week are
     /// checked; a breach is [`StoreError::OverCap`], nothing written and no
@@ -1624,6 +1634,7 @@ impl WriteCommand {
             WriteCommand::ReserveCall { .. }
             | WriteCommand::PauseForBudget { .. }
             | WriteCommand::StopAtBudgetAgain { .. }
+            | WriteCommand::StopAtBudget { .. }
             | WriteCommand::ReserveAssistantCall { .. }
             | WriteCommand::SettleAssistantCall { .. }
             | WriteCommand::ReserveProbeCall { .. }
@@ -2839,6 +2850,7 @@ pub(crate) fn execute(
             | WriteCommand::PauseForOverflow { .. }
             | WriteCommand::PauseForBudget { .. }
             | WriteCommand::StopAtBudgetAgain { .. }
+            | WriteCommand::StopAtBudget { .. }
     ) && !matches!(actor, Actor::System { .. })
     {
         return Err(StoreError::Invalid(format!(
@@ -3113,6 +3125,13 @@ pub(crate) fn execute(
                 item,
                 &now,
             )?);
+        }
+        WriteCommand::StopAtBudget {
+            step_run_id,
+            breach,
+            item,
+        } => {
+            built = Some(budget::stop(tx, actor, step_run_id, breach, item, &now)?);
         }
         WriteCommand::ReserveAssistantCall {
             call_id,

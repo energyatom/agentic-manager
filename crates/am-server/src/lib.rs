@@ -37,6 +37,9 @@
 //! - story 5.4: a seat's models, its pick and "Test this model" (UI class),
 //!   through am-app's [`ModelDesk`]; a pick that widens takes two calls and
 //!   a confirm token.
+//! - story 5.9: what a seat has and can touch, and its changes (UI class),
+//!   through am-app's [`AccessDesk`]; changes that widen take two calls and
+//!   one confirm token for them all.
 //! - story 5.16: a server whose folder holds no project yet answers every
 //!   project route `project_not_open` until the first-run wizard's create,
 //!   through am-app's [`ProjectOpener`], opens one in it.
@@ -72,6 +75,7 @@ mod redacted;
 mod reload;
 mod routes;
 mod runs;
+mod seat_access;
 mod secret;
 mod sources;
 mod state;
@@ -106,6 +110,7 @@ pub use reload::{
     ConfigReloader, ReloadPreview, ReloadRefusal, ReloadRefusalKind, untyped_sources, untyped_words,
 };
 pub use routes::{RouteClass, RouteSpec, route_table, router};
+pub use seat_access::{AccessDesk, SetAccessAsk, SetAccessPlan};
 pub use secret::CliToken;
 pub use state::{AppState, AppStateBuilder, BudgetSource, OrgSource, SourceStatus, WorkflowSource};
 pub use wizard::{CreateRefusal, CreateRefusalKind, ProjectOpener};

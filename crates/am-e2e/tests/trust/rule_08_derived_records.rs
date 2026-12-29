@@ -71,6 +71,7 @@ fn consuming(env: &Env, step: StepPlan) -> StepPlan {
         source_inputs: Some(SourceInputs {
             sources: vec![SOURCE.into()],
             files: Arc::new(am_connectors::RecordCopies::new(&env.layout)),
+            max_records: None,
         }),
         ..step
     }

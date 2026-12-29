@@ -7,6 +7,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, expect, it } from "vitest";
 import type { Answer, Api } from "../api/client";
 import type { ModelPickerDto } from "../api/generated/ModelPickerDto";
+import type { SeatAccessDto } from "../api/generated/SeatAccessDto";
 import type { SeatSheetDto } from "../api/generated/SeatSheetDto";
 import { TokenWaiter } from "../confirm/confirm";
 import { EditsStore } from "./edits";
@@ -46,6 +47,25 @@ const MODELS: ModelPickerDto = {
   groups: [],
 };
 
+const ACCESS: SeatAccessDto = {
+  seat: "alpha",
+  seatName: "Alpha",
+  human: false,
+  beforeSha256: "a1",
+  groups: [],
+  library: [],
+  hosts: [],
+  budget: {
+    currency: "EUR",
+    perRun: null,
+    scheduledPerRun: null,
+    perWeek: null,
+    perMonth: null,
+    stopOnBreach: false,
+  },
+  touch: { reads: [], writes: [], sendsOut: [], leaves: [], never: [], note: null, summary: "" },
+};
+
 const ok = <T,>(data: unknown) => ({ ok: true, status: 200, data }) as Answer<T>;
 /** Lets every answer and task already due run, and the tasks those start. */
 const settle = () =>
@@ -62,6 +82,7 @@ async function open() {
   });
   const api: Api = {
     get: async <T,>(path: string) => {
+      if (path.endsWith("/access")) return ok<T>(ACCESS);
       if (!path.endsWith("/models")) return ok<T>({ ...seat });
       await asked;
       return ok<T>(MODELS);

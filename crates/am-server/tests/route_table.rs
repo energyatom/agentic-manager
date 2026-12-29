@@ -228,6 +228,21 @@ fn expected() -> Vec<RouteSpec> {
             RouteClass::UiClass,
             true,
         ),
+        // Story 5.9 (AD-15): what the seat can touch, and a person's changes
+        // to its tools, hosts and caps (one that widens takes a second,
+        // confirmed call). The read names Accounts, so it is UI class too.
+        spec(
+            "GET",
+            "/api/v1/seats/{id}/access",
+            RouteClass::UiClass,
+            false,
+        ),
+        spec(
+            "POST",
+            "/api/v1/seats/{id}/access",
+            RouteClass::UiClass,
+            true,
+        ),
         // Story 5.16 (AD-32): whether a project is open, for the CLI too;
         // the first-run wizard is the page's alone, and its create and its
         // step change state.
@@ -420,8 +435,14 @@ async fn no_state_changing_route_accepts_get_or_head() {
         shared,
         // Story 5.6 (DR-248): `GET /api/v1/stop` reads what a stop would end.
         // Story 5.19: and `/project/ignore` whether git could take the marker.
-        vec!["/api/v1/runs", "/api/v1/stop", "/api/v1/project/ignore"],
-        "only the run start, the stop and the ignore line share a path"
+        // Story 5.9: and `/seats/{id}/access` what a seat has and can touch.
+        vec![
+            "/api/v1/runs",
+            "/api/v1/stop",
+            "/api/v1/seats/{id}/access",
+            "/api/v1/project/ignore"
+        ],
+        "only the run start, the stop, a seat's access and the ignore line share a path"
     );
     for s in all
         .iter()

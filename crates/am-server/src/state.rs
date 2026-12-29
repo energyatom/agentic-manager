@@ -77,6 +77,8 @@ struct Shared {
     accounts_desk: Mutex<Option<Arc<dyn crate::accounts::AccountsDesk>>>,
     /// Story 5.4: am-app's model desk, released with the writer.
     model_desk: Mutex<Option<Arc<dyn crate::models::ModelDesk>>>,
+    /// Story 5.9: am-app's access desk, released with the writer.
+    access_desk: Mutex<Option<Arc<dyn crate::seat_access::AccessDesk>>>,
     run_driver: Mutex<Option<Arc<dyn am_domain::RunDriver>>>,
     budget_source: Mutex<Option<Arc<dyn BudgetSource>>>,
     workflow_source: Mutex<Option<Arc<dyn WorkflowSource>>>,
@@ -128,6 +130,7 @@ pub struct AppStateBuilder {
     config_editor: Option<Arc<dyn crate::config_edit::ConfigEditor>>,
     accounts_desk: Option<Arc<dyn crate::accounts::AccountsDesk>>,
     model_desk: Option<Arc<dyn crate::models::ModelDesk>>,
+    access_desk: Option<Arc<dyn crate::seat_access::AccessDesk>>,
     run_driver: Option<Arc<dyn am_domain::RunDriver>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     workflow_source: Option<Arc<dyn WorkflowSource>>,
@@ -334,6 +337,14 @@ impl AppStateBuilder {
         self
     }
 
+    /// Story 5.9 (AD-15, AD-46): am-app's access desk, the one way the
+    /// UI-class routes of a seat's tools, hosts and budget read and change
+    /// them. Without one, both routes refuse.
+    pub fn access_desk(mut self, desk: Arc<dyn crate::seat_access::AccessDesk>) -> Self {
+        self.access_desk = Some(desk);
+        self
+    }
+
     /// Allow another origin (the Tauri origin in desktop builds).
     pub fn allow_origin(mut self, origin: &str) -> Self {
         self.extra_origins.push(origin.to_string());
@@ -365,6 +376,7 @@ impl AppStateBuilder {
                 config_editor: Mutex::new(self.config_editor),
                 accounts_desk: Mutex::new(self.accounts_desk),
                 model_desk: Mutex::new(self.model_desk),
+                access_desk: Mutex::new(self.access_desk),
                 run_driver: Mutex::new(self.run_driver),
                 budget_source: Mutex::new(self.budget_source),
                 workflow_source: Mutex::new(self.workflow_source),
@@ -407,6 +419,7 @@ impl AppState {
             config_editor: None,
             accounts_desk: None,
             model_desk: None,
+            access_desk: None,
             run_driver: None,
             budget_source: None,
             workflow_source: None,
@@ -524,6 +537,7 @@ impl AppState {
         install(&s.config_editor, parts.config_editor);
         install(&s.accounts_desk, parts.accounts_desk);
         install(&s.model_desk, parts.model_desk);
+        install(&s.access_desk, parts.access_desk);
         install(&s.run_driver, parts.run_driver);
         install(&s.budget_source, parts.budget_source);
         install(&s.workflow_source, parts.workflow_source);
@@ -650,6 +664,15 @@ impl AppState {
             .clone()
     }
 
+    /// Story 5.9: the access desk, if the server was given one.
+    pub(crate) fn access_desk(&self) -> Option<Arc<dyn crate::seat_access::AccessDesk>> {
+        self.shared
+            .access_desk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Drops the server's handles on the open project's writer and its pin
     /// check (story 3.4), so that once `agentic serve` stops, dropping the
     /// open project releases the store's lock even while a clone of this
@@ -708,6 +731,8 @@ impl AppState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        // Story 5.9: and the access desk.
+        install(&self.shared.access_desk, None);
         // Story 5.16: so do the opener and the drop folders' status.
         install(&self.shared.project_opener, None);
         install(&self.shared.source_status, None);

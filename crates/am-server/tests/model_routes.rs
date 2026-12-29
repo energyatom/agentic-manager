@@ -12,6 +12,14 @@
 //! single-use token, sent on the session's own socket and bound to the
 //! seat, the slot, the choice, the file hash and the widening list; only
 //! then does the desk get a consent, for exactly that list. Written first.
+//!
+//! Story 5.9 (R9, R10, R19; AD-15) adds the seat's access routes, over the
+//! same client and a second fake desk:
+//!
+//! ```text
+//! GET  /api/v1/seats/{id}/access      200 | 404 seat-not-found
+//! POST /api/v1/seats/{id}/access      200 | 202, then 200 with the token
+//! ```
 #![forbid(unsafe_code)]
 
 use std::sync::{Arc, Mutex};
@@ -19,13 +27,15 @@ use std::time::Duration;
 
 use am_api::{
     EditedDto, FallbackDto, HistoryEntryDto, ModelChipDto, ModelGroupDto, ModelPickerDto,
-    ModelRefDto, ModelRowDto, ModelSetDto, ModelTestedDto, UntrustedTextDto,
+    ModelRefDto, ModelRowDto, ModelSetDto, ModelTestedDto, SeatAccessDto, SeatBudgetDto,
+    SeatTouchDto, SendDto, UntrustedTextDto,
 };
 use am_domain::widening::{Widening, WideningConsent, WideningKind};
 use am_domain::{Actor, BoxFuture};
 use am_server::{
-    AppState, EditRefusal, EditRefusalKind, ModelDesk, ModelSlot, SetModelAsk, SetModelPlan,
-    TestModelAsk, TestRefusal, TestRefusalKind, bind, router, serve_router,
+    AccessDesk, AppState, EditRefusal, EditRefusalKind, ModelDesk, ModelSlot, SetAccessAsk,
+    SetAccessPlan, SetModelAsk, SetModelPlan, TestModelAsk, TestRefusal, TestRefusalKind, bind,
+    router, serve_router,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -136,6 +146,105 @@ impl Fake {
     }
 }
 
+fn edited(label: &str) -> EditedDto {
+    EditedDto {
+        entry: HistoryEntryDto {
+            id: "e1".into(),
+            seq: 1,
+            at: "2026-12-25T10:00:00.000Z".into(),
+            who: "You".into(),
+            file: "seats/scout.md".into(),
+            kind: "edit".into(),
+            ref_entry: None,
+            diff: UntrustedTextDto {
+                text: "+x".into(),
+                label: "config:history:diff".into(),
+                untrusted: true,
+            },
+            can_undo: true,
+            can_restore: false,
+        },
+        sha256: "bb22".into(),
+        label: label.into(),
+    }
+}
+
+/// Story 5.9: the access desk, over the same record of calls.
+impl AccessDesk for Fake {
+    fn access(&self, seat: &str) -> Result<Option<SeatAccessDto>, String> {
+        Ok((seat == "scout").then(|| SeatAccessDto {
+            seat: "scout".into(),
+            seat_name: "Scout".into(),
+            human: false,
+            before_sha256: SHA.into(),
+            groups: Vec::new(),
+            library: Vec::new(),
+            hosts: vec!["site-a.example".into()],
+            budget: SeatBudgetDto {
+                currency: "EUR".into(),
+                per_run: Some(1_000_000),
+                scheduled_per_run: None,
+                per_week: None,
+                per_month: None,
+                stop_on_breach: false,
+            },
+            touch: SeatTouchDto {
+                reads: Vec::new(),
+                writes: Vec::new(),
+                sends_out: vec![SendDto {
+                    host: "site-a.example".into(),
+                    what: "the addresses it asks for".into(),
+                }],
+                leaves: Vec::new(),
+                never: Vec::new(),
+                note: None,
+                summary: "Can touch".into(),
+            },
+        }))
+    }
+
+    fn plan(&self, ask: &SetAccessAsk) -> Result<SetAccessPlan, EditRefusal> {
+        if let Some(kind) = *self.refuse_plan.lock().unwrap() {
+            return Err(EditRefusal {
+                kind,
+                words: "Words from the desk.".into(),
+            });
+        }
+        Ok(SetAccessPlan {
+            diff: "+  tables:\n".into(),
+            words: "Changes what Scout can touch.".into(),
+            effects: ask
+                .changes
+                .iter()
+                .map(|c| format!("Effect of {c:?}."))
+                .collect(),
+            widenings: self.widenings.lock().unwrap().clone(),
+        })
+    }
+
+    fn set(
+        &self,
+        by: Actor,
+        ask: SetAccessAsk,
+        consent: Option<WideningConsent>,
+    ) -> Result<EditedDto, EditRefusal> {
+        let found = self.widenings.lock().unwrap().clone();
+        let consent = match &consent {
+            None => "no consent",
+            Some(c) if c.covers(&found) => "consent to the list",
+            Some(_) => "consent to another list",
+        };
+        self.calls.lock().unwrap().push(format!(
+            "access by {} {} {} changes at {} with {consent}",
+            who(&by),
+            ask.seat,
+            ask.changes.len(),
+            ask.before_sha256
+        ));
+        Ok(edited("Access"))
+    }
+}
+
 impl ModelDesk for Fake {
     fn models(&self, seat: &str) -> BoxFuture<Result<Option<ModelPickerDto>, String>> {
         let found = (seat == "scout").then(picker);
@@ -180,26 +289,7 @@ impl ModelDesk for Fake {
             });
         }
         Ok(ModelSetDto {
-            edited: EditedDto {
-                entry: HistoryEntryDto {
-                    id: "e1".into(),
-                    seq: 1,
-                    at: "2026-12-25T10:00:00.000Z".into(),
-                    who: "You".into(),
-                    file: "seats/scout.md".into(),
-                    kind: "edit".into(),
-                    ref_entry: None,
-                    diff: UntrustedTextDto {
-                        text: "+x".into(),
-                        label: "config:history:diff".into(),
-                        untrusted: true,
-                    },
-                    can_undo: true,
-                    can_restore: false,
-                },
-                sha256: "bb22".into(),
-                label: "Model".into(),
-            },
+            edited: edited("Model"),
             review: Some(REVIEW.into()),
         })
     }
@@ -404,7 +494,10 @@ struct Served {
 async fn serve() -> Served {
     let (listener, port) = bind(0).await.unwrap();
     let fake = Arc::new(Fake::default());
-    let state = AppState::builder(port).model_desk(fake.clone()).build();
+    let state = AppState::builder(port)
+        .model_desk(fake.clone())
+        .access_desk(fake.clone())
+        .build();
     let app = router(state.clone());
     tokio::spawn(async move {
         let _ = serve_router(listener, app, std::future::pending()).await;
@@ -805,6 +898,182 @@ async fn a_refused_test_is_a_409_with_its_own_code() {
         assert_eq!(r.code(), code);
         assert!(r.body.contains("Words from the desk."), "{}", r.body);
     }
+}
+
+// ------------------------------------------------- story 5.9: the access
+
+const ACCESS: &str = "/api/v1/seats/scout/access";
+
+/// Three changes, as the sheet's batch sends them.
+fn batch() -> Value {
+    json!({
+        "changes": [
+            { "kind": "capability", "capability": "tables", "on": true },
+            { "kind": "host", "host": "site-b.example", "on": true },
+            { "kind": "cap", "cap": "per_week", "micro": 9_000_000 },
+        ],
+        "beforeSha256": SHA,
+    })
+}
+
+/// The read reaches the page in camelCase, is the window's alone, and is
+/// 404 for a seat there is not; the CLI token changes nothing either.
+#[tokio::test]
+async fn the_access_is_read_and_changed_by_the_window_only() {
+    let s = serve().await;
+    let session = s.session().await;
+    let r = session.get(ACCESS).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["beforeSha256"], SHA);
+    assert_eq!(v["touch"]["sendsOut"][0]["host"], "site-a.example");
+    assert_eq!(v["budget"]["scheduledPerRun"], Value::Null);
+    let r = session.get("/api/v1/seats/nobody/access").await;
+    assert_eq!((r.status, r.code().as_str()), (404, "seat-not-found"));
+
+    let cli = vec![("X-AM-CLI-Token", s.state.cli_token().expose().to_string())];
+    for (method, body) in [("GET", String::new()), ("POST", batch().to_string())] {
+        let r = send(s.port, method, ACCESS, &cli, &body).await;
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (403, "ui-class-only"),
+            "{method}"
+        );
+    }
+    assert!(s.fake.calls().is_empty());
+}
+
+/// Changes that widen nothing are one call, with no consent.
+#[tokio::test]
+async fn a_narrowing_change_is_one_call() {
+    let s = serve().await;
+    let session = s.session().await;
+    let r = session.post(ACCESS, &batch()).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["sha256"], "bb22");
+    assert_eq!(
+        s.fake.calls(),
+        ["access by owner/Owner scout 3 changes at aa11 with no consent"]
+    );
+}
+
+/// The batch: one 202 listing one effect a change as untrusted text, one
+/// token for them all on the socket only, one write with the consent.
+#[tokio::test]
+async fn a_batch_that_widens_takes_one_token() {
+    let s = serve().await;
+    s.widens();
+    let session = s.session().await;
+    let r = session.post(ACCESS, &batch()).await;
+    assert_eq!((r.status, r.code().as_str()), (409, "websocket-required"));
+
+    let mut socket = session.connect().await;
+    let first = session.post(ACCESS, &batch()).await;
+    assert_eq!(first.status, 202, "{}", first.body);
+    let shown = first.json()["preview"]["widenings"].clone();
+    assert_eq!(shown.as_array().map(Vec::len), Some(3), "{shown}");
+    assert!(shown[0]["text"].as_str().unwrap().contains("tables"));
+    assert_eq!(shown[0]["untrusted"], true);
+    let frame = socket.token(Duration::from_secs(5)).await.expect("a token");
+    let token = frame["token"].as_str().unwrap();
+    assert!(!first.body.contains(token));
+    assert!(s.fake.calls().is_empty(), "call 1 writes nothing");
+
+    let body = with(batch(), json!({ "confirmToken": token }));
+    let r = session.post(ACCESS, &body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let again = session.post(ACCESS, &body).await;
+    assert_eq!(
+        (again.status, again.code().as_str()),
+        (403, "confirm-token-invalid")
+    );
+    assert_eq!(
+        s.fake.calls(),
+        ["access by owner/Owner scout 3 changes at aa11 with consent to the list"]
+    );
+}
+
+/// The token is good for its own seat, changes, order, hash and widening
+/// list; anything else is 403, writes nothing and uses the token up.
+#[tokio::test]
+async fn a_token_is_good_for_its_own_changes_once() {
+    let s = serve().await;
+    s.widens();
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    let changes = |at: usize, key: &str, value: Value| {
+        let mut body = batch();
+        body["changes"][at][key] = value;
+        json!({ "changes": body["changes"] })
+    };
+    let mut turned = batch()["changes"].as_array().unwrap().clone();
+    turned.reverse();
+    for (path, change) in [
+        (ACCESS, changes(0, "capability", json!("calculate"))),
+        (ACCESS, changes(0, "provider", json!("tavily"))),
+        (ACCESS, changes(1, "host", json!("*.example"))),
+        (ACCESS, changes(2, "micro", json!(9_000_001))),
+        (ACCESS, changes(2, "micro", Value::Null)),
+        (ACCESS, json!({ "changes": turned })),
+        (ACCESS, json!({ "beforeSha256": "cc33" })),
+        ("/api/v1/seats/lead/access", json!({})),
+        (SET, json!({})),
+    ] {
+        let token = session.token_for(&mut socket, ACCESS, &batch()).await;
+        let right = with(batch(), json!({ "confirmToken": token }));
+        let sent = if path == SET {
+            with(cloud(), json!({ "confirmToken": token }))
+        } else {
+            with(right.clone(), change.clone())
+        };
+        let r = session.post(path, &sent).await;
+        assert_eq!(r.status, 403, "{path} {change}: {}", r.body);
+        assert_eq!(r.code(), "confirm-token-invalid", "{path} {change}");
+        let r = session.post(ACCESS, &right).await;
+        assert_eq!(r.status, 403, "{path} {change}: used up: {}", r.body);
+    }
+    let token = session.token_for(&mut socket, ACCESS, &batch()).await;
+    let more = named("second", "Gives seat scout the tool second.");
+    s.fake.widenings.lock().unwrap().push(more);
+    let body = with(batch(), json!({ "confirmToken": token }));
+    let r = session.post(ACCESS, &body).await;
+    assert_eq!(
+        r.code(),
+        "confirm-token-invalid",
+        "another list: {}",
+        r.body
+    );
+    assert!(s.fake.calls().is_empty(), "{:?}", s.fake.calls());
+}
+
+/// A body that is not the command never reaches the desk, and a refusal
+/// keeps the desk's words.
+#[tokio::test]
+async fn a_body_that_is_not_changes_is_refused() {
+    let s = serve().await;
+    let session = s.session().await;
+    let one = |change: Value| json!({ "changes": [change], "beforeSha256": SHA });
+    for body in [
+        json!({}),
+        json!({ "changes": [], "beforeSha256": SHA }),
+        one(json!({ "kind": "folder", "on": true })),
+        one(json!({ "kind": "tool", "on": true })),
+        one(json!({ "kind": "tool", "tool": "x", "on": true, "extra": 1 })),
+        one(json!({ "kind": "cap", "cap": "per_run" })),
+        with(batch(), json!({ "field": "x" })),
+    ] {
+        let r = session.post(ACCESS, &body).await;
+        assert_eq!(r.status, 400, "{body}: {}", r.body);
+    }
+    let r = session
+        .post(ACCESS, &json!({ "changes": vec![one(json!({}))["changes"][0].clone(); 65], "beforeSha256": SHA }))
+        .await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    *s.fake.refuse_plan.lock().unwrap() = Some(EditRefusalKind::Changed);
+    let r = session.post(ACCESS, &batch()).await;
+    assert_eq!((r.status, r.code().as_str()), (409, "config-changed"));
+    assert!(r.body.contains("Words from the desk."), "{}", r.body);
+    assert!(s.fake.calls().is_empty());
 }
 
 /// The desk takes the choice as the page sent it (the shared DTO).

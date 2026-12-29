@@ -2594,11 +2594,26 @@ pub(crate) fn seat(
     unique(rep, "tool", &tools);
     let budget = f.get("budget").and_then(|n| {
         let b = fields(rep, n, "budget")?;
-        b.allow(rep, &["per_run", "per_week", "per_month"]);
+        b.allow(
+            rep,
+            &[
+                "per_run",
+                "scheduled_per_run",
+                "per_week",
+                "per_month",
+                "on_breach",
+            ],
+        );
+        let on_breach = b.choice(rep, "on_breach", &["ask", "stop"]);
         Some(Budget {
             per_run: b.micros(rep, "per_run"),
             per_week: b.micros(rep, "per_week"),
             per_month: b.micros(rep, "per_month"),
+            scheduled_per_run: b.micros(rep, "scheduled_per_run"),
+            on_breach: match on_breach {
+                Some(t) if t.value == "stop" => OnBreach::Stop,
+                _ => OnBreach::Ask,
+            },
         })
     });
     Some(Seat {
@@ -3332,7 +3347,10 @@ fn step_limits(rep: &mut Report, s: &Fields) -> StepLimits {
     let Some(l) = fields(rep, node, "limits") else {
         return defaults;
     };
-    l.allow(rep, &["iterations", "tool_calls", "wall_clock"]);
+    l.allow(
+        rep,
+        &["iterations", "tool_calls", "wall_clock", "max_records"],
+    );
     StepLimits {
         iterations: l
             .int(rep, "iterations", 1, 50)
@@ -3348,6 +3366,7 @@ fn step_limits(rep: &mut Report, s: &Fields) -> StepLimits {
                 std::time::Duration::from_secs(2 * 3600),
             )
             .unwrap_or(defaults.wall_clock),
+        max_records: l.int(rep, "max_records", 1, 10_000).map(|v| v as u32),
     }
 }
 
