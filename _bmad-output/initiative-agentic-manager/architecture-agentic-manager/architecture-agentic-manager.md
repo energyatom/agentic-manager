@@ -7,7 +7,7 @@ paradigm: 'Hexagonal modular monolith (ports and adapters) in one Cargo workspac
 scope: 'The whole Agentic Manager v1 on macOS Apple Silicon: Rust core (engine, loopback HTTP/WebSocket server, scheduler, SQLite store), embedded React + TypeScript UI, `agentic` CLI, Tauri 2 desktop shell, release pipeline; Windows and Linux are v1.x (AD-47)'
 status: final
 created: '2026-11-18'
-updated: '2026-12-24'
+updated: '2026-12-29'
 binds: [R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18, R19, R20, R21, R22, R23, R24, R25, R26, R27, R28, R29, R30, R31, R32, R33, R34, R35, R36, R37, R38, R39, R40, R41, R42, R43, R44, R45, R46, R47, R48, R49, R50, R51, R52, R53, R54, R55, R56, R57, R58, R59, R60, R61, R62, R63, R64, R65, R66, R67, R68, R69, R70, R71, R72, R73, R74, R75, R76, R77, R78, R79, R80, R81, R82, R83, R84]
 sources:
   - _bmad-output/initiative-agentic-manager/initiative-agentic-manager.md
@@ -512,9 +512,9 @@ stateDiagram-v2
 | sha2 | 0.11.1 |
 | aws-lc-rs (HKDF-SHA-256 and HMAC-SHA-256 for `am-store`'s key module, `crates/am-store/src/keys.rs`, AD-32; owner, 2026-11-24: reused from the graph that rustls and rustls-webpki already compile, no new crate; `ISC AND (Apache-2.0 OR ISC)`; checked with `cargo tree --offline --locked` on both CI targets 2026-11-24, `ring` compiled on neither. Added by epic 9 story 10 as `=1.19.0` in `[workspace.dependencies]` with `default-features = false` and only the features rustls enables, `aws-lc-sys` and `prebuilt-nasm`, inherited by `am-store` and by `am-e2e` as a dev-dependency, so the build gains no package and no feature: the `Cargo.lock` diff is one `"aws-lc-rs"` line in each dependent's list, `cargo tree --locked -e features -i aws-lc-rs` on both targets shows only those two features, and a cargo-deny `bans.features` entry keeps exactly them. The exact pin also fixes rustls's copy, so a security fix moves this row, `aws-lc-sys` and `THIRD_PARTY.md`'s AWS-LC entry together, in one story with reqwest and rustls; if rustls stops compiling aws-lc-rs, the choice returns to the owner. Links the AWS-LC C library through `aws-lc-sys` 0.47.0, AD-3) | 1.19.0 |
 | texting_robots (robots.txt, AD-39) | 0.2.2 |
-| scraper (HTML links and tables, AD-39) | 0.29.0 |
-| dom_smoothie (main-content extraction, AD-39) | 0.19.0 |
-| htmd (HTML to Markdown, AD-39) | 0.5.6 |
+| scraper (HTML links and tables, AD-39; `default-features = false, features = ["errors"]`, which drops `getopts`; runs only in the `agentic-extract` child; ISC; amended 2026-12-29, owner) | 0.29.0 |
+| dom_smoothie (main-content extraction, AD-39; JSON-LD off: `disable_json_ld = true`, and its public `parse_json_ld` is never called, because both reach `gjson` 0.8.1, last released in 2022 and with an open undefined-behaviour bug on malformed `\u` escapes, tidwall/gjson.rs issue 13; nothing else in 0.19.0 uses gjson; runs only in the `agentic-extract` child; MIT; amended 2026-12-29, owner) | 0.19.0 |
+| htmd (HTML to Markdown, AD-39; 0.8.0 is the first release with `nesting_depth_limit`, whose default is unlimited: set `NestingDepthLimit::Error(128)`, so a deeper page is refused in words and never cut silently; the limit does not stop tables nested in captions, which take exponential time in every release up to 0.8.1 (upstream issue 187, fixed on its main by PR 189, unreleased on 2026-12-29), so the child's time and heap caps (AD-30) stop those; runs only in the `agentic-extract` child; Apache-2.0; amended 2026-12-29, owner) | 0.8.0 |
 | encoding_rs (charset decoding, AD-39) | 0.8.44 |
 | url (WHATWG URL canonicalisation, AD-39; 2.5.9 for RUSTSEC-2026-0592, amended 2026-11-22, owner) | 2.5.9 |
 | feed-rs (RSS, Atom, JSON Feed, AD-39) | 3.0.0 |
