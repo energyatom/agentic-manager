@@ -24,10 +24,12 @@ use am_domain::tool_manifest::{ActionClass, NetworkNeed, builtin_tool};
 use crate::accounts::one_line;
 use crate::prices::Place;
 
+/// What a seat never does with no tool that sends or posts (EXPERIENCE.md).
+const NEVER_SENDS: [&str; 2] = ["email", "posts"];
+/// What a seat with one never does: each call waits for a person.
+const NEVER_UNASKED: &str = "sending or posting before you approve the call";
 /// What a seat never does, whatever it is given (EXPERIENCE.md).
-const NEVER: [&str; 4] = [
-    "email",
-    "posts",
+const NEVER: [&str; 2] = [
     "files outside the project and its linked folders",
     "deleting or moving a file in a linked folder",
 ];
@@ -230,9 +232,10 @@ impl View<'_> {
             .collect()
     }
 
-    /// Where search words go with `provider` running the search. The
-    /// project's own search Account is named beside the built-in one: the
-    /// config sends the project's searches to it.
+    /// Where search words go with `provider` running the search. A seat's own
+    /// Account wins over the project's (owner, 2026-12-29). With none, the
+    /// project's is named beside the built-in one: the loaded seat does not
+    /// tell `provider: builtin` from no provider.
     fn search_by(&self, provider: Option<&str>) -> String {
         let account = |a: &str| format!("the Account {}", one_line(a));
         match provider {
@@ -623,8 +626,25 @@ impl View<'_> {
     }
 
     pub(crate) fn touch(&self, seat: &Seat) -> SeatTouchDto {
-        let never = NEVER.map(str::to_string).to_vec();
-        if self.person(seat) {
+        let person = self.person(seat);
+        let can_send = !person
+            && seat.grants.iter().any(|id| {
+                builtin_tool(id)
+                    .map(|m| m.class)
+                    .or_else(|| self.connector(id).map(|(_, t)| t.class))
+                    == Some(ActionClass::ExternalEffect)
+            });
+        let sending: &[&str] = if can_send {
+            &[NEVER_UNASKED]
+        } else {
+            &NEVER_SENDS
+        };
+        let never = sending
+            .iter()
+            .chain(&NEVER)
+            .map(|n| (*n).to_string())
+            .collect();
+        if person {
             return SeatTouchDto {
                 reads: Vec::new(),
                 writes: Vec::new(),
@@ -731,15 +751,21 @@ impl View<'_> {
         }
 
         // The files that leave this Mac with a cloud model: a linked
-        // folder's while it may read them, a drop folder's in its steps.
-        let mut folders: Vec<String> = Vec::new();
+        // folder's and its reference files while it may read them, a drop
+        // folder's in its steps.
+        let mut files: Vec<String> = Vec::new();
         if has("read_file") {
-            folders.extend(seat.folders.iter().map(|f| one_line(&f.path)));
+            for f in &seat.folders {
+                add(&mut files, format!("Files in {}", one_line(&f.path)));
+            }
+            if !seat.knowledge.is_empty() {
+                add(&mut files, "Its reference files".into());
+            }
         }
         for step in &steps {
             for source in &step.sources {
                 add(&mut reads, format!("Records of the Source {source}"));
-                add(&mut folders, format!("the drop folder of {source}"));
+                add(&mut files, format!("Files in the drop folder of {source}"));
             }
             if let Some(id) = step.table.as_ref().filter(|_| has("table_write")) {
                 let name = self
@@ -783,18 +809,18 @@ impl View<'_> {
                 ActionClass::ExternalEffect => {}
             }
             let what = if tool.class == ActionClass::ExternalEffect {
-                format!("what it gives {id}, after you approve the call")
+                format!("what it gives {id}, which can send or post, after you approve the call")
             } else {
                 format!("what it gives {id}")
             };
             send(self.connector_host(server), what);
         }
 
-        let leaves: Vec<LeaveDto> = folders
+        let leaves: Vec<LeaveDto> = files
             .iter()
-            .flat_map(|folder| {
+            .flat_map(|files| {
                 models.iter().map(|host| LeaveDto {
-                    folder: folder.clone(),
+                    files: files.clone(),
                     host: host.clone(),
                 })
             })
@@ -804,11 +830,16 @@ impl View<'_> {
             n => format!("{n} {one}s"),
         };
         let summary = format!(
-            "Can touch · reads {}, {} · writes {} · sends to {} · never email or posts",
+            "Can touch · reads {}, {} · writes {} · sends to {} · {}",
             count(page_hosts.len(), "host"),
             count(tables, "table"),
             count(writes.len(), "place"),
             count(sends.len(), "host"),
+            if can_send {
+                "sends or posts only after you approve the call"
+            } else {
+                "never email or posts"
+            },
         );
         SeatTouchDto {
             reads,

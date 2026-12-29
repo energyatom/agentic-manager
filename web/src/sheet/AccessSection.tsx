@@ -383,6 +383,10 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
         <section
           className="sheet-section"
           aria-label="Tools & connectors"
+          // A place to drop says so when a drag enters it and while it is over.
+          onDragEnter={(event) => {
+            if (dragged.current !== null) event.preventDefault();
+          }}
           onDragOver={(event) => {
             if (dragged.current !== null) event.preventDefault();
           }}

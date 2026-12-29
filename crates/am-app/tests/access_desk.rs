@@ -301,13 +301,15 @@ fn every_sample_seats_panel_is_what_the_gate_and_the_directory_say() {
             .touch
             .leaves
             .iter()
-            .map(|l| (l.folder.clone(), l.host.clone()))
+            .map(|l| (l.files.clone(), l.host.clone()))
             .collect();
         let want: BTreeSet<(String, String)> = seat
             .folders
             .iter()
+            .map(|f| format!("Files in {}", f.path))
+            .chain((!seat.knowledge.is_empty()).then(|| "Its reference files".to_string()))
             .filter(|_| !cloud.is_empty())
-            .map(|f| (f.path.clone(), "api.anthropic.com".to_string()))
+            .map(|files| (files, "api.anthropic.com".to_string()))
             .collect();
         assert_eq!(leaves, want, "{id}");
         if !seat.folders.is_empty() {
@@ -455,6 +457,78 @@ fn a_connector_tool_shows_its_class_and_its_servers_host() {
     assert_eq!(ids(&mine), ["notes/post_note"]);
     assert_eq!(mine[0].hosts, ["notes.example"]);
     assert_eq!(hosts(&a), ["notes.example"]);
+}
+
+/// The panel says what the seat can do: one with a tool that sends or posts
+/// is not said never to, but only after its call is approved. A tool that
+/// only reads changes nothing there.
+#[test]
+fn a_seat_that_can_post_is_not_said_never_to() {
+    let r = project(SEAT);
+    r.apply(vec![tool("notes/list_notes", true)]);
+    let touch = r.access("scout").touch;
+    assert_eq!(touch.never[..2], ["email", "posts"]);
+    assert!(touch.summary.ends_with("never email or posts"));
+
+    r.apply(vec![tool("notes/post_note", true)]);
+    let touch = r.access("scout").touch;
+    assert_eq!(
+        touch.never,
+        [
+            "sending or posting before you approve the call",
+            "files outside the project and its linked folders",
+            "deleting or moving a file in a linked folder"
+        ]
+    );
+    assert!(
+        touch
+            .summary
+            .ends_with("sends or posts only after you approve the call"),
+        "{}",
+        touch.summary
+    );
+    let sent = &touch.sends_out[0].what;
+    assert!(
+        sent.contains("notes/post_note, which can send or post, after you approve the call"),
+        "{sent}"
+    );
+}
+
+/// Owner, 2026-12-29: the seat's search provider wins over the project's
+/// (tavily here), and every change of it is confirmed.
+#[test]
+fn the_seats_search_provider_wins_and_a_change_of_it_is_confirmed() {
+    let r = project("capabilities:\n  web_search:\n    on: true\n    provider: exa\n");
+    let a = r.access("scout");
+    assert_eq!(hosts(&a), ["the Account exa"]);
+    for (provider, says) in [
+        (Some("tavily"), "run by the Account tavily"),
+        (None, "search engines"),
+    ] {
+        let plan = r
+            .desk
+            .plan(&r.ask(vec![SeatChangeDto::Capability {
+                capability: "web_search".into(),
+                on: true,
+                provider: provider.map(str::to_string),
+            }]))
+            .unwrap();
+        assert_eq!(plan.widenings.len(), 1, "{provider:?}");
+        assert_eq!(plan.effects.len(), 1, "{:?}", plan.effects);
+        assert!(plan.effects[0].contains(says), "{:?}", plan.effects);
+        assert!(!plan.effects[0].contains("nothing more"));
+    }
+
+    // Undo cannot confirm the way back, so it refuses it in words.
+    let r = project("capabilities:\n  web_search:\n    on: true\n");
+    r.apply(vec![SeatChangeDto::Capability {
+        capability: "web_search".into(),
+        on: true,
+        provider: Some("tavily".into()),
+    }]);
+    let e = r.editor.undo(owner(), None).unwrap_err();
+    assert_eq!(e.kind, EditRefusalKind::Refused, "{}", e.words);
+    assert!(e.words.contains("on the seat's sheet"), "{}", e.words);
 }
 
 /// Row "Price": the paid provider's row and its sentence both name the
@@ -710,6 +784,46 @@ fn folder_access_says_the_reference_files_leave_too() {
     for part in ["It reads its reference files.", "go to api.anthropic.com"] {
         assert!(words.contains(part), "{words}");
     }
+    // Off, nothing leaves; on, the panel says what the dialog said.
+    assert!(r.access("scout").touch.leaves.is_empty());
+    r.apply(vec![capability("folder_access", true)]);
+    let leaves = serde_json::to_string(&r.access("scout").touch.leaves).unwrap();
+    for part in ["Its reference files", "api.anthropic.com"] {
+        assert!(leaves.contains(part), "{leaves}");
+    }
+}
+
+/// A list that widens says every change of it, in order: one that gives
+/// nothing more is marked so, and what it says is true of it.
+#[test]
+fn a_change_that_gives_nothing_more_is_listed_and_marked() {
+    let r = project(
+        "capabilities:\n  memory:\n    on: true\nallowed_hosts:\n  - \"*.site-a.example\"\nbudget:\n  per_week: 40\n  on_breach: ask\n",
+    );
+    let changes = vec![
+        host("news.site-a.example", true),
+        capability("memory", false),
+        host("*.site-a.example", false),
+        cap("per_week", Some(5 * UNIT)),
+        SeatChangeDto::OnBreach { stop: true },
+        capability("tables", true),
+    ];
+    let plan = r.desk.plan(&r.ask(changes.clone())).unwrap();
+    assert_eq!(plan.effects.len(), changes.len(), "{:#?}", plan.effects);
+    let (tables, others) = plan.effects.split_last().unwrap();
+    assert!(!tables.contains("nothing more"), "{tables}");
+    for (said, part) in others.iter().zip([
+        "news.site-a.example",
+        "loses Memory",
+        "*.site-a.example is taken off",
+        "5.00 INR a week",
+        "stops when it reaches its budget",
+    ]) {
+        assert!(said.contains(part), "{part}: {said}");
+        assert!(said.ends_with("This gives nothing more."), "{said}");
+    }
+    let plan = r.desk.plan(&r.ask(vec![capability("memory", false)]));
+    assert!(plan.unwrap().effects.is_empty(), "nothing to confirm");
 }
 
 /// A program that runs here is a way off this Mac, whatever it says of

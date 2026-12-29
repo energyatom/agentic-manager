@@ -2101,7 +2101,7 @@ pub struct SeatTouchDto {
     pub reads: Vec<String>,
     pub writes: Vec<String>,
     pub sends_out: Vec<SendDto>,
-    /// The linked folders whose files go to a model off this Mac.
+    /// The files that go to a model off this Mac.
     pub leaves: Vec<LeaveDto>,
     pub never: Vec<String>,
     /// What the computation cannot see, said beside it.
@@ -2118,12 +2118,12 @@ pub struct SendDto {
     pub what: String,
 }
 
-/// A linked folder, and where its files go.
+/// Files a model off this Mac is given, in words, and where they go.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct LeaveDto {
-    pub folder: String,
+    pub files: String,
     pub host: String,
 }
 

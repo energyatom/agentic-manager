@@ -123,6 +123,9 @@ test("the tool that acts outside asks, and Return changes nothing", async ({ pag
   await expect(dialog(page)).toBeHidden();
   await expect(list(sheet, "Connectors")).toContainText("post_note");
   await expect(touch(sheet)).toContainText("notes.example");
+  const never = touch(sheet).getByRole("list", { name: "Never" }).getByRole("listitem");
+  await expect(never.first()).toHaveText("sending or posting before you approve the call");
+  await expect(never.filter({ hasText: /^(email|posts)$/ })).toHaveCount(0);
   expect(text(served)).toContain("notes/post_note");
 });
 
@@ -236,7 +239,10 @@ test("the keyboard alone adds, reviews and removes", async ({ page, served }) =>
 test("a tool is dragged from the library, and a host is removed at once", async ({ page, served }) => {
   const sheet = await openSheet(page, served);
   await tools(sheet).getByRole("button", { name: "Add tool" }).click();
-  await option(page, /^Tables/).dragTo(tools(sheet).getByRole("heading", { name: "Tools & connectors" }));
+  // One move only starts the drag in WebKit and Firefox: the section is told
+  // of it by the moves after that, as by a hand's.
+  const target = tools(sheet).getByRole("heading", { name: "Tools & connectors" });
+  await option(page, /^Tables/).dragTo(target, { steps: 10 });
   await expect(reviewButton(sheet, 1)).toBeVisible();
   await tools(sheet).getByRole("button", { name: "Remove site-b.example" }).click();
   await expect.poll(() => text(served)).not.toContain("site-b.example");
@@ -290,7 +296,7 @@ test.describe("Company A", () => {
       await expect(row("What leaves this Mac")).toHaveText(
         core.touch.leaves.length === 0
           ? ["Nothing"]
-          : core.touch.leaves.map((l) => `Files in ${l.folder}, to ${l.host}`),
+          : core.touch.leaves.map((l) => `${l.files}, to ${l.host}`),
       );
       await expect(row("Never")).toHaveText(core.touch.never);
       if (seat === "d1-e1") {

@@ -16,7 +16,7 @@ followup_review_recommended: false
 context: ['{project-root}/AGENTS.md', '{project-root}/docs/owner-standing-rules.md']
 warnings: []
 deferred: []
-source_seal: 920e68d32945e24cf870fdf6e263cc120b6bd1c0616bdaee38111f6ccf776d4f
+source_seal: ceac85fd4878192940e032af7801c46f8eb5f91c6e82e5388adcfee109f3b9d2
 ---
 
 <intent-contract>
@@ -84,7 +84,8 @@ source_seal: 920e68d32945e24cf870fdf6e263cc120b6bd1c0616bdaee38111f6ccf776d4f
 - Picks wait on the sheet as pending chips, drawn off with an amber dot, until "Review N changes…"; that is what makes the batch one confirmation.
 - Money behaviour the ticket names but does not define (the owner decides, at the top of the PR): a seat's `scheduled_per_run` applies to every run a person did not start, as the lower of it and `per_run`, the workflow caps' rule; `on_breach: stop` covers the seat's own caps only and fails the step with a Failure item; `stop` to `ask` is classified as widening.
 
-- Review: round 1 found 9 (1 high, 4 medium, 4 low), round 2 (verify only) found those fixed and 5 more (1 medium, 4 low) in the confirmation's words and the waiting list; all are fixed, each with a test, the ones of round 2 not reviewed again.
+- Review: round 1 found 9 (1 high, 4 medium, 4 low), round 2 (verify only) found those fixed and 5 more (1 medium, 4 low) in the confirmation's words and the waiting list; all are fixed, each with a test, the ones of round 2 were read in round 3, an independent review, which found 1 medium (reference files missing under What leaves this Mac) and 1 low (a change that gives nothing more had no sentence), both fixed, and 1 low ("Never: email, posts" on a seat that can post), fixed on the owner's word.
+- Owner, 2026-12-29: the seven decisions are answered (the PR lists them). The seat's search provider wins over the project's, and any change of it is confirmed: the classifier now also counts a seat's search moved from an Account back to the built-in provider.
 - What the panel cannot know it says: a model server on this Mac, and a connector program, may pass calls on.
 
 ### Red run
@@ -152,6 +153,51 @@ error: could not compile `am-e2e` (test "rule_08_drop_folder") due to 2 previous
 error: test run failed
 ```
 
+Round 3 (the plan reopened for it), before its fixes: `cargo nextest run -p am-app -E 'binary(access_desk)'`
+
+```
+        FAIL [   2.307s] ( 2/19) am-app::access_desk a_change_that_gives_nothing_more_is_listed_and_marked
+    thread 'a_change_that_gives_nothing_more_is_listed_and_marked' (53001159) panicked at crates/am-app/tests/access_desk.rs:739:5:
+      left: 1
+     right: 7
+        FAIL [   2.753s] ( 7/19) am-app::access_desk folder_access_says_the_reference_files_leave_too
+    thread 'folder_access_says_the_reference_files_leave_too' (53001145) panicked at crates/am-app/tests/access_desk.rs:718:9:
+    []
+     Summary [   5.240s] 19 tests run: 17 passed, 2 failed, 0 skipped
+```
+
+The owner's answers of 2026-12-29 ("Never" on a seat that can post; any change of a seat's search provider is confirmed), before their fixes: the same command, and `cargo nextest run -p am-config -E 'binary(widening_kinds)'`
+
+```
+        FAIL [   2.302s] ( 8/52) am-app::access_desk a_seat_that_can_post_is_not_said_never_to
+    thread 'a_seat_that_can_post_is_not_said_never_to' (53058482) panicked at crates/am-app/tests/access_desk.rs:475:5:
+    assertion `left == right` failed
+      left: ["email", "posts", "files outside the project and its linked folders", "deleting or moving a file in a linked folder"]
+     right: ["sending or posting before you approve the call", "files outside the project and its linked folders", "deleting or moving a file in a linked folder"]
+        FAIL [   2.728s] (42/52) am-app::access_desk the_seats_search_provider_wins_and_a_change_of_it_is_confirmed
+    thread 'the_seats_search_provider_wins_and_a_change_of_it_is_confirmed' (53058605) panicked at crates/am-app/tests/access_desk.rs:516:9:
+    assertion `left == right` failed: None
+      left: 0
+     right: 1
+        FAIL [   0.962s] (19/31) am-config::widening_kinds a_seats_search_moved_back_to_the_built_in_provider_is_widening
+    thread 'a_seats_search_moved_back_to_the_built_in_provider_is_widening' (53061113) panicked at crates/am-config/tests/widening_kinds.rs:66:28:
+    no capability_provider on alpha in []
+```
+
+CI on edebabf (run 52534277839), WebKit and Firefox: the drag test sent one `mousemove`, Playwright's default, which starts the drag there and brings no `dragover`; only their CI run shows it, since neither browser is on this Mac. Then the unit test of the drop target, `npm test -- src/sheet/AccessSection.test.tsx`:
+
+```
+  1) [webkit] › e2e/seat-access.spec.ts:236:1 › a tool is dragged from the library, and a host is removed at once
+     Error: expect(locator).toBeVisible() failed
+     Locator: getByRole('dialog', { name: 'Scout seat sheet' }).getByRole('button', { name: 'Review 1 change…' })
+  2) [firefox] › e2e/seat-access.spec.ts:236:1 › a tool is dragged from the library, and a host is removed at once
+     Error: expect(locator).toBeVisible() failed
+
+ FAIL  src/sheet/AccessSection.test.tsx > the access sections > takes a row dragged from the library, and no other drag
+AssertionError: the row enters: expected true to be false // Object.is equality
+      Tests  1 failed | 15 passed (16)
+```
+
 `npm run build` in `web/` (the browser spec `e2e/seat-access.spec.ts`)
 
 ```
@@ -161,3 +207,5 @@ e2e/seat-access.spec.ts(18,36): error TS2307: Cannot find module '../src/api/gen
 ## Finishes
 
 - finished 2026-12-29T13:15:05Z, source 920e68d32945
+- finished 2026-12-29T14:22:46Z, source 53b0fb031d9b
+- finished 2026-12-29T14:27:22Z, source ceac85fd4878

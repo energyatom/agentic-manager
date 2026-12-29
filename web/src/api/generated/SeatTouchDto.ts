@@ -7,7 +7,7 @@ import type { SendDto } from "./SendDto";
  */
 export type SeatTouchDto = { reads: Array<string>, writes: Array<string>, sendsOut: Array<SendDto>, 
 /**
- * The linked folders whose files go to a model off this Mac.
+ * The files that go to a model off this Mac.
  */
 leaves: Array<LeaveDto>, never: Array<string>, 
 /**

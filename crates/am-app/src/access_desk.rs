@@ -68,10 +68,12 @@ struct Drafted {
     said: Vec<Said>,
 }
 
-/// One change: the widenings it accounts for, and its effect in words.
+/// One change: the widenings it accounts for, its effect in words when it
+/// is one of them, and what it does when it gives nothing more.
 struct Said {
     kinds: Vec<(WideningKind, String)>,
     effect: String,
+    otherwise: String,
 }
 
 fn invalid(words: impl std::fmt::Display) -> EditRefusal {
@@ -216,6 +218,11 @@ impl Desk {
                             "{} asks you when it reaches its budget, where it stopped before.",
                             one_line(&seat.name)
                         ),
+                        otherwise: format!(
+                            "{} {} when it reaches its budget.",
+                            one_line(&seat.name),
+                            if *stop { "stops" } else { "asks you" }
+                        ),
                     }
                 }
             });
@@ -348,21 +355,31 @@ fn capability_change(
             .chain((c == Capability::FolderAccess).then(|| "write_file".to_string()))
             .map(|t| (WideningKind::ToolGranted, t)),
     );
+    kinds.push((
+        WideningKind::CapabilityProvider,
+        provider.unwrap_or(BUILTIN_PROVIDER).to_string(),
+    ));
     let who = one_line(&seat.name);
     let gets = if view.is_on(seat, c) { "keeps" } else { "gets" };
     let words = view.capability_words(after, c, provider);
     let effect = match provider {
-        Some(p) => {
-            kinds.push((WideningKind::CapabilityProvider, p.to_string()));
-            format!(
-                "{who} {gets} {name}, run by the Account {} ({}). {words}",
-                one_line(p),
-                view.price(p)
-            )
-        }
+        Some(p) => format!(
+            "{who} {gets} {name}, run by the Account {} ({}). {words}",
+            one_line(p),
+            view.price(p)
+        ),
         None => format!("{who} {gets} {name}. {words}"),
     };
-    Ok(Said { kinds, effect })
+    let otherwise = if on {
+        effect.clone()
+    } else {
+        format!("{who} loses {name}.")
+    };
+    Ok(Said {
+        kinds,
+        effect,
+        otherwise,
+    })
 }
 
 fn tool_change(
@@ -403,6 +420,11 @@ fn tool_change(
     Ok(Said {
         kinds: vec![(WideningKind::ToolGranted, id.to_string())],
         effect: format!("{} gets {}. {words}", one_line(&seat.name), tool_name(id)),
+        otherwise: if on {
+            format!("{} keeps {}. {words}", one_line(&seat.name), tool_name(id))
+        } else {
+            format!("{} loses {}.", one_line(&seat.name), tool_name(id))
+        },
     })
 }
 
@@ -440,13 +462,18 @@ fn host_change(
     } else {
         ""
     };
+    let who = one_line(&seat.name);
+    let name = pattern.as_str();
+    let effect =
+        format!("{who}'s readers may open pages on {name}, and send it their addresses.{every}");
     Ok(Said {
-        kinds: vec![(WideningKind::HostAdded, pattern.as_str().to_string())],
-        effect: format!(
-            "{}'s readers may open pages on {}, and send it their addresses.{every}",
-            one_line(&seat.name),
-            pattern.as_str()
-        ),
+        kinds: vec![(WideningKind::HostAdded, name.to_string())],
+        otherwise: if on {
+            effect.clone()
+        } else {
+            format!("{name} is taken off {who}'s allowed hosts.")
+        },
+        effect,
     })
 }
 
@@ -526,27 +553,48 @@ fn cap_change(
     Ok(Said {
         kinds: vec![(WideningKind::CapRaised, format!("budget {key}"))],
         effect,
+        otherwise: match micro {
+            Some(micro) => format!("{who}'s cap is {} {currency} {period}.", money(micro)),
+            None => format!("{who} has no cap of its own {period}, as now."),
+        },
     })
 }
 
-/// One sentence for each change that widens, then every widening none of
-/// them accounts for, in the classifier's own words.
+/// One sentence for each change, in order, when any of them widens: one that
+/// does not is marked so. Then every widening none of them accounts for, in
+/// the classifier's own words; with one there, no change is said to give
+/// nothing more, since it may be the cause.
 fn effects(seat: &str, said: Vec<Said>, widenings: &[Widening]) -> Vec<String> {
-    let mut left: Vec<&Widening> = widenings.iter().collect();
-    let mut out = Vec::new();
-    for Said { kinds, effect } in said {
-        let before = left.len();
-        left.retain(|w| {
-            w.subject != seat
-                || !kinds
-                    .iter()
-                    .any(|(kind, value)| *kind == w.kind && *value == w.value)
-        });
-        if left.len() < before {
-            out.push(effect);
-        }
+    if widenings.is_empty() {
+        return Vec::new();
     }
-    out.extend(left.iter().map(|w| w.sentence.clone()));
+    let explains = |s: &Said, w: &Widening| {
+        w.subject == seat
+            && s.kinds
+                .iter()
+                .any(|(kind, value)| *kind == w.kind && *value == w.value)
+    };
+    let left: Vec<String> = widenings
+        .iter()
+        .filter(|w| !said.iter().any(|s| explains(s, w)))
+        .map(|w| w.sentence.clone())
+        .collect();
+    let mark = if left.is_empty() {
+        " This gives nothing more."
+    } else {
+        ""
+    };
+    let mut out: Vec<String> = said
+        .into_iter()
+        .map(|s| {
+            if widenings.iter().any(|w| explains(&s, w)) {
+                s.effect
+            } else {
+                s.otherwise + mark
+            }
+        })
+        .collect();
+    out.extend(left);
     out
 }
 
@@ -677,10 +725,12 @@ mod tests {
             Said {
                 kinds: vec![(WideningKind::ToolGranted, "x/y".into())],
                 effect: "A gets x/y.".into(),
+                otherwise: "A keeps x/y.".into(),
             },
             Said {
                 kinds: vec![(WideningKind::HostAdded, "site.example".into())],
                 effect: "not a widening".into(),
+                otherwise: "The host is taken off.".into(),
             },
         ];
         let found = [
@@ -693,7 +743,7 @@ mod tests {
         ];
         assert_eq!(
             effects("a", said, &found),
-            ["A gets x/y.", "The files leave."]
+            ["A gets x/y.", "The host is taken off.", "The files leave."]
         );
     }
 }

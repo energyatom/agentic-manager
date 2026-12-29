@@ -220,6 +220,23 @@ describe("the access sections", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: /^Review/ })).toBeNull());
   });
 
+  // The HTML standard asks a drop target to cancel both `dragenter` and
+  // `dragover`. A drag of anything else is not taken.
+  it("takes a row dragged from the library, and no other drag", async () => {
+    rig();
+    const tools = await region("Tools & connectors");
+    const heading = within(tools).getByRole("heading", { name: "Tools & connectors" });
+    expect(fireEvent.dragEnter(heading), "not a row").toBe(true);
+    expect(fireEvent.dragOver(heading), "not a row").toBe(true);
+    fireEvent.click(within(tools).getByRole("button", { name: "Add tool" }));
+    const data = { dataTransfer: { setData: () => {}, effectAllowed: "" } };
+    fireEvent.dragStart(screen.getByRole("option", { name: /^Tables/ }), data);
+    expect(fireEvent.dragEnter(heading), "the row enters").toBe(false);
+    expect(fireEvent.dragOver(heading), "the row is over").toBe(false);
+    fireEvent.drop(heading);
+    expect(await screen.findByRole("button", { name: "Review 1 change…" })).toBeTruthy();
+  });
+
   it("says a refusal in the dialog and keeps the change waiting", async () => {
     rig({
       post: (body, waiter) =>

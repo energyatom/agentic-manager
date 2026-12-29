@@ -143,7 +143,7 @@ export function touchLines(touch: SeatTouchDto): Record<TouchRow, string[]> {
     reads: touch.reads,
     writes: touch.writes,
     sendsOut: touch.sendsOut.map((s) => `${s.host}: ${s.what}`),
-    leaves: touch.leaves.map((l) => `Files in ${l.folder}, to ${l.host}`),
+    leaves: touch.leaves.map((l) => `${l.files}, to ${l.host}`),
     never: touch.never,
   };
 }

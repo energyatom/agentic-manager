@@ -985,8 +985,13 @@ impl Cx<'_> {
                 );
             }
             let old_provider = old.map(|o| self.renamed(&o.provider));
+            // An Account chosen; for search also the way back to the built-in
+            // provider, since any change of where a seat's search words go
+            // is confirmed (owner, 2026-12-29).
+            let builtin = provider == am_domain::capability::BUILTIN_PROVIDER;
+            let back = *cap == am_domain::capability::Capability::WebSearch && was_on;
             if *on
-                && provider != am_domain::capability::BUILTIN_PROVIDER
+                && (!builtin || back)
                 && old_provider.as_deref() != Some(provider.as_str())
                 && !shipped
             {
@@ -995,7 +1000,7 @@ impl Cx<'_> {
                     &f,
                     id,
                     provider,
-                    format!("Has seat {id}'s {name} use the Account {provider}."),
+                    format!("Has seat {id}'s {name} use {}.", provider_words(provider)),
                 );
             }
         }
