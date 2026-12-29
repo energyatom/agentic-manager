@@ -81,6 +81,10 @@ fn expected() -> Vec<RouteSpec> {
         spec("GET", "/api/v1/notices", RouteClass::CliClass, false),
         // Story 4.2 (AD-9): the caps' meters and 80% alerts, a read.
         spec("GET", "/api/v1/budgets", RouteClass::CliClass, false),
+        // Story 5.7: the Workflows page, and the list with each workflow's
+        // estimate and last run, a read.
+        spec("GET", "/workflows", RouteClass::Page, false),
+        spec("GET", "/api/v1/workflows", RouteClass::CliClass, false),
         // Story 5.1: the company name and teams the Org route lists, a read.
         spec("GET", "/api/v1/org", RouteClass::CliClass, false),
         // Story 4.32 (AD-39): a Source's drop-folder status, a read; the

@@ -338,6 +338,9 @@ function seedMeterSeats(project: string): void {
   workflow("ticks", [1, 2, 3, 4, 5, 6].map((n) => step(`tick-${n}`, "scout", 100)).join(""));
   workflow("big", step("only", "scout", 600));
   workflow("slow", step("wait", "clerk", 50));
+  // Story 5.7: one call of ₹10,000, and one whose estimate passes its run cap.
+  workflow("tick", step("only", "scout", 100));
+  workflow("capped", step("only", "scout", 100), "caps:\n  per_run: 4000\n");
   const yearly = (day: number) => `triggers:\n  - schedule:\n      cron: "0 8 ${day} 1 *"\n      catch_up: once\n`;
   workflow("early", step("greet", "clerk", 50), yearly(1));
   workflow("late", step("greet", "clerk", 50), yearly(2));

@@ -77,7 +77,7 @@ fn the_migration_keeps_every_alert_and_takes_one_per_cap() {
 
     drop(Store::open(&path).expect("migrates"));
 
-    assert_eq!(SCHEMA_VERSION, 55);
+    assert_eq!(SCHEMA_VERSION, 56);
     assert_eq!(alerts(&path), before, "every alert identical, in order");
     let c = Connection::open(&path).unwrap();
     assert!(insert(&c, "c", 100).is_err(), "the same cap once");

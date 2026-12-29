@@ -66,6 +66,8 @@ export interface EditsSnapshot {
   notice: Notice | null;
   /** Moves when a screen should read the config again (an undo, a redo, a Reload). */
   revision: number;
+  /** Moves with each saved edit: for what is worked out from the config, not for the sheet that saved it. */
+  saves: number;
   conflicts: Conflict[];
 }
 
@@ -76,7 +78,7 @@ function refusedWords(error: { message: string; fix?: string | null }): string {
 
 export class EditsStore {
   #api: Api;
-  #snap: EditsSnapshot = { toast: null, notice: null, revision: 0, conflicts: [] };
+  #snap: EditsSnapshot = { toast: null, notice: null, revision: 0, saves: 0, conflicts: [] };
   #listeners = new Set<() => void>();
   #toastTimer: ReturnType<typeof setTimeout> | null = null;
   #noticeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -114,7 +116,7 @@ export class EditsStore {
     this.#clearToastTimer();
     this.#clearNoticeTimer();
     this.#toastTimer = setTimeout(() => this.dismissToast(), TOAST_MS);
-    this.#set({ toast: `Changed ${label}.`, notice: null });
+    this.#set({ toast: `Changed ${label}.`, notice: null, saves: this.#snap.saves + 1 });
   }
 
   dismissToast(): void {

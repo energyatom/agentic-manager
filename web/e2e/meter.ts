@@ -76,7 +76,7 @@ export const answers = (waitMs = 600): Answers => ({
 
 const main = (page: Page) => page.getByRole("navigation", { name: "Main" });
 
-export async function goTo(page: Page, label: "Org" | "Models & Costs") {
+export async function goTo(page: Page, label: "Org" | "Workflows" | "Models & Costs" | "Settings") {
   await main(page).getByRole("link", { name: label }).click();
   await expect(page.getByRole("heading", { level: 1, name: label })).toBeVisible();
 }

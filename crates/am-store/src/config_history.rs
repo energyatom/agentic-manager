@@ -610,6 +610,12 @@ impl StoreConfigHistory {
         })
     }
 
+    /// The runs a person started from the app, which Settings › History
+    /// shows beside the config changes ([`Reader::app_starts`]).
+    pub fn app_starts(&self) -> Result<Vec<crate::AppStart>, HistoryError> {
+        self.read(Reader::app_starts)
+    }
+
     fn read<T>(&self, f: impl FnOnce(&Reader) -> Result<T, StoreError>) -> Result<T, HistoryError> {
         let reader = self
             .reader

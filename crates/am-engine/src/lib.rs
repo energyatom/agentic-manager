@@ -22,6 +22,7 @@ pub mod approval;
 pub mod cancel;
 pub mod count;
 pub mod document_writer;
+pub mod estimate;
 pub mod fanout;
 pub mod gate;
 pub mod handoff;

@@ -731,8 +731,8 @@ pub fn valid_start_key(key: &str) -> Result<(), String> {
 }
 
 /// [`crate::WriteCommand::ClaimRunStartKey`]: the key names the run
-/// `run_id` of `workflow`, recorded once that run exists (a refused start
-/// leaves no key); a key already recorded is refused.
+/// `run_id` of `workflow`, which its start made earlier in the same
+/// transaction; a key already recorded is refused, and the start with it.
 pub(crate) fn claim_key(
     tx: &Transaction,
     actor: &Actor,
@@ -779,6 +779,55 @@ pub(crate) fn claim_key(
         run_id.to_string(),
         Some(json!({"key_sha256": audit::sha256_hex(key), "workflow": workflow})),
     ))
+}
+
+/// A run a person started in the app's own window (epic org-seats-ui story
+/// 7), as the audit log holds it.
+const STARTED_FROM_APP: &str = "run.started_from_app";
+
+/// The audit entry of such a start.
+pub(crate) fn app_start(run_id: &str, workflow: &str) -> Entry {
+    (
+        STARTED_FROM_APP.into(),
+        run_id.to_string(),
+        Some(json!({"workflow": workflow})),
+    )
+}
+
+/// One such start, for Settings › History.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppStart {
+    pub run_id: String,
+    pub workflow: String,
+    pub actor: Actor,
+    pub at: String,
+}
+
+impl Reader {
+    /// The runs a person started in the app's own window, newest first, read
+    /// from the audit log.
+    pub fn app_starts(&self) -> Result<Vec<AppStart>, StoreError> {
+        let mut st = self.conn.prepare(
+            "SELECT a.target, r.workflow, a.actor, a.at FROM audit_log a
+             JOIN runs r ON r.id = a.target
+             WHERE a.action = ?1 ORDER BY a.seq DESC",
+        )?;
+        let rows = st.query_map(params![STARTED_FROM_APP], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?))
+        })?;
+        let mut starts = Vec::new();
+        for row in rows {
+            let (run_id, workflow, actor, at) = row?;
+            starts.push(AppStart {
+                run_id,
+                workflow,
+                actor: serde_json::from_str(&actor)
+                    .map_err(|e| refused(format!("an audit entry's actor is unreadable: {e}")))?,
+                at,
+            });
+        }
+        Ok(starts)
+    }
 }
 
 /// The scheduled create's check (AD-19, DR-239): refused, naming the

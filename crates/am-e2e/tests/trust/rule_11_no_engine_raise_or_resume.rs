@@ -203,6 +203,10 @@ const KNOWN: &[&str] = &[
     // only (am-store's `wizard_steps`), it resumes no schedule and raises no
     // cap.
     "CompleteWizardStep",
+    // Epic org-seats-ui story 7: a run's start with its estimate, in one
+    // transaction; the start's own command decides who may send it, and the
+    // estimate resumes no schedule and writes no cap (rule_11_estimate).
+    "StartEstimated",
 ];
 
 /// A new writer command fails here until it is classified (does it resume

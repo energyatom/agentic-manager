@@ -99,6 +99,9 @@ pub enum RunProviders {
     /// Story 3.10: the tests' fakes, with the reserved local links' windows
     /// read on this egress client (a fake replaying the recorded servers).
     FixedChecked(Providers, Arc<dyn EgressClient>),
+    /// Epic org-seats-ui story 7: a plan that is only read, never run: the
+    /// binary's Account check, with providers that call nothing.
+    Planned(Providers),
     /// The binary's: the adapters on this egress client, and the raw-stream
     /// sink a reserved local Account's adapter may be given (story 3.26).
     Wired(Arc<dyn EgressClient>, Option<Arc<dyn RawStreamSink>>),
@@ -140,7 +143,7 @@ impl RunProviders {
         accounts: &am_config::UserAccounts,
     ) -> Option<Arc<dyn ContextWindows>> {
         let egress = match self {
-            RunProviders::Fixed(_) => return None,
+            RunProviders::Fixed(_) | RunProviders::Planned(_) => return None,
             RunProviders::FixedChecked(_, egress) | RunProviders::Wired(egress, _) => egress,
         };
         Some(Arc::new(

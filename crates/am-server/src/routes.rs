@@ -127,14 +127,19 @@ fn shipped() -> Vec<Route> {
         Route::read("/settings/history", Page, assets::index),
         // Story 5.5a: Models & Costs.
         Route::read("/models", Page, assets::index),
+        // Epic org-seats-ui story 7 (web/src/pages/WorkflowsPage.tsx).
+        Route::read("/workflows", Page, assets::index),
         Route::change("/api/v1/session", Exchange, session),
         Route::change("/api/v1/pair", Exchange, pair),
         Route::read("/api/v1/health", CliClass, health),
         Route::read("/api/v1/runs", CliClass, runs::list),
         Route::read("/api/v1/runs/{id}", CliClass, runs::one),
-        // Story 4.1 (owner answer 5): a run start, the CLI token only (a
-        // session is refused in the handler), with an idempotency key.
+        // Story 4.1 (owner answer 5): a run start with an idempotency key,
+        // by the CLI token or (epic org-seats-ui story 7; owner,
+        // 2026-12-29) the app's Run now.
         Route::change("/api/v1/runs", CliClass, runs::start),
+        // Epic org-seats-ui story 7: the Workflows list with its estimates.
+        Route::read("/api/v1/workflows", CliClass, crate::workflows::list),
         // Story 4.1 (AD-18): the schedules, read only.
         Route::read("/api/v1/schedules", CliClass, runs::schedules),
         // Story 4.3 (AD-8, AD-15): a person pauses or resumes one schedule.

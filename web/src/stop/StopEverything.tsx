@@ -5,18 +5,15 @@
 // resumes a schedule by itself, and no button resumes them all.
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { Answer, Api } from "../api/client";
-import type { ConfirmIssuedDto } from "../api/generated/ConfirmIssuedDto";
 import type { ScheduleDto } from "../api/generated/ScheduleDto";
 import type { StopStateDto } from "../api/generated/StopStateDto";
 import { errorWords } from "../accounts/calls";
 import { DialogPortal } from "../app/DialogRoot";
-import { TOKEN_WAIT_MS, type TokenWaiter } from "../confirm/confirm";
+import type { TokenWaiter } from "../confirm/confirm";
+import { PAUSED_STOP, useResume } from "./resume";
 import "../confirm/confirm.css";
 import "../sheet/sheet.css";
 import "./stop.css";
-
-/** `am_store::PAUSED_STOP`: a schedule or trigger the stop paused. */
-const PAUSED_STOP = "paused:stop";
 
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
@@ -133,19 +130,27 @@ export function StopBanner({ stop }: { stop: Stop }) {
   );
 }
 
-/** After a release: what is still paused, with the way to resume it, until it is dismissed. */
-export function StopToast({ stop }: { stop: Stop }) {
+/** After a release: what is still paused, with the way to where it is resumed, until it is dismissed. */
+export function StopToast({ stop, onOpenWorkflows }: { stop: Stop; onOpenWorkflows(): void }) {
   if (!stop.released || stop.state?.held !== false) return null;
   const paused = stop.state.stoppedSchedules;
+  const still =
+    paused === 1
+      ? " 1 schedule is still paused. Resume it in Workflows."
+      : ` ${paused} schedules are still paused. Resume them in Workflows.`;
+  const open = () => {
+    stop.setReleased(false);
+    onOpenWorkflows();
+  };
   return (
     <div className="undo-toast stop-toast" role="status">
       <span>
         Stop everything is released.
-        {paused > 0 && ` ${count(paused, "schedule")} ${paused === 1 ? "is" : "are"} still paused.`}
+        {paused > 0 && still}
       </span>
       {paused > 0 && (
-        <button type="button" className="undo-toast-button" aria-haspopup="dialog" onClick={() => stop.show("resume")}>
-          Resume schedules…
+        <button type="button" className="undo-toast-button" onClick={open}>
+          Open Workflows
         </button>
       )}
       <button type="button" className="undo-toast-button" onClick={() => stop.setReleased(false)}>
@@ -310,79 +315,27 @@ function ReleaseDialog({ stop }: { stop: Stop }) {
   );
 }
 
-/** A resume that another team's runs hang on: the server's words, and the press that confirms them. */
-interface Asked {
-  id: string;
-  requestId: string;
-  words: string;
-}
-
 function ResumeDialog({ stop, waiter }: { stop: Stop; waiter: TokenWaiter }) {
   const { api, reread } = stop;
   const [list, setList] = useState<ScheduleDto[] | null>(null);
-  const [failed, setFailed] = useState<{ id: string | null; words: string } | null>(null);
-  const [asked, setAsked] = useState<Asked | null>(null);
-  const [busy, setBusy] = useState(false);
-  const sent = useRef(false);
+  const [unread, setUnread] = useState<string | null>(null);
   const done = useRef<HTMLButtonElement>(null);
 
   const read = useCallback(async () => {
     const answer = await api.get<ScheduleDto[]>("/api/v1/schedules");
     if (answer.ok) setList(answer.data.filter((s) => s.state === PAUSED_STOP));
-    else setFailed({ id: null, words: errorWords(answer.error) });
+    setUnread(answer.ok ? null : errorWords(answer.error));
   }, [api]);
-  useEffect(() => {
-    void read();
-    // A confirmation not given is forgotten with the dialog.
-    return () => waiter.clear();
-  }, [read, waiter]);
-
-  /** Not while a resume is on its way: its answer belongs on its row. */
-  const leave = () => {
-    if (!sent.current) stop.close("resume");
-  };
-  const press = async (schedule: ScheduleDto) => {
-    if (sent.current) return;
-    sent.current = true;
-    setBusy(true);
-    setFailed(null);
-    try {
-      const why = await resume(schedule);
-      if (why !== null) setFailed({ id: schedule.id, words: why });
-    } finally {
-      sent.current = false;
-      setBusy(false);
-    }
-  };
-
-  /** Resumes one; why it was not, or null (it was, or it now asks for a second press). */
-  const resume = async (schedule: ScheduleDto): Promise<string | null> => {
-    const path = `/api/v1/schedules/${encodeURIComponent(schedule.id)}/resume`;
-    let answer: Answer<ConfirmIssuedDto>;
-    if (asked?.id === schedule.id) {
-      const token = waiter.take(asked.requestId);
-      setAsked(null);
-      if (token === null) return "This confirmation is no longer held by this window. Press Resume again.";
-      answer = await api.post(path, { confirmToken: token });
-    } else {
-      waiter.clear();
-      setAsked(null);
-      answer = await api.post(path, {});
-      if (answer.ok && answer.status === 202) {
-        const { requestId, words } = answer.data;
-        if (!(await waiter.wait(requestId, TOKEN_WAIT_MS))) {
-          return "The confirmation did not reach this window, so it was not resumed. Reload this page, then try again.";
-        }
-        setAsked({ id: schedule.id, requestId, words });
-        return null;
-      }
-    }
-    if (!answer.ok) return errorWords(answer.error);
-    if (answer.status !== 200) return "It was not resumed: the server did not take the confirmation. Press Resume again.";
+  useEffect(() => void read(), [read]);
+  const { busy, sending, failed, asked, press } = useResume(api, waiter, async () => {
     await Promise.all([read(), reread()]);
     // Its row went, and its button with it.
     done.current?.focus();
-    return null;
+  });
+
+  /** Not while a resume is on its way: its answer belongs on its row. */
+  const leave = () => {
+    if (!sending()) stop.close("resume");
   };
 
   return (
@@ -391,8 +344,8 @@ function ResumeDialog({ stop, waiter }: { stop: Stop; waiter: TokenWaiter }) {
         Each one resumes on its own.
         {stop.state?.held === true && " It starts again only after you release Stop everything."}
       </p>
-      {failed?.id === null && <Refused words={failed.words} />}
-      {list === null && failed === null && <p className="hold-note">Reading the schedules…</p>}
+      <Refused words={unread} />
+      {list === null && unread === null && <p className="hold-note">Reading the schedules…</p>}
       {list?.length === 0 && <p className="hold-note">No schedule is paused by Stop everything.</p>}
       {list !== null && list.length > 0 && (
         <ul className="stop-list">
@@ -411,7 +364,7 @@ function ResumeDialog({ stop, waiter }: { stop: Stop; waiter: TokenWaiter }) {
                     className="button-secondary"
                     aria-label={mine === null ? `Resume ${label}` : `Yes, resume ${label}`}
                     aria-disabled={busy}
-                    onClick={() => void press(s)}
+                    onClick={() => void press(s.id)}
                   >
                     {mine === null ? "Resume" : "Yes, resume"}
                   </button>

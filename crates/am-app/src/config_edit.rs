@@ -25,8 +25,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use am_api::{
-    DropSourceDto, EditedDto, GoalEditBody, GuidanceEditBody, HistoryDto, HistoryEntryDto,
-    OutsideDto, ProblemDto, ReceivedDto, SeatSheetDto, UndoneDto, UntrustedTextDto,
+    AppStartDto, DropSourceDto, EditedDto, GoalEditBody, GuidanceEditBody, HistoryDto,
+    HistoryEntryDto, OutsideDto, ProblemDto, ReceivedDto, SeatSheetDto, UndoneDto,
+    UntrustedTextDto,
 };
 use am_config::{
     ConfigEdit, ConfigSnapshot, ConfigWriter, EditOp, Severity, USER_ACCOUNTS_FILE, WriteError,
@@ -1053,7 +1054,22 @@ impl ConfigEditor for Editor {
             })
             .collect();
         dtos.sort_by_key(|d| std::cmp::Reverse(d.seq));
-        Ok(HistoryDto { entries: dtos })
+        let history = self.history.as_ref().map_err(Clone::clone)?;
+        let starts = history
+            .app_starts()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|s| AppStartDto {
+                run_id: s.run_id,
+                workflow: s.workflow,
+                at: s.at,
+                who: who(&s.actor),
+            })
+            .collect();
+        Ok(HistoryDto {
+            entries: dtos,
+            starts,
+        })
     }
 
     fn outside(&self) -> Result<OutsideDto, String> {

@@ -77,6 +77,7 @@ mod sources;
 mod state;
 mod stop;
 mod wizard;
+mod workflows;
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -106,7 +107,7 @@ pub use reload::{
 };
 pub use routes::{RouteClass, RouteSpec, route_table, router};
 pub use secret::CliToken;
-pub use state::{AppState, AppStateBuilder, BudgetSource, OrgSource, SourceStatus};
+pub use state::{AppState, AppStateBuilder, BudgetSource, OrgSource, SourceStatus, WorkflowSource};
 pub use wizard::{CreateRefusal, CreateRefusalKind, ProjectOpener};
 
 pub const LAUNCH_CODE_TTL: Duration = Duration::from_secs(60);

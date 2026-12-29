@@ -171,6 +171,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::TokenSignal;
 use crate::document_writer::StoreDocumentWriter;
+use crate::estimate::{Estimate, estimate};
 use crate::limits::{Answer, ExecLimits};
 use crate::prompt::{self, Slots, StepPrompt};
 use crate::proposal_writer::StoreProposalWriter;
@@ -829,10 +830,18 @@ pub async fn run_plan(
     .await
 }
 
+/// A person's start's idempotency key (story 4.1), and whether the start
+/// came from the app's own window (epic org-seats-ui story 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartKey {
+    pub key: String,
+    pub from_app: bool,
+}
+
 /// Story 4.1: [`run_plan`] creating (or queueing) the run as `run_id`, a
 /// fresh UUIDv7 the caller chose, so a driver that starts the run in a task
-/// of its own knows the row to wait for (and a run start's idempotency key
-/// can name it before it exists).
+/// of its own knows the row to wait for. `key` is a person's idempotency
+/// key: it commits with the run's row, or neither does.
 pub async fn run_plan_as(
     store: &Store,
     started_by: Actor,
@@ -840,9 +849,28 @@ pub async fn run_plan_as(
     plan: &RunPlan,
     cancel: CancellationToken,
     run_id: String,
+    key: Option<StartKey>,
 ) -> Result<RunOutcome, RunError> {
     let commits = Commits::new(None);
-    let exec = commits.exec(store);
+    let write = commits.exec(store);
+    let exec = |actor: Actor, cmd: WriteCommand| match (&key, cmd) {
+        (
+            Some(StartKey { key, from_app }),
+            start @ (WriteCommand::CreateRun { .. }
+            | WriteCommand::QueueRun { .. }
+            | WriteCommand::StartEstimated { .. }),
+        ) => write(
+            actor,
+            WriteCommand::ClaimRunStartKey {
+                start: Box::new(start),
+                key: key.clone(),
+                workflow: plan.workflow.clone(),
+                run_id: run_id.clone(),
+                from_app: *from_app,
+            },
+        ),
+        (_, cmd) => write(actor, cmd),
+    };
     let tooling = tooling_for(store, plan, None, &commits)?;
     run_on(
         store,
@@ -852,7 +880,7 @@ pub async fn run_plan_as(
         plan,
         cancel,
         tooling,
-        Some(run_id),
+        Some(run_id.clone()),
     )
     .await
 }
@@ -1236,6 +1264,22 @@ pub(crate) fn tooling_for(
     })
 }
 
+/// Epic org-seats-ui story 7 (R12): the run's start, holding what the run
+/// was estimated at. An estimate that could not be worked out stops no run:
+/// it starts with none.
+fn with_estimate(start: WriteCommand, estimate: Result<Estimate, String>) -> WriteCommand {
+    match estimate {
+        Ok(estimate) => WriteCommand::StartEstimated {
+            start: Box::new(start),
+            estimate: estimate.into(),
+        },
+        Err(why) => {
+            tracing::warn!("the run starts with no estimate: {why}");
+            start
+        }
+    }
+}
+
 /// [`run_plan`], with every write command executed by `exec` (the seam for
 /// the tests of a store that fails a command) and the tools (a ToolGate);
 /// the run's id is `run_id` when given (story 4.1), else a new one.
@@ -1304,6 +1348,7 @@ async fn run_on(
         let reader = store.reader()?;
         let busy = reader.active_run(&plan.workflow)?.is_some()
             || !reader.queued_runs(&plan.workflow)?.is_empty();
+        let estimate = estimate(plan, &reader);
         drop(reader);
         if busy && !scheduled {
             exec(
@@ -1321,23 +1366,21 @@ async fn run_on(
                 item: None,
             });
         }
-        let created = exec(
-            started_by,
-            WriteCommand::CreateRun {
-                run_id: run_id.clone(),
-                workflow: plan.workflow.clone(),
-                origin: origin.into(),
-                steps: plan.steps.iter().map(|s| s.key.clone()).collect(),
-                config_hash: Some(plan.config_hash.clone()),
-                accounts_sha256: plan.accounts_sha256.clone(),
-                destinations: plan.destinations.clone(),
-                // Story 3.14 (plan decision 2): one queued row per branch, before any
-                // branch starts.
-                branches: branches_of(plan),
-                // Story 3.15 (D6): the declared hand-offs, pinned with the run.
-                hand_offs: hand_offs_of(plan),
-            },
-        );
+        let create = WriteCommand::CreateRun {
+            run_id: run_id.clone(),
+            workflow: plan.workflow.clone(),
+            origin: origin.into(),
+            steps: plan.steps.iter().map(|s| s.key.clone()).collect(),
+            config_hash: Some(plan.config_hash.clone()),
+            accounts_sha256: plan.accounts_sha256.clone(),
+            destinations: plan.destinations.clone(),
+            // Story 3.14 (plan decision 2): one queued row per branch, before any
+            // branch starts.
+            branches: branches_of(plan),
+            // Story 3.15 (D6): the declared hand-offs, pinned with the run.
+            hand_offs: hand_offs_of(plan),
+        };
+        let created = exec(started_by, with_estimate(create, estimate));
         match created {
             Err(StoreError::WorkflowBusy { workflow, run }) => {
                 return Err(RunError::Busy {
@@ -1402,6 +1445,7 @@ pub async fn start_queued(
             Some(_) => reader.delivery_into_run(&queued.id)?,
             None => None,
         };
+        let estimate = estimate(plan, &reader);
         drop(reader);
         if let Some(refusal) = unaccepted(plan, incoming.as_ref()) {
             let item = new_id();
@@ -1487,7 +1531,7 @@ pub async fn start_queued(
                 hand_offs: hand_offs_of(plan),
             }
         };
-        exec(engine(), start)?;
+        exec(engine(), with_estimate(start, estimate))?;
         queued.id
     };
     let run_uuid = uuid::Uuid::parse_str(&run_id)

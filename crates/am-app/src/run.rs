@@ -278,7 +278,7 @@ fn at_place(place: &crate::prices::Place, provider: Arc<dyn LlmProvider>) -> Arc
 /// A gate step's provider (story 3.3): a gate makes no model call, so the
 /// engine never calls it; were it called, it refuses in words and sends
 /// nothing.
-struct NoModelAtGate;
+pub(crate) struct NoModelAtGate;
 
 impl LlmProvider for NoModelAtGate {
     fn account_id(&self) -> String {
@@ -1016,8 +1016,10 @@ pub(crate) async fn plan_of(
             // Story 4.18b: an Account the project's approved record does
             // not let it call is refused before any price, provider,
             // Keychain read or request.
-            if matches!(providers, RunProviders::Wired(..))
-                && let Err(why) = crate::providers::callable(&place, &accounts.approved)
+            if matches!(
+                providers,
+                RunProviders::Wired(..) | RunProviders::Planned(_)
+            ) && let Err(why) = crate::providers::callable(&place, &accounts.approved)
             {
                 return Err(crate::providers::not_callable_words(
                     &format!("step `{}`", step.id),
@@ -1031,7 +1033,7 @@ pub(crate) async fn plan_of(
                 cloud_seat = Some(seat_id.to_string());
             }
             let provider = match providers {
-                RunProviders::Fixed(providers) => {
+                RunProviders::Fixed(providers) | RunProviders::Planned(providers) => {
                     providers(&model).map_err(|why| format!("{why}. {not_done}"))?
                 }
                 // Story 3.10: the fake answers as the seat's Account, so the
@@ -1214,7 +1216,9 @@ pub(crate) async fn plan_of(
             accounts.sha256.clone(),
             destinations.into_values().collect(),
         ),
-        RunProviders::Fixed(_) | RunProviders::FixedChecked(..) => (None, Vec::new()),
+        RunProviders::Fixed(_) | RunProviders::FixedChecked(..) | RunProviders::Planned(_) => {
+            (None, Vec::new())
+        }
     };
     // Story 3.10 (AD-31): the reserved local links' windows, read before
     // each try, with the pinned snapshot's declared windows.
@@ -1604,13 +1608,13 @@ async fn fallback_link(
     }
     let price = crate::prices::price_at(snapshot, &place, seat_id, link, "").map_err(words)?;
     let provider: Arc<dyn LlmProvider> = match providers {
-        RunProviders::Fixed(providers) | RunProviders::FixedChecked(providers, _) => {
-            Arc::new(Deferred {
-                providers: providers.clone(),
-                model: link.clone(),
-                got: std::sync::OnceLock::new(),
-            })
-        }
+        RunProviders::Fixed(providers)
+        | RunProviders::FixedChecked(providers, _)
+        | RunProviders::Planned(providers) => Arc::new(Deferred {
+            providers: providers.clone(),
+            model: link.clone(),
+            got: std::sync::OnceLock::new(),
+        }),
         RunProviders::Wired(client, raw) => {
             let (provider, destination) = crate::providers::wired_step(
                 client,

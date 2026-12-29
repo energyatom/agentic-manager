@@ -25,6 +25,9 @@ pub enum RunStartRequest {
         workflow: String,
         key: String,
         by: Actor,
+        /// Epic org-seats-ui story 7: pressed in the app's own window, not
+        /// asked with the CLI token; audited and shown in History as so.
+        from_app: bool,
     },
 }
 

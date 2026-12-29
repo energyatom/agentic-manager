@@ -10,27 +10,32 @@
 //! provider's usage). A file part counts by its bytes until epic 12's
 //! per-type estimate (AD-31).
 
-use am_domain::{ChatRequest, Part, UntrustedContent, UntrustedData};
+use am_domain::{ChatRequest, Instruction, Part, UntrustedContent, UntrustedData};
 
 /// Bytes per counted token.
 const BYTES_PER_TOKEN: u64 = 3;
 
 /// The counted prompt tokens of `request`.
 pub fn prompt_tokens(request: &ChatRequest) -> u64 {
-    let system: usize = request.system.iter().map(|i| i.text().len()).sum();
-    let messages: usize = request
-        .messages
-        .iter()
-        .flat_map(|m| m.parts.iter())
-        .map(part_bytes)
-        .sum();
+    let messages = request.messages.iter().flat_map(|m| m.parts.iter());
+    let text = text_bytes(&request.system, messages);
     let tools: usize = request
         .tools
         .iter()
         .map(|t| t.name.len() + t.description.len() + t.input_schema_json.len())
         .sum();
-    let bytes = (system + messages + tools) as u64;
-    bytes.div_ceil(BYTES_PER_TOKEN)
+    ((text + tools) as u64).div_ceil(BYTES_PER_TOKEN)
+}
+
+/// Epic org-seats-ui story 7: [`prompt_tokens`] of a prompt no request is
+/// built from (an estimate), with no tools.
+pub(crate) fn parts_tokens(system: &[Instruction], user: &[Part]) -> u64 {
+    (text_bytes(system, user.iter()) as u64).div_ceil(BYTES_PER_TOKEN)
+}
+
+fn text_bytes<'a>(system: &[Instruction], parts: impl Iterator<Item = &'a Part>) -> usize {
+    let system: usize = system.iter().map(|i| i.text().len()).sum();
+    system + parts.map(part_bytes).sum::<usize>()
 }
 
 /// Story 3.10, review round 1, S1: what a model's server may render around

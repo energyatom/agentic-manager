@@ -181,6 +181,7 @@ impl ConfigEditor for Fake {
         }
         Ok(HistoryDto {
             entries: vec![entry("e1", "edit")],
+            starts: Vec::new(),
         })
     }
     fn outside(&self) -> Result<OutsideDto, String> {

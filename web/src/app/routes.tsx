@@ -15,7 +15,9 @@ import { HistoryPage } from "../pages/HistoryPage";
 import { HoldPage } from "../pages/HoldPage";
 import type { OpenTarget } from "../pages/OrgPage";
 import { OrgRoute } from "../pages/OrgRoute";
+import { WorkflowsPage } from "../pages/WorkflowsPage";
 import type { EditsStore } from "../sheet/edits";
+import type { Stop } from "../stop/StopEverything";
 import type { ConfigUpdateDto } from "../api/generated/ConfigUpdateDto";
 import { ConfigUpdatePage, type ConfigUpdatePageProps, type Held, type Lost } from "../update/ConfigUpdatePage";
 
@@ -57,6 +59,8 @@ export interface RouteContext {
   budgets: BudgetsDto | null;
   toCosts: boolean;
   onAtCosts(): void;
+  /** Whether Stop everything holds, and how to read that again. */
+  stop: Pick<Stop, "state" | "reread">;
 }
 
 const namesOf = (list: Array<{ id: string; name: string }>) => new Map(list.map((one) => [one.id, one.name]));
@@ -76,6 +80,24 @@ export const ROUTES: AppRoute[] = [
     path: "/",
     label: "Org",
     render: ({ org, api, bus, openSheet }) => <OrgRoute org={org} api={api} bus={bus} onOpen={openSheet} />,
+  },
+  // Epic org-seats-ui story 7: the Workflows list, with Run now and its estimate.
+  {
+    path: "/workflows",
+    label: "Workflows",
+    render: ({ api, bus, waiter, edits, outside, org, stop, navigate }) => (
+      <WorkflowsPage
+        api={api}
+        bus={bus}
+        waiter={waiter}
+        revision={`${edits.getSnapshot().revision} ${edits.getSnapshot().saves} ${outside?.files.join() ?? ""}`}
+        teams={namesOf(org.teams)}
+        seats={namesOf(org.seats)}
+        stopped={stop.state?.held === true}
+        onResumed={stop.reread}
+        navigate={navigate}
+      />
+    ),
   },
   // Story 5.5a: Models & Costs, whose first section is Accounts.
   {
@@ -156,7 +178,7 @@ export const NAV: NavEntry[] = [
   { label: "Org", glyph: "◎", path: "/" },
   { label: "Inbox", glyph: "▤" },
   { label: "Runs", glyph: "▷" },
-  { label: "Workflows", glyph: "≡" },
+  { label: "Workflows", glyph: "≡", path: "/workflows" },
   { label: "Tables", glyph: "▦" },
   { label: "Connectors", glyph: "⇄" },
   { label: "Dashboards", glyph: "◫" },
