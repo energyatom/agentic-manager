@@ -219,6 +219,13 @@ CI on 9afe205 (run 52571564913), Firefox only: the list of drag events is empty,
      expect(locator).toBeVisible() failed
 ```
 
+CI on 8f6f70d (run 52588201384): Firefox passes. WebKit drags and drops, but sends other events between the taken `dragover` and the `drop`, which the test's pattern did not allow; it now allows events between them:
+
+```
+    Expected pattern: /^dragstart .*dragover \S+ taken, drop \S+ taken/
+    Received string:  "dragstart DIV, dragenter SPAN taken, dragover SPAN taken, dragenter SPAN taken, dragenter DIV taken, dragenter SPAN taken, dragenter INPUT taken, dragenter DIV taken, dragenter SPAN taken, dragenter SECTION taken, dragenter H3 taken, drop H3 taken"
+```
+
 `npm run build` in `web/` (the browser spec `e2e/seat-access.spec.ts`)
 
 ```
@@ -233,3 +240,4 @@ e2e/seat-access.spec.ts(18,36): error TS2307: Cannot find module '../src/api/gen
 - finished 2026-12-29T16:17:25Z, source 7bb89f0aa21b
 - finished 2026-12-29T17:53:38Z, source 7bb89f0aa21b
 - finished 2026-12-29T18:15:54Z, source 7bb89f0aa21b
+- finished 2026-12-29T19:17:04Z, source 7bb89f0aa21b

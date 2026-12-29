@@ -267,7 +267,8 @@ test("a tool is dragged from the library, and a host is removed at once", async 
     // the moves after that, as by a hand's.
     await row.dragTo(target, { steps: 10 });
   }
-  expect((await drag.jsonValue()).join(", ")).toMatch(/^dragstart .*dragover \S+ taken, drop \S+ taken/);
+  // WebKit sends more dragenters between the last dragover and the drop.
+  expect((await drag.jsonValue()).join(", ")).toMatch(/^dragstart\b.*\bdragover \S+ taken\b.*\bdrop \S+ taken/);
   await expect(reviewButton(sheet, 1)).toBeVisible();
   await tools(sheet).getByRole("button", { name: "Remove site-b.example" }).click();
   await expect.poll(() => text(served)).not.toContain("site-b.example");
