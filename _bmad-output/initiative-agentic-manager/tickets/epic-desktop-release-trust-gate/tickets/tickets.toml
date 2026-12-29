@@ -21,6 +21,21 @@ after = ["10.11"]
 hitl = true
 risk = "high"
 
+# 2026-12-30 owner decision: 3 is split; 18 is the Mac app with ad-hoc signing for local use, 3 keeps Developer ID signing and notarisation and waits for the owner's Apple enrolment.
+[[entry]]
+id = 18
+type = "story"
+title = "The Mac app is built and tested for local use, with ad-hoc signing"
+description = "(Split from story 3 by the owner, 2026-12-30: there is no Apple Developer account yet.) One command builds the Apple Silicon app as a release build with ad-hoc signing, for use on the owner's own Mac only. The app links the core in-process, serves the embedded UI and needs no runtime to be installed. A short page in docs/ says how to build and open it. **Known cost, stated in the pull request and on that page:** each rebuild has a new ad-hoc signature, so macOS asks again for access to the app's Keychain entries, and the owner presses Allow again. **Not in this story:** Developer ID, notarisation, a published or shared artefact, a release job, the updater. Nothing may tell the owner to switch off Gatekeeper or any other macOS protection. Owner step: build it, open it with the owner's project and use it."
+verify = "Written first, failing: a check on the built bundle finds an ad-hoc signature (`codesign -dv` names no team), passes `codesign --verify --deep --strict`, and finds the arm64 binary and the embedded UI inside. Story 1's rule_17 tests pass against this build. No workflow publishes the bundle. The pull request and the docs page state the repeated Keychain prompt. The owner's record: the app opens the owner's project on the Org view, and Stop everything works."
+covers = ["R1"]
+after = [1]
+hitl = true
+risk = "medium"
+notes = [
+  "It waits for story 1, which waits for the end of epic 10. Building it sooner means moving story 1 forward, which is the owner's decision. Until then the owner can test the app in the browser with `agentic open`.",
+]
+
 [[entry]]
 id = 2
 type = "story"
@@ -42,6 +57,9 @@ covers = ["R13", "R2", "R9"]
 after = [2, "12.18"]
 hitl = false
 risk = "high"
+notes = [
+  "(2026-12-30) `spctl --assess` and the check of the notarised bundle need Developer ID signing, which story 3 brings and which waits for the owner's Apple enrolment. This story runs its other checks on an ad-hoc bundle; story 3 runs those two.",
+]
 
 [[entry]]
 id = 3
@@ -50,9 +68,14 @@ title = "Signed and notarised macOS installer"
 description = "Gate first (owner, 2026-11-19; the deferred stack-spike criterion 8): before any other work in this story, with the owner's Developer ID certificate and notarisation credentials (an app-specific password or App Store Connect API key) in CI secrets, a signed and notarised Tauri build that links the core in-process launches on a clean Mac (or a fresh macOS user account) and serves the UI, and the result is added to docs/spike-report.md as criterion 8's verdict; if it fails, the story stops and Sofia replans the release lane. Then: the release job builds the Apple Silicon app and installer, signs it with Developer ID from CI secrets, enables the hardened runtime, notarises and staples it, and publishes it to a draft GitHub Release; first run needs no runtime. Owner steps: install it on a clean Mac, time install to first run and to the first successful run (a Blank department seat, or the Company A sample's flow F1), and record both; the first successful run uses a local model server and no keys, with a web search step answered by Local search (RULE-20, 2026-11-18)."
 verify = "docs/spike-report.md records criterion 8 as pass from the owner's clean-Mac run of the signed and notarised build before the installer work merges; `spctl --assess` and `stapler validate` pass on the published artefact in CI; the owner's clean-Mac record shows first run under 5 minutes and the first successful run within 15 minutes of install, with no Gatekeeper warning."
 covers = ["R2"]
-after = [2, 16]
+after = [2, 16, 18]
 hitl = true
 risk = "high"
+unknown = "When is the owner enrolled in the Apple Developer Program? (Owner, 2026-12-30, relayed by the manager: not yet, enrolment in early February 2027. This story waits for it; DR-005 stays open.)"
+notes = [
+  "Split by the owner on 2026-12-30: story 18 builds and tests the Mac app with ad-hoc signing for local use. This story keeps the Developer ID signing and the notarisation.",
+  "Story 16 builds before this one, but its verify line needs a notarised bundle (`spctl --assess`, and the entitlements 'in the notarised bundle'). Those two checks can only pass once this story signs. So story 16 runs its other checks on an ad-hoc bundle, and this story runs those two before it is done.",
+]
 
 [[entry]]
 id = 4
@@ -173,7 +196,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, CI and the release workflow on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 16, 17]
+after = [1, 18, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 16, 17]
 hitl = false
 risk = "low"
 
