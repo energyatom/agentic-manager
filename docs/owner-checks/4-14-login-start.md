@@ -377,3 +377,21 @@ rm -f ~/bin/agentic ~/bin/agentic-extract && rm -rf ~/cargo-target/owner-4-14
 The service log stays in the project's runtime folder
 (`<runtime folder>/logs/service.log`) with the other logs; delete it with
 `rm "$SVC_LOG"` if you want it gone.
+
+## Result: passed, around 2026-12-20
+
+Reported by the owner on 2026-12-29 and relayed by the manager; the day is
+the owner's estimate.
+
+- **After logging out and back in (steps 10 and 11):** the service was running
+  again with a new pid (8705).
+- **Held (step 11b):** the project was held, so the login start confirmed
+  nothing by itself.
+- **`agentic open` (steps 8 and 11):** the browser opened signed in.
+- **Second open within 10 s (step 9):** refused.
+- **The plist (step 5):** no secrets in it.
+- **Uninstall (step 15):** clean.
+
+The report does not mention steps 12 (Stop everything under the service), 13
+(a loose app data folder) and 14 (a cloud-only file, optional), so nothing is
+recorded for them here.
