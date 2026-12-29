@@ -7,8 +7,16 @@
 //! and consumed by any presentation of its value, whatever the other
 //! checks then say: the session, that socket still open, the exact
 //! request (item, decision, amount) and two minutes on the server clock.
+//!
+//! Story 5.44 (AD-15, DR-527): a write that widens needs the person's
+//! [`WideningConsent`], and in am-server only taking its token gives one
+//! (`cargo xtask check-deps` allows no other file here to build it). The
+//! token is issued for the widening list the person is shown, which is held
+//! with it: [`Registry::take_widening`] gives the consent to that list, or
+//! nothing.
 
 use am_api::{ConfirmIssuedDto, ConfirmTokenDto, FRAME_CONFIRM_TOKEN};
+use am_domain::widening::{Widening, WideningConsent};
 use jiff::{SignedDuration, Timestamp};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -35,6 +43,9 @@ struct Pending {
     item_id: String,
     decision: String,
     amount: i64,
+    /// The widenings shown with it; `None` for a request whose token is a
+    /// plain yes and gives no consent.
+    widenings: Option<Vec<Widening>>,
     issued_at: Timestamp,
 }
 
@@ -83,8 +94,30 @@ impl Registry {
 
     /// Issues a token for `req` on the session's latest live socket at
     /// `now`: what the first call answers, or `None` when the session has
-    /// no live socket (nothing is held then).
+    /// no live socket (nothing is held then). The token is a plain yes: it
+    /// never gives a consent to widen.
     pub(crate) fn issue(&mut self, req: &Request<'_>, now: Timestamp) -> Option<ConfirmIssuedDto> {
+        self.issue_with(req, None, now)
+    }
+
+    /// [`Registry::issue`] for a write that needs a consent to widen: the
+    /// token is bound to `widenings` too, the list the person is shown (it
+    /// may be empty), and only [`Registry::take_widening`] takes it.
+    pub(crate) fn issue_widening(
+        &mut self,
+        req: &Request<'_>,
+        widenings: &[Widening],
+        now: Timestamp,
+    ) -> Option<ConfirmIssuedDto> {
+        self.issue_with(req, Some(widenings), now)
+    }
+
+    fn issue_with(
+        &mut self,
+        req: &Request<'_>,
+        widenings: Option<&[Widening]>,
+        now: Timestamp,
+    ) -> Option<ConfirmIssuedDto> {
         self.pending
             .retain(|p| now.duration_since(p.issued_at) <= TOKEN_TTL);
         let expires_at = now.checked_add(TOKEN_TTL).ok()?;
@@ -125,6 +158,7 @@ impl Registry {
                 item_id: req.item_id.to_string(),
                 decision: req.decision.to_string(),
                 amount: req.amount,
+                widenings: widenings.map(<[Widening]>::to_vec),
                 issued_at: now,
             });
             return Some(ConfirmIssuedDto {
@@ -142,20 +176,46 @@ impl Registry {
     /// Takes the token `presented` for `req` at `now`: consumed when its
     /// value matches one held, then `true` only when it was issued to this
     /// session, on a socket still open, for this exact request, within two
-    /// minutes.
+    /// minutes, by [`Registry::issue`].
     pub(crate) fn take(&mut self, presented: &str, req: &Request<'_>, now: Timestamp) -> bool {
-        let Some(at) = self.pending.iter().position(|p| ct_eq(&p.token, presented)) else {
-            return false;
-        };
+        self.consume(presented, req, now)
+            .is_some_and(|p| p.widenings.is_none())
+    }
+
+    /// Takes the token `presented` as [`Registry::take`] does, for a request
+    /// that now widens `widenings`. The person's consent, to the list the
+    /// token was issued for, or `None` when any check fails, that list is
+    /// not `widenings` (order included), or the token is a plain yes. The one
+    /// place am-server makes a consent (check-deps).
+    pub(crate) fn take_widening(
+        &mut self,
+        presented: &str,
+        req: &Request<'_>,
+        widenings: &[Widening],
+        now: Timestamp,
+    ) -> Option<WideningConsent> {
+        let shown = self.consume(presented, req, now)?.widenings?;
+        (shown == widenings).then(|| WideningConsent::listed(&shown))
+    }
+
+    /// Removes the token `presented`, if one is held, then gives it back only
+    /// when it was issued to this session, on a socket still open, for this
+    /// exact request, within two minutes.
+    fn consume(&mut self, presented: &str, req: &Request<'_>, now: Timestamp) -> Option<Pending> {
+        let at = self
+            .pending
+            .iter()
+            .position(|p| ct_eq(&p.token, presented))?;
         let p = self.pending.remove(at);
         let age = now.duration_since(p.issued_at);
-        ct_eq(&p.sid, req.sid)
+        let good = ct_eq(&p.sid, req.sid)
             && self.live(p.conn)
             && p.item_id == req.item_id
             && p.decision == req.decision
             && p.amount == req.amount
             && age >= SignedDuration::ZERO
-            && age <= TOKEN_TTL
+            && age <= TOKEN_TTL;
+        good.then_some(p)
     }
 
     /// Consumes the token `presented`, if one is held (a token sent where

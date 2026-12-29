@@ -884,6 +884,12 @@ path = "tests/trust/rule_11_budget_tries.rs"
 name = "rule_11_budget_status"
 path = "tests/trust/rule_11_budget_status.rs"
 
+# Epic org-seats-ui story 9: a seat's lower cap for runs nobody started by
+# hand, and a seat whose budget stops instead of asking.
+[[test]]
+name = "rule_11_seat_breach_stops"
+path = "tests/trust/rule_11_seat_breach_stops.rs"
+
 # Epic 4 story 3: Budget asks and schedule resume, by you only
 # (tests/trust/support/budget_ask.rs, confirm.rs and owner_child.rs).
 [[test]]

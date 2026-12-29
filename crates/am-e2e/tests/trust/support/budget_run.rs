@@ -94,6 +94,7 @@ pub fn no_seat_caps(workflows: &[&str]) -> SeatCaps {
         per_week: None,
         per_month: None,
         workflows: workflows.iter().map(|w| w.to_string()).collect(),
+        ..SeatCaps::default()
     }
 }
 

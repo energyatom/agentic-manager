@@ -18,7 +18,7 @@
 //!    of a workflow outside the import that runs what it brings (the
 //!    plan's `outside_paused`, named in the words and the diff);
 //! 3. the config writer writes every file as one checked batch, as the
-//!    person, with the consent the route minted;
+//!    person, with the consent that taking the confirm token gave;
 //! 4. each seed file is copied into `knowledge/<folder>/<file>` (never the
 //!    project folder), read back and its sha256 checked;
 //! 5. the application is recorded in the store, as the person.

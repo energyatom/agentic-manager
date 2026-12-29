@@ -935,6 +935,8 @@ impl Cx<'_> {
             per_run,
             per_week,
             per_month,
+            scheduled_per_run,
+            on_breach,
         } = new;
         // A seat that had a budget and has none now has no cap.
         let had = b.is_some_and(|s| s.budget.is_some());
@@ -942,9 +944,27 @@ impl Cx<'_> {
             ("per_run", old.per_run, per_run),
             ("per_week", old.per_week, per_week),
             ("per_month", old.per_month, per_month),
+            (
+                "scheduled_per_run",
+                old.scheduled_per_run,
+                scheduled_per_run,
+            ),
         ] {
             let n = if had && budget.is_none() { None } else { n };
             self.cap(&f, id, &format!("budget {what}"), o, n);
+        }
+        // A seat that stopped at its cap asks again: its cap can be raised
+        // once more from the Inbox (story 5.9).
+        if old.on_breach == OnBreach::Stop && on_breach == OnBreach::Ask {
+            self.push(
+                WideningKind::CapRaised,
+                &f,
+                id,
+                "budget on_breach",
+                format!(
+                    "Has seat {id} ask you when it reaches its budget, where it stopped before."
+                ),
+            );
         }
         // Capabilities.
         for (cap, setting) in capabilities {
@@ -965,8 +985,13 @@ impl Cx<'_> {
                 );
             }
             let old_provider = old.map(|o| self.renamed(&o.provider));
+            // An Account chosen; for search also the way back to the built-in
+            // provider, since any change of where a seat's search words go
+            // is confirmed (owner, 2026-12-29).
+            let builtin = provider == am_domain::capability::BUILTIN_PROVIDER;
+            let back = *cap == am_domain::capability::Capability::WebSearch && was_on;
             if *on
-                && provider != am_domain::capability::BUILTIN_PROVIDER
+                && (!builtin || back)
                 && old_provider.as_deref() != Some(provider.as_str())
                 && !shipped
             {
@@ -975,7 +1000,7 @@ impl Cx<'_> {
                     &f,
                     id,
                     provider,
-                    format!("Has seat {id}'s {name} use the Account {provider}."),
+                    format!("Has seat {id}'s {name} use {}.", provider_words(provider)),
                 );
             }
         }
@@ -1215,7 +1240,21 @@ impl Cx<'_> {
             iterations,
             tool_calls,
             wall_clock,
+            max_records,
         } = *limits;
+        if raised(
+            old_limits.max_records.map(i64::from),
+            max_records.map(i64::from),
+        ) {
+            let name = what("limits max_records");
+            let word = |n: Option<u32>| n.map_or("no cap".to_string(), |n| n.to_string());
+            let sentence = format!(
+                "Raises {wf}'s {name} from {} to {}.",
+                word(old_limits.max_records),
+                word(max_records)
+            );
+            self.push(WideningKind::CapRaised, f, wf, &name, sentence);
+        }
         self.count(
             f,
             wf,

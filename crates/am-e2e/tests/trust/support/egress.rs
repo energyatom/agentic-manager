@@ -333,6 +333,7 @@ pub struct ScriptedTransport {
     replies: Mutex<HashMap<String, Reply>>,
     hops: Mutex<Vec<SeenHop>>,
     held: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    arrivals: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
 }
 
 impl ScriptedTransport {
@@ -345,6 +346,19 @@ impl ScriptedTransport {
     pub fn hold(&self, url: &str) -> Arc<tokio::sync::Notify> {
         let gate = Arc::new(tokio::sync::Notify::new());
         self.held.lock().unwrap().insert(url.into(), gate.clone());
+        gate
+    }
+
+    /// What this gives is notified once the next hop to `url` is sent
+    /// (story 5.45): `notified().await` on it waits for the request itself,
+    /// not for a time (a hop sent before the wait is not lost: the notice
+    /// is kept).
+    pub fn arrival(&self, url: &str) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        self.arrivals
+            .lock()
+            .unwrap()
+            .insert(url.into(), gate.clone());
         gate
     }
 
@@ -381,6 +395,9 @@ impl Transport for ScriptedTransport {
             body: hop.body.clone(),
         };
         self.hops.lock().unwrap().push(seen);
+        if let Some(arrived) = self.arrivals.lock().unwrap().remove(&hop.url) {
+            arrived.notify_one();
+        }
         let reply = self
             .replies
             .lock()

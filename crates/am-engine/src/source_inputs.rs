@@ -93,6 +93,17 @@ pub(crate) fn read(
                 let after = reader.source_cursor(workflow, &step.key, source)?;
                 out.extend(reader.records_after(source, after)?);
             }
+            // Story 5.9 (DR-361): the oldest of them over every Source, so
+            // a busy Source never starves another; the cursors stop at the
+            // last one read, and the next run goes on from there.
+            if let Some(max) = sources.max_records.map(|m| m as usize)
+                && out.len() > max
+            {
+                let mut seqs: Vec<i64> = out.iter().map(|r| r.seq).collect();
+                seqs.sort_unstable();
+                seqs.truncate(max);
+                out.retain(|r| seqs.binary_search(&r.seq).is_ok());
+            }
             out
         }
     };

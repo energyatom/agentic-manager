@@ -84,6 +84,7 @@ fn declared() -> Budgets {
                 per_week: Some(3_000_000),
                 per_month: None,
                 workflows: vec!["relay".into(), "capped".into()],
+                ..Default::default()
             },
         )]),
         chain: None,

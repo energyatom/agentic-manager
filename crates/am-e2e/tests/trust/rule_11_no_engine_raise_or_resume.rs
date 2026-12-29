@@ -88,6 +88,8 @@ fn write_commands() -> Vec<String> {
 /// Story 4.7 adds `Load` (a Local Repository load: `Begin` by its caller,
 /// every other step System-only; it raises a Failure item and a cleanup
 /// notice, never resumes a schedule or raises a cap).
+/// Story 5.9 adds `StopAtBudget` (System; ends an attempt whose seat stops
+/// at its own cap, raises no Budget ask and no cap).
 const KNOWN: &[&str] = &[
     "Load",
     "CreateRun",
@@ -96,6 +98,7 @@ const KNOWN: &[&str] = &[
     "ReserveCall",
     "PauseForBudget",
     "StopAtBudgetAgain",
+    "StopAtBudget",
     "ReserveAssistantCall",
     "SettleAssistantCall",
     "SettleCall",

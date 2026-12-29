@@ -28,10 +28,14 @@ mod resume_rig;
 #[path = "support/proposal.rs"]
 mod proposal;
 
+use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
-use am_engine::run::{Limits, RunPlan, run_plan};
+use am_engine::run::{CommitProbe, Limits, RunPlan, run_plan, run_plan_probed};
 use am_store::{Reader, Store, ToolCallRow};
 use proposal::*;
 use support::*;
@@ -113,26 +117,59 @@ async fn a_fail_point_after_the_insert_rolls_back_proposal_item_and_finish() {
     assert_eq!(calls[0].status, "failed", "the engine finished it failed");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// Story 5.45 (DR-536): the step's deadline is tokio's clock, paused here, so
+/// it passes only when the test moves it: in the engine's commit probe, right
+/// after the call is journaled `issued` and before its raise (which waits
+/// 1.5 s on the writer) starts; never earlier, however busy the machine is.
+/// The run never idles, so the paused clock does not move by itself.
+#[tokio::test(start_paused = true)]
 async fn a_deadline_during_the_raise_leaves_both_or_neither() {
     let p = project();
     am_store::testing::delay_proposal_raise(Some(Duration::from_millis(1500)));
     let llm = proposer(&[propose_args(&[])]);
     let mut a = proposing(step("a", llm));
+    let wall_clock = Duration::from_secs(600);
     a.limits = Limits {
-        wall_clock: Duration::from_millis(700),
+        wall_clock,
         ..a.limits
     };
-    let outcome = run_plan(
+    let started = tokio::time::Instant::now();
+    let moved = Arc::new(AtomicBool::new(false));
+    let probe: CommitProbe = {
+        let (db, moved) = (p.db.clone(), moved.clone());
+        Arc::new(move |_commits: u64| {
+            // Called right after each journal commit of the drive. The
+            // first one that leaves the call `issued` is the moment: the
+            // raise has not started, and the clock passes the cap now.
+            if !moved.load(Ordering::SeqCst) && issued(&Reader::open(&db).unwrap()) {
+                moved.store(true, Ordering::SeqCst);
+                let _ = std::pin::pin!(tokio::time::advance(wall_clock + Duration::from_secs(1)))
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()));
+            }
+        })
+    };
+    let one_step = plan(vec![a]);
+    let outcome = run_plan_probed(
         &p.store,
         owner(),
         "manual",
-        &plan(vec![a]),
+        &one_step,
         CancellationToken::new(),
+        None,
+        probe,
     )
     .await
     .expect("the run is journaled");
     am_store::testing::delay_proposal_raise(None);
+    assert!(
+        moved.load(Ordering::SeqCst),
+        "the call was journaled issued"
+    );
+    assert!(
+        started.elapsed() > wall_clock,
+        "the deadline passed before the raise was committed"
+    );
     let (made, calls) = assert_together(&p.db, &outcome.run_id);
     assert_eq!(calls.len(), 1, "{calls:#?}");
     // The raise is never raced: it committed whole, with its call.

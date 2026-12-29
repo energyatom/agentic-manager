@@ -210,8 +210,9 @@ const ALIASED_TYPES: [&str; 4] = [
 
 /// Story 4.17 (AD-15, DR-375): the person's confirmation of a widening
 /// write, and where shipped code may build one: `listed` only in its own
-/// module and the API's Proposal routes (after the confirm token bound to
-/// the list is taken); `typed_account_ids` only there and in the CLI
+/// module and in am-server's confirm registry, whose take of the token
+/// bound to the list gives the consent (story 5.44, DR-527: no route file
+/// builds one); `typed_account_ids` only in its own module and in the CLI
 /// Account commands (after the typed id).
 const CONSENT_TYPE: &str = "WideningConsent";
 const CONSENT_SITES: [(&str, &[&str]); 2] = [
@@ -219,11 +220,7 @@ const CONSENT_SITES: [(&str, &[&str]); 2] = [
         "listed",
         &[
             "crates/am-domain/src/widening.rs",
-            "crates/am-server/src/proposal.rs",
-            // Story 4.11b: the import apply route, after its confirm token.
-            "crates/am-server/src/import.rs",
-            // Story 5.4: the seat's model route, after its confirm token.
-            "crates/am-server/src/models.rs",
+            "crates/am-server/src/confirm.rs",
         ],
     ),
     (
@@ -1044,7 +1041,7 @@ fn consent_findings(name: &str, code: &str) -> Vec<String> {
         .into_iter()
         .map(|(line, ctor)| {
             format!(
-                "{name}:{line}: builds a WideningConsent with {ctor}; the person's confirmation of a widening write is made only where it is taken: `listed` by the API's Proposal routes after the confirm token bound to that list is taken, `typed_account_ids` by the CLI Account commands after the typed id (AD-15, DR-375)"
+                "{name}:{line}: builds a WideningConsent with {ctor}; the person's confirmation of a widening write is made only where it is taken: `listed` by am-server's confirm registry when the confirm token bound to that list is taken (a route takes it with `take_widening`), `typed_account_ids` by the CLI Account commands after the typed id (AD-15, DR-375)"
             )
         })
         .collect()

@@ -281,6 +281,34 @@ fn a_capability_provider_account_chosen_is_widening() {
     has(&ws, "capability_provider", "alpha");
 }
 
+/// Owner, 2026-12-29: any change of the provider a seat searches with is
+/// confirmed, back to the built-in one too: the words go somewhere new.
+/// Taking the capability away stays a plain edit.
+#[test]
+fn a_seats_search_moved_back_to_the_built_in_provider_is_widening() {
+    let p = copy_of("valid");
+    let r = p.path();
+    let search = |on: bool, provider: &str| {
+        vec![set(
+            &["capabilities", "web_search"],
+            json!({"on": on, "provider": provider}),
+        )]
+    };
+    text_edit(
+        r,
+        ALPHA,
+        "  web_search:\n    on: true\n    provider: builtin\n",
+        "  web_search:\n    on: true\n    provider: search-account\n",
+    );
+    let ws = found(r, ALPHA, search(true, "builtin"));
+    has(&ws, "capability_provider", "alpha");
+    assert!(kinds(&ws).iter().any(|k| k.2 == "builtin"), "{ws:?}");
+    none(&found(r, ALPHA, search(true, "search-account")));
+    let mut off = search(false, "builtin");
+    off.push(set(&["tools"], json!(["table_read", "notes/list_notes"])));
+    none(&found(r, ALPHA, off));
+}
+
 #[test]
 fn a_host_its_patterns_do_not_cover_is_widening_and_a_covered_one_is_not() {
     let p = copy_of("valid");

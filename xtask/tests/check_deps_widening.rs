@@ -1,9 +1,9 @@
 //! Story 4.17 (AD-15; DR-375; part a), T7: `cargo xtask check-deps` allows
 //! the two constructors of a `WideningConsent` only where the person's
 //! confirmation is taken: `WideningConsent::listed` in am-domain's own
-//! module and the API's Proposal routes (`crates/am-server/src/proposal.rs`)
-//! and model routes (`crates/am-server/src/models.rs`, story 5.4), each right
-//! after the confirm token is taken, and
+//! module and am-server's confirm registry
+//! (`crates/am-server/src/confirm.rs`), whose take of the confirm token gives
+//! the consent (story 5.44, DR-527: no route file builds one), and
 //! `WideningConsent::typed_account_ids` in am-domain and the CLI Account
 //! commands (`crates/am-app/src/accounts.rs`, `crates/am-app/src/accounts/`,
 //! after the typed id). A call anywhere else in shipped code fails, naming
@@ -36,12 +36,8 @@ fn allowed() -> Vec<(&'static str, &'static str)> {
             "impl WideningConsent {\n    pub fn listed(shown: &[Widening]) -> Self { todo!() }\n    pub fn typed_account_ids(ids: Vec<String>) -> Self { todo!() }\n}\n",
         ),
         (
-            "crates/am-server/src/proposal.rs",
-            "fn after_token(w: &[Widening]) -> WideningConsent {\n    WideningConsent::listed(w)\n}\n",
-        ),
-        (
-            "crates/am-server/src/models.rs",
-            "fn after_token(w: &[Widening]) -> WideningConsent {\n    WideningConsent::listed(w)\n}\n",
+            "crates/am-server/src/confirm.rs",
+            "fn taken(w: &[Widening]) -> WideningConsent {\n    WideningConsent::listed(w)\n}\n",
         ),
         (
             "crates/am-app/src/accounts.rs",
@@ -53,7 +49,7 @@ fn allowed() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "crates/am-app/src/proposal_apply.rs",
-            "// The applier takes the consent the route made; it never builds one.\nconst WHY: &str = \"no WideningConsent::listed( here\";\nfn apply(c: &WideningConsent) {}\n",
+            "// The applier takes the consent it is handed; it never builds one.\nconst WHY: &str = \"no WideningConsent::listed( here\";\nfn apply(c: &WideningConsent) {}\n",
         ),
         (
             "crates/am-e2e/tests/trust/widening_paths.rs",
@@ -79,6 +75,28 @@ fn the_allowed_sites_pass() {
     let tmp = tree(&[]);
     let out = deps_at(tmp.path());
     assert!(out.status.success(), "{}", stderr(&out));
+}
+
+/// Story 5.44 (DR-527): the token's take gives the consent, so a route that
+/// builds one itself, as these four did, is a finding.
+#[test]
+fn a_consent_built_in_a_route_is_a_finding() {
+    let mut missed = Vec::new();
+    for route in ["proposal", "import", "models", "seat_access"] {
+        let file = format!("crates/am-server/src/{route}.rs");
+        let tmp = tree(&[(
+            &file,
+            "fn after_token(w: &[Widening]) -> WideningConsent {\n    WideningConsent::listed(w)\n}\n",
+        )]);
+        let out = deps_at(tmp.path());
+        let err = stderr(&out);
+        let named =
+            err.contains(&format!("{file}:2:")) && err.contains("listed") && err.contains("AD-15");
+        if out.status.success() || !named {
+            missed.push(file);
+        }
+    }
+    assert!(missed.is_empty(), "no finding for {missed:?}");
 }
 
 #[test]
@@ -129,6 +147,13 @@ fn a_consent_built_elsewhere_is_a_finding() {
         (
             "the model desk (story 5.4)",
             "crates/am-app/src/model_desk.rs",
+            "fn sneak(w: &[Widening]) {\n    let _ = WideningConsent::listed(w);\n}\n",
+            "listed",
+            2,
+        ),
+        (
+            "the access desk (story 5.9)",
+            "crates/am-app/src/access_desk.rs",
             "fn sneak(w: &[Widening]) {\n    let _ = WideningConsent::listed(w);\n}\n",
             "listed",
             2,

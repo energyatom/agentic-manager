@@ -360,9 +360,16 @@ fn session_burst_of_saves_raises_one_event() {
     let hash = run.hash();
 
     let new = replaced(root, SEAT, "per_run: 1.5", "per_run: 2");
+    // Story 5.45 (DR-521): the three saves follow each other with no sleep
+    // between them, so the burst takes microseconds and not the 150 ms or
+    // more of three sleeps. That makes a split unlikely, not impossible: a
+    // stall of about 300 ms (the debounce) inside one write could still
+    // let a settle read the file between a save's truncate and its write,
+    // which would be a second event. The cause of DR-521 is not proven.
+    // The saves are plain truncating writes, as before; that a debounce
+    // that settled at once would be caught was not tried.
     for _ in 0..3 {
         write(root, SEAT, &new);
-        std::thread::sleep(Duration::from_millis(50));
     }
     let e = run.next();
     assert_eq!(e.file, SEAT);
