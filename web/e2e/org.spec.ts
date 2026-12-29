@@ -172,22 +172,32 @@ test.describe("Company A", () => {
       steps: Array<{ id: string; seat?: string }>;
     };
     const step = flow.steps.find((s) => s.seat === "d2-head")!;
+    // A slow page: the org read answers 1.2 s late.
+    await page.route("**/api/v1/org", async (route) => {
+      await new Promise((done) => setTimeout(done, 1200));
+      await route.continue();
+    });
+    // The page keeps nothing of a frame it was not listening for, so the stand-in does
+    // not send on a timer: the test sends the frame once the org chart is open, and again
+    // until the seat says so (the same standing again changes nothing in the page).
+    let socket: { send(data: string): void } | undefined;
     await page.routeWebSocket(/\/api\/v1\/events/, (ws) => {
       ws.onMessage(() => undefined);
-      setTimeout(() => {
-        ws.send(
-          JSON.stringify({
-            seq: 1,
-            kind: "step.updated",
-            data: { id: "step-1", runId: "run-1", stepKey: step.id, seq: 1, status: "running" },
-          }),
-        );
-      }, 500);
+      socket = ws;
+    });
+    const frame = JSON.stringify({
+      seq: 1,
+      kind: "step.updated",
+      data: { id: "step-1", runId: "run-1", stepKey: step.id, seq: 1, status: "running" },
     });
     await openOrg(page, served.origin, served.pairingCode);
     await page.getByTestId("toggle-d2").click();
     const seat = treeItem(page, /^D2-Head,/);
-    await expect(seat).toHaveAccessibleName(/, Working…, /);
+    await expect(async () => {
+      expect(socket, "the page opened its events socket").toBeDefined();
+      socket!.send(frame);
+      await expect(seat).toHaveAccessibleName(/, Working…, /, { timeout: 500 });
+    }).toPass({ timeout: 10_000 });
     const dot = page.locator('[data-card-id="seat:d2-head"]').getByTestId("status-dot");
     await expect(dot).toHaveClass(/status-running/);
     const pulse = await dot.evaluate((el) => {
