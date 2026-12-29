@@ -254,7 +254,7 @@ async fn app_main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts list|test|probe|chips | agentic accounts change <id> --new-key | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic sources load <id> | agentic export <team> --out <path> | agentic import <folder|file.zip> | agentic doctor --sandbox | agentic service install|uninstall|status | agentic open [--item <id>] | agentic projects forget [--project <id|path>] | agentic spike c3|c7",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts list|test|probe|chips | agentic accounts change <id> --new-key | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic sources list|test <id>|load <id>|status <id> | agentic export <team> --out <path> | agentic import <folder|file.zip> | agentic doctor --sandbox | agentic service install|uninstall|status | agentic open [--item <id>] | agentic projects forget [--project <id|path>] | agentic spike c3|c7",
             );
             std::process::exit(2);
         }
@@ -631,10 +631,10 @@ fn schedules(args: &[String]) -> i32 {
     am_app::cli::schedules_with(args, ctx, &mut std::io::stdout(), &mut std::io::stderr())
 }
 
-/// `agentic sources load <id>` (story 4.7): the owner's load. The extract
-/// helper's sandbox self-test runs first (AD-13); when it fails, the load
-/// still runs and refuses each file that needs parsing in the Doctor's
-/// words.
+/// `agentic sources` (stories 4.7 and 12.1). Before the owner's load, or a
+/// test of one, the extract helper's sandbox self-test runs (AD-13); when it
+/// fails, a drop folder's load still runs and refuses each file that needs
+/// parsing in the Doctor's words, and no web page is asked for.
 async fn sources(args: &[String]) -> i32 {
     let am_app::cli::OwnerSide {
         places,
@@ -644,15 +644,11 @@ async fn sources(args: &[String]) -> i32 {
         Ok(owner) => owner,
         Err(code) => return code,
     };
-    // The self-test starts a process: only for a load the terminal allows.
-    let extract = if args.first().map(String::as_str) == Some("load") && terminal.interactive() {
-        match std::env::current_exe() {
-            Ok(exe) => am_app::extract::isolated_command(&exe, &places.app_data).await,
-            Err(e) => Err(format!(
-                "{} (cannot find the running agentic binary: {e})",
-                am_app::extract::PAUSED
-            )),
-        }
+    // The self-test starts a process: only for a load, or a test of one,
+    // the terminal allows.
+    let parses = matches!(args.first().map(String::as_str), Some("load" | "test"));
+    let extract = if parses && terminal.interactive() {
+        am_app::web_sources::isolated(&places).await
     } else {
         Err(am_app::extract::PAUSED.to_string())
     };
@@ -661,6 +657,7 @@ async fn sources(args: &[String]) -> i32 {
         identity,
         terminal,
         extract,
+        egress: run_egress(),
     };
     am_app::sources::sources(args, ctx, &mut std::io::stdout(), &mut std::io::stderr()).await
 }

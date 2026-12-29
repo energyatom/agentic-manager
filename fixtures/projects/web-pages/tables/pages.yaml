@@ -1,0 +1,13 @@
+schema_version: 2
+name: Pages
+team: core
+description: One row per page read.
+key: address
+columns:
+  - id: address
+    type: url
+    required: true
+  - id: title
+    type: text
+  - id: body
+    type: text

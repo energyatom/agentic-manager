@@ -1,0 +1,15 @@
+schema_version: 2
+name: One listing page
+type: http-reader
+owner_seat: keeper
+scope:
+  url: https://docs.example.org/list
+output:
+  table: entries
+  key: ref
+  mapping:
+    ref: Ref
+    title: Title
+    amount: Amount
+    link: Title
+terms_checked: 2026-12-01

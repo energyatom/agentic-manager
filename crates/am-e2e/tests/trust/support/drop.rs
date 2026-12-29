@@ -58,6 +58,21 @@ pub fn child() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_extract_child"))
 }
 
+/// An egress client that refuses every request: a drop folder's load makes
+/// none (story 12.1).
+pub fn no_network() -> am_app::cli::RunEgress {
+    struct Refuses;
+    impl am_domain::EgressClient for Refuses {
+        fn send(
+            &self,
+            request: am_domain::HttpRequest,
+        ) -> am_domain::BoxFuture<Result<am_domain::HttpResponse, am_domain::EgressError>> {
+            panic!("a request left this test: {}", request.url)
+        }
+    }
+    Arc::new(|_directory, _secrets, _audit| Arc::new(Refuses) as Arc<dyn am_domain::EgressClient>)
+}
+
 /// The test's isolated command: the extract child, tied to the file at
 /// `helper` (its own folder is the one `checked_for` keeps a load out of).
 pub fn isolated(helper: &Path) -> IsolatedCommand {
@@ -88,10 +103,21 @@ impl Env {
     /// The fixture project with its home at `home` (inside `dir`), and the
     /// load's extract helper `helper`.
     pub fn with_home(dir: tempfile::TempDir, home: PathBuf, helper: PathBuf) -> Env {
+        Env::of_project("drop-folder", dir, home, helper)
+    }
+
+    /// Story 12.1: another fixture project, its first load confirmed.
+    pub fn confirmed_project(project: &str) -> Env {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        Env::of_project(project, dir, home, child()).confirm_first_load()
+    }
+
+    fn of_project(project: &str, dir: tempfile::TempDir, home: PathBuf, helper: PathBuf) -> Env {
         std::fs::create_dir_all(&home).unwrap();
         let places = Places::under(&home.join("Library/Application Support"), &home);
-        let root = dir.path().join("projects").join("drop-folder");
-        am_testkit::copy_tree(&am_testkit::fixture("projects/drop-folder"), &root);
+        let root = dir.path().join("projects").join(project);
+        am_testkit::copy_tree(&am_testkit::fixture(&format!("projects/{project}")), &root);
         let root = root.canonicalize().unwrap();
         let opened = open(&places, &root);
         let layout = opened.layout.clone();
@@ -187,17 +213,28 @@ impl Env {
         extract: Result<IsolatedCommand, String>,
         term: FakeTerminal,
     ) -> Ran {
-        let argv: Vec<String> = vec![
-            "load".into(),
-            source.into(),
-            "--project".into(),
-            self.root.to_string_lossy().into_owned(),
-        ];
+        self.sources(&["load", source], extract, term, no_network())
+            .await
+    }
+
+    /// `agentic sources <args> --project <root>`, in process, its requests
+    /// made by `egress` (story 12.1).
+    pub async fn sources(
+        &self,
+        args: &[&str],
+        extract: Result<IsolatedCommand, String>,
+        term: FakeTerminal,
+        egress: am_app::cli::RunEgress,
+    ) -> Ran {
+        let mut argv: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        argv.push("--project".into());
+        argv.push(self.root.to_string_lossy().into_owned());
         let ctx = am_app::sources::SourcesContext {
             places: self.places.clone(),
             identity: Arc::new(FakeProjectIdentity::new(HOST)),
             terminal: Box::new(term),
             extract,
+            egress,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = am_app::sources::sources(&argv, ctx, &mut out, &mut err).await;

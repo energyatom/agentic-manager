@@ -58,7 +58,9 @@
 //! - since story 4.21, the store's import row command, `apply_row_import`,
 //!   stands in shipped code only there and in golden-local's test-row
 //!   seeding ([`IMPORT_SITE`], AD-21's named Import call site), and its
-//!   type `RowImport` is never renamed.
+//!   type `RowImport` is never renamed;
+//! - since story 12.1, the write of a loaded page's rows ([`PAGE_WRITE`])
+//!   stands in shipped code only there and in [`PAGE_WRITE_SITE`].
 //!
 //! Story 3.6, the ToolGate slice (AD-10 and AD-21 as amended 2026-11-24;
 //! owner conditions Q1, Q4 and b; matrix rows 33, 37 and 43), over whole
@@ -324,6 +326,12 @@ const ROW_COMMAND: &str = "apply_row_write";
 const IMPORT_COMMAND: &str = "apply_row_import";
 const IMPORT_SITE: &str = "crates/am-app/src/golden_local.rs";
 const IMPORT_TYPES: [&str; 1] = ["RowImport"];
+
+/// Story 12.1 (AD-21's Import write path of a loaded page): the store's
+/// command that writes a page's rows and its argument type, and the one
+/// shipped file outside [`ROW_HOME`] that names them (the load run).
+const PAGE_WRITE: [&str; 2] = ["CommitPage", "NewLoadPage"];
+const PAGE_WRITE_SITE: &str = "crates/am-engine/src/web_load.rs";
 /// Story 4.21 (review round 2): golden-local's public seeding function,
 /// named in shipped code only where it is defined ([`IMPORT_SITE`]) and
 /// re-exported for tests ([`SEED_EXPORT`]), so no other command can seed a
@@ -953,6 +961,7 @@ fn call_site_findings(root: &Path) -> Vec<String> {
         findings.extend(windows_findings(&source.name, &code));
         findings.extend(row_findings(&source.name, &code));
         findings.extend(import_findings(&source.name, &code));
+        findings.extend(page_write_findings(&source.name, &code));
         findings.extend(alias_findings(&source.name, &code, &ALIASED_TYPES));
         findings.extend(port_findings(&source.name, &code));
         findings.extend(document_findings(&source.name, &code));
@@ -2157,6 +2166,32 @@ fn import_findings(name: &str, code: &str) -> Vec<String> {
         ));
     }
     findings
+}
+
+/// Story 12.1 (AD-21; owner, 2026-12-29): a [`PAGE_WRITE`] token stands in
+/// shipped code only in [`ROW_HOME`] and [`PAGE_WRITE_SITE`]. A renamed
+/// type does not hide the command, whose own name is a token too.
+fn page_write_findings(name: &str, code: &str) -> Vec<String> {
+    if name.starts_with(ROW_HOME) || name == PAGE_WRITE_SITE {
+        return Vec::new();
+    }
+    let named: BTreeSet<(usize, &str)> = PAGE_WRITE
+        .into_iter()
+        .flat_map(|token| {
+            token_offsets(code, token)
+                .into_iter()
+                .map(move |at| (at, token))
+        })
+        .map(|(at, token)| (line_at(code, at), token))
+        .collect();
+    named
+        .into_iter()
+        .map(|(line, token)| {
+            format!(
+                "{name}:{line}: names {token}, the store's write of a loaded page's rows; it stands in shipped code only in {ROW_HOME} and in {PAGE_WRITE_SITE}, the load run, AD-21's one named call site for it (story 12.1)"
+            )
+        })
+        .collect()
 }
 
 /// Story 3.6, the store slice (AD-21; rows 48 and 49): outside

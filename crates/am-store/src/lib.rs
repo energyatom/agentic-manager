@@ -124,6 +124,7 @@ mod lineage;
 mod migrations;
 mod notice;
 mod overflow;
+mod pages;
 mod probes;
 pub mod project;
 mod prompt;
@@ -173,6 +174,7 @@ pub use notice::{
     NOTICE_FIRE_SKIPPED, NOTICE_SCHEDULE_INVALID, NewNotice, NoticeRow,
 };
 pub use overflow::{CallWindow, NewOverflow, OverflowRow};
+pub use pages::{LoadPageRow, NewLoadPage, PAGE_REASONS_MAX, RowProvenance, SourceItemRow};
 pub use probes::{FileProbe, FileProbeRow, ProbeRow};
 use project::ProjectLock;
 pub use project::{

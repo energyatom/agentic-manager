@@ -437,7 +437,7 @@ fn migration_0056_keeps_every_run_as_a_real_one() {
         .unwrap();
     }
     drop(Store::open(&path).expect("migrates"));
-    assert_eq!(SCHEMA_VERSION, 56);
+    assert_eq!(SCHEMA_VERSION, 57);
     let c = Connection::open(&path).unwrap();
     let mode: String = c
         .query_row("SELECT mode FROM runs WHERE id = 'old'", [], |r| r.get(0))

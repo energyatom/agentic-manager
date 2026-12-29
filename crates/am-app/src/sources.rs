@@ -12,12 +12,16 @@
 //! ([`crate::extract::file_extract`]); when no isolated command could be
 //! made, each file that needs parsing is refused in the Doctor's words.
 //! The output passes the redaction layer (AD-17).
+//!
+//! Story 12.1 adds `test <id>` (a load's checks and requests, nothing
+//! stored), `list` and `status <id>` (read-only, no lock, no request), and
+//! the load of an http-reader Source ([`crate::web_sources`]).
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use am_domain::{LoadLimits, ProjectIdentity, SourceSpec, Terminal};
+use am_domain::{LoadLimits, PageConnector, ProjectIdentity, SourceSpec, Terminal};
 
 use crate::extract::IsolatedCommand;
 use crate::runtime::{OpenRequest, Places};
@@ -25,8 +29,7 @@ use crate::runtime::{OpenRequest, Places};
 /// The command's entry (its redacting writers live in `cli.rs`).
 pub use crate::cli::sources;
 
-pub const SOURCES_USAGE: &str =
-    "usage: agentic sources load <source-id> [--retry-held] [--project <folder>]";
+pub const SOURCES_USAGE: &str = "usage: agentic sources load <source-id> [--retry-held] [--project <folder>] | agentic sources test <source-id> | agentic sources list | agentic sources status <source-id>";
 
 /// Story 4.32: the flag that releases the Source's held files before the
 /// load (a person's decision, on an interactive terminal only).
@@ -44,35 +47,51 @@ pub struct SourcesContext {
     /// The extract helper's command after the sandbox self-test, or why
     /// there is none (the Doctor's words).
     pub extract: Result<IsolatedCommand, String>,
+    /// Makes the egress client of a Source that reads the web.
+    pub egress: crate::cli::RunEgress,
 }
 
-pub(crate) async fn load(
-    id: &str,
+/// How a load ended, as the command says it.
+pub(crate) struct Ended {
+    pub(crate) run_id: String,
+    pub(crate) status: String,
+    pub(crate) counts: String,
+    /// What to say of a load that failed.
+    pub(crate) failed: &'static str,
+}
+
+/// A project opened by its owner for one command.
+struct OpenedByOwner {
+    opened: crate::runtime::Opened,
+    root: PathBuf,
+    snapshot: am_config::ConfigSnapshot,
+}
+
+/// The checks before `verb` (`load` or `test`) reads anything; see the
+/// module's list. `not_done` says what did not happen.
+fn open_by_owner(
+    verb: &str,
     project: &Path,
-    retry_held: bool,
-    ctx: SourcesContext,
+    released: &str,
+    not_done: &str,
+    ctx: &SourcesContext,
     out: &mut dyn Write,
-) -> Result<am_engine::sources::LoadOutcome, String> {
+) -> Result<OpenedByOwner, String> {
     if !ctx.terminal.interactive() {
-        let released = if retry_held {
-            " Nothing held was released."
-        } else {
-            ""
-        };
         return Err(format!(
-            "`agentic sources load` runs only in an interactive terminal: stdin and stdout must both be a terminal, not a pipe, a file or another program, because a load is your decision. {NOT_LOADED} and the project was not opened;{released} run the command yourself in a terminal"
+            "`agentic sources {verb}` runs only in an interactive terminal: stdin and stdout must both be a terminal, not a pipe, a file or another program, because a {verb} is your decision. {not_done} and the project was not opened;{released} run the command yourself in a terminal"
         ));
     }
     if !project.is_dir() {
         return Err(format!(
-            "the project folder {} does not exist. {NOT_LOADED}",
+            "the project folder {} does not exist. {not_done}",
             project.display()
         ));
     }
     let found = am_config::owner_children(project);
     if !found.enabled.is_empty() || !found.broken.is_empty() {
         return Err(format!(
-            "`agentic sources load` does not run from the command line while the project enables, or may enable, a program that runs as you ({}). {NOT_LOADED}; remove or disable it first, or run `agentic validate {}`",
+            "`agentic sources {verb}` does not run from the command line while the project enables, or may enable, a program that runs as you ({}). {not_done}; remove or disable it first, or run `agentic validate {}`",
             found.words().unwrap_or_else(|| found.broken.join(", ")),
             project.display()
         ));
@@ -90,7 +109,7 @@ pub(crate) async fn load(
     )
     .map_err(|e| {
         format!(
-            "cannot open the project {}: {e}. {NOT_LOADED}",
+            "cannot open the project {}: {e}. {not_done}",
             project.display()
         )
     })?;
@@ -101,13 +120,82 @@ pub(crate) async fn load(
         .canonicalize()
         .unwrap_or_else(|_| project.to_path_buf());
     let snapshot =
-        crate::run::held_snapshot_of(&ctx.places, &root, project, &opened.store, NOT_LOADED)?;
-    let source = snapshot.sources().get(id).ok_or_else(|| {
-        format!("the project has no Source `{id}` (no sources/{id}.yaml). {NOT_LOADED}")
-    })?;
-    let spec = spec_of(source);
+        crate::run::held_snapshot_of(&ctx.places, &root, project, &opened.store, not_done)?;
+    Ok(OpenedByOwner {
+        opened,
+        root,
+        snapshot,
+    })
+}
+
+fn source_of<'a>(
+    snapshot: &'a am_config::ConfigSnapshot,
+    id: &str,
+    not_done: &str,
+) -> Result<&'a am_config::Source, String> {
+    snapshot.sources().get(id).ok_or_else(|| {
+        format!("the project has no Source `{id}` (no sources/{id}.yaml). {not_done}")
+    })
+}
+
+pub(crate) async fn load(
+    id: &str,
+    project: &Path,
+    retry_held: bool,
+    ctx: SourcesContext,
+    out: &mut dyn Write,
+) -> Result<Ended, String> {
+    let released = if retry_held {
+        " Nothing held was released."
+    } else {
+        ""
+    };
+    let OpenedByOwner {
+        opened,
+        root,
+        snapshot,
+    } = open_by_owner("load", project, released, NOT_LOADED, &ctx, out)?;
+    let source = source_of(&snapshot, id, NOT_LOADED)?;
     am_engine::sources::end_interrupted_loads(&opened.store)
         .map_err(|e| format!("{e}. {NOT_LOADED}"))?;
+    if source.source_type == am_connectors::HttpReader::KIND {
+        if retry_held {
+            return Err(format!(
+                "Source {id} reads web pages and holds no file. {NOT_LOADED}"
+            ));
+        }
+        let (plan, connector) = web_source(&snapshot, source, &root, &opened, &ctx)
+            .map_err(|e| format!("{e}. {NOT_LOADED}"))?;
+        let begun =
+            am_engine::web_load::begin_load(&opened.store, crate::runtime::owner(), &plan.spec)?;
+        let outcome = am_engine::web_load::finish_load(
+            &opened.store,
+            begun,
+            &plan.spec,
+            connector,
+            &plan.target,
+        )
+        .await?;
+        for line in crate::web_sources::report_lines(&outcome.pages) {
+            let _ = writeln!(out, "agentic: {line}");
+        }
+        return Ok(Ended {
+            counts: format!(
+                "{}{}",
+                am_engine::web_load::PageCounts::of(&outcome.pages).words(),
+                match outcome.left {
+                    0 => String::new(),
+                    n => format!(
+                        "; {n} pages left, past the Source's limits: raise them to load these"
+                    ),
+                }
+            ),
+            run_id: outcome.run_id,
+            status: outcome.status,
+            failed: "the load could not read every page; its Failure item names each and why",
+        });
+    }
+    let spec = spec_of(source);
     if retry_held {
         release_held(&opened.store, id, out)?;
     }
@@ -117,7 +205,164 @@ pub(crate) async fn load(
     for line in &outcome.lines {
         let _ = writeln!(out, "agentic: {line}");
     }
-    Ok(outcome)
+    Ok(Ended {
+        counts: format!(
+            "{} loaded, {} skipped, {} failed, {} left for later",
+            outcome.loaded, outcome.skipped, outcome.failed, outcome.left
+        ),
+        run_id: outcome.run_id,
+        status: outcome.status,
+        failed: "the load left files in the drop folder; its Failure item names each and why",
+    })
+}
+
+fn web_source(
+    snapshot: &am_config::ConfigSnapshot,
+    source: &am_config::Source,
+    root: &Path,
+    opened: &crate::runtime::Opened,
+    ctx: &SourcesContext,
+) -> Result<(crate::web_sources::WebPlan, Arc<dyn PageConnector>), String> {
+    let plan = crate::web_sources::plan(snapshot, source)?;
+    let connector = crate::web_sources::connector(
+        &plan,
+        root,
+        opened.store.writer(),
+        crate::web_sources::Net {
+            places: &ctx.places,
+            egress: &ctx.egress,
+            hosts: Arc::default(),
+            extract: &ctx.extract,
+        },
+    )?;
+    Ok((plan, connector))
+}
+
+/// `agentic sources test <id>` (story 12.1): what a load would take now.
+/// It stores no row, record or run; each request is audited.
+pub(crate) async fn test(
+    id: &str,
+    project: &Path,
+    ctx: SourcesContext,
+    out: &mut dyn Write,
+) -> Result<bool, String> {
+    const NOT_READ: &str = "Nothing was read";
+    let OpenedByOwner {
+        opened,
+        root,
+        snapshot,
+    } = open_by_owner("test", project, "", NOT_READ, &ctx, out)?;
+    let source = source_of(&snapshot, id, NOT_READ)?;
+    if source.source_type != am_connectors::HttpReader::KIND {
+        return Err(format!(
+            "Source {id} is a {} Source; only an http-reader Source can be tested. {NOT_READ}",
+            source.source_type
+        ));
+    }
+    let (plan, connector) = web_source(&snapshot, source, &root, &opened, &ctx)
+        .map_err(|e| format!("{e}. {NOT_READ}"))?;
+    let tested = am_engine::web_load::test_page(&opened.store, &plan.spec, &connector)
+        .await
+        .map_err(|e| format!("{e}. Nothing was stored"))?
+        .ok_or_else(|| format!("Source {id} names no page. {NOT_READ}"))?;
+    for line in crate::web_sources::test_lines(&tested) {
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = writeln!(out, "test of Source {id}: nothing was stored");
+    Ok(tested.page.outcome != "failed")
+}
+
+/// The project's Sources and its database, read with no lock; no database
+/// before the project was first opened.
+fn read_only(
+    places: &Places,
+    project: &Path,
+) -> Result<(am_config::ConfigSnapshot, Option<am_store::Reader>), String> {
+    let snapshot = crate::run::snapshot_of(places, project, project, "Nothing was shown")?;
+    let opened = crate::runtime::find_runtime(places, project)
+        .is_ok_and(|layout| layout.state_db().is_file());
+    let reader = if opened {
+        let db = crate::lineage::database(places, project)?;
+        Some(am_store::Reader::open(&db).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    Ok((snapshot, reader))
+}
+
+/// `agentic sources list` (story 12.1).
+pub(crate) fn list(project: &Path, places: &Places, out: &mut dyn Write) -> Result<(), String> {
+    let (snapshot, reader) = read_only(places, project)?;
+    let sources = crate::web_sources::listed(&snapshot, reader.as_ref())?;
+    if sources.is_empty() {
+        let _ = writeln!(out, "no Sources");
+    }
+    for s in sources {
+        let _ = writeln!(out, "{}", head(&s));
+        let _ = writeln!(out, "  {}", loaded_words(s.last_load.as_ref()));
+    }
+    Ok(())
+}
+
+/// `agentic sources status <id>` (story 12.1): the last load, with its
+/// ingest report.
+pub(crate) fn status(
+    id: &str,
+    project: &Path,
+    places: &Places,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let (snapshot, reader) = read_only(places, project)?;
+    source_of(&snapshot, id, "Nothing was shown")?;
+    let sources = crate::web_sources::listed(&snapshot, reader.as_ref())?;
+    for s in sources.iter().filter(|s| s.id == id) {
+        let _ = writeln!(out, "{}", head(s));
+        let _ = writeln!(out, "  {}", loaded_words(s.last_load.as_ref()));
+        if let (Some(reader), Some(last)) = (&reader, &s.last_load) {
+            let pages = reader.load_pages(&last.run_id).map_err(|e| e.to_string())?;
+            for line in crate::web_sources::report_lines(&pages) {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn head(s: &am_api::SourceDto) -> String {
+    let mut words = format!("{}  {}  owner seat {}", s.id, s.connector, s.owner_seat);
+    if let Some(table) = &s.table {
+        words.push_str(&format!("  table {table}"));
+    }
+    if let Some(date) = &s.terms_checked {
+        words.push_str(&format!("  terms checked {date}"));
+    }
+    words
+}
+
+fn loaded_words(last: Option<&am_api::LastLoadDto>) -> String {
+    let Some(l) = last else {
+        return "never loaded".into();
+    };
+    let when = match &l.finished_at {
+        Some(at) => format!("finished {at}"),
+        None => format!("started {}", l.started_at),
+    };
+    let mut words = format!(
+        "last load {} {}, {when}: {} loaded, {} skipped, {} failed, {} left",
+        l.run_id,
+        l.status,
+        l.loaded,
+        l.skipped,
+        l.failed,
+        l.left.map_or("an unknown number".into(), |n| n.to_string())
+    );
+    if let Some(r) = &l.rows {
+        words.push_str(&format!(
+            "; rows: {} new, {} changed, {} unchanged, {} duplicate, {} rejected",
+            r.new, r.changed, r.unchanged, r.duplicate, r.rejected
+        ));
+    }
+    words
 }
 
 /// Story 4.32 (owner, 2026-12-14, PR 184): releases every file of Source
@@ -283,47 +528,29 @@ impl am_server::SourceStatus for ProjectSourceStatus {
         let Some(source) = snapshot.sources().get(id) else {
             return Ok(None);
         };
+        let reader = self.store.reader().map_err(|e| e.to_string())?;
+        // Story 12.1: a Source of pages has no drop folder.
+        if source.source_type == am_connectors::HttpReader::KIND {
+            return Ok(Some(am_api::SourceStatusDto {
+                source: id.to_string(),
+                files_waiting: 0,
+                too_large: 0,
+                held: Vec::new(),
+                leftovers: Vec::new(),
+                last_load: crate::web_sources::last_load(&reader, id)?,
+            }));
+        }
         if source.source_type != am_connectors::LocalRepository::KIND {
             return Ok(None);
         }
         let connector = am_connectors::LocalRepository::new(&self.layout, id);
-        let reader = self.store.reader().map_err(|e| e.to_string())?;
         let held = reader
             .held_files(id)
             .map_err(|e| e.to_string())?
             .into_iter()
             .map(|h| h.sha256)
             .collect();
-        let last_load = reader
-            .load_runs(id)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .next_back()
-            .map(|run| {
-                let steps = reader.steps(&run.id).unwrap_or_default();
-                let counts = steps
-                    .iter()
-                    .find(|s| s.step_key == am_store::LOAD_STEP)
-                    .and_then(|s| s.output.as_deref())
-                    .and_then(|o| serde_json::from_str::<serde_json::Value>(o).ok())
-                    .unwrap_or_default();
-                let n = |k: &str| {
-                    counts
-                        .get(k)
-                        .and_then(serde_json::Value::as_u64)
-                        .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX))
-                };
-                am_api::LastLoadDto {
-                    status: run.status.clone(),
-                    started_at: run.created_at.clone(),
-                    finished_at: run.finished_at.clone(),
-                    loaded: n("loaded"),
-                    skipped: n("skipped"),
-                    failed: n("failed"),
-                    left: n("left"),
-                    run_id: run.id,
-                }
-            });
+        let last_load = crate::web_sources::last_load(&reader, id)?;
         let waiting = files_waiting(
             &self.layout,
             &self.store,

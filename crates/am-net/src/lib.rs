@@ -299,7 +299,12 @@ impl NetEgress {
 impl EgressClient for NetEgress {
     fn send(&self, request: HttpRequest) -> BoxFuture<Result<HttpResponse, EgressError>> {
         let inner = self.inner.clone();
-        Box::pin(async move { inner.send(request).await })
+        Box::pin(async move { inner.send(request, true).await })
+    }
+
+    fn send_one(&self, request: HttpRequest) -> BoxFuture<Result<HttpResponse, EgressError>> {
+        let inner = self.inner.clone();
+        Box::pin(async move { inner.send(request, false).await })
     }
 }
 
@@ -789,7 +794,13 @@ impl Inner {
         }
     }
 
-    async fn send(self: Arc<Self>, req: HttpRequest) -> Result<HttpResponse, EgressError> {
+    /// Sends `req`; with `follow` a redirect is followed under the same
+    /// checks, without it the redirect answer itself is the response.
+    async fn send(
+        self: Arc<Self>,
+        req: HttpRequest,
+        follow: bool,
+    ) -> Result<HttpResponse, EgressError> {
         let parsed = reqwest::Url::parse(&req.url);
         let mut target = parsed.as_ref().ok().map(target_of);
         let caller = req.caller.clone();
@@ -969,7 +980,7 @@ impl Inner {
                 }
             };
             let location = resp.header("location");
-            let Some(location) = location.filter(|_| is_redirect(resp.status)) else {
+            let Some(location) = location.filter(|_| follow && is_redirect(resp.status)) else {
                 return self.capped(resp, &caller, &current);
             };
             drop(resp);

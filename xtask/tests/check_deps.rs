@@ -4331,6 +4331,41 @@ fn the_import_row_command_is_named_only_by_the_store_and_golden_local() {
     }
 }
 
+/// Story 12.1 (AD-21: each Import write path has its one named call site;
+/// owner, 2026-12-29): a loaded page's rows are written by `CommitPage`,
+/// named in shipped code only in am-store and in the load run's own file.
+#[test]
+fn a_loaded_pages_write_is_named_only_by_the_store_and_the_load_run() {
+    let call = "fn write(run: String, page: Box<am_store::NewLoadPage>) -> am_store::LoadCommand {\n    am_store::LoadCommand::CommitPage { page }\n}\n";
+    let at = |file: &str| {
+        let tmp = import_tree(&[(file, call)]);
+        let out = deps_at(tmp.path());
+        (out.status.success(), stderr(&out))
+    };
+    for allowed in [
+        "crates/am-store/src/pages.rs",
+        "crates/am-engine/src/web_load.rs",
+        "crates/am-store/tests/source_pages.rs",
+    ] {
+        let (passes, err) = at(allowed);
+        assert!(passes, "{allowed}: {err}");
+    }
+    for refused in [
+        "crates/am-engine/src/run.rs",
+        "crates/am-server/src/routes.rs",
+        "crates/am-app/src/web_sources.rs",
+    ] {
+        let (passes, err) = at(refused);
+        assert!(!passes, "{refused} must fail");
+        for finding in [
+            format!("{refused}:1: names NewLoadPage"),
+            format!("{refused}:2: names CommitPage"),
+        ] {
+            assert!(err.contains(&finding), "{finding}: {err}");
+        }
+    }
+}
+
 /// Matrix row 12 on the shipped tree: am-store defines `apply_row_import`,
 /// golden-local's `golden_local.rs` calls it, and no other shipped file
 /// outside `crates/am-store/src/` names it.

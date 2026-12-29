@@ -415,7 +415,58 @@ pub struct LastLoadDto {
     pub loaded: u32,
     pub skipped: u32,
     pub failed: u32,
-    pub left: u32,
+    /// `null`: not known, as for a load that broke off.
+    pub left: Option<u32>,
+    /// Story 12.1: what it did to its table; `null` for a load of files.
+    pub rows: Option<LoadRowsDto>,
+}
+
+/// Story 12.1: the rows of a load whose items are pages.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadRowsDto {
+    pub new: u32,
+    pub changed: u32,
+    pub unchanged: u32,
+    pub duplicate: u32,
+    pub rejected: u32,
+}
+
+/// Story 12.1 (AD-39): one Source of `GET /api/v1/sources`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceDto {
+    pub id: String,
+    pub connector: String,
+    pub owner_seat: String,
+    /// The table it writes, if it writes one.
+    pub table: Option<String>,
+    pub terms_checked: Option<String>,
+    pub last_load: Option<LastLoadDto>,
+}
+
+/// Story 12.1 (AD-39): what a load of the Source would take now from the
+/// first of the `named` pages it asks for. Nothing was stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceTestDto {
+    pub page: SourceTestPageDto,
+    pub named: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceTestPageDto {
+    pub url: String,
+    /// `read`, `skipped` or `failed`.
+    pub outcome: String,
+    pub why: Option<String>,
+    /// The first rows, each as JSON text. A website wrote them: show them
+    /// as text only.
+    pub rows: Vec<String>,
+    pub total: u32,
+    /// The first rows left out, in words that hold no value.
+    pub rejected: Vec<String>,
 }
 
 /// One cap's meter: `scope` is the scope's id (`run`, `seat_week`, …),

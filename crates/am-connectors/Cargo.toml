@@ -15,3 +15,18 @@ am-domain.workspace = true
 # Story 4.7: a dropped file's content hash (workspace-pinned, in the graph).
 sha2.workspace = true
 hex.workspace = true
+# Story 12.1 (AD-39): the Fetcher's robots.txt check, its waits between two
+# requests to a host, redirects and links made absolute, and a page's fields
+# mapped to typed row data (all but texting_robots in the graph already).
+texting_robots.workspace = true
+tokio.workspace = true
+url.workspace = true
+# A page's number is stored as it was read (jsonschema turns this on for the
+# app already).
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+jiff.workspace = true
+
+[dev-dependencies]
+# The Fetcher's waits run on paused time (tests/fetcher.rs;
+# xtask/tests/paused_time.rs needs it named here).
+tokio = { workspace = true, features = ["test-util"] }

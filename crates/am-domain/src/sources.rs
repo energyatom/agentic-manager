@@ -270,6 +270,163 @@ pub trait FileExtract: Send + Sync {
     ) -> BoxFuture<Result<Extracted, ExtractRefused>>;
 }
 
+/// Story 12.1 (AD-39): one page a Source asks for, as its owner seat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageRequest {
+    pub source: String,
+    pub seat: String,
+    pub url: String,
+    /// The Source's own hosts, which narrow the seat's; empty: the seat's
+    /// alone. The egress client checks the seat's on every request.
+    pub hosts: Vec<crate::HostPattern>,
+    pub max_bytes: u64,
+    /// The Source's own least time between two requests to a host; the
+    /// fetcher never waits less than one second.
+    pub min_interval_ms: u64,
+}
+
+/// A page as it came: nothing of it is trusted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FetchedPage {
+    /// The address that answered, after any redirects.
+    pub url: String,
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// The page's own content stays out of a log.
+impl std::fmt::Debug for FetchedPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchedPage")
+            .field("status", &self.status)
+            .field("bytes", &self.body.len())
+            .finish()
+    }
+}
+
+/// Why a page was not read, in words that hold nothing of the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchRefused {
+    /// robots.txt does not allow it, or could not be read: skipped.
+    Robots(String),
+    /// The seat or the Source may not reach the host.
+    Blocked(String),
+    Failed(String),
+    /// The page did not come whole; the `bytes` that did count towards the
+    /// load's limit.
+    Cut {
+        why: String,
+        bytes: u64,
+    },
+}
+
+/// The one way a website is fetched (AD-39): robots.txt first, the product
+/// user agent, at least one second between two requests to a host.
+pub trait Fetcher: Send + Sync {
+    fn fetch(&self, request: PageRequest) -> BoxFuture<Result<FetchedPage, FetchRefused>>;
+}
+
+/// What the extract helper reads from a web page. Untrusted: it crosses
+/// every port as the JSON text of an [`UntrustedData`].
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PageContent {
+    pub title: String,
+    /// The main content as Markdown.
+    pub markdown: String,
+    pub tables: Vec<PageTable>,
+    pub links: Vec<PageLink>,
+    /// The page's `<base href>`, as written.
+    pub base: Option<String>,
+}
+
+/// The page's own content stays out of a log.
+impl std::fmt::Debug for PageContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageContent")
+            .field("tables", &self.tables.len())
+            .field("links", &self.links.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PageTable {
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<PageCell>>,
+}
+
+/// A table cell: its text and its first link's target, as written.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PageCell {
+    pub text: String,
+    pub link: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PageLink {
+    pub text: String,
+    pub url: String,
+}
+
+/// The HTML reader as a port (AD-13): am-app builds it from the isolated
+/// extract child. `charset` is the response header's.
+pub trait PageExtract: Send + Sync {
+    fn extract_page(
+        &self,
+        label: String,
+        charset: Option<String>,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<Result<UntrustedData, ExtractRefused>>;
+}
+
+/// One row a page gives, checked against its table's column types. The
+/// values are the page's, so whoever stores it marks it tainted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MappedRow {
+    /// The key column's value, as JSON.
+    pub key_json: String,
+    /// The mapped columns, as a JSON object with sorted names.
+    pub data_json: String,
+    /// The sha256 of `data_json`: a row whose content did not change has
+    /// the same.
+    pub sha256: String,
+}
+
+impl std::fmt::Debug for MappedRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MappedRow")
+            .field("sha256", &self.sha256)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One page read: its size, which counts whether or not it gave rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageRead {
+    pub bytes: u64,
+    pub rows: Result<PageRows, FetchRefused>,
+}
+
+/// What a page gave: its final address, its content's hash and its rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageRows {
+    pub url: String,
+    pub sha256: String,
+    pub rows: Vec<MappedRow>,
+    /// One line per row left out: its number, column and type, never a
+    /// value.
+    pub rejected: Vec<String>,
+}
+
+/// A connector whose items are pages that give table rows (AD-39).
+pub trait PageConnector: Send + Sync {
+    fn kind(&self) -> &'static str;
+    /// The addresses of one load, in order, each once.
+    fn pages(&self) -> Vec<String>;
+    fn read(&self, url: String, max_bytes: u64) -> BoxFuture<PageRead>;
+}
+
 /// Story 4.32 (AD-43): the label of a Source record a step reads,
 /// `source:<source id>/<file name>@<sha256>`: what its `record` input, its
 /// prompt part and its fence name. The file name is untrusted text (a

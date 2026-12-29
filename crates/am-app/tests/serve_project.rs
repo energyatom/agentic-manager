@@ -876,6 +876,49 @@ fn serve_reconciles_interrupted_config_writes_at_start() {
     assert_eq!(std::fs::read(root.join("company.yaml")).unwrap(), new);
 }
 
+/// Story 12.1: a load the last process left running is ended when serve
+/// starts, or its Source could never be loaded again.
+#[test]
+fn a_serve_start_ends_a_load_left_running() {
+    use am_store::{LoadCommand, WriteCommand};
+    let e = Env::new();
+    let root = e.project("p", COMPANY);
+    let layout = e.base().project(&e.open_once(&root));
+    {
+        let (store, _) = am_store::open_runtime(&layout, "seed".into()).unwrap();
+        let owner = am_domain::Actor::Human {
+            person: "owner".into(),
+            hat: "Owner".into(),
+        };
+        let begin = LoadCommand::Begin {
+            run_id: am_store::new_id(),
+            step_run_id: am_store::new_id(),
+            source_id: "listing".into(),
+            origin: "manual".into(),
+        };
+        store
+            .writer()
+            .exec(owner, WriteCommand::Load(begin))
+            .unwrap();
+    }
+    let mut serve = e.serve(&root, &[]);
+    serve.wait_serving();
+    // Read while it serves: a clean stop would end the load too.
+    let db = rusqlite::Connection::open_with_flags(
+        layout.state_db(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let status: String = db
+        .query_row("SELECT status FROM runs WHERE kind = 'load'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(status, "failed");
+    drop(db);
+    serve.stop(&root);
+}
+
 // ------------------------------------------------------------ 3.2
 
 /// The 8-character RFC 4648 base32 words of `text` (pairing codes).

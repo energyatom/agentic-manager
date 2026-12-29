@@ -1,0 +1,12 @@
+schema_version: 2
+name: A page on a host the seat may not reach
+type: http-reader
+owner_seat: keeper
+scope:
+  url: https://files.example.net/list
+output:
+  table: entries
+  key: ref
+  mapping:
+    ref: Ref
+terms_checked: 2026-12-01

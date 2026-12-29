@@ -29,3 +29,8 @@ csv.workspace = true
 cap.workspace = true
 # DR-345: a warning or error the PDF reader logs refuses the file.
 log.workspace = true
+# Story 12.1 (AD-39): a web page's main content, tables and links. No other
+# crate declares these three.
+scraper.workspace = true
+dom_smoothie.workspace = true
+htmd.workspace = true
