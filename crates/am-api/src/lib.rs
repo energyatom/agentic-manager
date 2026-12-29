@@ -1998,6 +1998,186 @@ pub struct ModelSetDto {
     pub review: Option<String>,
 }
 
+/// Story 5.9: one change of what a seat can touch or spend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+#[ts(export)]
+pub enum SeatChangeDto {
+    /// A capability on or off, by its id. `provider`: the built-in one
+    /// without it, else the Account that runs it.
+    Capability {
+        capability: String,
+        on: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        provider: Option<String>,
+    },
+    /// A tool the seat's file names (a connector's, or one no capability
+    /// gives).
+    Tool { tool: String, on: bool },
+    /// An allowed host.
+    Host { host: String, on: bool },
+    /// `per_run`, `scheduled_per_run`, `per_week` or `per_month`, in
+    /// company-currency micro-units; `null` (never left out) removes it.
+    Cap {
+        cap: String,
+        #[serde(deserialize_with = "present")]
+        #[ts(type = "number | null")]
+        micro: Option<i64>,
+    },
+    /// What reaching one of the seat's own caps does.
+    OnBreach { stop: bool },
+}
+
+/// An `Option` whose field must be there.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    Option::deserialize(d)
+}
+
+/// Story 5.9: `POST /api/v1/seats/{id}/access`'s body: the changes, applied
+/// together or not at all, the seat file's hash as it was read and, only on
+/// the second call of changes that widen, the one confirm token for them
+/// all. `Debug` never shows the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct SetAccessBody {
+    pub changes: Vec<SeatChangeDto>,
+    pub before_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub confirm_token: Option<String>,
+}
+
+impl std::fmt::Debug for SetAccessBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetAccessBody")
+            .field("changes", &self.changes)
+            .field("before_sha256", &self.before_sha256)
+            .field(
+                "confirm_token",
+                &self.confirm_token.as_ref().map(|_| "<token>"),
+            )
+            .finish()
+    }
+}
+
+/// Story 5.9: `GET /api/v1/seats/{id}/access`: what the seat has, what it
+/// can be given, its budget, and the core's computation of what it can
+/// touch. A person's seat has no tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SeatAccessDto {
+    pub seat: String,
+    pub seat_name: String,
+    pub human: bool,
+    /// The seat file's hash, for the next change.
+    pub before_sha256: String,
+    pub groups: Vec<ToolGroupDto>,
+    pub library: Vec<LibraryRowDto>,
+    /// The seat's allowed hosts, as its file has them.
+    pub hosts: Vec<String>,
+    pub budget: SeatBudgetDto,
+    pub touch: SeatTouchDto,
+}
+
+/// `built-in`, `connectors` or `readers`, with the seat's tools in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ToolGroupDto {
+    pub id: String,
+    pub name: String,
+    pub chips: Vec<ToolChipDto>,
+}
+
+/// One tool the seat has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ToolChipDto {
+    pub id: String,
+    pub name: String,
+    /// `read`, `local-write` or `external-effect`.
+    pub class: String,
+    /// The hosts it reaches for this seat.
+    pub hosts: Vec<String>,
+    /// Where it comes from, and what goes with it when it is removed.
+    pub note: String,
+    /// The change that removes it; none when something else gives it.
+    pub remove: Option<SeatChangeDto>,
+}
+
+/// One row of the Tools library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LibraryRowDto {
+    pub id: String,
+    /// The group its chips go to.
+    pub group: String,
+    pub name: String,
+    pub words: String,
+    pub class: String,
+    /// A paid provider's price of one call, when a call costs anything.
+    pub price: Option<String>,
+    /// The name of the button that confirms it.
+    pub action: String,
+    pub change: SeatChangeDto,
+}
+
+/// A seat's budget, in company-currency micro-units.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SeatBudgetDto {
+    pub currency: String,
+    #[ts(type = "number | null")]
+    pub per_run: Option<i64>,
+    #[ts(type = "number | null")]
+    pub scheduled_per_run: Option<i64>,
+    #[ts(type = "number | null")]
+    pub per_week: Option<i64>,
+    #[ts(type = "number | null")]
+    pub per_month: Option<i64>,
+    pub stop_on_breach: bool,
+}
+
+/// "What this seat can touch", computed by the core.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SeatTouchDto {
+    pub reads: Vec<String>,
+    pub writes: Vec<String>,
+    pub sends_out: Vec<SendDto>,
+    /// The files that go to a model off this Mac.
+    pub leaves: Vec<LeaveDto>,
+    pub never: Vec<String>,
+    /// What the computation cannot see, said beside it.
+    pub note: Option<String>,
+    pub summary: String,
+}
+
+/// A destination, and what goes there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SendDto {
+    pub host: String,
+    pub what: String,
+}
+
+/// Files a model off this Mac is given, in words, and where they go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LeaveDto {
+    pub files: String,
+    pub host: String,
+}
+
 /// Story 5.4: `POST /api/v1/seats/{id}/test-model`'s body: the model and the
 /// cost the person was shown, word for word; another cost now is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

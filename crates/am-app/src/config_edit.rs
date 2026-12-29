@@ -113,6 +113,11 @@ type Changed = (String, Vec<u8>, Vec<u8>);
 /// The labels of a pick (story 5.4), for the toast's words.
 const MODEL: &str = "Model";
 const FALLBACK: &str = "Fallback";
+/// And of a list of changes to what a seat can touch (story 5.9).
+pub(crate) const TOOLS: &str = "Tools";
+pub(crate) const HOSTS: &str = "Allowed hosts";
+pub(crate) const BUDGET: &str = "Budget";
+pub(crate) const ACCESS: &str = "Tools and budget";
 
 /// One edit this run made, as an undo or a redo names it.
 #[derive(Debug, Clone)]
@@ -554,7 +559,9 @@ impl Editor {
         if redo.iter().any(|d| d.entry == target) {
             give_up(redo, target, &entries);
         }
-        let choose = match labels.get(target).map(String::as_str) {
+        let label = labels.get(target).map(String::as_str);
+        let choose = match label {
+            Some(TOOLS | HOSTS | BUDGET | ACCESS) => Some("Change it on the seat's sheet."),
             Some(MODEL) => Some("Choose the model again on the seat's sheet."),
             Some(FALLBACK) => Some(
                 "Choose the fallback again on the seat's sheet; it takes the place of the first one, if there is one.",
@@ -565,7 +572,12 @@ impl Editor {
             Some(choose) => refuse(
                 EditRefusalKind::Refused,
                 format!(
-                    "Putting this back widens what the seat can call, so it needs a confirmation. {choose} Nothing was written."
+                    "Putting this back widens what the seat can {}, so it needs a confirmation. {choose} Nothing was written.",
+                    if label == Some(BUDGET) {
+                        "spend"
+                    } else {
+                        "call"
+                    }
                 ),
             ),
             None => refusal_of(e),
@@ -675,6 +687,59 @@ impl Editor {
                 ModelSlot::Fallback => FALLBACK,
             },
         ))
+    }
+
+    /// Story 5.9: refuses unless `seat`'s file is there, unchanged outside
+    /// the app and as it was read at `before_sha256`, so an edit is never
+    /// built on other bytes than the person saw.
+    pub(crate) fn seat_as_read(&self, seat: &str, before_sha256: &str) -> Result<(), EditRefusal> {
+        let (_, file) = self.editable(seat)?;
+        let bytes = std::fs::read(self.root.join(&file)).unwrap_or_default();
+        if am_config::sha256_hex(&bytes) != before_sha256 {
+            return Err(refuse(
+                EditRefusalKind::Changed,
+                format!("{file} changed since this was opened. Nothing was written."),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Story 5.9: every check of `edit`, its diff and what it widens, as the
+    /// writer decides it. Writes nothing.
+    pub(crate) fn plan_access(
+        &self,
+        seat: &str,
+        edit: ConfigEdit,
+        before_sha256: &str,
+    ) -> Result<(String, Vec<Widening>), EditRefusal> {
+        let (writer, _) = self.editable(seat)?;
+        let diff = writer
+            .preview_edit(edit.clone(), before_sha256)
+            .map_err(refusal_of)?;
+        let widenings = writer.classify_edit(&edit).map_err(refusal_of)?;
+        Ok((diff, widenings))
+    }
+
+    /// Story 5.9: `edit`, written by `by`; one that widens is refused by the
+    /// writer unless `consent` covers exactly what it widens now.
+    pub(crate) fn set_access(
+        &self,
+        by: Actor,
+        seat: &str,
+        edit: ConfigEdit,
+        before_sha256: &str,
+        consent: Option<&WideningConsent>,
+        label: &str,
+    ) -> Result<EditedDto, EditRefusal> {
+        let (writer, _) = self.editable(seat)?;
+        let entry = match consent {
+            Some(consent) => {
+                writer.apply_with_audit_confirmed(by, edit, before_sha256, Vec::new(), consent)
+            }
+            None => writer.apply_with_audit(by, edit, before_sha256, Vec::new()),
+        }
+        .map_err(refusal_of)?;
+        Ok(self.edited(&entry, label))
     }
 
     /// Whether this Mac's Accounts file changed outside the app. Records

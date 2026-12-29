@@ -346,6 +346,33 @@ function seedMeterSeats(project: string): void {
   workflow("late", step("greet", "clerk", 50), yearly(2));
 }
 
+/**
+ * `access-seats` (story 5.9): `sheet-seats` in INR, where Scout may reach two
+ * sites once it can read pages, has a budget, and the project declares one MCP
+ * server (a reading tool and one that acts outside) and a paid search provider
+ * with its price.
+ */
+const ACCESS_SEATS = "access-seats";
+
+function seedAccessSeats(project: string): void {
+  seedSheetSeats(project);
+  const company = join(project, "company.yaml");
+  writeFileSync(company, readFileSync(company, "utf8").replace("currency: EUR", "currency: INR"));
+  const scout = join(project, "seats", "scout.md");
+  const more =
+    "    on: false\nallowed_hosts:\n  - site-a.example\n  - site-b.example\nbudget:\n  per_run: 10\n  per_week: 40\n";
+  writeFileSync(scout, readFileSync(scout, "utf8").replace("    on: false\n", more));
+  writeFileSync(
+    join(project, "tools.yaml"),
+    "schema_version: 2\nsearch:\n  provider: tavily\nmcp_servers:\n  - id: notes\n    transport: http\n    url: https://notes.example/mcp\n    version: 1.0.0\n    network: none\n    tools:\n      - name: list_notes\n        class: read\n      - name: post_note\n        class: external-effect\n",
+  );
+  mkdirSync(join(project, "models"), { recursive: true });
+  writeFileSync(
+    join(project, "models", "prices.yaml"),
+    "schema_version: 2\nupdated: 2026-12-01\nservices:\n  - id: tavily\n    unit: search\n    usd_per_unit: 0.008\nrates:\n  - currency: INR\n    per_usd: 87.5\n",
+  );
+}
+
 /** `empty` (story 5.16): a folder with nothing in it. */
 const EMPTY = "empty";
 /** `seats-only` (story 5.16): one seat and no company.yaml. */
@@ -376,9 +403,9 @@ function seedOldAccountsSeats(project: string): void {
   writeFileSync(join(project, "models", "accounts.yaml"), OLD_ACCOUNTS);
 }
 
-/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `empty`, `seats-only`, `thirty-seats`, `sheet-seats`, `hat-seats`, `two-people`, `account-seats`, `model-seats`, `destination-seats`, `old-accounts-seats`, `old-files`, `old-hosts` or `meter-seats`. */
+/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `empty`, `seats-only`, `thirty-seats`, `sheet-seats`, `hat-seats`, `two-people`, `account-seats`, `model-seats`, `destination-seats`, `old-accounts-seats`, `old-files`, `old-hosts`, `meter-seats` or `access-seats`. */
 function projectSource(fixture: string): string {
-  if ([THIRTY, SHEET, HAT_SEATS, TWO_PEOPLE, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS, OLD_ACCOUNTS_SEATS, OLD_FILES, OLD_HOSTS, METER_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
+  if ([THIRTY, SHEET, HAT_SEATS, TWO_PEOPLE, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS, OLD_ACCOUNTS_SEATS, OLD_FILES, OLD_HOSTS, METER_SEATS, ACCESS_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
   return fixture.includes("/") ? join(ROOT, fixture) : join(ROOT, "fixtures/projects", fixture);
 }
 
@@ -451,6 +478,7 @@ export async function start(
   if (fixture === OLD_FILES) seedOldFiles(project);
   if (fixture === OLD_HOSTS) seedOldHosts(project);
   if (fixture === METER_SEATS) seedMeterSeats(project);
+  if (fixture === ACCESS_SEATS) seedAccessSeats(project);
   const home = join(scratch, "home");
   const dataHome = join(home, "data");
   const answersFile = join(scratch, "answers.json");

@@ -22,6 +22,7 @@ use am_server::{AppState, AppStateBuilder};
 use am_store::Store;
 use tokio::task::JoinHandle;
 
+use crate::access_desk;
 use crate::accounts::card;
 use crate::cli::{OwnerSide, RunContext, RunEgress};
 use crate::locale::SystemLocale;
@@ -243,6 +244,13 @@ impl Host {
                 store: store.clone(),
                 secrets: self.secrets.clone(),
                 egress: Arc::new(move |directory, audit| make(directory, keychain.clone(), audit)),
+                editor: editor.clone(),
+            }))
+            // Story 5.9 (AD-15, AD-46): what a seat has and can touch.
+            .access_desk(access_desk::desk(access_desk::AccessDeskParts {
+                places: places.clone(),
+                root: root.clone(),
+                store: store.clone(),
                 editor,
             }));
         // Story 4.1 (AD-8, AD-18, AD-19, AD-20): the project's run driver (the

@@ -392,6 +392,22 @@ pub struct Budget {
     /// it (or removing it) is privilege-widening for story 4.17's
     /// classifier.
     pub per_month: Option<i64>,
+    /// Story 5.9 (AD-9): the cap of a run no person started; such a run is
+    /// held to the lower of this and `per_run`.
+    pub scheduled_per_run: Option<i64>,
+    /// Story 5.9: what one of this seat's own caps does when it is reached.
+    pub on_breach: OnBreach,
+}
+
+/// What reaching a seat's own cap does (story 5.9, EXPERIENCE "Budget
+/// field"). Every other scope's cap asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnBreach {
+    /// The run waits on a Budget ask in the Inbox.
+    #[default]
+    Ask,
+    /// The step fails, with a Failure item and no ask.
+    Stop,
 }
 
 /// `workflows/<id>.yaml`.
@@ -649,6 +665,9 @@ pub struct StepLimits {
     pub tool_calls: u32,
     /// Wall-clock time per attempt, 10 s to 2 h.
     pub wall_clock: std::time::Duration,
+    /// Source records per attempt, 1 to 10,000, over all the step's Sources
+    /// (story 5.9, DR-361); `None`: every unread one.
+    pub max_records: Option<u32>,
 }
 
 impl Default for StepLimits {
@@ -657,6 +676,7 @@ impl Default for StepLimits {
             iterations: 8,
             tool_calls: 20,
             wall_clock: std::time::Duration::from_secs(600),
+            max_records: None,
         }
     }
 }

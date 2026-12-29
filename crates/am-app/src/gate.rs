@@ -569,7 +569,11 @@ fn raise_words(reader: &Reader, item: &InboxItemRow, run: &RunRow) -> Result<Str
         format!("workflows/{}.yaml (`caps.{key}`)", one_line(&wf))
     };
     let cap = match CapScope::parse(&b.scope) {
-        Some(CapScope::SeatRun) => Some(seat("per_run")),
+        Some(CapScope::SeatRun) => Some(seat(if run_is_manual(reader, &item.run_id) {
+            "per_run"
+        } else {
+            "per_run` or `budget.scheduled_per_run"
+        })),
         Some(CapScope::SeatWeek) => Some(seat("per_week")),
         Some(CapScope::SeatMonth) => Some(seat("per_month")),
         Some(CapScope::Run) => Some(workflow(if run_is_manual(reader, &item.run_id) {

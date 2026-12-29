@@ -134,6 +134,7 @@ fn loop_back_gate_and_limits_parse_with_defaults() {
             iterations: 8,
             tool_calls: 20,
             wall_clock: Duration::from_secs(600),
+            max_records: None,
         }
     );
     let draft = step_of(root, "draft");
@@ -171,6 +172,7 @@ fn loop_back_gate_and_limits_parse_with_defaults() {
             iterations: 50,
             tool_calls: 0,
             wall_clock: Duration::from_secs(2 * 3600),
+            max_records: None,
         }
     );
     let approve = step_of(root, "approve");
@@ -183,6 +185,7 @@ fn loop_back_gate_and_limits_parse_with_defaults() {
             iterations: 8,
             tool_calls: 200,
             wall_clock: Duration::from_secs(30),
+            max_records: None,
         }
     );
     // None of them is a run-graph key (those stay refused by `agentic run`).
@@ -409,6 +412,7 @@ fn the_fixture_validates() {
             iterations: 3,
             tool_calls: 2,
             wall_clock: Duration::from_secs(30),
+            max_records: None,
         }
     );
 }

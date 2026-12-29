@@ -1,0 +1,145 @@
+/* Story 5.9: the seat sheet's Tools & connectors, Budget and "What this seat
+   can touch" (key-seat-sheet.html §1). DESIGN.md tokens only. */
+
+.access {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.tool-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.tool-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tool-chip,
+.tool-host,
+.tool-add {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: var(--control-height);
+  padding: 0 var(--space-3);
+  border: var(--hairline-width) solid var(--control);
+  border-radius: var(--radius-full);
+  background: var(--surface);
+  color: var(--ink);
+  font: var(--weight-regular) var(--callout-size) / var(--callout-line) var(--font-text);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.tool-chip,
+.tool-add {
+  cursor: pointer;
+}
+
+.tool-chip-note {
+  color: var(--ink-2);
+}
+
+/* Off until its confirmation: the warn outline of a pending capability. */
+.tool-chip[data-waiting="true"] {
+  border: var(--line-width) solid var(--warn-dot);
+}
+
+.tool-chip[data-waiting="true"] .tool-chip-note {
+  color: var(--warn);
+}
+
+.tool-add {
+  border: var(--line-width) dashed var(--control);
+}
+
+.tool-host {
+  padding-right: 0;
+}
+
+.tool-host-remove {
+  min-width: var(--hit-target-min);
+  min-height: var(--hit-target-min);
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.tool-detail {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+
+.budget-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-3);
+}
+
+.access-review {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: var(--line-width) solid var(--warn-dot);
+  border-radius: var(--radius-md);
+}
+
+.touch-row {
+  display: grid;
+  grid-template-columns: calc(var(--hit-target-min) * 4) 1fr;
+  gap: var(--space-2);
+}
+
+.touch-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.touch-list li {
+  border-radius: var(--radius-sm);
+}
+
+/* A line that was not there before: a brief highlight, still with reduced
+   motion. */
+.touch-list li[data-new="true"] {
+  background: var(--accent-soft);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .touch-list li[data-new="true"] {
+    background: transparent;
+    animation: touch-new calc(var(--motion-standard) * 10) var(--easing);
+  }
+}
+
+@keyframes touch-new {
+  from {
+    background: var(--accent-soft);
+  }
+
+  to {
+    background: transparent;
+  }
+}

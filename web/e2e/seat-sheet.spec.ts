@@ -106,6 +106,8 @@ test("a goal in More saves on Return and is listed under Also receives", async (
 // the release. A section put in above the button would move it away from the
 // pointer, and the browser then makes no click of the press.
 async function press(button: Locator) {
+  // The mouse goes where it is told: a button below the fold is not there.
+  await button.scrollIntoViewIfNeeded();
   const box = await button.boundingBox();
   if (box === null) throw new Error("the button is not on the page");
   await button.page().mouse.move(box.x + box.width / 2, box.y + box.height / 2);
@@ -129,6 +131,8 @@ test("one press of More opens it though the seat's models arrive while it is pre
   const sheet = await openSheet(page);
   const more = sheet.getByRole("button", { name: "More", exact: true });
   await expect(more).toBeVisible();
+  // The other section that loads is there already: the models alone arrive.
+  await expect(sheet.getByRole("region", { name: "Budget" })).toBeVisible();
   const models = page.waitForResponse((r) => r.url().endsWith("/api/v1/seats/scout/models"));
   await press(more);
   arrive();

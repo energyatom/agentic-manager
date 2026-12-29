@@ -66,8 +66,73 @@ fn consuming(env: &Env, step: StepPlan) -> StepPlan {
         source_inputs: Some(SourceInputs {
             sources: vec![SOURCE.into()],
             files: Arc::new(am_connectors::RecordCopies::new(&env.layout)),
+            max_records: None,
         }),
         ..step
+    }
+}
+
+/// Story 5.9 (DR-361): `limits.max_records` is the most records one attempt
+/// reads, oldest first; the cursor stops at the last one read, so the next
+/// run takes the next ones and none is skipped or read twice.
+#[tokio::test]
+async fn a_step_reads_at_most_its_max_records_and_the_next_run_goes_on() {
+    let env = Env::confirmed();
+    loaded(&env).await;
+    let seqs: Vec<i64> = env.records(SOURCE).iter().map(|r| r.seq).collect();
+    let mut read_so_far = 0;
+    for count in [2, 2, 1, 0] {
+        let llm = reader_of_pdf_and_images(&["read them"]);
+        let mut limited = consuming(&env, step("read", llm.clone()));
+        limited.source_inputs.as_mut().unwrap().max_records = Some(2);
+        let outcome = run(&env, plan(vec![limited])).await;
+        assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+        read_so_far += count;
+        let cursor = env.reader().source_cursor("wf", "read", SOURCE).unwrap();
+        assert_eq!(cursor, seqs[read_so_far - 1], "after {read_so_far}");
+        let j = journal(&env.layout.state_db());
+        let edges: usize = j
+            .inputs
+            .values()
+            .map(|inputs| inputs.iter().filter(|i| i.kind == "record").count())
+            .sum();
+        assert_eq!(edges, read_so_far, "each record is read once");
+    }
+}
+
+/// The limit is over every Source of the step together, oldest first: with
+/// the records of two loaded in turns, each attempt takes the next two of
+/// both, and neither waits for the other to be read out.
+#[tokio::test]
+async fn the_oldest_records_of_every_source_come_first() {
+    const OTHER: &str = "kept";
+    let env = Env::confirmed();
+    let mut order = Vec::new();
+    for (i, source) in [SOURCE, OTHER, OTHER, SOURCE].into_iter().enumerate() {
+        env.put(
+            source,
+            &format!("note-{i}.txt"),
+            format!("note {i}").as_bytes(),
+        );
+        let ran = env.load(source).await;
+        assert_eq!(ran.code, 0, "{}", ran.all());
+        let seq = env.records(source).iter().map(|r| r.seq).max().unwrap();
+        order.push((source, seq));
+    }
+    assert!(order.is_sorted_by_key(|(_, seq)| *seq), "{order:?}");
+    for read in [2, 4] {
+        let llm = reader_of_pdf_and_images(&["read them"]);
+        let mut limited = consuming(&env, step("read", llm.clone()));
+        let inputs = limited.source_inputs.as_mut().unwrap();
+        inputs.sources = vec![SOURCE.into(), OTHER.into()];
+        inputs.max_records = Some(2);
+        let outcome = run(&env, plan(vec![limited])).await;
+        assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+        for source in [SOURCE, OTHER] {
+            let last = order[..read].iter().rfind(|(s, _)| *s == source).unwrap().1;
+            let cursor = env.reader().source_cursor("wf", "read", source).unwrap();
+            assert_eq!(cursor, last, "{source} after {read}: {order:?}");
+        }
     }
 }
 

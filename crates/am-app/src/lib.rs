@@ -21,6 +21,7 @@
 //! redacting log sink, the panic hook and the CLI's redacting writers.
 //! Story 4.11 adds [`department`]: `agentic export` and `agentic import`.
 //! Story 5.4 adds [`model_desk`]: the seat sheet's model picker and test.
+//! Story 5.9 adds [`access_desk`]: its tools, budget and touch panel.
 #![forbid(unsafe_code)]
 
 // The composition root depends on every adapter (Design Paradigm table); the
@@ -32,6 +33,7 @@ use am_mcp as _;
 use am_render as _;
 use am_services as _;
 
+pub mod access_desk;
 pub mod accounts;
 pub mod budgets;
 pub mod cli;
@@ -78,6 +80,7 @@ pub mod spike;
 pub mod stop_hold;
 pub mod stop_watch;
 pub mod terminal;
+mod touch;
 pub mod user;
 pub mod web_sources;
 pub mod workflows;
