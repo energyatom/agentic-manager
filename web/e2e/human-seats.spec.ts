@@ -205,6 +205,29 @@ test.describe("Company A", () => {
     await expect(card(page, "seat:owner")).toContainText("Goal G1 · this quarter");
   });
 
+  // Story 5.36 (DR-491 2): CI runs this in Chromium, WebKit, Firefox and Edge.
+  test("Cancel edit leaves no half-typed date or number behind", async ({ page, served }) => {
+    await openOrg(page, served);
+    await setGoal(page, GOAL);
+    await setNote(page, NOTE, "Department 1");
+    for (const [name, sheet, edit, field] of [
+      ["CEO", goalSheet(page), /^Edit.*G1/, (s: Locator) => s.getByLabel("Ends")],
+      ["Vision Creator", noteSheet(page), /^Edit.*N1/, (s: Locator) => s.getByRole("spinbutton", { name: /days/i })],
+    ] as const) {
+      const open = await openSheet(page, name, sheet);
+      await open.getByRole("button", { name: edit }).click();
+      const control = field(open);
+      await control.click();
+      // A date takes its first segment and a number its "e", and neither reads as a value.
+      await page.keyboard.type(name === "CEO" ? "2" : "e");
+      expect(await control.evaluate((el: HTMLInputElement) => el.validity.badInput || el.value !== ""), `${name}: typed`).toBe(true);
+      await open.getByRole("button", { name: "Cancel edit" }).click();
+      await expect(field(open)).toHaveValue("");
+      expect(await field(open).evaluate((el: HTMLInputElement) => el.validity.badInput), `${name}: after Cancel edit`).toBe(false);
+      await leave(page, open);
+    }
+  });
+
   test("the Reviewer and Developer cards count the open Inbox items, and say their page is not built yet", async ({ page, served }) => {
     const item = (id: string, kind: string, status = "open") => ({
       id,

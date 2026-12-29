@@ -124,6 +124,8 @@ export function DirectionSheet({ api: given, kind, seatId, org: shown, edits, on
   const [org, setOrg] = useState(shown);
   const [form, setForm] = useState<Form>(NEW);
   const [refusal, setRefusal] = useState<string | null>(null);
+  /** Counts the Cancel edits: it keys the date and number fields, so a half-typed one is dropped. */
+  const [fresh, setFresh] = useState(0);
   const now = useRef(form);
   const sha = useRef(shown.companySha256);
   const sheet = useRef<HTMLElement | null>(null);
@@ -222,7 +224,13 @@ export function DirectionSheet({ api: given, kind, seatId, org: shown, edits, on
     wrote.current = now.current.draft;
     const work = async (): Promise<boolean> => {
       await reading.current.catch(() => undefined);
-      const answer = await send(id, draft).catch(
+      // Story 5.36: a read that ended meanwhile may have changed the fields
+      // not typed in, so what is sent is the form as it is now, with the hash
+      // that read brought, both taken at this moment.
+      const sending = draft === null ? null : now.current.draft;
+      draft = sending;
+      if (sending !== null) wrote.current = sending;
+      const answer = await send(id, sending).catch(
         (): Answer<EditedDto> => ({
           ok: false,
           error: { code: "unreadable-answer", message: "The app's answer could not be read." },
@@ -313,9 +321,19 @@ export function DirectionSheet({ api: given, kind, seatId, org: shown, edits, on
       const why = unread.current ?? missing(kind, draft);
       if (why !== null) return lost(why);
     }
-    void (running.current ?? write(editing, draft)).then((ok) => {
-      if (!ok) lost(lastRefusal.current);
-    });
+    const after = (ok: boolean) => {
+      if (!ok) return lost(lastRefusal.current);
+      // Story 5.36: what was typed while that save was out goes on as an edit
+      // of the entry it saved, or the notice line says it was not saved.
+      const { editing: now_, start: began, draft: typed } = now.current;
+      if (typed.text.trim() === "" || same(typed, began)) return;
+      const why = missing(kind, typed);
+      if (why !== null) return lost(why);
+      void write(now_, typed).then((saved) => {
+        if (!saved) lost(lastRefusal.current);
+      });
+    };
+    void (running.current ?? write(editing, draft)).then(after);
   };
   useEffect(() => {
     alive.current = true;
@@ -458,12 +476,13 @@ export function DirectionSheet({ api: given, kind, seatId, org: shown, edits, on
                     ))}
                   </select>,
                 )}
-                {field("Ends", <input className="sheet-input" type="date" value={draft.ends} onChange={set("ends")} />)}
+                {field("Ends", <input key={fresh} className="sheet-input" type="date" value={draft.ends} onChange={set("ends")} />)}
               </>
             ) : (
               field(
                 "Days it lasts",
                 <input
+                  key={fresh}
                   className="sheet-input"
                   type="number"
                   min={1}
@@ -493,6 +512,8 @@ export function DirectionSheet({ api: given, kind, seatId, org: shown, edits, on
                     if (running.current !== null) return;
                     setRefusal(null);
                     show(NEW);
+                    // A half-typed date or number is not in the draft: a new field drops it (5.36).
+                    setFresh((n) => n + 1);
                     textEl.current?.focus();
                   }}
                 >
