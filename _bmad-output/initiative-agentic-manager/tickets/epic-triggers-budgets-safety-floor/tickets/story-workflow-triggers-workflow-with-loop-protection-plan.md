@@ -3,7 +3,7 @@ title: 'Workflow triggers workflow, with loop protection'
 type: feature
 ticket: '15'
 created: '2026-12-13'
-status: in-progress
+status: built
 baseline_revision: '412ae29f6b9c6ca4ebf2c1f3975758b4c6214898'
 route: full
 route_source: auto
@@ -13,6 +13,7 @@ review_source: pinned
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
+source_seal: 407972c4bfef093dbac1298d38101f1889f9e42cf10ebba77f9f3e8cc968203d
 ---
 
 <intent-contract>
@@ -143,3 +144,7 @@ Owner-answer round (independent Opus reviewer, 2026-12-13): no critical or high.
 - `git diff --stat story/4-5 -- Cargo.lock` (no change)
 
 Size estimate: code 1,800–2,600 lines, tests 1,800–2,400 lines. Stop and report a split if code nears 3,500.
+
+## Finishes
+
+- finished 2026-12-29T09:33:49Z, source 407972c4bfef

@@ -1,6 +1,6 @@
 ---
 title: 'Redaction, network words and the fixed-host scan cover more cases'
-type: story
+type: feature
 ticket: '27'
 created: '2026-12-19'
 status: built

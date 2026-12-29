@@ -3,7 +3,7 @@ title: 'Catch-up after sleep'
 type: feature
 ticket: '5'
 created: '2026-12-13'
-status: in-review
+status: built
 baseline_revision: '83c8d8f'
 route: full
 route_source: auto
@@ -13,6 +13,7 @@ review_source: pinned
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
+source_seal: 407972c4bfef093dbac1298d38101f1889f9e42cf10ebba77f9f3e8cc968203d
 ---
 
 <intent-contract>
@@ -96,3 +97,7 @@ Red run: 2026-12-13 14:47 IST, before any `src/` change: `schedule_catch_up` did
 - (3, on-time fires) "Fires skipped because the workflow is busy" also covers fires skipped on time. They, and on-time fires skipped by Stop everything or a refused start, raise one `fire_skipped` notice per workflow and reason while it is open, so a frequent schedule does not fill the list.
 
 Further red runs: 2026-12-13 14:59 IST, `just_past_the_walks_bound_ten_fires_still_run` got 3 fires, not 10. 15:08 IST, the three `on_time_fire` notice tests failed before the store change.
+
+## Finishes
+
+- finished 2026-12-29T09:33:49Z, source 407972c4bfef
