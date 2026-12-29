@@ -31,6 +31,10 @@ notes = [
   "Fuzzing: a sixth target, `fuzz_html`, in `fuzz/` and in `fuzz-nightly`, built like the five others (same limits, 600 seconds, its own hand-written seeds). The owner approved this change of the workflow for this story, and the target list pinned in `crates/am-e2e/tests/trust/rule_14_fuzz_nightly.rs` gains only this name. `fuzz-nightly` dispatched on the branch before the merge is green in all six jobs, with `fuzz_html` above zero executions. A fault it finds stops the story and is reported; raw crash inputs stay CI artifacts.",
   "Hostile tables, written first, failing: a page of deeply nested tables and one with a very large table go through the real helper. Each is either read whole or stopped cleanly by the helper's time or memory cap, with a message in plain words that says which limit was met; at least one test input of each kind meets a cap. No row is written from a stopped page, the app keeps running, and the next good page is read.",
   "A new check, approved by the owner on 2026-12-29 (relayed by the manager) as part of this story: `cargo xtask check-deps` allows the names `CommitPage` (of `LoadCommand`) and `NewLoadPage`, the write of a loaded page's rows, in shipped code only under `crates/am-store/src/` and in `crates/am-engine/src/web_load.rs`. It has a failing-first test, ships in this story's pull request and is named in its text.",
+  "Owner's answers to PR 351, 2026-12-29 (relayed by the manager). **User agent:** `AgenticManager/<version> (+https://github.com/energyatom/agentic-manager)`, as AD-39 says, so AD-39 needs no change for it. It never holds a contact, an e-mail address, a name or anything about the Mac; a test pins it to product, version and repository.",
+  "**The host in the user agent:** `github.com` goes on the list in `xtask/src/fixed_hosts.rs` with the reason 'named in the user agent, never contacted'. Written first, failing: only `crates/am-connectors/src/fetcher.rs` may name it; `api.github.com` and `codeload.github.com` stay refused; the egress path refuses a request to `github.com` that no seat's `allowed_hosts` permits (DR-528). Owner, later that day: accepted as built. 'Never contacted' means that the app itself never contacts `github.com`; a seat whose `allowed_hosts` lists it may read pages there, by the owner's choice. The test's name says the same.",
+  "**Accepted as built:** a robots.txt that answers 5xx or not at all blocks the host for 10 minutes, not 24 hours; a `Crawl-delay` over 60 s skips the host, in words; too many costly `$` rules disallow the host; a drop-folder Source is loaded and tested only from the terminal or by its watch, not over the API; the size, 4,055 lines of source against the stop at about 4,000.",
+  "Its known gaps are DR-529 to DR-534. It merges when CI and `fuzz-nightly` are green.",
 ]
 
 [[entry]]
@@ -43,6 +47,9 @@ covers = ["R14"]
 after = [1, "4.2"]
 hitl = false
 risk = "high"
+notes = [
+  "From story 1 (2026-12-29), each closed here with a test or answered in the plan: a Source's `trigger` starts a page load (DR-529); a load that a limit stopped goes on from there next time (DR-530, with story 7); a load whose ending cannot be written does not block its Source until a restart (DR-531); the wait of 1 s per host holds across projects and processes (DR-534).",
+]
 
 [[entry]]
 id = 18
@@ -67,6 +74,7 @@ hitl = false
 risk = "medium"
 notes = [
   "Owner, 2026-12-29 (PR 349, relayed by the manager): when both are set, the seat's search provider wins over the project's (`tools.yaml`). This story builds the first search and story 19 the choice of an Account, so both follow this rule, each with a test. Any change of either setting goes through the widening confirmation.",
+  "This story also makes the loader tell `provider: builtin` from no provider at all, so that the panel 'What this seat can touch' names the one provider that the seat's search uses, not both (DR-535).",
 ]
 
 [[entry]]

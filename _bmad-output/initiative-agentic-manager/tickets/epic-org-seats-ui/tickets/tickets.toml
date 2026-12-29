@@ -393,6 +393,8 @@ notes = [
   "To fix before the merge: 'Never: email, posts' does not show on a seat that has an external-effect connector tool. The panel says what the seat can really do, with a test.",
   "Undo after lowering a cap keeps its refusal, because it would widen without a confirmation. Sally (`bmad-ux`) corrects EXPERIENCE.md.",
   "It merges after the verify-only review of the fixes and all-green CI.",
+  "Built for (6), 2026-12-29: moving a seat's search from an Account back to built-in now widens too (`crates/am-config/src/widening.rs`), so Undo of choosing a search Account is refused in words. What the panel cannot tell about built-in search is DR-535. Owner, later that day (relayed by the manager): accepted. A switch between an Account and built-in, either way, goes through the confirmation, and its Undo may refuse. The wording for AD-15 and AD-46 is approved; Winston makes that edit in his own pull request.",
+  "CI, 2026-12-29: 'a tool is dragged from the library' (`web/e2e/seat-access.spec.ts`) failed in WebKit and Firefox on the first commit. The builder's reading: Playwright's `dragTo` sends one mouse move, which only starts the drag there. The test now moves in 10 steps and the section cancels `dragenter`. On 5ff6bca WebKit passes, but Firefox still fails at the same check (run 52544626043), so the cause there is not settled. It is this story's own test: settle it before the merge.",
 ]
 
 # 2026-12-29 (owner: at the front of the queue): it builds next after 9, before everything below it.
@@ -406,6 +408,18 @@ covers = ["R10"]
 after = [9]
 hitl = false
 risk = "high"
+
+# 2026-12-29 (owner: register the flake now, as a small test-fix story). It waits for nothing and can build beside 9 and epic 12 story 1.
+[[entry]]
+id = 45
+type = "story"
+title = "Three timing tests no longer depend on how busy the Mac is"
+description = "(Owner, 2026-12-29, relayed by the manager; register DR-536, DR-537 and DR-521.) Three tests fail now and then under the load of a full test run and pass alone, and each time that costs a commit gate or a CI run. **(1)** `a_deadline_during_the_raise_leaves_both_or_neither` (`crates/am-e2e/tests/trust/proposal_journal_atomic.rs`): the step has a real deadline of 700 ms, which can pass before the call is journaled, so the raise never starts. The deadline must pass while the raise is under way, and at no other time. One way: the step's deadline is long, the test waits until the call is journaled as `issued`, and only then moves tokio's clock past the deadline. **(2)** `a_confirmation_lost_while_the_key_is_checked_stops_the_replacement` (`crates/am-e2e/tests/trust/widening_account_key_replace.rs`): the cause is not known; the plan finds it first. The test polls for the request to the provider and gives up after 10 s of real time. **(3)** `session_burst_of_saves_raises_one_event` (`crates/am-config/tests/session.rs`): three saves 50 ms apart must fall into one waiting time of the file watcher; the plan finds the cause. **How.** Each test waits for an event or drives a clock of its own, in place of a real deadline. A longer limit alone is not a fix, unless it is only the last resort of a wait for an event. What each test proves stays the same or gets stricter; none is ignored, retried or removed. **Limits.** Test code only, if it can be done. If a test hook is needed in shipped source, it stands beside the present ones in the crate's `testing` module, changes nothing when it is not used, and waits until PRs 349 and 351 are merged, because both change `crates/am-store/src/lib.rs`. If the cause of (2) or (3) is a fault of the app and not of the test, the story stops and reports. No new dependency. Not part of this story: the drag test of story 9 (`web/e2e/seat-access.spec.ts`, WebKit and Firefox), which story 9 settles before its merge, and DR-522 and DR-526, which stay with story 14. Small story, built on Sonnet. (2) tests a confirmation flow, so the commit gets a verify-only review pass."
+verify = "The plan names the cause of each of the three failures with its evidence, or says that it was not found and what was tried. Where the failure can be forced, the old test is shown failing first, with the output pasted in the plan: for (1), a delay of over 700 ms before the call is journaled. With the same delay the new test passes. Each of the three passes 50 times in a row alone and 20 times in a row while the rest of the test suite runs, with the counts in the plan. For (1), the test also shows that the deadline had passed before the raise was committed, and it fails when the engine is changed, on trial, to race the raise against the deadline; that change is not kept. `git diff` shows no change under `crates/*/src`, or only the test hook described above. DR-536, DR-537 and DR-521 are closed with the commit, or the one whose cause was not found stays open and says so."
+covers = []
+after = []
+hitl = false
+risk = "low"
 
 [[entry]]
 id = 17
@@ -517,7 +531,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, the web lint and unit tests and Playwright on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44]
+after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45]
 hitl = false
 risk = "low"
 

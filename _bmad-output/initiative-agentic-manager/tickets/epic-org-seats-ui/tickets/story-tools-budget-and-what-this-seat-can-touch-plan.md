@@ -211,6 +211,14 @@ AssertionError: dragenter: expected 'move' to be 'copy' // Object.is equality
       Tests  2 failed | 14 passed (16)
 ```
 
+CI on 9afe205 (run 52571564913), Firefox only: the list of drag events is empty, so no `dragstart` ever came and the `dropEffect` was not the cause. The same list is full in Chrome on this Mac, so the recorder works. The row is a plain `div`, not a button, and nothing in the app stops a press on it: no app fault was found. Playwright's mouse starts no native drag there, so the browser test now sends the drag's own events to the app in every browser. That a hand's drag works in Firefox is not proven:
+
+```
+  1) [firefox] › e2e/seat-access.spec.ts:239:1 › a tool is dragged from the library, and a host is removed at once
+     Error: the drag: 
+     expect(locator).toBeVisible() failed
+```
+
 `npm run build` in `web/` (the browser spec `e2e/seat-access.spec.ts`)
 
 ```
@@ -223,3 +231,4 @@ e2e/seat-access.spec.ts(18,36): error TS2307: Cannot find module '../src/api/gen
 - finished 2026-12-29T14:22:46Z, source 53b0fb031d9b
 - finished 2026-12-29T14:27:22Z, source ceac85fd4878
 - finished 2026-12-29T16:17:25Z, source 7bb89f0aa21b
+- finished 2026-12-29T17:53:38Z, source 7bb89f0aa21b
