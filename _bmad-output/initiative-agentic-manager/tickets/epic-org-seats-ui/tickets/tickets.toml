@@ -431,6 +431,9 @@ covers = ["R18", "R19", "R21"]
 after = [9, "1.12", "2.9"]
 hitl = false
 risk = "medium"
+notes = [
+  "From story 9's review (2026-12-29; DR-541), because this story sends more changes through the same dialog. (1) The sentence above a list of changes in `web/src/sheet/AccessSection.tsx` becomes 'Taken together, these changes give this seat more than it has now. They apply together, or not at all.' Today it says that they 'widen what this seat can touch', which is wrong for a list of budget changes only. (2) Two web tests in `AccessSection.test.tsx`, written first: the words above a single change, and a list in which one line says 'This gives nothing more.' The commit touches a confirmation flow, so it gets a verify-only pass.",
+]
 
 [[entry]]
 id = 10
