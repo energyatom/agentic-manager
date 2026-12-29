@@ -3,7 +3,7 @@ title: 'Confined paths and the capped extract child'
 type: feature
 ticket: '6'
 created: '2026-12-13'
-status: in-progress
+status: built
 baseline_revision: '2a84ac1'
 route: full
 route_source: auto
@@ -13,6 +13,7 @@ review_source: pinned
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
+source_seal: 407972c4bfef093dbac1298d38101f1889f9e42cf10ebba77f9f3e8cc968203d
 ---
 
 <intent-contract>
@@ -232,3 +233,7 @@ context:
   16: 46 / 63 MB; 64: 147 / 214 MB; 256 (pdf_oxide's default): 549 / 818
   MB. Decompression stops at the limit; the process holds about 2.3 to
   3.3 times it (buffer growth and copies), so the tripwire is 320 MiB.
+
+## Finishes
+
+- finished 2026-12-29T09:33:49Z, source 407972c4bfef

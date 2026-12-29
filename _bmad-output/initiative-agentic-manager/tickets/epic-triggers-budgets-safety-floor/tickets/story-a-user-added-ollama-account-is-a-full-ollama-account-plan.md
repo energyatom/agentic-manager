@@ -1,6 +1,6 @@
 ---
 title: 'A user-added Ollama Account is a full Ollama Account'
-type: story
+type: feature
 ticket: '43'
 created: '2026-12-20'
 status: built
