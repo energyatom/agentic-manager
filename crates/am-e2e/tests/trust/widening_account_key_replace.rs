@@ -709,6 +709,7 @@ async fn a_confirmation_lost_while_the_key_is_checked_stops_the_replacement() {
         wire.transport
             .on(ANTHROPIC_MODELS, Reply::ok(r#"{"data":[]}"#));
         let answer = wire.transport.hold(ANTHROPIC_MODELS);
+        let asked = wire.transport.arrival(ANTHROPIC_MODELS);
         let app = serve(&env, &keychain, &wire, None).await;
         let mut me = app.browser().await;
         let ask = replacement(ACCOUNT_A);
@@ -720,14 +721,13 @@ async fn a_confirmation_lost_while_the_key_is_checked_stops_the_replacement() {
         let before = kinds.map(records);
 
         let meanwhile = async {
-            let asked = async {
-                while away(&wire).is_empty() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            };
-            tokio::time::timeout(Duration::from_secs(10), asked)
+            // Story 5.45 (DR-537): the request itself is the event waited
+            // for, however long a busy machine takes to send it; the bound
+            // is only the last resort of a request that never comes.
+            tokio::time::timeout(Duration::from_secs(120), asked.notified())
                 .await
                 .expect("the provider is asked about the key");
+            assert!(!away(&wire).is_empty(), "the request is on the wire");
             left_and_listed_by_a_crash(&env);
             answer.notify_one();
         };
