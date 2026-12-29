@@ -49,6 +49,7 @@ pub mod stop;
 pub mod structured;
 pub mod toolgate;
 pub mod verdict;
+pub mod web_load;
 pub mod window;
 
 pub use cancel::{CancelTree, TokenSignal};

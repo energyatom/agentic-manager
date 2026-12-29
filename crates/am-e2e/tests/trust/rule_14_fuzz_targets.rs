@@ -37,6 +37,7 @@ fn one_target_per_parser_each_with_its_kind_and_seeds() {
         ("fuzz_csv", "Csv"),
         ("fuzz_xlsx", "Xlsx"),
         ("fuzz_zip", "Zip"),
+        ("fuzz_html", "Html"),
     ];
     let got = targets();
     assert_eq!(got, want.map(|(n, _)| n.to_string()).to_vec());

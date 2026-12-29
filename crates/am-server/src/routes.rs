@@ -167,6 +167,11 @@ fn shipped() -> Vec<Route> {
         Route::read("/api/v1/costs", CliClass, crate::costs::costs),
         // Story 5.1 (AD-14): the company name and teams, read only.
         Route::read("/api/v1/org", CliClass, crate::org::get),
+        // Story 12.1 (AD-39): the Sources. A test and a load make requests
+        // to websites, so they are a person's in the UI.
+        Route::read("/api/v1/sources", CliClass, sources::list),
+        Route::change("/api/v1/sources/{id}/test", UiClass, sources::test),
+        Route::change("/api/v1/sources/{id}/load", UiClass, sources::load),
         // Story 4.32 (AD-39): a Local Repository Source's drop folder.
         Route::read("/api/v1/sources/{id}/status", CliClass, sources::status),
         // Story 4.32 (owner, 2026-12-14): releasing held files is a

@@ -156,6 +156,18 @@ cap = "=0.1.2"
 # 2026-12-13: "Add log 0.4 as a direct dependency"): the version pdf_oxide
 # already compiles, no features (no max_level_* or release_max_level_*).
 log = "=0.4.35"
+# The website reader (story 12.1, AD-39; Stack pins, owner 2026-12-29).
+# robots.txt, read by the Fetcher in am-connectors; see
+# docs/crate-notes/texting_robots.md.
+texting_robots = "=0.2.2"
+# The three HTML crates: declared by am-extract alone, run only in the
+# sandboxed `__extract` child (AD-13, AD-30). scraper's default features
+# would add getopts for its command line. dom_smoothie's JSON-LD reading
+# stays off (DR-513); htmd's nesting limit is set (DR-514). See
+# docs/crate-notes/.
+scraper = { version = "=0.29.0", default-features = false, features = ["errors"] }
+dom_smoothie = "=0.19.0"
+htmd = "=0.8.0"
 
 # Dev builds keep file:line in panics and backtraces but drop variable and
 # type debug info: about 15% smaller target dir (owner, 2026-12-12).

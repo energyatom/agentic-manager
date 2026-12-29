@@ -412,6 +412,43 @@ A seed or `url` host the owner seat's `allowed_hosts` does not admit, and a
 scope host pattern its patterns do not cover, are warnings naming the seat
 file: the app asks before it adds a host.
 
+### Loading an http-reader Source
+
+`agentic sources load <id>` asks for `scope.url`, then each of
+`scope.seeds`, one after another, and writes the rows into the output
+table. `agentic sources test <id>` reads the first of these pages as a load
+does and stores nothing.
+
+- A page is asked for only when the owner seat's `allowed_hosts` admits its
+  host and, when `scope.allowed_hosts` is given, that does too; the site's
+  `robots.txt` is read first, and a page it closes is skipped.
+- In `output.mapping`, a source field is a column header of a table on the
+  page, spelled as the page shows it, or one of the page fields `url`,
+  `title` and `text` (the page's main content as Markdown). A header of the
+  same name wins over a page field. The rows come from the first table that
+  has every mapped header; a mapping of page fields alone gives one row for
+  the page.
+- A value is stored as the page has it and must already be of its column's
+  type (a `url` column takes the cell's link). Nothing is cleaned or
+  converted: a row with a value of another type, an empty required column or
+  key, a number that could only be stored rounded, an address over 8 KB, or
+  more than 64 KB is left out and named in the report. A page whose rows
+  come to more than 64 MB is not stored at all.
+- A row is found by `key`. An unchanged row is not written again, so what a
+  person or a seat wrote over it stays until the page changes; a changed
+  one keeps the columns the Source does not map. A row the page no longer
+  has stays in the table.
+- `limits.max_items_per_load` counts pages. `limits.max_bytes_per_load`
+  counts every byte of them that came, of a page that failed too. Every load
+  starts at the first page, so a page past a limit is not loaded until the
+  limit is raised.
+- In a `json` column, of two keys with one name in an object the last stays.
+- Stop everything ends a load that runs, within about a second; what it
+  stored stays.
+- Not loaded yet, and refused in words before any request: `render: true`,
+  `account`, `scope.include` and `scope.exclude`, and an output of `records`
+  or `knowledge`. A `trigger` does not start a load yet.
+
 ## Workflow steps
 
 Besides `id`, `seat`, `instruction`, `description`, `output_schema` and

@@ -1,0 +1,17 @@
+schema_version: 2
+name: Pages on two hosts
+type: http-reader
+owner_seat: keeper
+scope:
+  seeds:
+    - https://docs.example.org/private/list
+    - https://cdn.example.org/list
+    - https://docs.example.org/list
+output:
+  table: entries
+  key: ref
+  mapping:
+    ref: Ref
+    title: Title
+    amount: Amount
+terms_checked: 2026-12-01

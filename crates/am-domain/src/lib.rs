@@ -120,8 +120,10 @@ pub use runtime::{
 pub use secrets::{SecretError, SecretStore, SecretString, check_account, check_value};
 pub use sources::{
     Acquired, Acquisition, ClaimState, CleanupDone, CleanupPolicy, Connector, ExtractAs,
-    ExtractRefused, Extracted, FileExtract, FileStamp, KeptCopy, LoadLimits, LoadedCleanup, Passed,
-    RecordFiles, SourceSpec, SourceState, parse_record_label, record_label,
+    ExtractRefused, Extracted, FetchRefused, FetchedPage, Fetcher, FileExtract, FileStamp,
+    KeptCopy, LoadLimits, LoadedCleanup, MappedRow, PageCell, PageConnector, PageContent,
+    PageExtract, PageLink, PageRead, PageRequest, PageRows, PageTable, Passed, RecordFiles,
+    SourceSpec, SourceState, parse_record_label, record_label,
 };
 pub use terminal::{Terminal, TerminalError};
 pub use tool_manifest::ToolRunner;

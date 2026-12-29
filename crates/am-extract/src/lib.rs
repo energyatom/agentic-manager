@@ -3,8 +3,9 @@
 //! - [`parse`]: one pure entry per parser, run in-process only by the child
 //!   (and by the fuzz targets in `fuzz/`): text decoding (encoding_rs to
 //!   UTF-8), a PDF's text layer (pdf_oxide), csv and tsv rows (csv), xlsx rows
-//!   (calamine's xlsx reader only) and zip expansion (zip). Each enforces
-//!   its hard limits from [`ExtractCaps`] and refuses in words.
+//!   (calamine's xlsx reader only), zip expansion (zip) and a web page's
+//!   main content, tables and links (scraper, dom_smoothie, htmd). Each
+//!   enforces its hard limits from [`ExtractCaps`] and refuses in words.
 //! - [`child`]: `agentic-extract __extract`, which reads one request on stdin and
 //!   writes one answer on stdout.
 //! - [`Extractor`]: the parent side. It takes only confined paths
@@ -32,6 +33,7 @@
 
 mod archive;
 pub mod child;
+mod html;
 mod parent;
 mod pdf;
 mod pdf_log;
@@ -145,6 +147,8 @@ pub enum ExtractKind {
     Xlsx,
     /// A zip archive's entries.
     Zip,
+    /// A web page (story 12.1).
+    Html,
 }
 
 /// Why a parse produced nothing. Every variant reads as a sentence that
@@ -157,12 +161,14 @@ pub enum Refusal {
     NotAFile { path: String },
     #[error("the file is {bytes} bytes, over the {cap}-byte limit for parsing; nothing was read")]
     TooLarge { bytes: u64, cap: u64 },
-    #[error("the archive expands past the {cap}-byte limit; parsing stopped and nothing was kept")]
+    #[error("the file expands past the {cap}-byte limit; parsing stopped and nothing was kept")]
     ExpandedTooLarge { cap: u64 },
     #[error("the archive has {entries} entries, over the limit of {cap}; nothing was expanded")]
     TooManyEntries { entries: u64, cap: u32 },
     #[error("an archive entry is nested deeper than {cap} folders; nothing was kept")]
     TooDeep { cap: u32 },
+    #[error("the page's elements are nested deeper than {cap} levels; nothing was kept")]
+    NestedTooDeep { cap: u32 },
     #[error("archive entry {entry} was refused: {problem}; nothing was kept")]
     UnsafeEntry { entry: u64, problem: EntryProblem },
     #[error("the PDF has {pages} pages, over the {cap}-page limit; no text was extracted")]
@@ -294,6 +300,7 @@ pub enum Output {
     },
     Sheets(Vec<Sheet>),
     Entries(Vec<Entry>),
+    Page(am_domain::PageContent),
 }
 
 /// What the PDF reader said about the text it kept (DR-351; owner,
@@ -392,6 +399,16 @@ pub(crate) fn timed_out(limit: Duration) -> Refusal {
 /// and the fuzz targets call it: everything else goes through
 /// [`Extractor`], so a parser fault never reaches the engine's process.
 pub fn parse(kind: ExtractKind, caps: &ExtractCaps, input: &[u8]) -> Result<Output, Refusal> {
+    parse_as(kind, None, caps, input)
+}
+
+/// [`parse`], with the charset a web page's response header named.
+pub(crate) fn parse_as(
+    kind: ExtractKind,
+    charset: Option<&str>,
+    caps: &ExtractCaps,
+    input: &[u8],
+) -> Result<Output, Refusal> {
     let deadline = Deadline::after(caps.time_limit);
     if input.len() as u64 > caps.max_input_bytes {
         return Err(Refusal::TooLarge {
@@ -409,5 +426,6 @@ pub fn parse(kind: ExtractKind, caps: &ExtractCaps, input: &[u8]) -> Result<Outp
         ExtractKind::Tsv => sheet::delimited(input, b'\t', caps, &deadline),
         ExtractKind::Xlsx => sheet::xlsx(input, caps, &deadline),
         ExtractKind::Zip => archive::expand(input, caps, &deadline).map(Output::Entries),
+        ExtractKind::Html => html::page(input, charset, caps, &deadline),
     }
 }

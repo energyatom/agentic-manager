@@ -69,6 +69,7 @@ async fn load(env: &Env, retry: bool, extract: IsolatedCommand, term: FakeTermin
         identity: Arc::new(FakeProjectIdentity::new(drop_rig::HOST)),
         terminal: Box::new(term),
         extract: Ok(extract),
+        egress: drop_rig::no_network(),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = am_app::sources::sources(&argv, ctx, &mut out, &mut err).await;

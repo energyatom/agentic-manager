@@ -106,10 +106,6 @@ async fn run(parts: WatchParts, cancel: CancellationToken) {
     if sources.is_empty() {
         return;
     }
-    if let Err(e) = am_engine::sources::end_interrupted_loads(&parts.store) {
-        (parts.say)(&format!("agentic: drop folders are not watched: {e}"));
-        return;
-    }
     let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
     // Each folder, made owner-only, and the index of its Source.
     let mut folders: Vec<(PathBuf, usize)> = Vec::new();
@@ -454,13 +450,7 @@ pub async fn serve_watch(
     say: Say,
     stop: CancellationToken,
 ) {
-    let extract = match std::env::current_exe() {
-        Ok(exe) => crate::extract::isolated_command(&exe, &places.app_data).await,
-        Err(e) => Err(format!(
-            "{} (cannot find the running agentic binary: {e})",
-            crate::extract::PAUSED
-        )),
-    };
+    let extract = crate::web_sources::isolated(&places).await;
     if stop.is_cancelled() {
         return;
     }

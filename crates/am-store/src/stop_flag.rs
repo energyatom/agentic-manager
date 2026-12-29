@@ -251,6 +251,22 @@ impl Reader {
         Ok(u32::try_from(queued).unwrap_or(u32::MAX))
     }
 
+    /// Story 12.1: the newest audit entry, for [`Self::stopped_since`].
+    pub fn audit_mark(&self) -> Result<i64, StoreError> {
+        let newest = "SELECT COALESCE(MAX(seq), 0) FROM audit_log";
+        Ok(self.conn.query_row(newest, [], |r| r.get(0))?)
+    }
+
+    /// Story 12.1 (AD-20): whether Stop everything was pressed after `mark`,
+    /// by any process, and also while it held already.
+    pub fn stopped_since(&self, mark: i64) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM audit_log WHERE seq > ?1 AND action = 'stop.set')",
+            params![mark],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The global stop flag, while Stop everything holds.
     pub fn global_stop(&self) -> Result<Option<GlobalStop>, StoreError> {
         Ok(self

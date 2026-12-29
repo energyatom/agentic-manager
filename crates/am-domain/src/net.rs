@@ -250,4 +250,17 @@ impl EgressError {
 
 pub trait EgressClient: Send + Sync {
     fn send(&self, request: HttpRequest) -> BoxFuture<Result<HttpResponse, EgressError>>;
+
+    /// Story 12.1 (AD-39): sends one request and hands a redirect answer
+    /// back instead of following it, so the `Fetcher` can read the next
+    /// host's robots.txt first. Every check of [`EgressClient::send`]
+    /// applies. A client that cannot do this refuses: it must never follow
+    /// the redirect itself.
+    fn send_one(&self, _request: HttpRequest) -> BoxFuture<Result<HttpResponse, EgressError>> {
+        Box::pin(async {
+            Err(EgressError::Blocked(
+                "this network client cannot hand a redirect back".into(),
+            ))
+        })
+    }
 }

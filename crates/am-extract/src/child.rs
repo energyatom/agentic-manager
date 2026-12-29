@@ -29,7 +29,7 @@ use std::io::{BufRead, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CHILD_HEAP_LIMIT, ExtractCaps, ExtractKind, Heap, Output, Refusal, parse};
+use crate::{CHILD_HEAP_LIMIT, ExtractCaps, ExtractKind, Heap, Output, Refusal, parse_as};
 
 /// The request header the parent writes before the input bytes.
 #[derive(Debug, Serialize, Deserialize)]
@@ -38,6 +38,9 @@ pub(crate) struct Header {
     pub(crate) kind: ExtractKind,
     pub(crate) caps: ExtractCaps,
     pub(crate) len: u64,
+    /// The charset a web page's response header named.
+    #[serde(default)]
+    pub(crate) charset: Option<String>,
 }
 
 /// The one answer line.
@@ -50,10 +53,10 @@ pub(crate) enum Answer {
 }
 
 /// The request and answer format; 2 since DR-351 added the text marks, 3
-/// since the part-unread mark (owner, 2026-12-14), so a helper from another
-/// build is refused, never half understood. Public for the trust test that
-/// drives the real child (PR 184).
-pub const VERSION: u32 = 3;
+/// since the part-unread mark (owner, 2026-12-14), 4 since web pages (story
+/// 12.1), so a helper from another build is refused, never half understood.
+/// Public for the trust test that drives the real child (PR 184).
+pub const VERSION: u32 = 4;
 /// The longest header line the child reads.
 const MAX_HEADER: u64 = 64 * 1024;
 
@@ -292,7 +295,8 @@ pub(crate) fn serve(
         return bad("the input ended early");
     }
     began();
-    match std::panic::catch_unwind(|| parse(header.kind, &header.caps, &bytes)) {
+    let charset = header.charset.as_deref();
+    match std::panic::catch_unwind(|| parse_as(header.kind, charset, &header.caps, &bytes)) {
         Ok(Ok(output)) => Answer::Ok(output),
         Ok(Err(refusal)) => Answer::Refused(refusal),
         Err(_) => Answer::Refused(Refusal::Unreadable {

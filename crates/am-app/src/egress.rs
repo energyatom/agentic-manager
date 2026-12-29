@@ -242,6 +242,31 @@ impl AuditSink for StoreAuditSink {
     }
 }
 
+/// Writes each `source.fetched` entry, one per request of a Source (story
+/// 12.1), and nothing else.
+pub struct SourceFetchSink {
+    writer: Writer,
+}
+
+impl SourceFetchSink {
+    pub fn new(writer: Writer) -> SourceFetchSink {
+        SourceFetchSink { writer }
+    }
+}
+
+impl AuditSink for SourceFetchSink {
+    fn record(&self, event: AuditEvent) {
+        if event.action != "source.fetched" {
+            tracing::warn!(
+                "the Sources' audit sink writes only source.fetched, not {}",
+                event.action
+            );
+            return;
+        }
+        write_audit(&self.writer, event);
+    }
+}
+
 /// One audit event through the writer; a failure is logged, never raised.
 fn write_audit(writer: &Writer, event: AuditEvent) {
     let AuditEvent {

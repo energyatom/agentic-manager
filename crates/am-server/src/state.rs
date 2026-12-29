@@ -81,6 +81,8 @@ struct Shared {
     budget_source: Mutex<Option<Arc<dyn BudgetSource>>>,
     workflow_source: Mutex<Option<Arc<dyn WorkflowSource>>>,
     source_status: Mutex<Option<Arc<dyn SourceStatus>>>,
+    /// Story 12.1: am-app's Sources desk, released with the writer.
+    source_desk: Mutex<Option<Arc<dyn SourceDesk>>>,
     org_source: Mutex<Option<Arc<dyn OrgSource>>>,
     events: EventLog,
     cli_token: CliToken,
@@ -132,6 +134,7 @@ pub struct AppStateBuilder {
     budget_source: Option<Arc<dyn BudgetSource>>,
     workflow_source: Option<Arc<dyn WorkflowSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
+    source_desk: Option<Arc<dyn SourceDesk>>,
     org_source: Option<Arc<dyn OrgSource>>,
     approval_tools: am_engine::approval::ApprovalTools,
     extra_origins: Vec<String>,
@@ -161,6 +164,28 @@ pub trait WorkflowSource: Send + Sync {
 /// one, the route refuses in words. `Ok(None)`: no such Source.
 pub trait SourceStatus: Send + Sync {
     fn status(&self, source: &str) -> Result<Option<am_api::SourceStatusDto>, String>;
+}
+
+/// Story 12.1 (AD-39): the project's Sources as its current config
+/// declares them, and a person's test or load of one. am-app implements
+/// it; without one, the routes refuse in words. `Ok(None)`: no such Source.
+pub trait SourceDesk: Send + Sync {
+    fn list(&self) -> Result<Vec<am_api::SourceDto>, String>;
+    /// Reads the Source as a load does, and stores nothing.
+    fn test(
+        &self,
+        source: String,
+    ) -> am_domain::BoxFuture<Result<Option<am_api::SourceTestDto>, SourceRefusal>>;
+    /// Starts a load and answers its run id; the load goes on.
+    fn load(&self, source: String) -> am_domain::BoxFuture<Result<Option<String>, SourceRefusal>>;
+}
+
+/// Why a Source was not tested or loaded, in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceRefusal {
+    /// Only a person at a terminal loads it.
+    Terminal(String),
+    Refused(String),
 }
 
 /// Story 5.1 (AD-4, AD-14): the open project's company name and teams as
@@ -218,6 +243,12 @@ impl AppStateBuilder {
     /// Story 4.32: the drop-folder status of the project's Sources.
     pub fn source_status(mut self, source: Arc<dyn SourceStatus>) -> Self {
         self.source_status = Some(source);
+        self
+    }
+
+    /// Story 12.1: the Sources' list, test and load.
+    pub fn source_desk(mut self, desk: Arc<dyn SourceDesk>) -> Self {
+        self.source_desk = Some(desk);
         self
     }
 
@@ -369,6 +400,7 @@ impl AppStateBuilder {
                 budget_source: Mutex::new(self.budget_source),
                 workflow_source: Mutex::new(self.workflow_source),
                 source_status: Mutex::new(self.source_status),
+                source_desk: Mutex::new(self.source_desk),
                 org_source: Mutex::new(self.org_source),
                 events: EventLog::new(self.event_window),
                 cli_token: CliToken::generate(),
@@ -411,6 +443,7 @@ impl AppState {
             budget_source: None,
             workflow_source: None,
             source_status: None,
+            source_desk: None,
             org_source: None,
             approval_tools: am_engine::approval::ApprovalTools::shipped(),
             extra_origins: Vec::new(),
@@ -528,6 +561,7 @@ impl AppState {
         install(&s.budget_source, parts.budget_source);
         install(&s.workflow_source, parts.workflow_source);
         install(&s.source_status, parts.source_status);
+        install(&s.source_desk, parts.source_desk);
         install(&s.org_source, parts.org_source);
         s.pre_open.store(false, Ordering::SeqCst);
         s.events
@@ -573,6 +607,10 @@ impl AppState {
 
     pub(crate) fn source_status(&self) -> Option<Arc<dyn SourceStatus>> {
         held(&self.shared.source_status)
+    }
+
+    pub(crate) fn source_desk(&self) -> Option<Arc<dyn SourceDesk>> {
+        held(&self.shared.source_desk)
     }
 
     pub(crate) fn org_source(&self) -> Option<Arc<dyn OrgSource>> {
@@ -711,6 +749,7 @@ impl AppState {
         // Story 5.16: so do the opener and the drop folders' status.
         install(&self.shared.project_opener, None);
         install(&self.shared.source_status, None);
+        install(&self.shared.source_desk, None);
         // Epic org-seats-ui story 7: and the workflows' source.
         install(&self.shared.workflow_source, None);
         // Story 4.1: the run driver holds a handle on the store too.
