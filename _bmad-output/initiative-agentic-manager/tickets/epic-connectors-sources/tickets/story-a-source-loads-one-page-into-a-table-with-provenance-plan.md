@@ -21,7 +21,7 @@ context:
   - '{project-root}/docs/crate-notes/htmd.md'
 warnings: []
 deferred: []
-source_seal: 1eb760fcaa5c65a0dd0848ac037336cee2d729eb8307f869f85fe302128d4664
+source_seal: 6e7c07ae0fccd77f151a315ad0461eecf08ae8e93026e5f65d7cdaf5d48b2c88
 ---
 
 <intent-contract>
@@ -331,7 +331,7 @@ am-net already refuses the host, so `the_host_named_in_the_user_agent_is_never_c
      Summary [   4.702s] 5 tests run: 4 passed, 1 failed, 0 skipped
 ```
 
-The refusal is the ordinary allow-list's. A person who puts `github.com` in a seat's own `allowed_hosts` lets that seat read it, as with any website; the app itself never does.
+The refusal is the ordinary allow-list's, which the owner accepted as built: the app itself never contacts github.com; only a seat whose `allowed_hosts` lists it can read there, by the owner's choice. A third commit, for which the plan was reopened once more, says exactly that in the list's reason and renames the test to `the_app_itself_never_contacts_github_only_a_seat_that_lists_it_can`; the test now also checks that a seat that lists the host reads there. That addition passed at once: the code did not change.
 
 Both Linux jobs failed on the first commit: `a_parser_that_is_not_isolated_means_no_request` expected macOS's words from the real check. The desk's test seam now takes the check's answer, so both refusals are tried on every platform, for a load and a test; the real check is still run, whatever its words. The red on Linux, then here with the changed test before the source:
 
@@ -370,3 +370,4 @@ error: could not compile `am-e2e` (test "connectors_web_desk") due to 2 previous
 
 - finished 2026-12-29T13:58:46Z, source d8ac03b308c2
 - finished 2026-12-29T16:31:07Z, source 1eb760fcaa5c
+- finished 2026-12-29T17:16:04Z, source 6e7c07ae0fcc

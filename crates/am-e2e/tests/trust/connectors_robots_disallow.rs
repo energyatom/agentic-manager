@@ -99,12 +99,13 @@ async fn every_request_carries_the_product_user_agent() {
     }
 }
 
-/// Owner, 2026-12-29: the repository in the user agent is named and never
-/// contacted. The name would resolve and the transport would answer, so
-/// what stops a request is am-net's refusal, for every kind of caller, by a
+/// Owner, 2026-12-29: the app itself never contacts github.com, the host
+/// its user agent names; only a seat whose `allowed_hosts` lists it can
+/// read there. The name would resolve and the transport would answer, so
+/// what stops a request is am-net's refusal, for every other caller, by a
 /// redirect, and through the Fetcher: no lookup and no connection.
 #[tokio::test]
-async fn the_host_named_in_the_user_agent_is_never_contacted() {
+async fn the_app_itself_never_contacts_github_only_a_seat_that_lists_it_can() {
     use am_connectors::fetcher::{Hosts, HttpFetcher, USER_AGENT};
     use am_domain::{Caller, FetchRefused, Fetcher, PageRequest};
     use egress::{
@@ -176,6 +177,14 @@ async fn the_host_named_in_the_user_agent_is_never_contacted() {
     assert_eq!(rig.transport.hops().len(), 1, "no request to {host}");
     let looked_up = rig.resolver.all_lookups();
     assert!(!looked_up.iter().any(|h| h.contains(host)), "{looked_up:?}");
+
+    // A seat that lists it, by the owner's choice, reads there; no other does.
+    let directory = egress::Directory::standard().seat("reader", &[host]);
+    let rig = Rig::with(directory, egress::roomy());
+    rig.resolver.answer(host, &[DOCS_IP]);
+    blocked(rig.send(get(seat(SEAT), repository)).await, "not listed");
+    egress::allowed(rig.send(get(seat("reader"), repository)).await, "listed");
+    assert_eq!(rig.transport.hops().len(), 1);
 }
 
 /// A redirect is a new request: its own robots.txt check and its own host.

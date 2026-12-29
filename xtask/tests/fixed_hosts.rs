@@ -90,7 +90,8 @@ fn hosts_not_yet_listed_fail() {
 }
 
 /// Story 12.1 (owner, 2026-12-29): `github.com` is named in the website
-/// reader's user agent and never contacted, so only `fetcher.rs` may name
+/// reader's user agent. The app itself never contacts it; only a seat whose
+/// `allowed_hosts` lists it can read there. So only `fetcher.rs` may name
 /// it, on 443; the skill-import hosts stay refused there too.
 #[test]
 fn github_is_named_only_in_the_website_readers_user_agent() {

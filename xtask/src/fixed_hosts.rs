@@ -59,7 +59,7 @@ const LISTED: &[(&str, Option<u16>, &str)] = &[
     (
         "github.com",
         Some(443),
-        "the public repository, named in the user agent, never contacted (AD-39; owner, 2026-12-29); only am-connectors' fetcher.rs may name it",
+        "the public repository, named in the user agent; the app itself never contacts it, and only a seat whose allowed_hosts lists it can read there (AD-39; owner, 2026-12-29); only am-connectors' fetcher.rs may name it",
     ),
     (
         "effect.invalid",
