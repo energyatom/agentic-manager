@@ -1,12 +1,14 @@
 ---
 epic: epic-triggers-budgets-safety-floor
 date: 2026-12-27
-verdict: rejected
+verdict: accepted-with-open-items
 criteria: declared
 headless: true
 ---
 
 # Retrospective: epic 4, triggers, inputs, budgets and safety floor (v0.1)
+
+**Verdict since 2026-12-29: accepted with open items** (see Acceptance verdict). The text below is the retrospective as it was written on 2026-12-27.
 
 **Read the verdict with its reason.** The machine verdict is `rejected` because the ticket tree still shows seven tickets as unfinished. All seven are merged on main, so that part is a record-keeping fault. One real gap stands beside it: the nightly fuzz job has never passed (finding F1). The owner tagged v0.1.0 on 2e2d07d, and the owner's decision overrides this verdict.
 
@@ -145,6 +147,14 @@ One proposed, not written, because a headless run only proposes:
 The epic's other lasting decisions that I met are already architecture decisions (AD-15, AD-16, AD-42).
 
 ## Acceptance verdict
+
+**Accepted with open items** (2026-12-29; the owner's decision, relayed by the manager and written by Sofia).
+
+- **What changed since the first verdict:** A5 is done by story 4.59 (PR 342), and the ticket tree shows no unfinished story. F1 is closed: the nightly fuzzing is green on main, and the parser fault it found is fixed (DR-487, DR-490). The owner check of 4.14 passed (`docs/owner-checks/4-14-login-start.md`).
+- **Open items:** F3 (DR-485), F5 (DR-395, DR-397), F6 (DR-510) and F10 (DR-475).
+- **Read the five finished plans with care:** `plan_gate.py finish` seals the source of the day it runs, so the seals of 4.4, 4.5, 4.6, 4.15 and 4.16 show the source of 2026-12-29, not what each story merged. The owner approved finishing them.
+
+The first verdict, of 2026-12-27, was:
 
 **Rejected** (machine verdict, declared criteria, no human decision on the epic itself).
 
