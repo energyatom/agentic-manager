@@ -138,6 +138,33 @@ fn deny_toml_allows_the_ten_licences_and_only_the_notify_cc0_exception() {
     );
 }
 
+/// Neither lock file holds a version story 5.40 replaced because its author
+/// yanked it from crates.io (DR-497). A fixed list, not a yank check: a crate
+/// yanked later is only a warning of `cargo audit` in `just supply-chain`.
+#[test]
+fn lock_files_do_not_hold_the_yanked_versions_story_5_40_replaced() {
+    let yanked = [
+        ("pin-project-lite", "0.2.18"),
+        ("serde", "1.0.229"),
+        ("serde_core", "1.0.229"),
+        ("serde_derive", "1.0.229"),
+    ];
+    let mut found = Vec::new();
+    for rel in ["Cargo.lock", "fuzz/Cargo.lock"] {
+        let lock = std::fs::read_to_string(repo_root().join(rel)).expect("lock file exists");
+        for (name, version) in yanked {
+            assert!(
+                lock.contains(&format!("name = \"{name}\"\n")),
+                "{rel} no longer holds {name}: update this test's list"
+            );
+            if lock.contains(&format!("name = \"{name}\"\nversion = \"{version}\"\n")) {
+                found.push(format!("{rel}: {name} {version}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "yanked versions: {found:?}");
+}
+
 /// notify is pinned exactly at 8.2.2 with default features, linked into
 /// am-config, and its exception is recorded in THIRD_PARTY.md and its crate
 /// note (story 1.9).
