@@ -24,4 +24,5 @@
 - Plan size estimates report code lines and test lines separately. The overrun stop is about 4,000 lines of code (owner, 2026-11-24): a story whose code estimate or actual code nears or passes that stops and is reported, never split without the owner.
 - Tests first: the red run (command + failing output) is logged before any src/ change.
 - One story = one squash commit. Planning documents are never edited to fit the code.
+- Any commit that touches an xtask check, a security panel or a confirmation flow gets a verify-only review pass, however small the commit (owner, 2026-12-29).
 - Owner-level deviations are asked, never decided silently. Exceptions so far: 1.1, 1.13.
