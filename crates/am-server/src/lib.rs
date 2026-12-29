@@ -40,6 +40,9 @@
 //! - story 5.9: what a seat has and can touch, and its changes (UI class),
 //!   through am-app's [`AccessDesk`]; changes that widen take two calls and
 //!   one confirm token for them all.
+//! - story 5.10: the org chart's changes (UI class), through am-app's
+//!   [`OrgDesk`]; one the person confirms, and an Undo or redo that widens,
+//!   take two calls and a confirm token.
 //! - story 5.16: a server whose folder holds no project yet answers every
 //!   project route `project_not_open` until the first-run wizard's create,
 //!   through am-app's [`ProjectOpener`], opens one in it.
@@ -69,6 +72,7 @@ mod lineage;
 mod models;
 mod open;
 mod org;
+mod org_change;
 mod pairing;
 mod proposal;
 mod redacted;
@@ -80,6 +84,7 @@ mod secret;
 mod sources;
 mod state;
 mod stop;
+mod two_step;
 mod wizard;
 mod workflows;
 
@@ -94,7 +99,7 @@ pub use accounts::{
     ChangePlanned, KeyStep, MigrateAsk, MigratePlanned, NewKey, RemoveAsk, RemovePlanned,
     ReplaceAsk, ReplacePlanned,
 };
-pub use config_edit::{ConfigEditor, EditRefusal, EditRefusalKind};
+pub use config_edit::{ConfigEditor, EditRefusal, EditRefusalKind, UndoPlan};
 pub use config_update::{ConfigUpdater, UpdateRefusal};
 pub use events::{EventLog, watch_runs};
 pub use fixture::*;
@@ -104,6 +109,7 @@ pub use models::{
     ModelDesk, ModelSlot, SetModelAsk, SetModelPlan, TestModelAsk, TestRefusal, TestRefusalKind,
 };
 pub use open::{BrowserLauncher, OPEN_INTERVAL};
+pub use org_change::{OrgDesk, OrgPlan};
 pub use pairing::{PairingCode, PairingLocked, pairing_terminal, print_pairing_code};
 pub use proposal::{ApplyPreview, ApplyRefusal, ApplyRefusalKind, ProposalApplier};
 pub use reload::{

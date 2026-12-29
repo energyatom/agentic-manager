@@ -546,6 +546,11 @@ path = "tests/trust/rule_12_account_card.rs"
 name = "widening_account_card"
 path = "tests/trust/widening_account_card.rs"
 
+# Story 5.10: a widening change of the org chart, and a widening Undo.
+[[test]]
+name = "widening_org_change"
+path = "tests/trust/widening_org_change.rs"
+
 # Story 5.21: a key replaced from the Account card, and its two calls.
 [[test]]
 name = "rule_12_account_key_replace"

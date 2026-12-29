@@ -423,6 +423,23 @@ function Ready({
           onConfirm={(typed) => void confirm(typed)}
         />
       )}
+      {/* Story 5.10: an undo, a redo or a change of the chart to confirm. */}
+      {snap.review !== null && (
+        <WideningDialog
+          open
+          sentences={snap.review.sentences}
+          words={snap.review.words}
+          sourceIdsToType={[]}
+          pageCount={snap.review.sentences.length}
+          busy={snap.review.busy}
+          refusal={null}
+          confirmWords={snap.review.confirmWords}
+          // A copy of a seat may widen nothing and is confirmed all the same.
+          oneLead="This can widen what the project's seats can touch, so it needs your confirmation."
+          onKeep={() => edits.keepCurrent()}
+          onConfirm={() => void edits.confirmReview()}
+        />
+      )}
     </Shell>
   );
 }
@@ -544,7 +561,7 @@ export function App({ env }: { env: SignInEnv }) {
       kind: "ready",
       org: answer.data,
       api,
-      edits: new EditsStore(api),
+      edits: new EditsStore(api, waiter.current),
       outside: outside.ok ? outside.data : null,
     });
   };

@@ -9,7 +9,6 @@ use am_domain::widening::{Widening, WideningConsent};
 use am_domain::{Actor, AuditNote, HistoryEntry};
 
 use super::{ConfigCreate, ConfigEdit, ConfigWriter, WriteError};
-use crate::canon::{self, FileKind};
 use crate::snapshot::ConfigSnapshot;
 use crate::user_accounts::USER_ACCOUNTS_FILE;
 use crate::widening::{LastOwner, Patch, accounts_widening, is_widening};
@@ -159,7 +158,7 @@ impl ConfigWriter {
         Ok(patch.clone().with_last_owners(owners))
     }
 
-    /// The widenings of writing `after` into `file`.
+    /// The widenings of writing `after` into `file` (empty: of its removal).
     pub(super) fn classify_change(
         &self,
         file: &str,
@@ -168,7 +167,11 @@ impl ConfigWriter {
     ) -> Result<Vec<Widening>, WriteError> {
         let now = self.scan();
         let mut then = now.clone();
-        then.insert(file.to_string(), after.to_vec());
+        if after.is_empty() {
+            then.remove(file);
+        } else {
+            then.insert(file.to_string(), after.to_vec());
+        }
         self.classify_files(file, now, then, patch)
     }
 
@@ -308,46 +311,6 @@ impl ConfigWriter {
         consent: &WideningConsent,
     ) -> Result<HistoryEntry, WriteError> {
         self.undo_with(actor, id, Some(consent))
-    }
-
-    /// Creates `seats/<seat>.md` from the role template `role` shipped in
-    /// this binary, on `team`. The template's own capabilities and their
-    /// tools are not widening (AD-15: "a seat created from a role template
-    /// shipped in the binary"); anything else it widens still needs the
-    /// person's confirmation.
-    pub fn create_from_role_template(
-        &self,
-        actor: Actor,
-        role: &str,
-        seat: &str,
-        team: &str,
-    ) -> Result<HistoryEntry, WriteError> {
-        let text = crate::role_templates::seat_text(role).ok_or_else(|| {
-            WriteError::BadEdit(format!("there is no role template '{role}' in this app"))
-        })?;
-        let mut doc = canon::parse(FileKind::Seat, text)
-            .map_err(|e| WriteError::BadEdit(format!("the role template '{role}': {e}")))?;
-        canon::apply(
-            &mut doc.tree,
-            &["team".to_string()],
-            Some(&serde_json::Value::String(team.to_string())),
-        )
-        .map_err(WriteError::BadEdit)?;
-        let bytes = canon::emit(&doc).map_err(WriteError::BadEdit)?.into_bytes();
-        let patch = Patch {
-            shipped_seat: Some(seat.to_string()),
-            ..self.plain()
-        };
-        self.create_with(
-            actor,
-            ConfigCreate {
-                file: format!("seats/{seat}.md"),
-                bytes,
-                audit: Vec::new(),
-            },
-            None,
-            &patch,
-        )
     }
 }
 

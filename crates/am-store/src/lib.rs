@@ -1918,7 +1918,8 @@ pub(crate) enum ConfigIntent {
     },
     /// Deletes the intent and inserts its History entry in one transaction,
     /// audited `config.edited`, `config.undone`, `config.restored`,
-    /// `config.outside_edit`, `config.migrated` or `config.created`, then
+    /// `config.outside_edit`, `config.migrated`, `config.removed` or
+    /// `config.created`, then
     /// one entry per audit note the intent carried (story 2.1).
     Commit { intent_id: String },
     /// At startup: completes an intent whose file holds its new bytes, as

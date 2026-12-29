@@ -119,6 +119,22 @@ fn owner() -> Actor {
     }
 }
 
+impl Rig {
+    /// The next Undo, which widens: refused without the consent to what it
+    /// widens, written with it.
+    fn put_back(&self) {
+        let now = self.text();
+        let e = self.editor.undo(owner(), None).unwrap_err();
+        assert_eq!(e.kind, EditRefusalKind::Refused, "{}", e.words);
+        assert_eq!(self.text(), now, "nothing was written");
+        let plan = self.editor.plan_undo(None, false).unwrap();
+        let consent = WideningConsent::listed(&plan.widenings);
+        self.editor
+            .undo_confirmed(owner(), &plan.entry, false, &consent)
+            .unwrap_or_else(|e| panic!("{}", e.words));
+    }
+}
+
 fn capability(id: &str, on: bool) -> SeatChangeDto {
     SeatChangeDto::Capability {
         capability: id.into(),
@@ -519,16 +535,14 @@ fn the_seats_search_provider_wins_and_a_change_of_it_is_confirmed() {
         assert!(!plan.effects[0].contains("nothing more"));
     }
 
-    // Undo cannot confirm the way back, so it refuses it in words.
+    // The way back is confirmed like the way there (story 5.10).
     let r = project("capabilities:\n  web_search:\n    on: true\n");
     r.apply(vec![SeatChangeDto::Capability {
         capability: "web_search".into(),
         on: true,
         provider: Some("tavily".into()),
     }]);
-    let e = r.editor.undo(owner(), None).unwrap_err();
-    assert_eq!(e.kind, EditRefusalKind::Refused, "{}", e.words);
-    assert!(e.words.contains("on the seat's sheet"), "{}", e.words);
+    r.put_back();
 }
 
 /// Row "Price": the paid provider's row and its sentence both name the
@@ -640,9 +654,10 @@ fn no_one_but_a_person_changes_access() {
 /// Rows "Narrowing" and "Undo that widens": a lower cap, a removed host and
 /// a capability switched off widen nothing and are each one edit; the
 /// capability's tools leave `tools:` with it, so the project still loads.
-/// Putting one back widens, so Undo refuses it and says what to do.
+/// Putting one back widens, so its Undo is written only when confirmed
+/// (story 5.10).
 #[test]
-fn narrowing_is_one_call_and_undo_never_widens() {
+fn narrowing_is_one_call_and_its_undo_is_confirmed() {
     let r = project(&format!(
         "{}tools:\n  - read_website\n  - propose_change\n",
         SEAT.replace(
@@ -666,10 +681,8 @@ fn narrowing_is_one_call_and_undo_never_widens() {
         assert!(!after.contains(gone), "{after}");
         assert!(am_config::load(&r.root).unwrap().snapshot.is_some());
 
-        let e = r.editor.undo(owner(), None).unwrap_err();
-        assert_eq!(e.kind, EditRefusalKind::Refused, "{}", e.words);
-        assert!(e.words.contains("on the seat's sheet"), "{}", e.words);
-        assert_eq!(r.text(), after, "nothing was written");
+        r.put_back();
+        assert_eq!(r.text(), before);
     }
 }
 

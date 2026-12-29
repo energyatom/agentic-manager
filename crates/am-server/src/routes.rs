@@ -292,6 +292,20 @@ fn shipped() -> Vec<Route> {
             UiClass,
             crate::seat_access::set,
         ),
+        // Story 5.10 (R3, R23, AD-15): seats and teams added, moved and
+        // removed on the org chart, the owner's alone.
+        Route::read("/api/v1/roles", UiClass, crate::org_change::roles),
+        Route::read(
+            "/api/v1/roles/{id}/models",
+            UiClass,
+            crate::org_change::models,
+        ),
+        Route::read(
+            "/api/v1/seats/{id}/removal",
+            UiClass,
+            crate::org_change::removal,
+        ),
+        Route::change("/api/v1/org/change", UiClass, crate::org_change::change),
         Route::change(
             "/api/v1/seats/{id}/test-model",
             UiClass,

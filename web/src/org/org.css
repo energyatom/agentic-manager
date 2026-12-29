@@ -511,6 +511,129 @@
   }
 }
 
+/* Story 5.10: + Add seat (the words are on the card, the target on the tree item). */
+.team-add {
+  flex: none;
+  margin-inline-start: auto;
+  color: var(--accent);
+  font-weight: var(--weight-regular);
+}
+
+.team-box > .team-add {
+  margin-block-start: auto;
+  margin-inline-start: 0;
+}
+
+.team-add-target {
+  position: absolute;
+  right: 0;
+  width: 50%;
+  border-radius: var(--radius-sm);
+}
+
+.tree-node-team:not(.is-container) > .team-add-target {
+  width: 100%;
+}
+
+.tree-node[data-drop] {
+  box-shadow: 0 0 0 var(--focus-ring-width) var(--accent), 0 0 0 var(--space-1) var(--accent-soft);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .card-slot.is-new {
+    animation: card-slide var(--motion-standard) var(--easing);
+  }
+}
+
+@keyframes card-slide {
+  from {
+    opacity: 0;
+    transform: translate(var(--from-x, 0), var(--from-y, 0));
+  }
+}
+
+.card-menu {
+  position: fixed;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: calc(var(--seat-card-width) * 0.8);
+  padding: var(--space-1);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-floating);
+}
+
+.card-menu-item {
+  min-height: var(--control-height);
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink);
+  font: var(--weight-regular) var(--body-size) / var(--body-line) var(--font-text);
+  text-align: start;
+  cursor: pointer;
+}
+
+.card-menu-item:hover,
+.card-menu-item:focus {
+  background: var(--accent-soft);
+}
+
+.org-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.role-choice {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.role-list {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  margin-block: var(--space-1);
+}
+
+.role-option,
+.org-form .model-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height);
+}
+
+.org-form .model-row {
+  justify-content: space-between;
+}
+
+/* In the popover the picker takes its own room. */
+.org-form .model-picker {
+  position: static;
+}
+
+.move-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  max-height: 50dvh;
+  overflow-y: auto;
+}
+
+.move-list h3 {
+  margin: var(--space-2) 0 0;
+}
+
+.move-choice {
+  flex: none;
+  text-align: start;
+}
+
 .org-hint {
   margin: 0;
   color: var(--ink-2);

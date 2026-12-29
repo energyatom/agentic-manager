@@ -258,6 +258,23 @@ fn expected() -> Vec<RouteSpec> {
             RouteClass::UiClass,
             true,
         ),
+        // Story 5.10 (AD-15): the org chart's changes are a person's (one
+        // that widens takes a second, confirmed call), with the three reads
+        // its popover and its Remove dialog need.
+        spec("GET", "/api/v1/roles", RouteClass::UiClass, false),
+        spec(
+            "GET",
+            "/api/v1/roles/{id}/models",
+            RouteClass::UiClass,
+            false,
+        ),
+        spec(
+            "GET",
+            "/api/v1/seats/{id}/removal",
+            RouteClass::UiClass,
+            false,
+        ),
+        spec("POST", "/api/v1/org/change", RouteClass::UiClass, true),
         // Story 5.16 (AD-32): whether a project is open, for the CLI too;
         // the first-run wizard is the page's alone, and its create and its
         // step change state.

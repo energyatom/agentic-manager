@@ -4,6 +4,7 @@
 // first.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Answer, Api } from "../api/client";
+import { TokenWaiter } from "../confirm/confirm";
 import { EditsStore, fieldLabel, inTextField, shortcutOf, TOAST_MS } from "./edits";
 
 interface Call {
@@ -135,6 +136,64 @@ describe("the edit session", () => {
     const snap = store.getSnapshot();
     expect(snap.notice).toEqual({ kind: "refused", text: "There is no edit of yours to undo. Make a change first." });
     expect(snap.revision).toBe(0);
+  });
+
+  // Story 5.10 (owner, 2026-12-30): what widens is asked, never done silently or refused.
+  const ISSUED: Answer<unknown> = {
+    ok: true,
+    status: 202,
+    data: {
+      requestId: "r1",
+      expiresAt: "2026-12-30T10:00:00.000Z",
+      words: "The Undo gives access back.",
+      preview: { diff: "+x", words: "", widenings: [{ untrusted: true, text: "Scout may search the web." }] },
+    },
+  };
+  function widening() {
+    const calls: Call[] = [];
+    const api: Api = {
+      get: async () => NONE,
+      post: async <T,>(path: string, body: unknown) => {
+        calls.push({ path, body });
+        return ((body as { confirmToken?: string }).confirmToken === "t1" ? UNDONE : ISSUED) as Answer<T>;
+      },
+    };
+    const waiter = new TokenWaiter();
+    waiter.receive({ requestId: "r1", token: "t1" } as never);
+    // The store clears what an earlier request left before it asks.
+    const clear = waiter.clear.bind(waiter);
+    waiter.clear = () => {
+      clear();
+      if (calls.length === 0) waiter.receive({ requestId: "r1", token: "t1" } as never);
+    };
+    return { store: new EditsStore(api, waiter), calls };
+  }
+
+  it("an undo that widens waits for the person, and is done with the token", async () => {
+    const { store, calls } = widening();
+    const undo = store.undo();
+    await vi.waitFor(() => expect(store.getSnapshot().review).not.toBeNull());
+    expect(store.getSnapshot().review).toMatchObject({
+      confirmWords: "Undo it",
+      words: "The Undo gives access back.",
+      sentences: [{ text: "Scout may search the web." }],
+    });
+    expect(store.getSnapshot().revision).toBe(0);
+    await store.confirmReview();
+    await undo;
+    expect(calls.at(-1)).toEqual({ path: "/api/v1/config/undo", body: { confirmToken: "t1" } });
+    expect(store.getSnapshot()).toMatchObject({ review: null, revision: 1 });
+    expect(store.getSnapshot().notice?.text).toContain("Undid Instructions.");
+  });
+
+  it("keeping current access ends it with nothing sent or said", async () => {
+    const { store, calls } = widening();
+    const redo = store.redo();
+    await vi.waitFor(() => expect(store.getSnapshot().review).not.toBeNull());
+    store.keepCurrent();
+    await redo;
+    expect(calls).toHaveLength(1);
+    expect(store.getSnapshot()).toMatchObject({ review: null, revision: 0, notice: null });
   });
 
   it("keeps an unsaved edit as a conflict, one per file and field, until it is cleared", () => {

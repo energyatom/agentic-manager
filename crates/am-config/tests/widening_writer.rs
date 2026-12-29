@@ -13,7 +13,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use am_config::{
-    ConfigCreate, ConfigEdit, ConfigMigration, ConfigWriter, EditOp, MigrationStep, WriteError,
+    ConfigCreate, ConfigEdit, ConfigMigration, ConfigWriter, EditOp, MigrationStep, NewSeat,
+    NewSeatModel, WriteError,
 };
 use am_domain::widening::{Widening, WideningConsent};
 use am_domain::{Actor, ConfigHistory};
@@ -157,7 +158,18 @@ fn a_seat_from_the_shipped_template_needs_no_consent_while_the_same_seat_by_impo
     let r = p.path();
     let (w, _) = open(r);
     let entry = w
-        .create_from_role_template(owner(), "researcher", "finder", "core")
+        .create_seat(
+            owner(),
+            &NewSeat {
+                role: "researcher".into(),
+                id: "finder".into(),
+                name: "Finder".into(),
+                team: "core".into(),
+                reports_to: None,
+                model: NewSeatModel::Template,
+            },
+            None,
+        )
         .unwrap();
     assert_eq!(entry.file, "seats/finder.md");
     // The same bytes created plainly (an import of that seat).

@@ -841,6 +841,20 @@ impl Rig {
             .unwrap_or_else(|e| panic!("{}", e.words));
     }
 
+    /// The next Undo (or redo), confirmed.
+    fn put_back(&self, redo: bool) {
+        let plan = self.editor.plan_undo(None, redo).unwrap();
+        assert!(
+            plan.widenings[0].sentence.contains("Account cloud"),
+            "{:?}",
+            plan.widenings
+        );
+        let consent = WideningConsent::listed(&plan.widenings);
+        self.editor
+            .undo_confirmed(owner(), &plan.entry, redo, &consent)
+            .unwrap_or_else(|e| panic!("{}", e.words));
+    }
+
     /// The pick, confirmed when it widens.
     fn pick(&self, slot: ModelSlot, choice: Option<(&str, &str)>) {
         let ask = self.ask(slot, choice);
@@ -853,33 +867,11 @@ impl Rig {
     }
 }
 
-/// The refusal of a pick in `slot` put back; `dropped`: older edits of its
-/// file left Undo with it, and it says so.
-fn choose_again(e: &am_server::EditRefusal, slot: ModelSlot, dropped: bool) {
-    assert_eq!(e.kind, EditRefusalKind::Refused, "{}", e.words);
-    let choose = match slot {
-        ModelSlot::Model => "Choose the model again on the seat's sheet.",
-        ModelSlot::Fallback => {
-            "Choose the fallback again on the seat's sheet; it takes the place of the first one, if there is one."
-        }
-    };
-    for part in [
-        "widens what the seat can call",
-        "needs a confirmation",
-        choose,
-        "Nothing was written",
-    ] {
-        assert!(e.words.contains(part), "{part}: {}", e.words);
-    }
-    let lost = "Some earlier changes to this file can no longer be undone here either; Settings › History lists them.";
-    assert_eq!(e.words.contains(lost), dropped, "{}", e.words);
-}
-
-/// An Undo that would name a cloud Account again is refused, and does not
-/// block the older edits: of another file, past an older edit of the same
-/// file that can no longer be undone.
+/// Story 5.10 (owner, 2026-12-30): an Undo that would name a cloud Account
+/// again is written only with the consent to its own sentences; until then
+/// it stays the next one, and the older edits follow it.
 #[tokio::test]
-async fn a_refused_undo_does_not_block_the_older_ones() {
+async fn an_undo_that_names_a_cloud_account_again_is_confirmed() {
     let fallback = "fallback:\n  - account: cloud\n    model: claude-haiku-5-5\n";
     for (more, slot, choice) in [
         (
@@ -893,70 +885,39 @@ async fn a_refused_undo_does_not_block_the_older_ones() {
         let plain = r.text(PLAIN);
         r.write("plain", "Other words.");
         r.write("scout", "New words.");
+        let written = r.text(SCOUT);
         r.pick(slot, choice);
         let picked = r.text(SCOUT);
 
-        choose_again(&r.editor.undo(owner(), None).unwrap_err(), slot, true);
+        let e = r.editor.undo(owner(), None).unwrap_err();
+        assert_eq!(e.kind, EditRefusalKind::Refused, "{}", e.words);
         assert_eq!(r.text(SCOUT), picked, "nothing is written");
-        assert_ne!(r.text(PLAIN), plain);
+        r.put_back(false);
+        assert_eq!(r.text(SCOUT), written);
 
-        let next = r.editor.undo(owner(), None);
-        next.unwrap_or_else(|e| panic!("{}", e.words));
-        assert_eq!(r.text(PLAIN), plain, "the older edit is undone");
-        assert_eq!(r.text(SCOUT), picked);
+        r.editor.undo(owner(), None).unwrap();
+        assert_ne!(r.text(SCOUT), written, "the older edit is undone");
+        r.editor.undo(owner(), None).unwrap();
+        assert_eq!(r.text(PLAIN), plain);
     }
-}
-
-/// With no older edit of its file, a refused Undo says nothing of any.
-#[tokio::test]
-async fn a_refused_undo_that_drops_nothing_else_says_nothing_else() {
-    let r = clouded(&model("cloud", HAIKU)).await;
-    r.write("plain", "Other words.");
-    r.pick(ModelSlot::Model, Some((LMSTUDIO, LOADED)));
-    let e = r.editor.undo(owner(), None).unwrap_err();
-    choose_again(&e, ModelSlot::Model, false);
-}
-
-/// When the picks after an edit ended at the bytes that edit wrote, a
-/// refused Undo leaves that edit's own Undo in reach.
-#[tokio::test]
-async fn a_refused_undo_keeps_an_edit_the_file_is_back_at() {
-    let r = clouded(&model(LMSTUDIO, LOADED)).await;
-    let before = r.text(SCOUT);
-    r.write("scout", "New words.");
-    let written = r.text(SCOUT);
-    r.pick(ModelSlot::Model, Some(("cloud", HAIKU)));
-    r.pick(ModelSlot::Model, Some((LMSTUDIO, LOADED)));
-    assert_eq!(r.text(SCOUT), written);
-
-    // The confirmed cloud pick between the two is dropped, and said.
-    let e = r.editor.undo(owner(), None).unwrap_err();
-    choose_again(&e, ModelSlot::Model, true);
-    r.editor
-        .undo(owner(), None)
-        .unwrap_or_else(|e| panic!("{}", e.words));
-    assert_eq!(r.text(SCOUT), before);
 }
 
 /// The same for a redo of a confirmed cloud pick that was undone.
 #[tokio::test]
-async fn a_refused_redo_does_not_block_the_older_ones() {
+async fn a_redo_that_names_a_cloud_account_again_is_confirmed() {
     let r = clouded("").await;
-    let scout = r.text(SCOUT);
     r.pick(ModelSlot::Model, Some(("cloud", HAIKU)));
+    let picked = r.text(SCOUT);
     r.write("plain", "Other words.");
     let plain = r.text(PLAIN);
     r.editor.undo(owner(), None).unwrap();
     r.editor.undo(owner(), None).unwrap();
-    assert_eq!(r.text(SCOUT), scout);
     // The pick was undone last, so Redo meets it first.
     let e = r.editor.redo(owner()).unwrap_err();
-    choose_again(&e, ModelSlot::Model, false);
-    assert_eq!(r.text(SCOUT), scout, "nothing is written");
-
-    r.editor
-        .redo(owner())
-        .unwrap_or_else(|e| panic!("{}", e.words));
+    assert_eq!(e.kind, EditRefusalKind::Refused, "{}", e.words);
+    r.put_back(true);
+    assert_eq!(r.text(SCOUT), picked);
+    r.editor.redo(owner()).unwrap();
     assert_eq!(r.text(PLAIN), plain, "the other edit is put back");
 }
 

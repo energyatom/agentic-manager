@@ -508,6 +508,47 @@ fn config_history_migration_takes_no_ref_and_is_audited_as_config_migrated() {
     assert_eq!(last["args"]["kind"], "migration");
 }
 
+// --------------------------------------------------------------- story 5.10
+
+/// A seat file's removal reads as one in the audit log, with its bytes in
+/// History alone; its Undo names it and starts from no bytes. The old
+/// Accounts file's removal is still the migration's.
+#[test]
+fn config_history_audits_a_seat_removal_as_config_removed() {
+    let (_dir, store, history) = open();
+    let removal = |file: &str| NewIntent {
+        after_sha256: sha(b""),
+        after: Vec::new(),
+        ..intent(file, HistoryKind::Removal, None, 1)
+    };
+    let i = removal("seats/alpha.md");
+    let id = history.begin_intent(reviewer(), i.clone()).unwrap();
+    let gone = history.commit_entry(reviewer(), id).unwrap();
+    assert_eq!((&gone.before, gone.after.len()), (&i.before, 0));
+    let last = config_entries(&store).pop().unwrap();
+    assert_eq!(last["action"], "config.removed");
+    assert_args_redacted(&last);
+
+    let back = NewIntent {
+        kind: HistoryKind::Undo,
+        ref_entry: Some(gone.id.clone()),
+        before_sha256: sha(b""),
+        after_sha256: gone.before_sha256.clone(),
+        before: Vec::new(),
+        after: gone.before.clone(),
+        ..i
+    };
+    let id = history.begin_intent(reviewer(), back).unwrap();
+    let back = history.commit_entry(reviewer(), id).unwrap();
+    assert_eq!(back.after, gone.before);
+
+    let old = removal("models/accounts.yaml");
+    let id = history.begin_intent(reviewer(), old).unwrap();
+    history.commit_entry(reviewer(), id).unwrap();
+    let last = config_entries(&store).pop().unwrap();
+    assert_eq!(last["action"], "config.migrated");
+}
+
 // ---------------------------------------------------------------- story 2.1
 
 /// A create intent (story 2.1, AD-16 `ConfigCreate`): no before-bytes, no

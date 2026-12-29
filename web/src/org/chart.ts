@@ -34,7 +34,7 @@ export interface ChartNode {
   children: ChartNode[];
 }
 
-const HEAD_ROLE = "Head";
+export const HEAD_ROLE = "Head";
 
 function node(kind: ChartNode["kind"], key: string, seat: SeatDto | null, team: TeamDto | null): ChartNode {
   return { id: `${kind}:${key}`, kind, seat, team, hat: null, note: null, expanded: false, inner: [], children: [] };

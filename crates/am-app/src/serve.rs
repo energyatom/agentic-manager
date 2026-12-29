@@ -251,6 +251,11 @@ impl Host {
                 places: places.clone(),
                 root: root.clone(),
                 store: store.clone(),
+                editor: editor.clone(),
+            }))
+            // Story 5.10 (R3, AD-15): the org chart's changes.
+            .org_desk(crate::org_desk::desk(crate::org_desk::OrgDeskParts {
+                root: root.clone(),
                 editor,
             }));
         // Story 4.1 (AD-8, AD-18, AD-19, AD-20): the project's run driver (the

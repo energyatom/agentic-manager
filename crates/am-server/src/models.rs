@@ -119,6 +119,8 @@ pub trait ModelDesk: Send + Sync {
     /// The picker of `seat`, `Ok(None)` when there is no such seat, or why
     /// the config cannot be read. Reads no key.
     fn models(&self, seat: &str) -> BoxFuture<Result<Option<ModelPickerDto>, String>>;
+    /// Story 5.10: the same for a new seat of the role template `role`.
+    fn role_models(&self, role: &str) -> BoxFuture<Result<Option<ModelPickerDto>, String>>;
     /// Every check of `ask`, and what it would widen. Writes nothing.
     fn plan_set(&self, ask: &SetModelAsk) -> Result<SetModelPlan, EditRefusal>;
     /// The pick by `by`, refused when it widens anything `consent` does not
