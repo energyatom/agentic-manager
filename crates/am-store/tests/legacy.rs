@@ -11,13 +11,14 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use am_domain::RuntimeLayout;
 use am_domain::runtime::{LEGACY_COPY_PREFIX, legacy_dir};
-use am_store::legacy::{self, FailPoint, LegacyMove, Phase};
-use am_store::{SCHEMA_VERSION, StoreError};
+use am_domain::{Actor, RuntimeLayout};
+use am_store::legacy::{self, DECISION_ARG, Decision, FailPoint, LegacyMove, Phase};
+use am_store::{SCHEMA_VERSION, StoreError, WriteCommand};
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 
@@ -285,6 +286,230 @@ fn an_unverified_copy_leaves_the_old_folder_untouched_and_refuses() {
         before,
         "the old folder untouched"
     );
+}
+
+// ------------------------------------------------ a decision (story 5.42)
+
+fn decision(id: &str) -> Decision {
+    Decision {
+        id: id.into(),
+        root: "the folder decided for\n".into(),
+    }
+}
+
+/// The decision's audit entry, as the resolver writes it.
+fn enter(f: &Fixture, id: &str) {
+    let (store, _) = am_store::open_runtime(&f.layout, "Test Mac".into()).unwrap();
+    store
+        .writer()
+        .exec(
+            Actor::Human {
+                person: "owner".into(),
+                hat: "Owner".into(),
+            },
+            WriteCommand::Audit {
+                action: "project.moved".into(),
+                target: "p".into(),
+                outcome: "moved".into(),
+                hash: None,
+                args: BTreeMap::from([(DECISION_ARG.to_string(), id.to_string())]),
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_fill_for_a_decision_leaves_the_old_folder_and_counts_only_with_its_entry() {
+    let f = fixture(true);
+    let before = tree(&legacy_dir(&f.root));
+    legacy::fill(&request(&f, false), decision("one")).unwrap();
+    assert_eq!(tree(&legacy_dir(&f.root)), before, "the old folder stays");
+    assert_eq!(trigger_rows(&f.layout.state_db()), 1);
+    assert_eq!(legacy::decided(&f.layout).unwrap(), None, "no entry yet");
+    enter(&f, "another");
+    assert_eq!(legacy::decided(&f.layout).unwrap(), None, "not its entry");
+    enter(&f, "one");
+    assert_eq!(
+        legacy::decided(&f.layout).unwrap(),
+        Some(decision("one").root)
+    );
+    // The entry counts, whatever version the app has when it is looked for.
+    for version in [SCHEMA_VERSION - 1, SCHEMA_VERSION] {
+        let c = Connection::open(f.layout.state_db()).unwrap();
+        c.pragma_update(None, "user_version", version).unwrap();
+        drop(c);
+        assert!(legacy::decided(&f.layout).unwrap().is_some(), "{version}");
+    }
+    legacy::settle(&f.layout).unwrap();
+    assert_eq!(legacy::decided(&f.layout).unwrap(), None, "settled");
+    let moved = legacy::move_legacy(&request(&f, false)).unwrap();
+    assert_eq!(tree(&moved.kept), before);
+}
+
+/// Without its entry the filled store is nobody's: the next move copies the
+/// old folder again, and no page of the abandoned store survives.
+#[test]
+fn a_fill_whose_decision_has_no_entry_is_made_again() {
+    let f = fixture(true);
+    legacy::fill(&request(&f, false), decision("one")).unwrap();
+    am_store::testing::insert_fixture_trigger(&f.layout.state_db(), "abandoned").unwrap();
+    let side = |s: &str| f.layout.dir().join(format!("state.db-{s}"));
+    std::fs::write(side("wal"), "left by a crash").unwrap();
+    std::fs::write(side("shm"), "left by a crash").unwrap();
+    legacy::move_legacy(&request(&f, false)).unwrap();
+    assert!(!side("wal").exists() && !side("shm").exists());
+    let c = Connection::open(f.layout.state_db()).unwrap();
+    let rows: Vec<String> = c
+        .prepare("SELECT id FROM triggers ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows, ["legacy-row"]);
+}
+
+/// Review round 1: only a copy that a decision began for another folder is
+/// dropped, also one cut short. An ordinary move's copy may be the only one
+/// left, and a store that holds the entry is the project's.
+#[test]
+fn only_an_abandoned_decisions_copy_is_dropped() {
+    let elsewhere = |f: &Fixture| f.root.with_file_name("elsewhere");
+    let stopped = |f: &Fixture, by_decision: bool| {
+        legacy::testing::fail_at(Some(legacy::FailPoint::AfterCopy));
+        if by_decision {
+            assert!(legacy::fill(&request(f, false), decision("one")).is_err());
+        } else {
+            assert!(legacy::move_legacy(&request(f, false)).is_err());
+        }
+        legacy::testing::fail_at(None);
+    };
+
+    let f = fixture(true);
+    stopped(&f, false);
+    assert!(!legacy::discard_abandoned(&f.layout, &elsewhere(&f)).unwrap());
+    assert!(f.layout.state_db().exists());
+
+    let f = fixture(true);
+    stopped(&f, true);
+    assert!(!legacy::discard_abandoned(&f.layout, &f.root).unwrap());
+    assert!(legacy::discard_abandoned(&f.layout, &elsewhere(&f)).unwrap());
+    assert!(!f.layout.state_db().exists());
+    assert!(!f.layout.legacy_journal().exists());
+    assert!(legacy_dir(&f.root).join("state.db").exists());
+
+    let f = fixture(true);
+    legacy::fill(&request(&f, false), decision("one")).unwrap();
+    enter(&f, "one");
+    assert!(!legacy::discard_abandoned(&f.layout, &elsewhere(&f)).unwrap());
+    assert!(f.layout.state_db().exists());
+}
+
+/// Review round 2: a decision's copy cut short is dropped too.
+#[test]
+fn a_decisions_copy_cut_short_is_dropped() {
+    let f = fixture(true);
+    legacy::testing::fail_at(Some(FailPoint::CorruptCopy));
+    assert!(legacy::fill(&request(&f, false), decision("one")).is_err());
+    legacy::testing::fail_at(None);
+    let j = legacy::read_journal(&f.layout).unwrap().unwrap();
+    assert_eq!(j.phase, Phase::Copying);
+    assert_eq!(legacy::decided(&f.layout).unwrap(), None);
+    let elsewhere = f.root.with_file_name("elsewhere");
+    assert!(legacy::discard_abandoned(&f.layout, &elsewhere).unwrap());
+    assert!(!f.layout.knowledge("seat-one").join("guide.md").exists());
+}
+
+/// Review round 2: a finished copy of another folder, whose disk may never
+/// come back, is set aside and not deleted.
+#[test]
+fn an_ordinary_copy_of_another_folder_is_set_aside() {
+    let f = fixture(true);
+    legacy::testing::fail_at(Some(FailPoint::AfterCopy));
+    assert!(legacy::move_legacy(&request(&f, false)).is_err());
+    legacy::testing::fail_at(None);
+    let other = f.root.with_file_name("other");
+    write(&legacy_dir(&other).join("knowledge/x.md"), b"of the other");
+    let mut m = request(&f, false);
+    m.project_root = other;
+    for id in ["one", "two"] {
+        legacy::fill(&m, decision(id)).unwrap();
+        let kept: Vec<PathBuf> = std::fs::read_dir(f.layout.dir())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy();
+                name.starts_with(LEGACY_COPY_PREFIX)
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(mode(&kept[0]), 0o700);
+        assert!(kept[0].join("state.db").is_file());
+        assert!(kept[0].join("knowledge/seat-one/guide.md").is_file());
+        assert!(!f.layout.knowledge("seat-one").join("guide.md").exists());
+        assert!(!f.layout.state_db().exists());
+    }
+}
+
+/// Review round 2: an old folder that changed after a stop once the entry
+/// stood still leaves, with its bytes as they are, on the copy path too.
+#[test]
+fn an_old_folder_changed_after_the_entry_still_moves_out_by_copy() {
+    let f = fixture(true);
+    drop(legacy::fill(&request(&f, true), decision("one")).unwrap());
+    enter(&f, "one");
+    legacy::settle(&f.layout).unwrap();
+    let guide = "knowledge/seat-one/guide.md";
+    write(&legacy_dir(&f.root).join(guide), b"changed since");
+    let moved = legacy::move_legacy(&request(&f, true)).unwrap();
+    assert!(!legacy_dir(&f.root).exists());
+    assert_eq!(
+        std::fs::read(moved.kept.join(guide)).unwrap(),
+        b"changed since"
+    );
+}
+
+/// Review round 1: no older binary gets into the old folder between its
+/// copy and its move out.
+#[test]
+fn the_old_folders_lock_is_held_from_the_copy_to_the_move_out() {
+    let f = fixture(true);
+    let old = legacy_dir(&f.root);
+    let lock = old.join("lock");
+    if !lock.exists() {
+        std::fs::write(&lock, "").unwrap();
+    }
+    let filled = legacy::fill(&request(&f, false), decision("one")).unwrap();
+    assert!(matches!(
+        legacy::check_lock(&old),
+        Err(StoreError::LegacyLocked { .. })
+    ));
+    enter(&f, "one");
+    legacy::settle(&f.layout).unwrap();
+    legacy::move_filled(&request(&f, false), filled).unwrap();
+    assert!(!old.exists());
+}
+
+/// With its entry the filled store is the project's, also when nothing
+/// settled the decision (its root record is gone): it is never copied over.
+#[test]
+fn a_store_that_holds_the_entry_is_never_filled_again() {
+    for by_fill in [true, false] {
+        let f = fixture(true);
+        legacy::fill(&request(&f, false), decision("one")).unwrap();
+        enter(&f, "one");
+        if by_fill {
+            legacy::fill(&request(&f, false), decision("two")).unwrap();
+        } else {
+            legacy::move_legacy(&request(&f, false)).unwrap();
+        }
+        let args = am_store::Reader::open(&f.layout.state_db())
+            .unwrap()
+            .audit_args("project.moved", "p")
+            .unwrap();
+        assert_eq!(args.len(), 1, "the entry is still there");
+        assert_eq!(args[0][DECISION_ARG], "one");
+    }
 }
 
 #[test]

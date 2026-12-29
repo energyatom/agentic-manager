@@ -35,7 +35,11 @@
 //! ([`open_or_hold`], story 5.19). An open on a person's decision writes in
 //! another order: the runtime folder and the store, the decision's audit
 //! entry, and only then the root record, the index, `company.yaml` and the
-//! marker; a failure before the entry leaves all of those as they were.
+//! marker; a failure before the entry leaves all of those as they were. A
+//! confirmed move keeps that order with a legacy folder in the project
+//! (story 5.42): the store is filled from the folder, which moves out after
+//! the record; a stop once the entry stands is finished by the next start
+//! ([`settle_moves`]). Only Open here anyway moves the folder out first.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -526,6 +530,40 @@ fn record_root(base: &RuntimeBase, rec: &RootRecord) -> Result<(), Refusal> {
     refresh_index(base)
 }
 
+/// Story 5.42 (AD-32): finishes each Confirm move that stopped once its
+/// audit entry stood: the root record, the index, and the store it is in as
+/// the project's. So no start asks again or takes the folder the project
+/// left for the project. What cannot be read is refused for the project
+/// being opened (`opening`) and left alone for any other.
+fn settle_moves(base: &RuntimeBase, opening: Option<ProjectId>) -> Result<(), Refusal> {
+    for rec in records(base) {
+        let id = rec.project_id;
+        match settle_move(base, id) {
+            Err(e) if opening == Some(id) => return Err(e),
+            Err(e) => tracing::warn!("the move of project {id} is not finished: {e}"),
+            Ok(()) => {}
+        }
+    }
+    Ok(())
+}
+
+fn settle_move(base: &RuntimeBase, id: ProjectId) -> Result<(), Refusal> {
+    let layout = base.project(&id);
+    let Some(decided) = legacy::decided(&layout).map_err(store_words)? else {
+        return Ok(());
+    };
+    let to = RootRecord::parse(&decided)
+        .filter(|to| to.project_id == id)
+        .ok_or_else(|| {
+            Refusal(format!(
+                "the folder project {id} was moved to cannot be read from {}",
+                layout.legacy_journal().display()
+            ))
+        })?;
+    record_root(base, &to)?;
+    legacy::settle(&layout).map_err(store_words)
+}
+
 /// Story 4.51 (AD-32): takes project `id` off the projects this Mac knows
 /// and leaves the rest of its runtime folder, so its journal is still read
 /// through the `project_id` in its `company.yaml`. An open of it later
@@ -835,6 +873,15 @@ fn store_words(e: am_store::StoreError) -> Refusal {
     Refusal(e.to_string())
 }
 
+/// Why the old folder could not be copied or moved out. A copy that does
+/// not match is tried again at the next start; no decision settles it.
+fn legacy_stop(e: am_store::StoreError) -> Stop {
+    match e {
+        e @ am_store::StoreError::LegacyUnverified { .. } => Stop::words(e),
+        e => Stop::Exit(store_words(e)),
+    }
+}
+
 /// Story 2.5 (owner Q3(a)): the process's log file opens on the runtime
 /// folder once a project is open (`serve`, `run` and `gate` open here);
 /// nothing when no logger is installed. A log that cannot be opened leaves
@@ -921,6 +968,7 @@ fn resolve(
     }
     let mut approvals = decide::Approvals::new(approved, &company_sha256);
     // 4. Root and id.
+    settle_moves(&places.base, found)?;
     let all = records(&places.base);
     let indexed = all.iter().find(|r| r.root.same_root(&id_root));
     if indexed.is_none() {
@@ -1066,6 +1114,11 @@ fn resolve(
     let layout = places.base.project(&id);
     // 5. The legacy folder.
     let old = legacy_dir(&root);
+    // What a confirmed move of another folder left when it stopped before
+    // its entry is not this project's (story 5.42).
+    if matches!(class, Class::Normal(_)) && id_write.is_none() {
+        legacy::discard_abandoned(&layout, &root).map_err(store_words)?;
+    }
     let journal = legacy::read_journal(&layout).map_err(store_words)?;
     let unfinished = journal.as_ref().is_some_and(|j| j.unfinished());
     let has_legacy = old.is_dir();
@@ -1202,9 +1255,8 @@ fn resolve(
         }
     }
     // 9. The writes.
-    let decided = id_write.is_some()
-        || taken_from.is_some()
-        || matches!(class, Class::Move { human: true, .. });
+    let confirmed_move = matches!(class, Class::Move { human: true, .. });
+    let decided = id_write.is_some() || taken_from.is_some() || confirmed_move;
     let new_folder = is_absent(layout.dir());
     let mut audited = false;
     let id_root = RootIdentity {
@@ -1227,11 +1279,13 @@ fn resolve(
             root: id_root,
         },
         re_record: indexed.map(|r| r.root.path.clone()),
-        // With an older project's state to move out, the order stays that of
-        // its journal: the root record first (AD-32), and the store that
-        // takes the audit comes with the move. What the decision itself
-        // changes, the marker, still follows its entry.
-        audit_first: decided && legacy_move.is_none(),
+        // Open here anyway with an older project's state to move out keeps
+        // the order of any first open of it (AD-32's one exception): the
+        // root record, then the move, which brings the store that takes the
+        // audit. What that decision itself changes, the marker, still
+        // follows its entry. A confirmed move changes the record, so it is
+        // audited first there too (story 5.42).
+        audit_first: decided && (confirmed_move || legacy_move.is_none()),
         legacy_move,
     };
     work.run(&mut audited).inspect_err(|_| {
@@ -1266,7 +1320,9 @@ impl IdWrite {
 /// The writes of an open whose checks passed (check 9), in AD-32's order.
 /// With a person's decision (`audit_first`, story 5.19) the runtime folder
 /// and the store come first, then the decision's audit entry, and only then
-/// the root record, the index, `company.yaml` and the marker.
+/// the root record, the index, `company.yaml` and the marker. A confirmed
+/// move of a project with an old folder in it (story 5.42) fills the store
+/// from that folder, which leaves the project only after the record.
 struct Writes<'a> {
     places: &'a Places,
     root: PathBuf,
@@ -1396,6 +1452,24 @@ impl Writes<'_> {
         })
     }
 
+    /// Moves the old folder out of the project, or goes on with that.
+    fn move_out(
+        &self,
+        m: &LegacyMove,
+        filled: Option<legacy::Filled>,
+    ) -> Result<legacy::LegacyMoved, Stop> {
+        let moved = match filled {
+            Some(held) => legacy::move_filled(m, held),
+            None => legacy::move_legacy(m),
+        }
+        .map_err(legacy_stop)?;
+        #[cfg(feature = "test-support")]
+        if testing::failing(testing::FailPoint::AfterLegacyMove) {
+            refuse::<()>("simulated failure after the legacy move")?;
+        }
+        Ok(moved)
+    }
+
     fn run(&self, audited: &mut bool) -> Result<Opened, Stop> {
         let Writes {
             places,
@@ -1419,17 +1493,20 @@ impl Writes<'_> {
         if testing::failing(testing::FailPoint::AfterRootRecord) {
             refuse::<()>("simulated crash after the root record")?;
         }
-        let kept = match &legacy_move {
-            Some(m) => Some(legacy::move_legacy(m).map_err(|e| match e {
-                // Tried again at the next start; no decision settles it.
-                e @ am_store::StoreError::LegacyUnverified { .. } => Stop::words(e),
-                e => Stop::Exit(store_words(e)),
-            })?),
-            None => None,
-        };
-        #[cfg(feature = "test-support")]
-        if kept.is_some() && testing::failing(testing::FailPoint::AfterLegacyMove) {
-            refuse::<()>("simulated failure after the legacy move")?;
+        let mut kept = None;
+        // The id of a confirmed move whose store comes out of the old folder.
+        let mut decision = None;
+        let mut filled = None;
+        match legacy_move {
+            Some(m) if self.audit_first => {
+                let id = uuid::Uuid::now_v7().to_string();
+                let root = self.this_root.to_text();
+                decision = Some(id.clone());
+                let held = legacy::fill(m, legacy::Decision { id, root }).map_err(legacy_stop)?;
+                filled = Some(held);
+            }
+            Some(m) => kept = Some(self.move_out(m, None)?),
+            None => {}
         }
         let (store, mut report): (Store, OpenReport) =
             am_store::open_runtime(layout, self.mac_name.clone()).map_err(store_words)?;
@@ -1476,7 +1553,10 @@ impl Writes<'_> {
             if let Class::Move { from, human, .. } = class {
                 let (actor, args) = if *human {
                     let from = from.path.display().to_string();
-                    let args = decide::args(&[("reason", "disk-away"), ("old_root", &from)]);
+                    let mut args = decide::args(&[("reason", "disk-away"), ("old_root", &from)]);
+                    if let Some(id) = &decision {
+                        args.insert(legacy::DECISION_ARG.into(), id.clone());
+                    }
                     (owner(), args)
                 } else {
                     (runtime_actor(), BTreeMap::new())
@@ -1522,7 +1602,22 @@ impl Writes<'_> {
                 None => {
                     audit_open(&mut lines)?;
                     *audited = true;
+                    #[cfg(feature = "test-support")]
+                    if testing::failing(testing::FailPoint::AfterDecisionAudit) {
+                        refuse::<()>("simulated failure after the decision's audit entry")?;
+                    }
                     self.record()?;
+                    #[cfg(feature = "test-support")]
+                    if testing::failing(testing::FailPoint::AfterDecisionRecord) {
+                        refuse::<()>("simulated failure after the decision's root record")?;
+                    }
+                    if let Some(m) = legacy_move {
+                        legacy::settle(layout).map_err(store_words)?;
+                        let moved = self.move_out(m, filled.take())?;
+                        report.legacy_kept = Some(moved.kept.clone());
+                        lines.extend(report.lines().pop());
+                        kept = Some(moved);
+                    }
                 }
             }
         } else {
@@ -1856,6 +1951,12 @@ pub mod testing {
         /// After the store opened for a person's decision and before the
         /// decision's audit entry (story 5.19).
         BeforeDecisionAudit,
+        /// After that entry, for a decision that writes no id, and before
+        /// the root record (story 5.42).
+        AfterDecisionAudit,
+        /// After that root record and the index, before the old folder
+        /// leaves the project (story 5.42).
+        AfterDecisionRecord,
         /// After the root record of a new project in a folder recorded under
         /// another id, before the old record goes (story 5.19).
         AfterNewRecord,

@@ -20,7 +20,7 @@
 //!    caller holds the runtime base's lock) and written to the journal
 //!    (phase `moving`); the old folder leaves the project by a rename, or,
 //!    when the rename fails or the project lies under a cloud root, by a
-//!    stream copy checked against the manifest after which the project's
+//!    stream copy checked against its files, after which the project's
 //!    copy is removed. The kept folder gets 0700 and its files 0600.
 //! 4. The caller writes a minted id (`id-written`) and, once the store is
 //!    open and the move audited and reported, ends the journal (`done`) with
@@ -31,6 +31,15 @@
 //! the copy made again (nothing in the runtime folder is trusted); after
 //! it, the move is finished from the recorded name. The app never deletes
 //! the kept folder.
+//!
+//! A person's Confirm move is audited before it takes effect (story 5.42),
+//! in the store that step 2 makes. So [`fill`] does the copy alone and
+//! names the [`Decision`] in the journal; its audit entry carries the same
+//! id ([`DECISION_ARG`]). While that entry is not in the store the source is
+//! still the truth, as above. Once it is ([`decided`]) the store is, and is
+//! never filled again: the caller re-points the project, [`settle`] sets the
+//! phase to `moving`, and [`move_filled`] goes on from there, still under
+//! the legacy lock [`fill`] took ([`move_legacy`] at a later start).
 
 use std::fs::{File, TryLockError};
 use std::io::Write;
@@ -137,6 +146,19 @@ pub struct ManifestEntry {
     pub sha256: String,
 }
 
+/// The key in a decision's audit entry `args` that holds [`Decision::id`].
+pub const DECISION_ARG: &str = "decision";
+
+/// A person's decision whose audit entry goes into the store of an
+/// unfinished move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    /// Unique to this decision; its audit entry names it.
+    pub id: String,
+    /// The root it re-points the project to, as the resolver writes it.
+    pub root: String,
+}
+
 /// The move journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Journal {
@@ -147,6 +169,8 @@ pub struct Journal {
     pub phase: Phase,
     /// The kept folder's name, once chosen.
     pub kept: Option<String>,
+    /// The decision that waits for its audit entry, or to be settled.
+    pub decision: Option<Decision>,
     pub manifest: Vec<ManifestEntry>,
 }
 
@@ -171,6 +195,13 @@ impl Journal {
         if let Some(k) = &self.kept {
             t.push_str(&format!("kept: {}\n", hex::encode(k.as_bytes())));
         }
+        if let Some(d) = &self.decision {
+            t.push_str(&format!(
+                "decision: {} {}\n",
+                hex::encode(d.id.as_bytes()),
+                hex::encode(d.root.as_bytes())
+            ));
+        }
         for e in &self.manifest {
             t.push_str(&format!(
                 "file: {} {}\n",
@@ -192,6 +223,7 @@ impl Journal {
         let mut id_minted = None;
         let mut phase = None;
         let mut kept = None;
+        let mut decision = None;
         let mut manifest = Vec::new();
         for line in lines {
             let (key, value) = line.split_once(": ")?;
@@ -201,6 +233,13 @@ impl Journal {
                 "id_minted" => id_minted = Some(value == "true"),
                 "phase" => phase = Phase::parse(value),
                 "kept" => kept = Some(text_of(value)?),
+                "decision" => {
+                    let (id, root) = value.split_once(' ')?;
+                    decision = Some(Decision {
+                        id: text_of(id)?,
+                        root: text_of(root)?,
+                    });
+                }
                 "file" => {
                     let (sha, path) = value.split_once(' ')?;
                     manifest.push(ManifestEntry {
@@ -217,6 +256,7 @@ impl Journal {
             id_minted: id_minted?,
             phase: phase?,
             kept,
+            decision,
             manifest,
         })
     }
@@ -307,58 +347,258 @@ pub fn check_lock(legacy: &Path) -> Result<(), StoreError> {
     take_lock(legacy).map(drop)
 }
 
+/// The root a person decided for whose audit entry stands in the store of
+/// an unfinished move, until [`settle`]; `None` when there is none, or its
+/// entry was never written.
+pub fn decided(layout: &RuntimeLayout) -> Result<Option<String>, StoreError> {
+    let Some(j) = read_journal(layout)?.filter(Journal::unfinished) else {
+        return Ok(None);
+    };
+    // A store still being copied may be cut short, and holds no entry yet.
+    if j.phase == Phase::Copying {
+        return Ok(None);
+    }
+    match j.decision {
+        Some(d) if entry_stands(layout, &d.id)? => Ok(Some(d.root)),
+        _ => Ok(None),
+    }
+}
+
+/// Whether the store holds the audit entry of the decision `id`.
+fn entry_stands(layout: &RuntimeLayout, id: &str) -> Result<bool, StoreError> {
+    let db = layout.state_db();
+    if !db.exists() {
+        return Ok(false);
+    }
+    let conn = crate::open_read_only(&db)?;
+    // An old store that was not migrated yet has no `args`, so no such entry.
+    // Its version says nothing: the app may be newer now than at the entry.
+    let has_args: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('audit_log') WHERE name = 'args')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_args {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE json_extract(args, '$.' || ?1) = ?2)",
+        params![DECISION_ARG, id],
+        |r| r.get(0),
+    )?)
+}
+
+/// The decision is carried out as far as the caller goes: the store is the
+/// project's, and what is left is an ordinary unfinished move.
+pub fn settle(layout: &RuntimeLayout) -> Result<(), StoreError> {
+    let Some(mut j) = read_journal(layout)? else {
+        return Ok(());
+    };
+    j.decision = None;
+    copy_is_final(layout, &mut j)
+}
+
+/// Past the copy: the kept folder's name is chosen, the phase `moving`. A
+/// later phase stays.
+fn copy_is_final(layout: &RuntimeLayout, j: &mut Journal) -> Result<(), StoreError> {
+    if matches!(j.phase, Phase::Copying | Phase::Copied) {
+        j.kept = Some(free_name(layout)?);
+        j.phase = Phase::Moving;
+    }
+    write_journal(layout, j)
+}
+
+/// Fills the runtime folder for a person's `decision` and names it in the
+/// journal; the old folder is only read. A move past its copy has its store
+/// already. The old folder's lock is held in the result, for [`move_filled`].
+pub fn fill(m: &LegacyMove, decision: Decision) -> Result<Filled, StoreError> {
+    let old = legacy_dir(&m.project_root);
+    let lock = lock_if_there(&old)?;
+    // Named from the journal's first line on, so that a stop in the copy is
+    // known for what it is ([`discard_abandoned`]).
+    let mut j = begin(m, &old, Some(decision.clone()))?;
+    copy(m, &old, &mut j, Some(decision.clone()))?;
+    if j.decision.as_ref() != Some(&decision) {
+        j.decision = Some(decision);
+        write_journal(&m.layout, &j)?;
+    }
+    Ok(Filled { _lock: lock })
+}
+
+/// The old folder's lock from [`fill`] on, so that no older binary writes
+/// in the folder between its copy and its move out.
+pub struct Filled {
+    _lock: HeldLock,
+}
+
+/// Drops a copy that another folder's abandoned decision left, when
+/// `project_root`, the project's recorded folder, has no old folder to copy
+/// instead. True when there was one. Only a copy that names a decision: the
+/// folder it came from was read and never moved, so nothing is lost.
+pub fn discard_abandoned(layout: &RuntimeLayout, project_root: &Path) -> Result<bool, StoreError> {
+    let old = legacy_dir(project_root);
+    let Some(j) = read_journal(layout)? else {
+        return Ok(false);
+    };
+    if !matches!(j.phase, Phase::Copying | Phase::Copied)
+        || j.decision.is_none()
+        || j.source == old
+        || old.is_dir()
+        || decided(layout)?.is_some()
+    {
+        return Ok(false);
+    }
+    remove_copied(layout, &j.manifest)?;
+    remove_if_there(&layout.legacy_journal())?;
+    Ok(true)
+}
+
+fn lock_if_there(old: &Path) -> Result<HeldLock, StoreError> {
+    if old.is_dir() {
+        take_lock(old)
+    } else {
+        Ok(HeldLock(None))
+    }
+}
+
+/// The move's journal, begun when there is none. A store that holds its
+/// decision's entry is settled here at the latest, so no copy replaces it.
+fn begin(m: &LegacyMove, old: &Path, decision: Option<Decision>) -> Result<Journal, StoreError> {
+    if decided(&m.layout)?.is_some() {
+        settle(&m.layout)?;
+    }
+    if let Some(j) = read_journal(&m.layout)? {
+        return Ok(j);
+    }
+    if !old.is_dir() {
+        return Err(StoreError::Invalid(format!(
+            "there is no old runtime folder at {} to move",
+            old.display()
+        )));
+    }
+    let j = Journal {
+        source: old.to_path_buf(),
+        project_id: m.project_id.clone(),
+        id_minted: m.id_minted,
+        phase: Phase::Copying,
+        kept: None,
+        decision,
+        manifest: manifest_of(old)?,
+    };
+    write_journal(&m.layout, &j)?;
+    Ok(j)
+}
+
+/// Copies the old folder into the runtime folder (phase `copied`), unless
+/// the move is past that; for `decision`, when a person's is what copies it.
+fn copy(
+    m: &LegacyMove,
+    old: &Path,
+    j: &mut Journal,
+    decision: Option<Decision>,
+) -> Result<(), StoreError> {
+    if !matches!(j.phase, Phase::Copying | Phase::Copied) {
+        return Ok(());
+    }
+    if !old.is_dir() {
+        return Err(StoreError::Invalid(format!(
+            "the move journal in {} says the old runtime folder {} is still being copied, but it is gone; put it back and open the project again",
+            m.layout.dir().display(),
+            old.display()
+        )));
+    }
+    // Before the rename the source is the truth: the manifest is
+    // rebuilt and the copy made again. What an earlier copy brought goes
+    // first, while the journal still lists it: it may be another folder's.
+    // A finished copy of another folder that no decision made is set aside:
+    // that folder's disk may be gone for good.
+    if j.phase == Phase::Copied && j.source != old && j.decision.is_none() {
+        set_aside(&m.layout, &j.manifest)?;
+    }
+    remove_copied(&m.layout, &j.manifest)?;
+    j.source = old.to_path_buf();
+    j.manifest = manifest_of(old)?;
+    j.phase = Phase::Copying;
+    j.decision = decision;
+    write_journal(&m.layout, j)?;
+    copy_into_runtime(old, &m.layout, &j.manifest)?;
+    j.phase = Phase::Copied;
+    write_journal(&m.layout, j)?;
+    #[cfg(feature = "test-support")]
+    if testing::failing(FailPoint::AfterCopy) {
+        return Err(StoreError::Invalid("simulated crash after the copy".into()));
+    }
+    Ok(())
+}
+
+/// Moves what an earlier copy made into a kept folder of its own.
+fn set_aside(layout: &RuntimeLayout, manifest: &[ManifestEntry]) -> Result<(), StoreError> {
+    let aside = layout.dir().join(free_name(layout)?);
+    private_dirs(layout.dir(), &aside)?;
+    for e in manifest {
+        let from = layout.dir().join(&e.path);
+        if skipped(&e.path) || reserved(layout, &e.path) || !from.exists() {
+            continue;
+        }
+        let to = aside.join(&e.path);
+        if let Some(parent) = to.parent() {
+            private_dirs(&aside, parent)?;
+        }
+        std::fs::rename(&from, &to).map_err(io(format!("cannot move {}", from.display())))?;
+    }
+    Ok(())
+}
+
+/// Removes what an earlier copy made: the store, then the files of its
+/// `manifest`. The store's side files go before it: SQLite would read a
+/// left-over WAL into the next copy.
+fn remove_copied(layout: &RuntimeLayout, manifest: &[ManifestEntry]) -> Result<(), StoreError> {
+    let db = database();
+    for name in [format!("{db}-wal"), format!("{db}-shm"), db] {
+        remove_if_there(&layout.dir().join(name))?;
+    }
+    for e in manifest {
+        if !skipped(&e.path) && !reserved(layout, &e.path) {
+            remove_if_there(&layout.dir().join(&e.path))?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_if_there(path: &Path) -> Result<(), StoreError> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(StoreError::io(
+            format!("cannot remove {}", path.display()),
+            e,
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Moves (or resumes moving) the project's legacy folder into the runtime
 /// folder; see the module documentation for the phases.
 pub fn move_legacy(m: &LegacyMove) -> Result<LegacyMoved, StoreError> {
+    let lock = lock_if_there(&legacy_dir(&m.project_root))?;
+    move_filled(m, Filled { _lock: lock })
+}
+
+/// [`move_legacy`] with the old folder's lock held since [`fill`].
+pub fn move_filled(m: &LegacyMove, _held: Filled) -> Result<LegacyMoved, StoreError> {
     let old = legacy_dir(&m.project_root);
-    let _lock = if old.is_dir() {
-        take_lock(&old)?
-    } else {
-        HeldLock(None)
-    };
-    let mut j = match read_journal(&m.layout)? {
-        Some(j) => j,
-        None => {
-            if !old.is_dir() {
-                return Err(StoreError::Invalid(format!(
-                    "there is no old runtime folder at {} to move",
-                    old.display()
-                )));
-            }
-            let j = Journal {
-                source: old.clone(),
-                project_id: m.project_id.clone(),
-                id_minted: m.id_minted,
-                phase: Phase::Copying,
-                kept: None,
-                manifest: manifest_of(&old)?,
-            };
-            write_journal(&m.layout, &j)?;
-            j
+    let mut j = begin(m, &old, None)?;
+    copy(m, &old, &mut j, None)?;
+    if j.phase == Phase::Copied {
+        copy_is_final(&m.layout, &mut j)?;
+    }
+    // The project is another folder now, with an old one of its own. What is
+    // kept already of the first stays, and this one is kept beside it.
+    if j.phase == Phase::Moving && j.source != old && old.is_dir() {
+        let taken = |k: &String| m.layout.dir().join(k).is_dir();
+        if j.kept.as_ref().is_some_and(taken) {
+            j.kept = Some(free_name(&m.layout)?);
         }
-    };
-    if matches!(j.phase, Phase::Copying | Phase::Copied) {
-        if !old.is_dir() {
-            return Err(StoreError::Invalid(format!(
-                "the move journal in {} says the old runtime folder {} is still being copied, but it is gone; put it back and open the project again",
-                m.layout.dir().display(),
-                old.display()
-            )));
-        }
-        // Before the rename the source is the truth: the manifest is
-        // rebuilt and the copy made again.
+        j.source = old.clone();
         j.manifest = manifest_of(&old)?;
-        j.phase = Phase::Copying;
-        write_journal(&m.layout, &j)?;
-        copy_into_runtime(&old, &m.layout, &j.manifest)?;
-        j.phase = Phase::Copied;
-        write_journal(&m.layout, &j)?;
-        #[cfg(feature = "test-support")]
-        if testing::failing(FailPoint::AfterCopy) {
-            return Err(StoreError::Invalid("simulated crash after the copy".into()));
-        }
-        j.kept = Some(free_name(&m.layout)?);
-        j.phase = Phase::Moving;
         write_journal(&m.layout, &j)?;
     }
     let name = j.kept.clone().ok_or_else(|| {
@@ -369,7 +609,7 @@ pub fn move_legacy(m: &LegacyMove) -> Result<LegacyMoved, StoreError> {
     })?;
     let kept = m.layout.dir().join(&name);
     if j.phase == Phase::Moving {
-        move_out(&old, &kept, &j.manifest, m.copy_always)?;
+        move_out(&old, &kept, m.copy_always)?;
         #[cfg(feature = "test-support")]
         if testing::failing(FailPoint::AfterRename) {
             return Err(StoreError::Invalid(
@@ -516,18 +756,8 @@ fn copy_checked(old: &Path, src: &Path, dst: &Path, e: &ManifestEntry) -> Result
 }
 
 /// `VACUUM INTO` the runtime store from the legacy database, read through a
-/// read-only connection; an earlier partial copy is replaced.
+/// read-only connection; an earlier copy is gone ([`remove_copied`]).
 fn vacuum_into(src: &Path, dst: &Path) -> Result<(), StoreError> {
-    match std::fs::remove_file(dst) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(StoreError::io(
-                format!("cannot remove {}", dst.display()),
-                e,
-            ));
-        }
-    }
     fsx::create_private_file(dst).map_err(io(format!("cannot create {}", dst.display())))?;
     let target = dst
         .to_str()
@@ -542,13 +772,9 @@ fn vacuum_into(src: &Path, dst: &Path) -> Result<(), StoreError> {
 }
 
 /// The old folder leaves the project as `kept`: by a rename, or by a copy
-/// checked against the manifest after which the project's copy is removed.
-fn move_out(
-    old: &Path,
-    kept: &Path,
-    manifest: &[ManifestEntry],
-    copy_always: bool,
-) -> Result<(), StoreError> {
+/// checked against the folder as it is now, after which the project's copy
+/// is removed. Not against the journal's manifest: a stop may lie between.
+fn move_out(old: &Path, kept: &Path, copy_always: bool) -> Result<(), StoreError> {
     if !old.is_dir() {
         if kept.is_dir() {
             return Ok(());
@@ -563,7 +789,8 @@ fn move_out(
         return private_tree(kept);
     }
     private_dirs(kept.parent().unwrap_or(kept), kept)?;
-    for e in manifest {
+    let manifest = manifest_of(old)?;
+    for e in &manifest {
         let src = old.join(&e.path);
         let dst = kept.join(&e.path);
         if let Some(parent) = dst.parent() {
