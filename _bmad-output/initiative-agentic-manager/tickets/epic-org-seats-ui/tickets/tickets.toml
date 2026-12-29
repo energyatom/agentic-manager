@@ -450,10 +450,10 @@ after = [9, 44]
 hitl = false
 risk = "medium"
 notes = [
-  "**Owner stop before any code (2026-12-29; DR-545).** The builder stopped before work with the three questions below. No test and no source is written until the owner has answered them. `hitl` stays false, so whoever starts this story reads this note first. It also waits for story 44, because its writes that widen take their consent from the confirm token.",
-  "**OWNER DECISION Q1, deleting a seat file.** May the app delete `seats/<id>.md` for Remove, and for Undo of Create and Duplicate? Today the writer refuses to undo a create. Builder's recommendation: yes, only for a person, and only if the file has not changed since; its content stays in History.",
-  "**OWNER DECISION Q2, Undo that widens.** Undoing a Remove gives the seat its access back, and undoing a move to another team can widen too. Does ⌘Z then open the two-step confirmation, or refuse in words as story 9 does? Builder's recommendation: open the confirmation.",
-  "**OWNER DECISION Q3, which changes need the two-step confirmation.** A move to another team (drag, ⌥↑ and ⌥↓, 'Move to…'), Duplicate, and Create with a cloud Account that the person picked. Builder's recommendation: yes to all three; Create from a shipped role template on the default model needs none.",
+  "The owner answered the three questions below on 2026-12-30 (relayed by the manager; DR-545 is closed), so this story may build. Story 44 is merged (PR 359, commit 7d803f9); the writes that widen take their consent from the confirm token.",
+  "**OWNER DECISION Q1, deleting a seat file. Answered: yes.** The app may delete `seats/<id>.md` for Remove, and for Undo of Create and Duplicate, only when the person does it, and only if the file is unchanged since. Its content is kept in History.",
+  "**OWNER DECISION Q2, Undo that widens. Answered: open the two-step confirmation.** This holds for undoing a Remove, which gives the seat its access back, and for undoing a move to another team when that widens.",
+  "**OWNER DECISION Q3, which changes need the two-step confirmation. Answered: yes to all three.** They are a move to another team (drag, ⌥↑ and ⌥↓, 'Move to…'), Duplicate, and Create with a cloud Account that the person picked. Create from a shipped role template on the default model needs none.",
 ]
 
 [[entry]]
