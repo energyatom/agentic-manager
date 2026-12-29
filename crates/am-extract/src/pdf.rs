@@ -27,8 +27,14 @@
 //! XObjects that pages share, so the page is not named), refuses it without
 //! a page ([`Refusal::DocumentNotReadWhole`]), and when the log counter
 //! cannot watch (another logger, or warn records compiled out) no PDF is
-//! read ([`Refusal::ReaderWarningsNotWatched`]). Still silent: a loss
-//! pdf_oxide neither returns nor reports (docs/crate-notes/pdf_oxide.md).
+//! read ([`Refusal::ReaderWarningsNotWatched`]).
+//!
+//! Losses pdf_oxide does not report (story 5.37). [`crate::pdf_mend`] looks
+//! for those we know before the file is read, and hands back a file the
+//! library reads whole, or a refusal that names its reason
+//! ([`Refusal::TextMayBeMissing`]). The one it cannot mend, an `ET` that is
+//! no operator in a long stream, is met in [`page_text`]. What is still
+//! silent is listed in docs/crate-notes/pdf_oxide.md.
 //!
 //! The marks (DR-351; owner, 2026-12-14 and 2026-12-28). A warning that one
 //! character code could not be decoded, that a font has no character map or
@@ -39,12 +45,14 @@
 //! listed mark; every other warning still refuses as above, and a page that
 //! gave no text is still named.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pdf_oxide::document::ReadingOrder;
 use pdf_oxide::page_read_options::{ClippedText, PageReadOptions, RunningArtifacts};
 
-use crate::{Deadline, ExtractCaps, Output, Refusal, TextMarks, pdf_log, pdf_warnings};
+use crate::{
+    Deadline, ExtractCaps, MissingText, Output, Refusal, TextMarks, pdf_log, pdf_mend, pdf_warnings,
+};
 
 /// How pages are read.
 ///
@@ -75,12 +83,40 @@ fn has_layers(doc: &pdf_oxide::PdfDocument) -> bool {
 /// one the file turns off is kept. That path does less to order columns,
 /// vertical and mixed-direction text, so other files do not take it.
 ///
-/// With every layer on, a rule can hide text the file shows because a layer
-/// is off. So the runs drawn on the page as the file shows it are read too,
-/// and one that is not among those drawn with every layer on refuses the
-/// file. Still silent: text a rule hides in both readings (owner,
-/// 2026-12-28; docs/crate-notes/pdf_oxide.md).
-fn page_text(doc: &pdf_oxide::PdfDocument, index: usize, layers: bool) -> Result<String, Refusal> {
+/// With every layer on, a rule could hide text the file shows because a layer
+/// is off. [`crate::pdf_mend`] has put such rules right; to be sure, the runs
+/// drawn on the page as the file shows it are read too, and one that is not
+/// among those drawn with every layer on refuses the file.
+///
+/// `long`: a content stream on the page may be so long that the library only
+/// searches it for text, and loses some (`pdf_mend::LONG_STREAM`). It parses
+/// the whole stream when it is given something to leave out, so the page is
+/// read both ways. Where they differ the parsed text is the page's, unless it
+/// lacks something the other has; where they do not, the page is read as any
+/// other, because the parsed reading does less to order columns.
+fn page_text(
+    doc: &pdf_oxide::PdfDocument,
+    index: usize,
+    layers: bool,
+    long: bool,
+) -> Result<String, Refusal> {
+    if long {
+        let searched = doc
+            .extract_text_filtered(index, Default::default(), Default::default())
+            .map_err(unreadable)?;
+        let parsed = doc
+            .extract_text_filtered(index, Default::default(), no_such_ink())
+            .map_err(unreadable)?;
+        if searched != parsed {
+            return if holds_all(&parsed, &searched) {
+                Ok(parsed)
+            } else {
+                let page = index as u32 + 1;
+                let why = MissingText::LargePage { page };
+                Err(Refusal::TextMayBeMissing { why })
+            };
+        }
+    }
     if !layers {
         return doc.extract_text(index).map_err(unreadable);
     }
@@ -105,13 +141,17 @@ fn runs(
     index: usize,
     every_layer: bool,
 ) -> Result<HashMap<(String, i64, i64), usize>, Refusal> {
-    let inks = every_layer.then(|| "am-extract: no such ink".to_string());
+    let inks = if every_layer {
+        no_such_ink()
+    } else {
+        HashSet::new()
+    };
     let spans = doc
         .extract_spans_filtered_with_reading_order(
             index,
             ReadingOrder::ContentStream,
             Default::default(),
-            inks.into_iter().collect(),
+            inks,
         )
         .map_err(unreadable)?;
     let mut runs = HashMap::new();
@@ -120,6 +160,29 @@ fn runs(
         *runs.entry((s.text, at.0, at.1)).or_default() += 1;
     }
     Ok(runs)
+}
+
+/// An ink to leave out that no page uses.
+fn no_such_ink() -> HashSet<String> {
+    HashSet::from(["am-extract: no such ink".to_string()])
+}
+
+/// Whether `text` has every character of `part`, each at least as often,
+/// spaces aside.
+fn holds_all(text: &str, part: &str) -> bool {
+    let mut left: HashMap<char, usize> = HashMap::new();
+    for c in text.chars() {
+        *left.entry(c).or_default() += 1;
+    }
+    part.chars()
+        .filter(|c| !c.is_whitespace())
+        .all(|c| match left.get_mut(&c) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        })
 }
 
 /// The library's error text can quote the file, so it is not kept.
@@ -137,14 +200,16 @@ pub(crate) fn text_layer(
     if !pdf_log::watching() {
         return Err(Refusal::ReaderWarningsNotWatched);
     }
+    // Before the counts are taken: its warnings are not the text's.
+    let readable = pdf_mend::readable(input, caps, deadline)?;
     let (chars_before, map_before, unread_before) = (
         pdf_log::chars_missing(),
         pdf_log::no_char_map(),
         pdf_log::part_unread(),
     );
-    let mut heard_marks = TextMarks::default();
+    let mut heard_marks = readable.marks;
     let opening = pdf_log::refusing();
-    let doc = pdf_oxide::PdfDocument::from_bytes(input.to_vec())
+    let doc = pdf_oxide::PdfDocument::from_bytes(readable.input)
         .map_err(unreadable)?
         .with_page_read_options(read_options());
     let pages = doc.page_count().map_err(unreadable)?;
@@ -162,18 +227,26 @@ pub(crate) fn text_layer(
     }
     // First every page's own content, in page order: a failure or a reader
     // warning while page N's content streams decode names page N.
+    let mut long = Vec::with_capacity(pages);
     for index in 0..pages {
         deadline.check()?;
         let page = index as u32 + 1;
         let before = pdf_log::refusing();
-        if doc.get_page_content_data(index).is_err() {
+        let Ok(content) = doc.get_page_content_data(index) else {
             return Err(Refusal::PageNotDecoded { page });
-        }
+        };
+        long.push(readable.long_form || pdf_mend::only_searched(&content));
         let heard = pdf_warnings::hear(&doc.take_structured_warnings());
         if pdf_log::refusing() != before || heard.refuses || heard.cut_short {
             return Err(Refusal::PageNotReadWhole { page });
         }
         heard_marks.add(heard.marks);
+        if pdf_mend::hidden_in_content(&doc, &content, deadline)? {
+            let why = MissingText::DamagedPage { page };
+            return Err(Refusal::TextMayBeMissing { why });
+        }
+        // What that check's own parse said; the text pass says its own.
+        doc.take_structured_warnings();
     }
     // Then the text. A page is read alone (`read_options`), but with parts of
     // the document it shares (fonts, Form XObjects, the structure tree), so a
@@ -181,10 +254,10 @@ pub(crate) fn text_layer(
     // page. Only the operator cap is the page's own.
     let mut out = String::new();
     let mut without_text = Vec::new();
-    for index in 0..pages {
+    for (index, long) in long.into_iter().enumerate() {
         deadline.check()?;
         let before = pdf_log::refusing();
-        let page = page_text(&doc, index, layers)?;
+        let page = page_text(&doc, index, layers, long)?;
         let heard = pdf_warnings::hear(&doc.take_structured_warnings());
         if heard.cut_short {
             return Err(Refusal::PageNotDecoded {

@@ -16,7 +16,7 @@ followup_review_recommended: false
 context: ['{project-root}/AGENTS.md']
 warnings: ['oversized']
 deferred: []
-source_seal: 7e391fada0ee9538b63f82ecf5907c0720ccae9235200b0c0e679f0693c6bdf9
+source_seal: 43c564f6668e74a08c2e2b5c607dc93b0d07ea3148e3c6c1e9793acc55c59aa3
 ---
 
 <intent-contract>
@@ -242,6 +242,8 @@ Summary [ 537.572s] 5453 tests run: 5449 passed (1 slow), 4 failed, 8 skipped
 
 - 2026-12-29, the whole suite: the estimator built a request only to count it, naming the constructor `seam_guard` keeps to the code that sends requests. It counts the assembled parts (`count::parts_tokens`) and builds no request; the guard is unchanged. Plan reopened a second time for this.
 
+- 2026-12-29, merge of `origin/main` (542d142): one conflict, `web/src/app/App.tsx`, `showSheet`. Both sides kept: a sheet shows over Org and Workflows (this story), and a goal or note sheet stays shut while older files wait (story 5.36). Plan reopened a third time for this.
+
 ## Review Triage Log
 
 ### 2026-12-29 — Review pass (round 1)
@@ -289,3 +291,4 @@ Summary [ 537.572s] 5453 tests run: 5449 passed (1 slow), 4 failed, 8 skipped
 - finished 2026-12-29T09:12:44Z, source 0ca289f768e0
 - finished 2026-12-29T09:31:45Z, source 71fbfc1ce003
 - finished 2026-12-29T09:34:03Z, source 7e391fada0ee
+- finished 2026-12-29T10:00:06Z, source 43c564f6668e

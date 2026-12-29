@@ -433,6 +433,19 @@ impl Editor {
         Ok(writer)
     }
 
+    /// Story 5.36 (DR-492): why the config does not load for an edit. While
+    /// older files wait for their update that is the reason, and the words
+    /// lead to the page that takes it.
+    fn does_not_load(&self) -> EditRefusal {
+        let waits = am_config::migration_listing(&self.root).is_ok_and(|listing| listing.waits());
+        if waits {
+            return invalid(
+                "Config files from an earlier version of the app are waiting for an update. Update them on the project's update page first.",
+            );
+        }
+        invalid("The project's config does not load.")
+    }
+
     /// Story 5.8: the writer and the config an edit of `company.yaml` is
     /// built on, refused when that file changed outside the app or since it
     /// was read at `before_sha256`.
@@ -448,7 +461,7 @@ impl Editor {
         let snapshot = am_config::load(&self.root)
             .ok()
             .and_then(|loaded| loaded.snapshot)
-            .ok_or_else(|| invalid("The project's config does not load."))?;
+            .ok_or_else(|| self.does_not_load())?;
         Ok((writer, snapshot))
     }
 
@@ -592,12 +605,7 @@ impl Editor {
                     .as_ref()
                     .and_then(|s| s.seats().get(&ask.seat))
                     .map(|s| s.fallback.len())
-                    .ok_or_else(|| {
-                        refuse(
-                            EditRefusalKind::Invalid,
-                            "The project's config does not load. Nothing was written.",
-                        )
-                    })?;
+                    .ok_or_else(|| self.does_not_load())?;
                 match (value, count) {
                     (Some(value), 0) => EditOp::Set {
                         path: key(&["fallback"]),

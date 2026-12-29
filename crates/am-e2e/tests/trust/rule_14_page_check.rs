@@ -248,6 +248,21 @@ async fn a_lying_child_page_refusal_is_not_believed() {
             r#"{"refused":"DocumentNotReadWhole"}"#,
         ),
         (
+            "text may be missing on page zero",
+            ExtractKind::PdfText,
+            r#"{"refused":{"TextMayBeMissing":{"why":{"DamagedPage":{"page":0}}}}}"#,
+        ),
+        (
+            "text may be missing past the page cap",
+            ExtractKind::PdfText,
+            r#"{"refused":{"TextMayBeMissing":{"why":{"LargePage":{"page":501}}}}}"#,
+        ),
+        (
+            "text may be missing, not a PDF",
+            ExtractKind::Text,
+            r#"{"refused":{"TextMayBeMissing":{"why":"Encrypted"}}}"#,
+        ),
+        (
             "watch, not a PDF",
             ExtractKind::Zip,
             r#"{"refused":"ReaderWarningsNotWatched"}"#,
@@ -276,6 +291,28 @@ async fn a_lying_child_page_refusal_is_not_believed() {
         .await
         .unwrap_err();
     assert_eq!(err, Refusal::PageNotReadWhole { page: 2 });
+}
+
+/// Story 5.37 (owner, 2026-12-29): the reason an encrypted PDF is refused
+/// for reaches the person in plain words.
+#[tokio::test]
+async fn an_encrypted_pdf_that_may_miss_text_is_refused_saying_so() {
+    let linked = Linked::new();
+    linked.write("a.pdf", b"%PDF");
+    let ex = Extractor::new(
+        shell(
+            r#"cat >/dev/null; printf '%s\n' '{"refused":{"TextMayBeMissing":{"why":"Encrypted"}}}'"#,
+        ),
+        ExtractCaps::default(),
+    );
+    let err = ex
+        .extract_file(&linked.root, "a.pdf", ExtractKind::PdfText)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "the file was refused: the PDF is encrypted, which keeps this app from reading all of it, so part of its text may be missing; nothing was kept"
+    );
 }
 
 /// Review round 2: pdf_oxide's first text call reads every page (its
@@ -883,9 +920,9 @@ async fn text_in_a_layer_that_is_off_is_kept() {
 }
 
 /// Text shown because a layer is off (`/AllOff`), which a viewer shows.
-/// Read with every layer on, as the test above needs, it is left out: the
-/// file is refused, never whole text without it. Also when the layer that is
-/// off holds the same letters, or the same words elsewhere on the page.
+/// The library, with every layer on as the test above needs, leaves it out;
+/// the file is mended first (story 5.37), so it is read, beside the text of
+/// the layer that is off.
 #[tokio::test]
 async fn text_shown_while_a_layer_is_off_is_not_lost_without_a_word() {
     for (case, off) in [
@@ -910,11 +947,11 @@ async fn text_shown_while_a_layer_is_off_is_not_lost_without_a_word() {
             b"<< /Type /OCG /Name (Layer) >>".to_vec(),
             b"<< /Type /OCMD /OCGs 6 0 R /P /AllOff >>".to_vec(),
         ]);
-        let got = extract_pdf(pdf).await;
-        assert!(
-            matches!(got, Err(Refusal::DocumentNotReadWhole)),
-            "{case}: {got:?}"
-        );
+        let text = whole(case, extract_pdf(pdf).await);
+        let shown = if case == "the same words" { 2 } else { 1 };
+        assert_eq!(text.matches("shown").count(), shown, "{case}: {text}");
+        let layered = case != "the same letters" || text.contains("who owns this");
+        assert!(text.contains("visible") && layered, "{case}: {text}");
     }
 }
 

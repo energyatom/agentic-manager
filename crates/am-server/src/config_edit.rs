@@ -115,7 +115,7 @@ pub(crate) fn unavailable() -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         "no-config-editor",
         "This server has no open project whose config the sheet can edit. Nothing was written.",
-        Some("Open a project with `agentic serve --project <folder>`."),
+        Some("Open a project in the app, then try again."),
     )
 }
 
@@ -190,7 +190,7 @@ pub(crate) fn refusal_response(r: EditRefusal, entry: bool) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR,
             "edit-failed",
             &words,
-            Some("Run `agentic status` before trying again."),
+            Some("Try again. If it fails again, close the app and open the project again."),
         ),
     }
 }
@@ -229,7 +229,7 @@ pub(crate) async fn history(State(state): State<AppState>) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR,
             "history-unreadable",
             &redacted::text(&why),
-            Some("Run `agentic status` to see the store's own words."),
+            Some("Try again. If it fails again, close the app and open the project again."),
         ),
         None => envelope::internal(),
     }

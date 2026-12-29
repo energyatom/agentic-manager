@@ -378,6 +378,89 @@ describe("leaving", () => {
     }
   });
 
+  // Story 5.36 (DR-491 1): a save pressed while a read is out sends the text
+  // of the read that ends last, on the hash that read brought.
+  it("a save that waits for a first read does not write an old field back over the second read's", async () => {
+    const held: Array<(org: OrgDto) => void> = [];
+    let hold = false;
+    const posts: Sent[] = [];
+    const api: Api = {
+      get: async <T,>() =>
+        (hold
+          ? await new Promise<OrgDto>((give) => held.push(give)).then((data) => ({ ok: true, status: 200, data }))
+          : { ok: true, status: 200, data: ORG }) as Answer<T>,
+      post: async <T,>(path: string, body: unknown) => {
+        posts.push({ path, body: body as Sent["body"] });
+        return { ok: true, status: 200, data: { sha256: SAVED, label: "Goal G1" } } as Answer<T>;
+      },
+    };
+    const edits = new EditsStore(api);
+    render(<DirectionSheet api={api} kind="goals" seatId="boss" org={hatOrg} edits={edits} onClose={vi.fn()} onSeatSheet={vi.fn()} />);
+    await read();
+    press("Edit Goal G1");
+    await read();
+    type(box(/^Goal/), "Ship every day.");
+    hold = true;
+    await act(async () => edits.bump());
+    press("Save");
+    await read();
+    await act(async () => edits.bump());
+    // The first read ends with the file as it was; the second brings a newer target.
+    await act(async () => held[0]!(ORG));
+    await act(async () => held[1]!({ ...ORG, companySha256: SAVED, goals: [{ ...ORG.goals[0]!, target: "20" }, ORG.goals[1]!] }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]!.body).toMatchObject({ id: "g1", goal: { text: "Ship every day.", target: "20" }, beforeSha256: SAVED });
+  });
+
+  // Story 5.36 (DR-491 3): Back with text typed after Save was pressed.
+  it("text typed while a save is out is saved as an edit of the entry when the sheet goes away", async () => {
+    let done: (answer: Answer<unknown>) => void = () => undefined;
+    let first = true;
+    const { posts, view } = rig("goals", () => {
+      if (!first) return { ok: true, status: 200, data: { sha256: SAVED, label: "Goal G1" } };
+      first = false;
+      return new Promise((give) => (done = give));
+    });
+    await read();
+    type(box(/^Goal/), "Grow.");
+    press("Save");
+    await read();
+    type(box(/^Goal/), "Grow faster.");
+    view.unmount();
+    await act(async () => done({ ok: true, status: 200, data: { sha256: SAVED, label: "Goal G1" } }));
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts[1]!.body).toMatchObject({ id: "g1", goal: { text: "Grow faster." }, beforeSha256: SAVED });
+  });
+
+  it("text typed while a save is out that cannot be saved on Back is said in the notice line", async () => {
+    let done: (answer: Answer<unknown>) => void = () => undefined;
+    const { posts, view, edits } = rig("guidance", () => new Promise((give) => (done = give)));
+    await read();
+    type(box(/^Note/), "Be brief.");
+    type(pick(/^For/), "team:core");
+    press("Save");
+    await read();
+    type(days(), "0");
+    view.unmount();
+    await act(async () => done({ ok: true, status: 200, data: { sha256: SAVED, label: "Note N2" } }));
+    await read();
+    expect(posts).toHaveLength(1);
+    expect(edits.getSnapshot().notice?.text).toMatch(/^Your note was not saved: /);
+  });
+
+  // Story 5.36 (DR-491 2): a half-typed number is not in the draft, so only a new field drops it.
+  it("Cancel edit gives a new number field, so a half-typed one does not stay", async () => {
+    rig("guidance");
+    await read();
+    press("Edit Note N1");
+    await read();
+    const before = days();
+    press("Cancel edit");
+    await read();
+    expect(days()).not.toBe(before);
+    expect(days().value).toBe("");
+  });
+
   it("text typed on an entry that is gone after an undo is added again, not lost", async () => {
     const { posts, server, edits } = rig("goals");
     await read();

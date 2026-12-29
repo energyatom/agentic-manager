@@ -3,8 +3,8 @@
 Pinned `=0.3.82`, `default-features = false` (MIT OR Apache-2.0). The
 defaults, `icc` (qcms) and `legacy-crypto` (md-5), are off. A PDF encrypted
 with the legacy RC4/MD5 scheme is refused as unreadable. Used only in
-`am-extract/src/pdf.rs` and `pdf_warnings.rs` (story 4.6), inside the
-`agentic-extract __extract` child.
+`am-extract/src/pdf.rs`, `pdf_mend.rs` and `pdf_warnings.rs` (story 4.6),
+inside the `agentic-extract __extract` child.
 
 Bumped from 0.3.78 in story 5.35 (owner, 2026-12-28; DR-490). 0.3.78
 panicked on 143 fuzz inputs, all for one reason: to find an object's header
@@ -23,7 +23,8 @@ cases, one for each place that called it, are in
   text in a layer the file turns off and says nothing; 0.3.78 kept it. With
   nothing excluded every layer counts as on, so the filtered call keeps that
   text and its result is the one used. But a membership rule can show text
-  because a layer is off, and that call leaves it out. So the page's runs
+  because a layer is off, and that call leaves it out. Such rules are written
+  again first (Silent losses, below); to be sure, the page's runs
   are read twice through `extract_spans_filtered_with_reading_order`
   (`ContentStream`), as the file sets its layers (both sets empty) and with
   every layer on (one ink no page uses excluded): a run only the first has
@@ -165,30 +166,58 @@ structured warning; and an inline `/Encoding` dictionary is no longer probed
 as a stream, so the "part of the file" mark no longer appears on ordinary
 files (it did on any font with inline `/Differences`).
 
-## Still silent (story 5.35, each checked with a hand-built PDF)
+## Silent losses we read around (story 5.37)
+
+pdf_oxide 0.3.82 leaves this text out with no error, log record or structured
+warning. `am_extract::pdf_mend` looks for it before the file is read, and
+`am_extract::pdf` reads it whole or refuses the file, naming the reason
+(`Refusal::TextMayBeMissing`: encrypted, damaged, too large). Each case has a
+hand-built PDF in `rule_14_silent_losses`.
+
+| What is lost | Why | What we do |
+|---|---|---|
+| Text under a membership rule (`/OCMD`) that hides it with every layer on: `/AllOff`, `/AnyOff`, a `/VE` with `/Not`. New in 0.3.82; the file need not declare layers | `check_ocg_excluded` follows the rule | Name a rule with no layer in its place, which always shows its text |
+| The same rule written in the content itself, or named there by its object number, which the format does not allow | the same | Refuse, naming the page; in a form, the file |
+| A Form XObject whose `/Subtype` is an escaped name (`/F#6frm`), an indirect object, or follows a string holding another `/Subtype`. Also in 0.3.78 | `is_form_xobject` peeks at the raw bytes | Write the form again with `/Subtype /Form` first |
+| A Form XObject that shows text, but whose `/Resources` has no `/Font` and no `/XObject`: the font is set before the form is drawn, or by an `/ExtGState`. Also in 0.3.78 | taken for a form with no text | Write the form again with a copy of the resources that has an empty `/Font` |
+| A text block in a stream over 256 KB with `ET` in a string, a font name or a comment. Also in 0.3.78 | the stream is searched for `BT` ... `ET`, not parsed | Read the page a second way, which parses it; refuse if that lacks a character the first way has |
+| The same in what an annotation or a form field shows (`/AP`) | read by an extractor that cannot be told to parse | Refuse when an `ET` standing as a word is not the operator (also the few, as in `(10 am ET)`, that the search passes over) |
+
+The first, third and fourth rows hold for what annotations and form fields show
+too.
+
+`ET` is taken for the operator when it starts the stream or follows a space or
+one of `) > ] } / %`, and ends the stream or is followed by a space or one of
+`( < [ / %`. So `(10 am ET daily)` loses its text block and `(10 am ET)` does
+not.
+
+The objects are added in memory as an incremental update (ISO 32000-1
+§7.5.6); the file on disk is not written. The mended file is looked through
+again, and refused unless each object reads back as written, the page count is
+the same and nothing is left to mend. A file that does not say where its
+table is cannot be mended, nor can an encrypted one whose objects to write hold
+a string or a stream; both are refused. An object to be mended is loaded once
+more first and what the library says about it is heard: written again as the
+library repaired it, a damaged one would raise no warning later.
+
+What the code leans on, to check on a version bump:
+
+- the 256 KB threshold (`TEXT_PRESCAN_MIN_BYTES` in `content::parser`);
+- an ink to leave out makes the library parse a long stream in full;
+- a rule that names no layer shows its text;
+- a later object wins over an earlier one with the same number.
+
+## Still silent (stories 5.35 and 5.37)
 
 Text pdf_oxide leaves out with no error, log record or structured warning,
 so the file can come back as whole text:
 
-- New in 0.3.82: text under a layer membership rule that hides it both with
-  the layers as the file sets them and with every layer on (`/OCMD` with
-  `/P /AllOff` and a layer that is on; from the source also `/AnyOff` and a
-  `/VE` with `/Not`). The file need not declare layers in its catalog. No
-  public call we found avoids it.
-  Accepted for now (owner, 2026-12-28); a check of our own is a later
-  story, due before 11.7.
-- In 0.3.78 too: a Form XObject taken for something else, because its
-  `/Subtype` is an escaped name (`/F#6frm`), an indirect object, or follows
-  a string holding `/Subtype /Image`; and one whose own `/Resources` has no
-  `/Font` or `/XObject`, though it sets a font through an `/ExtGState`.
-- In 0.3.78 too: text after a stray `ET` in a page's contents over 256 KB.
-  There the library reads only the parts from `BT` to the next `ET` and to
-  each `Do`, and takes the letters `ET` for the operator inside a string
-  (`(10 am ET)`), a font name (`/ET`) or a comment as well. That whole text
-  block is lost, also in an ordinary file. The layer check above does not
-  see it.
 - In 0.3.78 too: text placed wholly outside the page's box (a viewer does
   not show it either).
+- A Form XObject with no `/Subtype` at all, which the format requires.
+- From the source, not run: what an annotation shows when its form has no
+  `/Resources` of its own, or when `/N` refers to a separate object that lists
+  the states.
 - In 0.3.78 too (from the source, not run): text with an `/ActualText`. The
   replacement is given in place of the characters drawn, as the PDF format
   asks, so what is shown and what is read can differ.
