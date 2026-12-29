@@ -1,9 +1,11 @@
-//! Story 5.39 (DR-481): the required macOS job is faster and checks as much as
-//! before. Its longest part is running the tests, and in the store's tests
-//! most of that is SQLite compiled unoptimised, so the job lays
-//! `.github/ci-cargo.toml` over the dev profile. These tests hold that file to
-//! that one setting, keep the cache in step with it, and hold the job's list
-//! of checks. Written first.
+//! Stories 5.39 and 5.41 (DR-481): the required macOS job is faster and checks
+//! as much as before. Its longest part is running the tests, and in the
+//! store's tests most of that is SQLite compiled unoptimised, so the
+//! dependencies are compiled at `opt-level = 2`. Story 5.39 laid that over the
+//! dev profile in CI only, through `.github/ci-cargo.toml`; story 5.41 moved
+//! the setting into the workspace `Cargo.toml`, where the local gate and every
+//! CI job share it. These tests hold the setting to that one place and one
+//! value, and hold the job's list of checks.
 #![forbid(unsafe_code)]
 
 use std::path::Path;
@@ -36,48 +38,47 @@ fn at(lines: &[String], want: &str) -> usize {
         .unwrap_or_else(|| panic!("the macOS job has no `{want}`"))
 }
 
-/// Only the dependencies are optimised. Our own crates keep the dev profile,
-/// and this file cannot turn off debug assertions or overflow checks, allow a
-/// lint, or change what is tested.
-#[test]
-fn the_ci_profile_optimises_the_dependencies_and_sets_nothing_else() {
-    assert_eq!(
-        lines(&text(".github/ci-cargo.toml")),
-        ["[profile.dev.package.\"*\"]", "opt-level = 2"]
-    );
+/// The lines of one `[profile.dev...]` table of the workspace `Cargo.toml`.
+fn profile(table: &str) -> Vec<String> {
+    let manifest = text("Cargo.toml");
+    let header = format!("\n[{table}]\n");
+    let body = manifest
+        .split(&header)
+        .nth(1)
+        .unwrap_or_else(|| panic!("Cargo.toml has no [{table}]"));
+    lines(body.split("\n[").next().unwrap())
 }
 
-/// The profile is in place before cargo first runs, nothing else writes to
-/// cargo's config, and the file's hash is in the cache key: an exact key match
-/// is never saved again, so without it a changed profile would rebuild every
-/// dependency until a manifest or the lock file next changed.
+/// Only the dependencies are optimised, in the one place every build reads.
+/// Our own crates keep the dev profile, and this table cannot turn off debug
+/// assertions or overflow checks, allow a lint, or change what is tested. The
+/// two named packages keep level 3, because a named package wins over `"*"`.
 #[test]
-fn the_macos_job_lays_the_profile_first_and_keys_its_cache_by_it() {
+fn the_workspace_profile_optimises_the_dependencies_and_sets_nothing_else() {
+    assert_eq!(profile("profile.dev.package.\"*\""), ["opt-level = 2"]);
+    assert_eq!(profile("profile.dev.package.pdf_oxide"), ["opt-level = 3"]);
+    assert_eq!(profile("profile.dev.package.zlib-rs"), ["opt-level = 3"]);
+}
+
+/// The setting stands in one place: the CI-only file and the macOS job's own
+/// writes to cargo's config are gone, and the cache step is the plain one.
+/// `Swatinem/rust-cache` keys on the manifests, so a changed profile in the
+/// workspace `Cargo.toml` already gives the macOS cache a new key.
+#[test]
+fn the_setting_is_not_laid_over_cargo_s_config_by_the_macos_job() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    assert!(!root.join(".github/ci-cargo.toml").exists());
     let job = macos();
-    // The runner has no ~/.cargo before cargo first runs (run 52372043079).
-    let home: Vec<&String> = job.iter().filter(|l| l.contains(".cargo")).collect();
-    assert_eq!(
-        home,
-        [
-            "mkdir -p \"${CARGO_HOME:-$HOME/.cargo}\"",
-            "cat .github/ci-cargo.toml >> \"${CARGO_HOME:-$HOME/.cargo}/config.toml\"",
-        ],
-        "only the profile is written to cargo's config, in a folder that exists"
-    );
-    let lay = at(&job, "cat .github/ci-cargo.toml >>");
-    assert!(lay < at(&job, "cargo fetch --locked"));
+    for line in &job {
+        assert!(!line.contains("ci-cargo"), "{line}");
+        assert!(!line.contains(".cargo"), "{line}");
+    }
     let cache = at(&job, "Swatinem/rust-cache@");
-    assert!(lay < cache);
-    // The whole step: its three lines, then the next step.
     assert_eq!(
-        job[cache + 1..cache + 4],
-        [
-            "with:",
-            "cache-on-failure: true",
-            "key: ${{ hashFiles('.github/ci-cargo.toml') }}",
-        ]
+        job[cache + 1..cache + 3],
+        ["with:", "cache-on-failure: true"]
     );
-    assert!(job[cache + 4].starts_with("- "), "{}", job[cache + 4]);
+    assert!(job[cache + 3].starts_with("- "), "{}", job[cache + 3]);
 }
 
 /// Every check the job had before the story, in the same order, each one

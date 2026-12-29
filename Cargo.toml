@@ -162,6 +162,15 @@ log = "=0.4.35"
 [profile.dev]
 debug = "line-tables-only"
 
+# Every crate that is not ours (macros and build scripts included) is compiled
+# optimised in dev and test builds, so the tests do not run SQLite and the
+# other dependencies at opt-level 0 (story 5.41, from 5.39 and DR-481: the
+# macOS job's test run took 15 min 20 s instead of 18 to 21 min). Our own
+# crates keep the dev profile, with debug assertions and overflow checks on;
+# release builds are unchanged. A named package below wins over "*".
+[profile.dev.package."*"]
+opt-level = 2
+
 # The extract child's PDF decode path, optimised in dev and test builds
 # too (story 4.7, flake DR row): unoptimised, its generic slice scans in
 # pdf_oxide and zlib-rs make a 512 MiB heap-limit bomb cost ~4.4 s of CPU,

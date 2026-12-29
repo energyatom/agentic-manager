@@ -80,17 +80,12 @@ jobs:
       - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: just,cargo-nextest@0.9.152,cargo-deny@0.21.0,cargo-audit@0.23.0
-      # Story 5.39 (DR-481): the tests run SQLite and the other dependencies
-      # optimised; our own crates keep the dev profile. The file's hash is in
-      # the cache key, because an exact match is never saved again.
-      - name: Optimise the dependencies (.github/ci-cargo.toml)
-        run: |
-          mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
-          cat .github/ci-cargo.toml >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+      # Stories 5.39 and 5.41 (DR-481): the dependencies are compiled
+      # optimised by the workspace Cargo.toml ([profile.dev.package."*"]); the
+      # cache's own key already follows the manifests.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
-          key: ${{ hashFiles('.github/ci-cargo.toml') }}
       - name: Fetch crates (retried)
         run: bash .github/retry.sh cargo fetch --locked
       # Story 5.1: `just check` runs the UI's checks and the job builds the UI
