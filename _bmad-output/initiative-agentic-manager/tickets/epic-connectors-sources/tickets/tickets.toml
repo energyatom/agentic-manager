@@ -36,6 +36,7 @@ notes = [
   "**Accepted as built:** a robots.txt that answers 5xx or not at all blocks the host for 10 minutes, not 24 hours; a `Crawl-delay` over 60 s skips the host, in words; too many costly `$` rules disallow the host; a drop-folder Source is loaded and tested only from the terminal or by its watch, not over the API; the size, 4,055 lines of source against the stop at about 4,000.",
   "Its known gaps are DR-529 to DR-534. It merges when CI and `fuzz-nightly` are green.",
   "The independent review of 1c87496 (2026-12-29) found four low points. Three are registered: DR-538 (story 2), DR-539 (story 24) and DR-540 (epic 5 story 14). The fourth was the wording about `github.com`, corrected here and in DR-528.",
+  "Merged on 2026-12-29 (PR 351, commit 6a87f64).",
 ]
 
 # 2026-12-29 (owner: near the front of the queue): it builds as soon as story 1 is merged, before epic 5 story 44.
@@ -63,6 +64,7 @@ risk = "high"
 notes = [
   "From story 1 (2026-12-29), each closed here with a test or answered in the plan: a Source's `trigger` starts a page load (DR-529); a load that a limit stopped goes on from there next time (DR-530, with story 7); a load whose ending cannot be written does not block its Source until a restart (DR-531); the wait of 1 s per host holds across projects and processes (DR-534); a Stop everything pressed while a load or a Source test gets ready stops it before any request (DR-538).",
   "**Owner stop before any code (owner, 2026-12-29, relayed by the manager).** An Opus builder writes the plan first and lists every change to the ledger in it as an OWNER DECISION. Then the story stops: no test and no source is written until the owner has answered each of them. `hitl` stays false, so whoever starts this story reads this note first.",
+  "The plan is written and waits for the owner's answers (PR 357, a draft, 2026-12-29). It found that `max_uses_per_step` in `tools.yaml` never reaches a run, so an owner's limit has no effect today (DR-546). This story closes that, with a failing-first test in which a limit set in the project's file stops a call in a real run.",
 ]
 
 [[entry]]
