@@ -668,3 +668,15 @@ covers = ["R13"]
 after = [12, 48, 49, 50, 52, 53, "3.13"]
 hitl = true
 risk = "high"
+
+# 2026-12-29 (owner): records only, after the gate; the epic is accepted once it is merged.
+[[entry]]
+id = 59
+type = "story"
+title = "The ticket records of seven merged stories say that they are done"
+description = "(Owner, 2026-12-29, relayed by the manager; retrospective, action A5.) Seven stories of this epic are merged, but their plans do not say so, and that alone keeps the epic from being accepted. Documents only; no source, test or hook changes. (1) A builder runs `python3 -I .claude/hooks/plan_gate.py finish <plan>` once for each of five plans in this epic's `tickets/` folder: `story-stop-everything-holds-across-restarts-plan.md` (4.4, #152), `story-catch-up-after-sleep-plan.md` (4.5, #158), `story-confined-paths-and-the-capped-extract-child-plan.md` (4.6, #166), `story-workflow-triggers-workflow-with-loop-protection-plan.md` (4.15, #159) and `story-parser-child-runs-inside-the-macos-app-sandbox-plan.md` (4.16, #174). The status is never edited by hand. The command writes today's date and the seal of today's source, not of the source the story merged with; the pull request says so. (2) `type: story` becomes `type: feature` in the frontmatter of two plans, with the Edit tool: `story-redaction-network-words-and-the-fixed-host-scan-cover-more-cases-plan.md` (4.27, #225) and `story-a-user-added-ollama-account-is-a-full-ollama-account-plan.md` (4.43, #236). Nothing else in the seven files changes. If the command refuses a plan, the story stops and reports. Accepting the epic is not part of this story: Sofia writes it afterwards (this epic's Notes)."
+verify = "Before the change, `tickets.py status` for this epic shows 4.4 and 4.5 in review, 4.6, 4.15 and 4.16 in progress, and 4.27 and 4.43 as planned (output pasted in the plan); after it, all seven show as built or done, and `tickets.py next` no longer offers 4.27 or 4.43. The diff of the five plans shows only the status line, the seal line and the Finishes lines; the diff of the other two shows one changed line each. No file outside this epic's `tickets/` folder changes, and CI is green."
+covers = []
+after = [13]
+hitl = false
+risk = "low"
