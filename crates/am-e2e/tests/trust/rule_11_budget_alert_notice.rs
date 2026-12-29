@@ -176,6 +176,38 @@ fn eighty_percent_of_a_raised_cap_raises_its_own_notice_once() {
     assert_eq!(budget_notices(&r.db).len(), 2, "once for this cap");
 }
 
+/// Story 5.38 (DR-495): a cap lowered to below one that alerted already
+/// raises no alert of its own, though the spend is past 80% of it.
+#[test]
+fn a_lowered_cap_raises_no_new_alert() {
+    let r = rig();
+    let run = r.run("wf", "manual", &["work"]);
+    let step = r.begin(&run, "work", "seat-a");
+    for _ in 0..8 {
+        let call = r.reserve(&step, R, WEEK, seat_week()).unwrap();
+        r.settle(&call, None);
+    }
+    assert_eq!(budget_notices(&r.db).len(), 1, "80% of the cap");
+
+    let lower = CallCaps {
+        seat_week: Some(CAP * 9 / 10),
+        seat_workflows: vec!["wf".into()],
+        ..no_caps()
+    };
+    let call = r.reserve(&step, R, WEEK, lower).unwrap();
+    r.settle(&call, None);
+
+    assert_eq!(budget_notices(&r.db).len(), 1, "90% of the lower cap");
+    let caps: Vec<i64> = r
+        .reader()
+        .budget_alerts()
+        .unwrap()
+        .iter()
+        .map(|a| a.cap_micro)
+        .collect();
+    assert_eq!(caps, [CAP]);
+}
+
 /// A refused reservation (a breach) raises no notice; the alert row and
 /// its notice are written together or not at all.
 #[test]

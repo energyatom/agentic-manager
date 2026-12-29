@@ -328,3 +328,38 @@ async fn the_costs_route_only_reads() {
     assert!(costs(&r.db).await.runs.is_empty());
     assert_eq!(r.audit().len(), before);
 }
+
+/// Story 5.38 (DR-495): the `runs` list stops at the newest hundred, says
+/// how many there are, and the sums still cover every run.
+#[tokio::test]
+async fn the_runs_list_has_a_limit_and_the_sums_cover_every_run() {
+    let cli = cli();
+    let (_root, r) = project(&cli);
+    let (week, _) = now_periods();
+    let oldest = r.run("relay", "manual", &["draft"]);
+    let step = r.begin(&oldest, "draft", "first");
+    r.spend(&step, 1_500_000, &week);
+    let mut newest = String::new();
+    r.finish_step(&step);
+    r.finish_run(&oldest);
+    for i in 0..104 {
+        newest = r.run(&format!("wf-{i}"), "manual", &["draft"]);
+    }
+
+    let answer = get(&r.db, None, "/api/v1/costs").await;
+
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    let body: serde_json::Value = serde_json::from_str(&answer.body).unwrap();
+    let runs = body["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 100, "the newest hundred");
+    assert_eq!(body["runsTotal"], 105);
+    assert_eq!(runs[0]["id"], newest.as_str());
+    assert!(
+        runs.iter().all(|x| x["id"] != oldest.as_str()),
+        "the oldest run is past the limit"
+    );
+    assert_eq!(
+        body["thisWeek"]["total"]["usdMicro"], 1_500_000,
+        "the week's sum covers the run the list does not show"
+    );
+}

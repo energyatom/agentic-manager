@@ -41,6 +41,7 @@ const COSTS: CostsDto = {
   thisMonth: { total: spend(150_000), seats: [{ key: "scout", spend: spend(150_000) }], teams: team(150_000) },
   weeks: [{ key: "2026-12-21", spend: spend(30_000) }, { key: WEEK, spend: spend(120_000) }],
   runs: [{ id: "r1", workflow: "hello", status: "succeeded", createdAt: "2026-12-28T10:00:00.000Z", spend: spend(120_000) }],
+  runsTotal: 1,
   reserved: spend(0, { calls: 0 }),
 };
 
@@ -137,6 +138,16 @@ describe("the Costs view", () => {
     fireEvent.click(screen.getByRole("button", { name: "Runs" }));
     expect(within(screen.getByRole("table", { name: "By run" })).getByText("₹1,20,000")).toBeTruthy();
     expect(row("hello")).toBeTruthy();
+  });
+
+  it("says when the runs listed are not every run (DR-495), and says nothing when they are", async () => {
+    await show();
+    fireEvent.click(screen.getByRole("button", { name: "Runs" }));
+    expect(screen.queryByText(/The newest/)).toBeNull();
+    cleanup();
+    await show({ ...COSTS, runsTotal: 1_250 });
+    fireEvent.click(screen.getByRole("button", { name: "Runs" }));
+    expect(screen.getByText("The newest 1 of 1,250 runs.")).toBeTruthy();
   });
 
   it("an amount that is not known in the company currency is a dash, not zero", async () => {
