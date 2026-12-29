@@ -13,8 +13,8 @@
 //!   Call 2 carries the token: the plan is recomputed again and the token
 //!   is taken only for the same plan (`import#<fingerprint>`); anything
 //!   else is 403 `confirm-token-invalid`, nothing written, the token used
-//!   up. The applier then writes as the person, with the consent minted
-//!   here for exactly the widenings shown.
+//!   up. The applier then writes as the person, with the consent that
+//!   taking the token gave, for exactly the widenings shown.
 //!
 //! No engine, Assistant, Proposal, CLI or terminal path reaches the
 //! applier's write: only this UI-class handler holds it.
@@ -274,7 +274,10 @@ pub(crate) async fn apply(
         amount: 0,
     };
     match &token {
-        None => match state.confirm().issue(&req, state.now()) {
+        None => match state
+            .confirm()
+            .issue_widening(&req, &preview.widenings, state.now())
+        {
             Some(mut issued) => {
                 issued.words = preview.words.clone();
                 issued.preview = Some(preview_dto(&id, &preview));
@@ -283,10 +286,12 @@ pub(crate) async fn apply(
             None => envelope::websocket_required_for("Applying an import"),
         },
         Some(t) => {
-            if !state.confirm().take(t, &req, state.now()) {
+            let taken = state
+                .confirm()
+                .take_widening(t, &req, &preview.widenings, state.now());
+            let Some(consent) = taken else {
                 return token_invalid();
-            }
-            let consent = WideningConsent::listed(&preview.widenings);
+            };
             let done = tokio::task::spawn_blocking(move || {
                 applier.apply(owner(), &id, &preview.fingerprint, &consent)
             })
