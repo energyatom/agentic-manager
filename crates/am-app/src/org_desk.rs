@@ -301,6 +301,10 @@ impl Desk {
                 })
             }
             OrgChangeDto::MoveSeat { seat, under, team } => {
+                // Before the hash: a path would read another file.
+                if !plain_id(seat) {
+                    return Err(no_seat(seat));
+                }
                 let file = format!("seats/{seat}.md");
                 let before = sha(&file);
                 let snapshot = self.snapshot()?;

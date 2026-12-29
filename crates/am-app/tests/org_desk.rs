@@ -549,6 +549,37 @@ fn a_seat_an_import_brought_has_no_undo() {
     r.once(r.remove("brought"));
     r.undo();
     assert!(r.has("seats/brought.md"));
+
+    // After a restart the Undo that put it back is not undone either: that
+    // too would delete the file.
+    let again = config_edit::open_on_this_mac(&r._home.places, &r.root, &store);
+    let last = again.history().unwrap().entries.remove(0);
+    assert!(!last.can_undo, "{last:?}");
+    let id = last.id.as_str();
+    for e in [
+        again.plan_undo(Some(id), false).unwrap_err(),
+        again.undo(owner(), Some(id)).unwrap_err(),
+    ] {
+        assert_eq!(e.kind, EditRefusalKind::Refused, "{}", e.words);
+    }
+    assert!(r.has("seats/brought.md"));
+}
+
+/// A seat id is a plain name: a path reaches no file, in the project or out.
+#[test]
+fn a_move_of_a_path_is_refused() {
+    let r = rig(DEFAULT);
+    let outside = r.root.parent().unwrap().join("outside.md");
+    std::fs::write(&outside, seat("Out", "Writer", "core", NOTHING)).unwrap();
+    let absolute = outside.with_extension("");
+    for id in [
+        "../../outside",
+        "../seats/scout",
+        absolute.to_str().unwrap(),
+    ] {
+        let e = r.refused(&under(id, "plain"));
+        assert_eq!(e.kind, EditRefusalKind::NotFound, "{}", e.words);
+    }
 }
 
 // -------------------------------------------------------------- teams

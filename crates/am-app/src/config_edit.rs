@@ -276,14 +276,21 @@ const UNDOABLE: [HistoryKind; 4] = [
 ];
 
 /// Story 5.10 (DR-545): a seat's file coming or going is undone too, by the
-/// person at the page; no other file's is. The Undo of a create deletes the
-/// file, which the owner allows for a seat added on the chart, not for one
-/// an import brought: `here` says the edit was made in this session.
+/// person at the page; no other file's is. An Undo that deletes the file is
+/// allowed by the owner for a seat added on the chart, not for one an
+/// import brought: `here` says the edit was made in this session.
 fn undoable(e: &HistoryEntry, here: bool) -> bool {
-    let seat = e.file.starts_with("seats/");
-    UNDOABLE.contains(&e.kind)
-        || (e.kind == HistoryKind::Removal && seat)
-        || (e.kind == HistoryKind::Create && seat && here)
+    if brought_a_seat(e) {
+        return here;
+    }
+    UNDOABLE.contains(&e.kind) || (e.kind == HistoryKind::Removal && e.file.starts_with("seats/"))
+}
+
+/// Whether `e` made a seat's file, by a create or by the Undo of a removal:
+/// undoing it would delete the file.
+fn brought_a_seat(e: &HistoryEntry) -> bool {
+    e.file.starts_with("seats/")
+        && (e.kind == HistoryKind::Create || (e.kind == HistoryKind::Undo && e.before.is_empty()))
 }
 
 fn entry_dto(e: &HistoryEntry, can_undo: bool, can_restore: bool) -> HistoryEntryDto {
@@ -382,12 +389,13 @@ impl Editor {
                 format!("History cannot be read: {why}. Nothing was written."),
             )
         })?;
-        if entries.iter().any(|e| {
-            e.id == entry_id && e.kind == HistoryKind::Create && e.file.starts_with("seats/")
-        }) {
+        if entries
+            .iter()
+            .any(|e| e.id == entry_id && brought_a_seat(e))
+        {
             return Err(refuse(
                 EditRefusalKind::Refused,
-                "Undo deletes a seat only when it was added since the app was started. Remove it on the org chart instead. Nothing was written.",
+                "Undo deletes a seat only when it was added or put back since the app was started. Remove it on the org chart instead. Nothing was written.",
             ));
         }
         Ok(())

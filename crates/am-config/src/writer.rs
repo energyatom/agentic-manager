@@ -452,6 +452,52 @@ fn secret_lines_of(kind: Option<FileKind>, file: &str, bytes: &[u8]) -> Vec<u32>
 const OWN_WRITES: usize = 1024;
 const TMP_SUFFIX: &str = ".am-tmp";
 
+/// A file a removal holds while it compares it: `.<name>.am-removing`.
+const ASIDE_SUFFIX: &str = ".am-removing";
+
+/// Deletes the file at `path` (`file` in the project) only while it holds
+/// `before`: it is taken from its name first, so nothing saved there since
+/// the last read is lost. Bytes that differ go back under the name.
+fn take_away(path: &Path, file: &str, before: &[u8]) -> Result<(), WriteError> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let aside = path.with_file_name(format!(".{name}{ASIDE_SUFFIX}"));
+    if std::fs::symlink_metadata(&aside).is_ok() {
+        return Err(WriteError::Io {
+            context: format!(
+                "cannot remove {file}: an earlier removal left {} beside it; move that file away first",
+                aside.display()
+            ),
+            source: std::io::ErrorKind::AlreadyExists.into(),
+        });
+    }
+    std::fs::rename(path, &aside).map_err(io(format!("cannot remove {file}")))?;
+    let same = std::fs::symlink_metadata(&aside).is_ok_and(|m| m.is_file())
+        && std::fs::read(&aside).is_ok_and(|now| now == before);
+    if same {
+        return std::fs::remove_file(&aside).map_err(|e| {
+            let _ = bring_back(&aside, path);
+            io(format!("cannot remove {file}"))(e)
+        });
+    }
+    bring_back(&aside, path).map_err(io(format!(
+        "{file} changed while it was removed; what was saved is kept in {}",
+        aside.display()
+    )))?;
+    Err(WriteError::ChangedOnDisk {
+        files: vec![file.to_string()],
+    })
+}
+
+/// Gives the file at `aside` its name `path` back, never replacing a file:
+/// by a hard link, or by a rename on a volume without them.
+fn bring_back(aside: &Path, path: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(aside, path) {
+        Ok(()) => std::fs::remove_file(aside),
+        Err(_) if std::fs::symlink_metadata(path).is_err() => std::fs::rename(aside, path),
+        Err(e) => Err(e),
+    }
+}
+
 /// The argument of an [`AuditNote`] whose value says in words what the
 /// change did beyond the file (story 4.52: what became of a removed
 /// Account's key). The words also open the text of its History entry's diff.
@@ -486,6 +532,8 @@ pub struct ConfigWriter {
     fail: Mutex<Option<FailPoint>>,
     #[cfg(feature = "test-support")]
     after_classify: Mutex<Option<ClassifyHook>>,
+    #[cfg(feature = "test-support")]
+    before_removal: Mutex<Option<ClassifyHook>>,
 }
 
 /// How a write's intent is opened.
@@ -527,6 +575,15 @@ impl ConfigWriter {
                     std::fs::remove_file(e.path())
                         .map_err(io(format!("cannot remove {}", e.path().display())))?;
                 }
+                // A removal stopped while it held the file: the file goes
+                // back, or stays aside when its name is taken by now.
+                if let Some(file) = name
+                    .strip_prefix('.')
+                    .and_then(|n| n.strip_suffix(ASIDE_SUFFIX))
+                    .filter(|_| removable)
+                {
+                    let _ = bring_back(&e.path(), &dir.join(file));
+                }
             }
         }
         Ok(ConfigWriter {
@@ -541,6 +598,8 @@ impl ConfigWriter {
             fail: Mutex::new(None),
             #[cfg(feature = "test-support")]
             after_classify: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            before_removal: Mutex::new(None),
         })
     }
 
@@ -578,6 +637,8 @@ impl ConfigWriter {
             fail: Mutex::new(None),
             #[cfg(feature = "test-support")]
             after_classify: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            before_removal: Mutex::new(None),
         })
     }
 
@@ -648,6 +709,15 @@ impl ConfigWriter {
     #[cfg(feature = "test-support")]
     pub fn after_classify(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         if let Ok(mut h) = self.after_classify.lock() {
+            *h = hook;
+        }
+    }
+
+    /// Runs `hook` after a removal's last check of its file, right before
+    /// the file is taken from its name (tests only; story 5.10).
+    #[cfg(feature = "test-support")]
+    pub fn before_removal(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut h) = self.before_removal.lock() {
             *h = hook;
         }
     }
@@ -2119,7 +2189,9 @@ impl ConfigWriter {
     /// A removal's intent, unlink and commit (story 2.13): the intent is
     /// committed first; the file is read once more, and a change since
     /// refuses with nothing removed; a crash after the unlink leaves the
-    /// intent, which reconcile completes (the file is absent).
+    /// intent, which reconcile completes (the file is absent). The file is
+    /// compared a last time under a name of its own (story 5.10), so what
+    /// another program saved up to then is put back, not deleted.
     fn remove_step(
         &self,
         actor: Actor,
@@ -2182,12 +2254,16 @@ impl ConfigWriter {
             let _ = self.history.drop_intent(actor, id);
             return Err(e);
         }
-        if let Err(e) = std::fs::remove_file(&path) {
+        #[cfg(feature = "test-support")]
+        {
+            let hook = self.before_removal.lock().ok().and_then(|h| h.clone());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        if let Err(e) = take_away(&path, file, &before) {
             let _ = self.history.drop_intent(actor, id);
-            return Err(WriteError::Io {
-                context: format!("cannot remove {file}"),
-                source: e,
-            });
+            return Err(e);
         }
         let dir = path.parent().unwrap_or(&self.root).to_path_buf();
         std::fs::File::open(&dir)

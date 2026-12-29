@@ -18,6 +18,8 @@ use common::{copy_of, write};
 
 /// A seat nothing names, which may search the web.
 const SPARE: &str = "seats/spare.md";
+/// Where a removal holds the file while it is compared a last time.
+const ASIDE: &str = "seats/.spare.md.am-removing";
 const SPARE_TEXT: &str = "---\nschema_version: 2\nname: Spare\nrole: Analyst\nteam: core\ncapabilities:\n  web_search:\n    on: true\n    provider: builtin\n---\nWait for work.\n";
 
 fn owner() -> Actor {
@@ -130,6 +132,63 @@ fn a_save_while_the_removal_runs_is_kept() {
     assert!(matches!(err, WriteError::ChangedOnDisk { .. }), "{err}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
     assert!(h.entries(None).unwrap().is_empty());
+    assert!(h.pending_intents().unwrap().is_empty());
+}
+
+/// Saved after the last read, right before the file goes: kept too.
+#[test]
+fn a_save_after_the_last_check_is_put_back() {
+    let p = with_spare();
+    let (w, h) = open(p.path());
+    let path = p.path().join(SPARE);
+    let theirs = SPARE_TEXT.replace("Wait for work.", "My own words.");
+    let (at, text) = (path.clone(), theirs.clone());
+    w.before_removal(Some(Arc::new(move || std::fs::write(&at, &text).unwrap())));
+    let err = w
+        .remove_seat(owner(), SPARE, &sha(p.path(), SPARE), None)
+        .unwrap_err();
+    assert!(matches!(err, WriteError::ChangedOnDisk { .. }), "{err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+    assert!(h.entries(None).unwrap().is_empty());
+    assert!(h.pending_intents().unwrap().is_empty());
+    assert!(!p.path().join(ASIDE).exists());
+
+    // As it now stands it goes, and leaves nothing beside it.
+    w.before_removal(None);
+    w.remove_seat(owner(), SPARE, &sha(p.path(), SPARE), None)
+        .unwrap();
+    assert!(!path.exists() && !p.path().join(ASIDE).exists());
+}
+
+/// A crash while the file was aside: the next start puts it back, and
+/// never over a file made since.
+#[test]
+fn a_file_left_aside_by_a_crash_is_put_back() {
+    let p = with_spare();
+    std::fs::rename(p.path().join(SPARE), p.path().join(ASIDE)).unwrap();
+    open(p.path());
+    assert_eq!(
+        std::fs::read_to_string(p.path().join(SPARE)).unwrap(),
+        SPARE_TEXT
+    );
+    assert!(!p.path().join(ASIDE).exists());
+
+    write(p.path(), ASIDE, "Older.");
+    let (w, h) = open(p.path());
+    let text = |file: &str| std::fs::read_to_string(p.path().join(file)).unwrap();
+    assert_eq!(
+        (text(SPARE), text(ASIDE)),
+        (SPARE_TEXT.into(), "Older.".into())
+    );
+    // Nor is what is still aside replaced by the next removal.
+    assert!(
+        w.remove_seat(owner(), SPARE, &sha(p.path(), SPARE), None)
+            .is_err()
+    );
+    assert_eq!(
+        (text(SPARE), text(ASIDE)),
+        (SPARE_TEXT.into(), "Older.".into())
+    );
     assert!(h.pending_intents().unwrap().is_empty());
 }
 

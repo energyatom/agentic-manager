@@ -13,7 +13,7 @@ review_loop_iteration: 0
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
-source_seal: 0daf1d38477e2a62fba7124337210d8a3936b8d39f1509967b91402cd90395c2
+source_seal: 12e9e76e8901efee9fab753b304ad47f2a7ff30a754ce1464ed3ad3102095a25
 ---
 
 # Plan: story 5.10, add, move and remove seats and teams
@@ -154,6 +154,23 @@ Three tests were wrong about their own fixtures, not about the behaviour; no exp
 - `model_desk.rs`: the undo test lost its older edit of the same seat when it was rewritten; it is back.
 - `org-edit.spec.ts`: the sheet keeps Name under More; a right-click lands near a card's top, because the middle of an open team is one of its seats.
 
+### Red run of the verify-only review's fixes (second commit)
+
+```
+        FAIL [   1.280s] ( 8/33) am-app::org_desk a_seat_an_import_brought_has_no_undo
+    panicked at crates/am-app/tests/org_desk.rs:557:5:
+    HistoryEntryDto { ..., seq: 4, who: "You", file: "seats/brought.md", kind: "undo", ... }
+        FAIL [   0.479s] (15/33) am-config::seat_removal a_file_left_aside_by_a_crash_is_put_back
+    panicked at crates/am-config/tests/seat_removal.rs:171:55:
+    called `Result::unwrap()` on an `Err` value: Os { code: 2, kind: NotFound, message: "No such file or directory" }
+        FAIL [   0.574s] (20/33) am-config::seat_removal a_save_after_the_last_check_is_put_back
+    panicked at crates/am-config/tests/seat_removal.rs:149:10:
+    called `Result::unwrap_err()` on an `Ok` value: HistoryEntry { ..., file: "seats/spare.md", kind: Removal, ... }
+     Summary [   2.901s] 33 tests run: 30 passed, 3 failed, 0 skipped
+```
+
+The test-only hook `before_removal` was added to the writer before this run, so that the test can save in that gap. No red could be shown for L3 (`a_move_of_a_path_is_refused`): a path was already refused in the same words, only after the file was read. Nor for L4: the three axe checks passed at once.
+
 ## Plan Change Log
 
 - 2026-12-30: the UI's files are `web/src/org/{OrgDialogs,useOrgEditor}.tsx` and `org/moves.ts`, not the four the Code Map names.
@@ -181,6 +198,16 @@ The tests for 1, 3 and 7 failed before the fixes.
 
 Round 2 (2026-12-30, the same reviewer, the fixes only): two low findings, both fixed. The Undo's guard refuses when History cannot be read; an earlier team id is also found in a `{ id: … }` form and before a comment.
 
+Verify-only review of abf4a09 (the coordinator's; no high, no medium, five low):
+
+| # | Finding | Decision |
+|---|---|---|
+| L1 | a save between a removal's last read and the unlink was lost | fixed: the file is taken aside, compared, then deleted or put back; one a crash left aside is put back at the next start. A program that still holds the file open and writes after the comparison is not seen |
+| L2 | after a restart, the Undo of the Undo of a removal deleted the seat | fixed: refused like the Undo of a create |
+| L3 | a move read the file its raw id names before checking the id | fixed |
+| L4 | no axe check of the card's menu, Move to… and Remove | added |
+| L5 | a Coordinator is created without `learning.yaml` | to Sofia |
+
 ## Verification
 
 - `cargo nextest run -p am-config -p am-store -p am-app -p am-server`, `cargo xtask check-deps`, `cargo xtask gen-types` (no diff)
@@ -190,3 +217,4 @@ Round 2 (2026-12-30, the same reviewer, the fixes only): two low findings, both 
 ## Finishes
 
 - finished 2026-12-29T23:27:29Z, source 0daf1d38477e
+- finished 2026-12-29T23:59:13Z, source 12e9e76e8901

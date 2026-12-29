@@ -144,8 +144,14 @@ test("a drag and ⌥↓ write the same change, and ⌘Z undoes each", async ({ p
 test("Move to… another team, and Duplicate, wait for the confirmation", async ({ page, served }) => {
   await openChart(page, served);
   const before = text(served, "seats/clerk.md");
-  await menu(page, "Clerk", "Move to…");
-  await page.getByRole("dialog", { name: "Move Clerk to…" }).getByRole("button", { name: "The side" }).click();
+  await card(page, "Clerk").click({ button: "right", position: { x: 60, y: 12 } });
+  await expect(page.getByRole("menu", { name: "Clerk" })).toBeVisible();
+  expect((await (await axeFor(page)).analyze()).violations).toEqual([]);
+  await page.getByRole("menu", { name: "Clerk" }).getByRole("menuitem", { name: "Move to…" }).click();
+  const move = page.getByRole("dialog", { name: "Move Clerk to…" });
+  await expect(move).toBeVisible();
+  expect((await (await axeFor(page)).analyze()).violations).toEqual([]);
+  await move.getByRole("button", { name: "The side" }).click();
   await expect(confirm(page)).toContainText("The side");
   await page.keyboard.press("Enter");
   await expect(confirm(page)).toBeHidden();
@@ -176,6 +182,7 @@ test("removing asks first, names each use of a used seat, and ⌘Z brings a remo
   await menu(page, "Reader", "Remove…");
   const asked = page.getByRole("dialog", { name: "Remove Reader?" });
   await expect(asked.getByRole("button", { name: "Keep Reader" })).toBeFocused();
+  expect((await (await axeFor(page)).analyze()).violations).toEqual([]);
   expect(has(served, "seats/reader.md")).toBe(true);
   await asked.getByRole("button", { name: "Remove Reader" }).click();
   await expect(card(page, "Reader")).toHaveCount(0);
