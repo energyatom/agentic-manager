@@ -12,8 +12,8 @@
 //!   file hash and widening list; anything else is 403
 //!   `confirm-token-invalid`, nothing written, the token used up.
 //!
-//! Both are UI class. The consent to a widening is built here and nowhere
-//! below, right after its token is taken (`cargo xtask check-deps`).
+//! Both are UI class. The consent to a widening comes only from taking its
+//! token (`confirm.rs`; `cargo xtask check-deps`).
 
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ use am_api::{
     ApplyPreviewDto, EditedDto, SeatAccessDto, SeatChangeDto, SetAccessBody, UntrustedTextDto,
 };
 use am_domain::Actor;
-use am_domain::widening::{Widening, WideningConsent, fingerprint};
+use am_domain::widening::{Widening, WideningConsent};
 use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -107,15 +107,14 @@ fn preview_dto(plan: &SetAccessPlan) -> ApplyPreviewDto {
     }
 }
 
-/// The token's decision: every change in order, the file's hash, the effects
-/// shown and the widening list, each part with its length, so no two asks
-/// read alike.
+/// The token's decision: every change in order, the file's hash and the
+/// effects shown, each part with its length, so no two asks read alike. The
+/// registry binds the widening list.
 fn bound(ask: &SetAccessAsk, plan: &SetAccessPlan) -> Option<String> {
     let changes = serde_json::to_string(&ask.changes).ok()?;
     let effects = serde_json::to_string(&plan.effects).ok()?;
-    let widenings = fingerprint(&plan.widenings);
     Some(
-        [&changes, &ask.before_sha256, &effects, &widenings]
+        [&changes, &ask.before_sha256, &effects]
             .map(|part| format!("{}:{part}", part.len()))
             .join("#"),
     )
@@ -242,7 +241,10 @@ pub(crate) async fn set(
         // Nothing widens: one call writes it. A file that changes meanwhile
         // so that it would widen is refused by the writer.
         None if plan.widenings.is_empty() => write(desk, ask, None).await,
-        None => match state.confirm().issue(&req, state.now()) {
+        None => match state
+            .confirm()
+            .issue_widening(&req, &plan.widenings, state.now())
+        {
             Some(mut issued) => {
                 issued.words = plan.words.clone();
                 issued.preview = Some(preview_dto(&plan));
@@ -251,10 +253,12 @@ pub(crate) async fn set(
             None => envelope::websocket_required_for("A change that gives a seat more"),
         },
         Some(t) => {
-            if !state.confirm().take(t, &req, state.now()) {
+            let taken = state
+                .confirm()
+                .take_widening(t, &req, &plan.widenings, state.now());
+            let Some(consent) = taken else {
                 return token_invalid();
-            }
-            let consent = WideningConsent::listed(&plan.widenings);
+            };
             write(desk, ask, Some(consent)).await
         }
     }

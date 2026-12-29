@@ -8,8 +8,8 @@
 //! audit entry per widening with its History entry.
 //!
 //! A consent has private fields: it is built only by
-//! [`WideningConsent::listed`] (the API's Proposal routes, right after the
-//! confirm token for that list is taken) and
+//! [`WideningConsent::listed`] (am-server's confirm registry, when the
+//! confirm token for that list is taken; story 5.44) and
 //! [`WideningConsent::typed_account_ids`] (the CLI Account commands, after
 //! the typed id). `cargo xtask check-deps` allows each only there in
 //! shipped code (DR-375).
@@ -200,9 +200,9 @@ impl Widening {
 /// A consent's key of one widening.
 type Key = (WideningKind, String, String, String, String);
 
-/// A fingerprint of `widenings` (their keys, in order): the confirm token
-/// of an apply is bound to it, so a token issued for one list never
-/// confirms another. Held in memory only.
+/// A fingerprint of `widenings` (their keys, in order): Reload's confirm
+/// token and an import's plan are bound to it, so a token issued for one
+/// list never confirms another.
 pub fn fingerprint(widenings: &[Widening]) -> String {
     // Each field is prefixed by its length in bytes, so no field's text can
     // be read as a separator (review round 2).
@@ -244,8 +244,8 @@ impl fmt::Debug for WideningConsent {
 }
 
 impl WideningConsent {
-    /// The confirmation of exactly the widenings `shown` (the API's
-    /// Proposal routes, after the confirm token bound to them is taken).
+    /// The confirmation of exactly the widenings `shown` (am-server's
+    /// confirm registry, when the confirm token bound to them is taken).
     pub fn listed(shown: &[Widening]) -> WideningConsent {
         WideningConsent {
             scope: Scope::Listed(shown.iter().map(Widening::key).collect()),

@@ -28,7 +28,7 @@ use am_api::{
     UntrustedTextDto,
 };
 use am_domain::proposal::ProposalClass;
-use am_domain::widening::{Widening, WideningConsent, fingerprint};
+use am_domain::widening::{Widening, WideningConsent};
 use am_domain::{Actor, InboxKind};
 use am_store::{ProposalRow, Reader, StoreError};
 use axum::Extension;
@@ -116,8 +116,7 @@ pub trait ProposalApplier: Send + Sync {
     fn check(&self, by: Actor, item_id: &str) -> Result<ApplyPreview, ApplyRefusal>;
     /// The apply, after the checks again; `consent` is the person's
     /// confirmation of exactly the widenings they were shown (story 4.17),
-    /// minted only by this module after the confirm token bound to that
-    /// list is taken.
+    /// given only by taking the confirm token bound to that list.
     fn apply(
         &self,
         by: Actor,
@@ -216,13 +215,6 @@ fn preview_dto(p: ApplyPreview, label: &str) -> ApplyPreviewDto {
         words: p.words,
         widenings,
     }
-}
-
-/// Story 4.17 (AD-15, DR-375): the confirm token's decision, bound to the
-/// widening list the person is shown, so a token issued for one list never
-/// confirms another.
-fn bound(decision: &str, widenings: &[Widening]) -> String {
-    format!("{decision}#{}", fingerprint(widenings))
 }
 
 /// What the item checks need from the store.
@@ -382,15 +374,17 @@ async fn exchange(
             return envelope::internal();
         }
     };
-    let bound_decision = bound(decision, &preview.widenings);
     let req = crate::confirm::Request {
         sid: &sid,
         item_id: &id,
-        decision: &bound_decision,
+        decision,
         amount: 0,
     };
     match &token {
-        None => match state.confirm().issue(&req, state.now()) {
+        None => match state
+            .confirm()
+            .issue_widening(&req, &preview.widenings, state.now())
+        {
             Some(mut issued) => {
                 issued.words = preview.words.clone();
                 let label = if decision == APPLY {
@@ -408,12 +402,14 @@ async fn exchange(
             }),
         },
         Some(token) => {
-            if !state.confirm().take(token, &req, state.now()) {
+            // The consent to the list the person was shown, found again
+            // unchanged.
+            let taken = state
+                .confirm()
+                .take_widening(token, &req, &preview.widenings, state.now());
+            let Some(consent) = taken else {
                 return envelope::confirm_token_invalid();
-            }
-            // The one place a Proposal's consent is made (check-deps): the
-            // list the person was shown, found again unchanged.
-            let consent = WideningConsent::listed(&preview.widenings);
+            };
             let item = id.clone();
             let done = tokio::task::spawn_blocking(move || {
                 if decision == APPLY {

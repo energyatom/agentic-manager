@@ -15,8 +15,8 @@
 //!   the cost the person was shown.
 //!
 //! All three are UI class: the read asks this Mac's local servers, and only
-//! the person sets or tests. The consent to a widening is built here and
-//! nowhere below, right after its token is taken (`cargo xtask check-deps`).
+//! the person sets or tests. The consent to a widening comes only from
+//! taking its token (`confirm.rs`; `cargo xtask check-deps`).
 
 use std::sync::Arc;
 
@@ -24,7 +24,7 @@ use am_api::{
     ApplyPreviewDto, ModelPickerDto, ModelRefDto, ModelSetDto, ModelTestedDto, SetModelBody,
     TestModelBody, UntrustedTextDto,
 };
-use am_domain::widening::{Widening, WideningConsent, fingerprint};
+use am_domain::widening::{Widening, WideningConsent};
 use am_domain::{Actor, BoxFuture};
 use axum::Extension;
 use axum::body::Bytes;
@@ -162,8 +162,9 @@ fn preview_dto(plan: &SetModelPlan) -> ApplyPreviewDto {
 }
 
 /// The token's decision: the slot, the choice (each part with its length, so
-/// no two choices read alike), the file's hash and the list shown.
-fn bound(ask: &SetModelAsk, plan: &SetModelPlan) -> String {
+/// no two choices read alike) and the file's hash. The registry binds the
+/// list shown.
+fn bound(ask: &SetModelAsk) -> String {
     let choice = ask.choice.as_ref().map_or_else(String::new, |c| {
         format!(
             "{}:{}{}:{}",
@@ -174,11 +175,10 @@ fn bound(ask: &SetModelAsk, plan: &SetModelPlan) -> String {
         )
     });
     format!(
-        "{}#{choice}#{}:{}#{}",
+        "{}#{choice}#{}:{}",
         ask.slot.as_str(),
         ask.before_sha256.len(),
-        ask.before_sha256,
-        fingerprint(&plan.widenings)
+        ask.before_sha256
     )
 }
 
@@ -326,7 +326,7 @@ pub(crate) async fn set(
         }
     };
     let item = format!("seat-model:{}", ask.seat);
-    let decision = bound(&ask, &plan);
+    let decision = bound(&ask);
     let req = crate::confirm::Request {
         sid: &sid,
         item_id: &item,
@@ -338,7 +338,9 @@ pub(crate) async fn set(
         // so that it would widen is refused by the writer.
         None if plan.widenings.is_empty() => write(desk, ask, None).await,
         None => {
-            let issued = state.confirm().issue(&req, state.now());
+            let issued = state
+                .confirm()
+                .issue_widening(&req, &plan.widenings, state.now());
             match issued {
                 Some(mut issued) => {
                     issued.words = plan.words.clone();
@@ -349,10 +351,12 @@ pub(crate) async fn set(
             }
         }
         Some(t) => {
-            if !state.confirm().take(t, &req, state.now()) {
+            let taken = state
+                .confirm()
+                .take_widening(t, &req, &plan.widenings, state.now());
+            let Some(consent) = taken else {
                 return token_invalid();
-            }
-            let consent = WideningConsent::listed(&plan.widenings);
+            };
             write(desk, ask, Some(consent)).await
         }
     }
