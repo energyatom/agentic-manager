@@ -3,7 +3,7 @@ title: 'Parser child runs inside the macOS App Sandbox'
 type: feature
 ticket: '16'
 created: '2026-12-14'
-status: in-progress
+status: built
 baseline_revision: '87fafc1'
 route: full
 route_source: auto
@@ -13,6 +13,7 @@ review_source: pinned
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
+source_seal: 407972c4bfef093dbac1298d38101f1889f9e42cf10ebba77f9f3e8cc968203d
 ---
 
 # Story 4.16: the parser child runs inside the macOS App Sandbox (plan)
@@ -252,3 +253,7 @@ right after a fresh build or copy (both the plain `agentic` in the target
 folder and a sandboxed copy; 1 run in 9 locally). It looks like the
 endpoint-security software scanning fresh executables, not this change:
 every rerun passed, and nothing in it sends a signal.
+
+## Finishes
+
+- finished 2026-12-29T09:33:49Z, source 407972c4bfef

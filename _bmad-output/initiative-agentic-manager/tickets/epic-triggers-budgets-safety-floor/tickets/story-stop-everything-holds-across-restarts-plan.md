@@ -3,7 +3,7 @@ title: 'Stop everything holds across restarts'
 type: feature
 ticket: '4'
 created: '2026-12-13'
-status: in-review
+status: built
 baseline_revision: '236a7d8'
 route: full
 route_source: auto
@@ -13,6 +13,7 @@ review_source: pinned
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
+source_seal: 407972c4bfef093dbac1298d38101f1889f9e42cf10ebba77f9f3e8cc968203d
 ---
 
 <intent-contract>
@@ -113,3 +114,7 @@ Races in findings 1, 2 and 6 have no deterministic test (they need a write failu
 
 - 2026-12-13: the new tests green (`rule_11_stop_flag` 7, `rule_11_stop_route` 1, `stop_hold_cli` 3, the changed `schedule_loop_work`, `rule_15_run_start` and `stop_cli` tests); `just check` green (3,616 tests, 8 skipped; check-deps, validate); `just golden` green (17). Disk 83 GiB free before the gate.
 - Size: code about +1,020 / -75 lines (src and migration), tests about +1,070.
+
+## Finishes
+
+- finished 2026-12-29T09:33:48Z, source 407972c4bfef

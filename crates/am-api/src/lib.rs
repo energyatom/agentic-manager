@@ -317,8 +317,12 @@ pub struct CostsDto {
     pub this_month: PeriodCostsDto,
     /// Every week, oldest first, by its first day (`-`: not recorded).
     pub weeks: Vec<SpendLineDto>,
-    /// Every run, newest first, one with nothing settled included.
+    /// The newest runs, newest first, one with nothing settled included; at
+    /// most the server's limit (story 5.38, DR-495). The sums above cover
+    /// every run.
     pub runs: Vec<RunCostDto>,
+    /// How many runs there are, those in `runs` and the older ones.
+    pub runs_total: u32,
     pub reserved: SpendDto,
 }
 

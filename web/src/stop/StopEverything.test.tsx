@@ -163,6 +163,30 @@ describe("Stop everything", () => {
     expect(banner()).toBeNull();
   });
 
+  it("an answer that throws says it is not known whether the stop went through, stays open, and a second try works (DR-495)", async () => {
+    let cut = true;
+    const { posts } = rig(CLEAR, {
+      "/api/v1/stop": () => {
+        if (cut) throw new Error("the answer was cut off");
+        return { ok: true, status: 200, data: {} };
+      },
+    });
+    period();
+    const dialog = await popover();
+    const stopAll = () => within(dialog).getByRole("button", { name: "Stop all" });
+    fireEvent.click(stopAll());
+    const words = (await within(dialog).findByRole("alert")).textContent ?? "";
+    expect(words).toContain("not known whether");
+    expect(words).not.toContain("cut off");
+    expect(screen.getByRole("dialog", { name: "Stop everything?" })).toBeTruthy();
+    expect(stopAll().getAttribute("aria-disabled")).toBe("false");
+
+    cut = false;
+    fireEvent.click(stopAll());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(posts).toHaveLength(2);
+  });
+
   it("claims no count when what runs could not be read again", async () => {
     const { unread } = rig(CLEAR);
     unread.now = true;

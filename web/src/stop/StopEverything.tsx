@@ -4,7 +4,7 @@
 // Release. Each is the person's own command to the server; nothing here
 // resumes a schedule by itself, and no button resumes them all.
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
-import type { Api } from "../api/client";
+import type { Answer, Api } from "../api/client";
 import type { ScheduleDto } from "../api/generated/ScheduleDto";
 import type { StopStateDto } from "../api/generated/StopStateDto";
 import { errorWords } from "../accounts/calls";
@@ -229,7 +229,18 @@ function useCommand(stop: Stop, kind: Kind) {
     setBusy(true);
     setFailed(null);
     try {
-      const answer = await stop.api.post<unknown>(path, {});
+      let answer: Answer<unknown>;
+      try {
+        answer = await stop.api.post<unknown>(path, {});
+      } catch {
+        // The answer came but could not be read (DR-495): what the server did
+        // is not known, so say that, read what stands, and let it be tried again.
+        setFailed(
+          `It is not known whether ${kind === "release" ? "the release" : "Stop everything"} went through. The page shows what stands now; try again if it is not what you wanted.`,
+        );
+        await stop.reread().catch(() => undefined);
+        return false;
+      }
       // Also after a refusal: part of it may be done.
       await stop.reread();
       if (!answer.ok) setFailed(errorWords(answer.error));

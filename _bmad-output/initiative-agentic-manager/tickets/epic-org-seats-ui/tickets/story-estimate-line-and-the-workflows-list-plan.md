@@ -16,7 +16,7 @@ followup_review_recommended: false
 context: ['{project-root}/AGENTS.md']
 warnings: ['oversized']
 deferred: []
-source_seal: 43c564f6668e74a08c2e2b5c607dc93b0d07ea3148e3c6c1e9793acc55c59aa3
+source_seal: 9d52d41d598b70094c9ea53f05f928bdb49c11c1db3ee1ace3ce0465cc143059
 ---
 
 <intent-contract>
@@ -244,6 +244,8 @@ Summary [ 537.572s] 5453 tests run: 5449 passed (1 slow), 4 failed, 8 skipped
 
 - 2026-12-29, merge of `origin/main` (542d142): one conflict, `web/src/app/App.tsx`, `showSheet`. Both sides kept: a sheet shows over Org and Workflows (this story), and a goal or note sheet stays shut while older files wait (story 5.36). Plan reopened a third time for this.
 
+- 2026-12-29, second merge of `origin/main` (d073778): no text conflict, but `npm run typecheck` failed with `src/stop/StopEverything.tsx(232,19): error TS2304: Cannot find name 'Answer'`: this story had dropped the import, and story 5.38 uses it. Import restored. Plan reopened a fourth time for this.
+
 ## Review Triage Log
 
 ### 2026-12-29 — Review pass (round 1)
@@ -292,3 +294,4 @@ Summary [ 537.572s] 5453 tests run: 5449 passed (1 slow), 4 failed, 8 skipped
 - finished 2026-12-29T09:31:45Z, source 71fbfc1ce003
 - finished 2026-12-29T09:34:03Z, source 7e391fada0ee
 - finished 2026-12-29T10:00:06Z, source 43c564f6668e
+- finished 2026-12-29T10:32:25Z, source 9d52d41d598b

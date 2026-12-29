@@ -163,6 +163,10 @@ fn month_of(row: &SpendRow) -> Option<&str> {
         .or_else(|| row.week.as_deref().and_then(|w| w.get(..7)))
 }
 
+/// The most runs `GET /api/v1/costs` lists (story 5.38, DR-495): the newest;
+/// the sums are over every run, and `runs_total` says how many there are.
+const RUNS_LIMIT: usize = 100;
+
 pub(crate) async fn costs(State(state): State<AppState>) -> Response {
     let (_, currency, week, month) = match periods(&state).await {
         Ok(found) => found,
@@ -182,9 +186,11 @@ pub(crate) async fn costs(State(state): State<AppState>) -> Response {
         for row in &rows {
             by_run.entry(&row.run_id).or_default().push(row);
         }
-        let runs = r
-            .runs()?
+        let all_runs = r.runs()?;
+        let runs_total = u32::try_from(all_runs.len()).unwrap_or(u32::MAX);
+        let runs = all_runs
             .into_iter()
+            .take(RUNS_LIMIT)
             .map(|run| {
                 let own = by_run.remove(run.id.as_str()).unwrap_or_default();
                 Ok(RunCostDto {
@@ -201,6 +207,7 @@ pub(crate) async fn costs(State(state): State<AppState>) -> Response {
             this_month: period(&in_month)?,
             weeks: lines(spend_by(&rows, |r| r.week.clone()))?,
             runs,
+            runs_total,
             reserved: spend(&SpendSum::reserved(&rows))?,
             currency,
             week,
