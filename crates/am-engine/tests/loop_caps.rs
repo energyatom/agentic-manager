@@ -132,6 +132,7 @@ fn plan(steps: Vec<StepPlan>) -> RunPlan {
         limits: am_engine::limits::ExecLimits::new(),
         reviews: vec![],
         call_limits: Default::default(),
+        tool_limits: Default::default(),
     }
 }
 

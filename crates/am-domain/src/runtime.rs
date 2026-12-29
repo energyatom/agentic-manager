@@ -99,6 +99,13 @@ impl AppDataLayout {
         self.dir.join("serving")
     }
 
+    /// When a website's host was last asked, for every process of the app
+    /// (story 12.2, AD-39): one owner-only file per host, named by the
+    /// sha256 of the host.
+    pub fn host_pace_dir(&self) -> PathBuf {
+        self.dir.join("host-pace")
+    }
+
     /// The per-launch CLI token of the `agentic serve` process `pid` (story
     /// 3.2, AD-13): `serving/<pid>.token`, owner-only, beside its port
     /// record, removed at a clean exit.

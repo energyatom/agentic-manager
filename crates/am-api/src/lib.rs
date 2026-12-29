@@ -417,6 +417,10 @@ pub struct LastLoadDto {
     pub failed: u32,
     /// `null`: not known, as for a load that broke off.
     pub left: Option<u32>,
+    /// Story 12.2: the budget that left pages ("Stopped at the 5-page
+    /// budget"); `null` when none did, and for a load of files, whose lines
+    /// name each file left.
+    pub stopped: Option<String>,
     /// Story 12.1: what it did to its table; `null` for a load of files.
     pub rows: Option<LoadRowsDto>,
 }

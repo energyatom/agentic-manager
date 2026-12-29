@@ -6,7 +6,12 @@
 //! robots.txt does not allow is skipped; one that fails is reported in
 //! words and the next page is read. The load ends `failed`, with one
 //! Failure item, when any page failed.
+//!
+//! Story 12.2: a load that ends at one of the Source's budgets says which
+//! one, and is no failure; the next load asks first for the pages that were
+//! never asked for, then for those asked for longest ago (DR-530).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +19,7 @@ use am_domain::{Actor, FetchRefused, LoadLimits, PageConnector, PageRows, Source
 use am_store::{LoadCommand, LoadFailure, LoadPageRow, NewLoadPage, Store, WriteCommand};
 use serde_json::json;
 
-use crate::sources::{Begun, begin, system};
+use crate::sources::{Begun, StopMark, begin, system};
 
 /// Where a Source's rows go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +41,8 @@ pub struct PageOutcome {
     pub pages: Vec<LoadPageRow>,
     /// Pages past a limit of the Source, not asked for.
     pub left: u32,
+    /// The budget that left them, in words; `None` when none were left.
+    pub stopped: Option<String>,
 }
 
 /// What a report's pages add up to.
@@ -70,13 +77,15 @@ impl PageCounts {
     }
 
     /// What the load's step says it did; `left` is `None` when it is not
-    /// known, as for a load that broke off.
-    pub fn json(&self, left: Option<u32>) -> serde_json::Value {
+    /// known, as for a load that broke off, and `stopped` names the budget
+    /// the load ended at.
+    pub fn json(&self, left: Option<u32>, stopped: Option<&str>) -> serde_json::Value {
         json!({
             "loaded": self.read,
             "skipped": self.skipped,
             "failed": self.failed,
             "left": left,
+            "stopped": stopped,
             "new": self.new,
             "changed": self.changed,
             "unchanged": self.unchanged,
@@ -104,18 +113,29 @@ impl PageCounts {
 struct Pages {
     connector: Arc<dyn PageConnector>,
     urls: std::vec::IntoIter<String>,
+    limits: LoadLimits,
     items: u32,
     bytes: u64,
 }
 
 impl Pages {
+    /// In the order the Source file has them.
     fn of(connector: &Arc<dyn PageConnector>, limits: &LoadLimits) -> Pages {
         Pages {
             connector: connector.clone(),
             urls: connector.pages().into_iter(),
+            limits: *limits,
             items: limits.max_items,
             bytes: limits.max_bytes,
         }
+    }
+
+    /// First the pages not in `asked`, then the others by their place in it.
+    fn in_turn(mut self, asked: &HashMap<String, i64>) -> Pages {
+        let mut urls: Vec<String> = self.urls.collect();
+        urls.sort_by_key(|url| asked.get(url).copied());
+        self.urls = urls.into_iter();
+        self
     }
 
     /// The next page; `None` at the end or at a limit.
@@ -132,6 +152,18 @@ impl Pages {
 
     fn left(&self) -> u32 {
         u32::try_from(self.urls.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The budget that left pages.
+    fn stopped(&self) -> Option<String> {
+        if self.left() == 0 {
+            return None;
+        }
+        Some(if self.items == 0 {
+            format!("Stopped at the {}-page budget", self.limits.max_items)
+        } else {
+            format!("Stopped at the {}-byte budget", self.limits.max_bytes)
+        })
     }
 }
 
@@ -167,21 +199,19 @@ pub struct Tested {
 
 /// Reads the Source's first page as a load does, and stores nothing (AD-39:
 /// a test is one item). `None`: the Source names no page. `Err`: Stop
-/// everything was pressed meanwhile (`store` says so).
+/// everything was pressed since `mark` (`store` says so).
 pub async fn test_page(
     store: &Store,
     spec: &SourceSpec,
     connector: &Arc<dyn PageConnector>,
+    mark: StopMark,
 ) -> Result<Option<Tested>, String> {
-    let mark = store
-        .reader()
-        .and_then(|r| r.audit_mark())
-        .map_err(|e| e.to_string())?;
     let mut pages = Pages::of(connector, &spec.limits);
     let named = pages.urls.len();
     let next = tokio::select! {
-        next = pages.next() => next,
+        biased;
         why = stopped(store, mark) => return Err(why),
+        next = pages.next() => next,
     };
     let Some((url, read)) = next else {
         return Ok(None);
@@ -208,9 +238,15 @@ pub async fn test_page(
     Ok(Some(Tested { page, named }))
 }
 
-/// Starts a load run of `spec` by `by`; [`finish_load`] reads its pages.
-pub fn begin_load(store: &Store, by: Actor, spec: &SourceSpec) -> Result<Begun, String> {
-    begin(store, by, spec)
+/// Starts a load run of `spec` by `by`, asked for at `mark`;
+/// [`finish_load`] reads its pages.
+pub fn begin_load(
+    store: &Store,
+    by: Actor,
+    spec: &SourceSpec,
+    mark: StopMark,
+) -> Result<Begun, String> {
+    begin(store, by, spec, mark)
 }
 
 /// Ends a load that broke off, by an error or a panic: left running, it
@@ -240,7 +276,7 @@ impl Drop for EndBroken<'_> {
                 item_id: am_store::new_id(),
                 title: format!("A load of Source `{}` broke off", self.source),
                 body: format!(
-                    "{why}.\n\nThe pages it had stored stay. The next load asks for every page again."
+                    "{why}.\n\nThe pages it had stored stay. The next load goes on with the pages it had not asked for."
                 ),
             }),
         };
@@ -262,18 +298,25 @@ pub async fn finish_load(
     connector: Arc<dyn PageConnector>,
     target: &TableTarget,
 ) -> Result<PageOutcome, String> {
+    let Begun {
+        run_id,
+        step_run_id,
+        mark,
+        // Declared before `end`, so let go of after it.
+        carried: _carried,
+    } = begun;
     let mut end = EndBroken {
         store,
-        run_id: begun.run_id.clone(),
-        step_run_id: begun.step_run_id.clone(),
+        run_id: run_id.clone(),
+        step_run_id: step_run_id.clone(),
         source: spec.id.clone(),
         broken: None,
     };
-    let mark = begun.audit_mark;
     // Dropped at a page's request or reading, never inside a write.
     let outcome = tokio::select! {
-        outcome = load_pages(store, begun, spec, connector, target) => outcome,
+        biased;
         why = stopped(store, mark) => Err(why),
+        outcome = load_pages(store, run_id, step_run_id, spec, connector, target) => outcome,
     };
     end.broken = outcome.as_ref().err().cloned();
     outcome
@@ -282,31 +325,25 @@ pub async fn finish_load(
 /// How often a load or a test looks whether Stop everything was pressed.
 const STOP_LOOK: Duration = Duration::from_millis(500);
 
-/// Ends once Stop everything is pressed, in this process or another (AD-20).
-/// One that held before the load does not end it: a person started it.
-async fn stopped(store: &Store, mark: i64) -> String {
+/// Ends once Stop everything was pressed since `mark`, in this process or
+/// another (AD-20): at once when it was before the first request.
+async fn stopped(store: &Store, mark: StopMark) -> String {
     loop {
-        tokio::time::sleep(STOP_LOOK).await;
-        match store.reader().and_then(|r| r.stopped_since(mark)) {
-            Ok(false) => {}
-            Ok(true) => return "Stop everything was pressed".into(),
-            Err(e) => return format!("Whether Stop everything was pressed cannot be read: {e}"),
+        if let Some(why) = mark.stopped(store) {
+            return why;
         }
+        tokio::time::sleep(STOP_LOOK).await;
     }
 }
 
 async fn load_pages(
     store: &Store,
-    begun: Begun,
+    run_id: String,
+    step_run_id: String,
     spec: &SourceSpec,
     connector: Arc<dyn PageConnector>,
     target: &TableTarget,
 ) -> Result<PageOutcome, String> {
-    let Begun {
-        run_id,
-        step_run_id,
-        ..
-    } = begun;
     let w = store.writer();
     let exec = |by: Actor, cmd: LoadCommand| w.exec(by, WriteCommand::Load(cmd));
     let report = || {
@@ -317,7 +354,11 @@ async fn load_pages(
     };
     // Pages whose line in the report could not be written.
     let mut unreported: Vec<(String, String)> = Vec::new();
-    let mut pages = Pages::of(&connector, &spec.limits);
+    let asked = store
+        .reader()
+        .and_then(|r| r.pages_last_asked(&spec.id))
+        .map_err(|e| format!("the earlier loads' reports cannot be read: {e}"))?;
+    let mut pages = Pages::of(&connector, &spec.limits).in_turn(&asked);
     while let Some((url, read)) = pages.next().await {
         let (skipped, why) = match read {
             Ok(page) => {
@@ -366,7 +407,7 @@ async fn load_pages(
             }
         }
     }
-    let left = pages.left();
+    let (left, stopped) = (pages.left(), pages.stopped());
     let report = report()?;
     let mut failures: Vec<String> = report
         .iter()
@@ -382,7 +423,7 @@ async fn load_pages(
             failures.len()
         ),
         body: format!(
-            "{}\n\nNothing of these pages was stored. The next load asks for them again.",
+            "{}\n\nNothing of these pages was stored. A later load asks for them again, in their turn.",
             failures.join("\n")
         ),
     });
@@ -396,7 +437,9 @@ async fn load_pages(
         LoadCommand::Finish {
             run_id: run_id.clone(),
             step_run_id,
-            output: PageCounts::of(&report).json(Some(left)).to_string(),
+            output: PageCounts::of(&report)
+                .json(Some(left), stopped.as_deref())
+                .to_string(),
             failure,
         },
     )
@@ -406,5 +449,6 @@ async fn load_pages(
         status: status.into(),
         pages: report,
         left,
+        stopped,
     })
 }

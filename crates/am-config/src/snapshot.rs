@@ -133,6 +133,21 @@ impl ConfigSnapshot {
             .get(seat)
             .map_or(&[], |s| s.allowed_hosts.as_slice())
     }
+    /// Story 12.2 (AD-11): the uses per step the project's files set, by
+    /// (seat, built-in tool): the seat's `tool_limits`, else `tools.yaml`'s
+    /// `max_uses_per_step`. A pair not here has the tool's own default.
+    pub fn tool_limits(&self) -> BTreeMap<(String, String), u32> {
+        let mut limits = BTreeMap::new();
+        for seat in self.seats.values() {
+            // The seat's own come last, so they win.
+            for t in self.tools.builtin.iter().chain(&seat.tool_limits) {
+                if let Some(n) = t.max_uses_per_step {
+                    limits.insert((seat.id.clone(), t.id.clone()), n);
+                }
+            }
+        }
+        limits
+    }
 }
 
 /// sha256 over (path, bytes) pairs sorted by path. Each pair is framed by

@@ -231,6 +231,22 @@ fn limits_are_within_their_caps() {
     }
 }
 
+/// Story 12.2 (owner, 2026-12-30): a load starts no chain, so AD-44's limits
+/// on loops cannot hold for one; a Source has a schedule or no trigger.
+#[test]
+fn an_event_trigger_on_a_source_is_refused() {
+    let copy = copy_of("valid");
+    write(
+        copy.path(),
+        "sources/follow.yaml",
+        "schema_version: 2\nname: Follow\ntype: local-repository\nowner_seat: beta\noutput:\n  records: true\ntrigger:\n  event:\n    on: workflow_completed:digest\n",
+    );
+    let found = findings(copy.path());
+    let f = at(&found, "sources/follow.yaml", 8, "event");
+    assert_eq!(f.severity, Severity::Error);
+    assert!(f.fix.contains("schedule"), "{}", f.fix);
+}
+
 #[test]
 fn output_has_exactly_one_form_and_its_columns_exist() {
     let copy = copy_of("sources-ok");

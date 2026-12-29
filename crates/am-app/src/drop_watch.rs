@@ -346,6 +346,18 @@ async fn look(
     if !may_load(quiet.get(&i), &waiting.files, Instant::now()) {
         return settling;
     }
+    // Taken before the look at the stop, so that one pressed from here on
+    // ends the load (DR-538).
+    let mark = match am_engine::sources::StopMark::now(&parts.store) {
+        Ok(mark) => mark,
+        Err(e) => {
+            (parts.say)(&format!(
+                "agentic: Source `{}` was not loaded: {e}",
+                source.id
+            ));
+            return settling;
+        }
+    };
     // Stop everything holds the app's loads (the store refuses them too):
     // nothing is started, and nothing is printed each time it looks.
     if parts
@@ -390,7 +402,7 @@ async fn look(
     let by = am_domain::Actor::System {
         component: "drop-watch".into(),
     };
-    match am_engine::sources::run_load(&parts.store, by, &spec, &deps).await {
+    match am_engine::sources::run_load(&parts.store, by, &spec, &deps, mark).await {
         Ok(o) => {
             (parts.say)(&format!(
                 "agentic: load {} of Source `{}` (drop folder) {}: {} loaded, {} skipped, {} failed, {} left for later",

@@ -647,6 +647,9 @@ async fn sources(args: &[String]) -> i32 {
     // The self-test starts a process: only for a load, or a test of one,
     // the terminal allows.
     let parses = matches!(args.first().map(String::as_str), Some("load" | "test"));
+    // Before the self-test, so that Stop everything pressed while it runs
+    // ends the load or the test (story 12.2).
+    let mark = am_app::sources::stop_mark(args, &places, terminal.as_ref());
     let extract = if parses && terminal.interactive() {
         am_app::web_sources::isolated(&places).await
     } else {
@@ -659,7 +662,14 @@ async fn sources(args: &[String]) -> i32 {
         extract,
         egress: run_egress(),
     };
-    am_app::sources::sources(args, ctx, &mut std::io::stdout(), &mut std::io::stderr()).await
+    am_app::sources::sources_since(
+        args,
+        ctx,
+        mark,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+    .await
 }
 
 /// `agentic export` and `agentic import` (story 4.11): this Mac's places

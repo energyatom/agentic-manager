@@ -32,6 +32,8 @@ fn the_layout_names_every_path_in_the_app_data_dir() {
     // folder where every running `agentic serve` records its port.
     assert_eq!(layout.mac_id(), dir.join("mac-id"));
     assert_eq!(layout.serving_dir(), dir.join("serving"));
+    // Story 12.2: when each website's host was last asked.
+    assert_eq!(layout.host_pace_dir(), dir.join("host-pace"));
 }
 
 #[test]

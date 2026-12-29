@@ -9,6 +9,6 @@ pub mod local_repository;
 pub mod mapping;
 pub mod robots;
 
-pub use fetcher::{Hosts, HttpFetcher};
+pub use fetcher::{HostPace, HostTurn, Hosts, HttpFetcher};
 pub use http_reader::{HttpReader, HttpSource};
 pub use local_repository::{LocalRepository, RecordCopies};

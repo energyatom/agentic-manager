@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use am_app::web_sources::ProjectSources;
 use am_domain::{Actor, BoxFuture, CleanupPolicy, LoadLimits, PageConnector, PageRead, SourceSpec};
+use am_engine::sources::StopMark;
 use am_engine::web_load::{TableTarget, begin_load, finish_load};
 use am_server::{SourceDesk, SourceRefusal};
 use am_store::WriteCommand;
@@ -83,7 +84,9 @@ async fn a_load_from_the_app_answers_its_run_and_goes_on() {
     assert!(desk.test("nothing".into()).await.unwrap().is_none());
 
     // While a load of a Source runs, a second one is refused.
-    let _running = begin_load(&opened.store.handle(), owner(), &listing()).unwrap();
+    let store = opened.store.handle();
+    let mark = StopMark::now(&store).unwrap();
+    let _running = begin_load(&store, owner(), &listing(), mark).unwrap();
     let second = desk.load("listing".into()).await.unwrap_err();
     assert!(words(second).contains("did not start"));
 }
@@ -159,7 +162,8 @@ async fn a_load_that_panics_is_ended_as_failed() {
         key: "ref".into(),
         columns: vec!["ref".into()],
     };
-    let begun = begin_load(&store, owner(), &spec).unwrap();
+    let mark = StopMark::now(&store).unwrap();
+    let begun = begin_load(&store, owner(), &spec, mark).unwrap();
     let run = begun.run_id.clone();
     let ended =
         tokio::spawn(

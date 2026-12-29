@@ -18,7 +18,7 @@
 //! am_domain::{CleanupPolicy, SourceSpec, LoadLimits, Connector, FileExtract}
 //! am_domain::RuntimeLayout::{drop(source), drop_archive(source), records_of(source)}
 //! am_connectors::LocalRepository::new(&RuntimeLayout, source_id)
-//! am_engine::sources::{run_load(&Store, Actor, &SourceSpec, &LoadDeps) -> Result<LoadOutcome, String>, LoadDeps}
+//! am_engine::sources::{run_load(&Store, Actor, &SourceSpec, &LoadDeps, StopMark) -> Result<LoadOutcome, String>, LoadDeps}
 //! am_store::{SourceRecordRow, ProcessedFileRow, LoadCommand}; WriteCommand::Load(LoadCommand)
 //! am_store::Reader::{source_records(source), processed_files(source), load_runs(source)}
 //! am_store::testing::fail_load_commit_of(sha256)                       (test-support)
@@ -176,7 +176,8 @@ async fn delete_set_through_the_engine_removes_the_files_after_commit() {
             &env.drop_dir("drops"),
         ),
     };
-    let outcome = am_engine::sources::run_load(&opened.store, owner(), &spec, &deps)
+    let mark = am_engine::sources::StopMark::now(&opened.store).unwrap();
+    let outcome = am_engine::sources::run_load(&opened.store, owner(), &spec, &deps, mark)
         .await
         .unwrap();
     assert_eq!(outcome.status, "succeeded", "{outcome:?}");
@@ -565,7 +566,8 @@ async fn engine_load(env: &Env, cleanup: CleanupPolicy) -> am_engine::sources::L
             &env.drop_dir("drops"),
         ),
     };
-    am_engine::sources::run_load(&opened.store, owner(), &spec_with(cleanup), &deps)
+    let mark = am_engine::sources::StopMark::now(&opened.store).unwrap();
+    am_engine::sources::run_load(&opened.store, owner(), &spec_with(cleanup), &deps, mark)
         .await
         .unwrap()
 }

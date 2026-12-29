@@ -16,6 +16,7 @@ use am_domain::{
     Actor, AuditEvent, AuditSink, BoxFuture, Caller, EgressClient, EgressError, FetchRefused,
     FetchedPage, Fetcher, HttpRequest, HttpResponse, PageRequest,
 };
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use url::Url;
 
@@ -47,10 +48,45 @@ const ROBOTS_MAX: usize = 64;
 const TARGET_MAX: usize = 8 * 1024;
 const HOST_MAX: usize = 253;
 
+/// The wait at a host, held across processes (story 12.2, DR-534).
+pub trait HostPace: Send + Sync {
+    /// The host's turn, once no other process has it. An error: no request
+    /// may be made. The host is named by its sha256, in lowercase hex.
+    fn turn(&self, host_sha256: String) -> BoxFuture<Result<Box<dyn HostTurn>, String>>;
+}
+
+/// The right to ask a host, until it is dropped.
+pub trait HostTurn: Send {
+    /// How long ago the last request to it was; `None`: there was none.
+    fn since_last(&self) -> Option<Duration>;
+    /// A request is made now. An error: it may not be made.
+    fn asked(&mut self) -> Result<(), String>;
+    /// The request ended now.
+    fn ended(&mut self);
+    /// The request never left.
+    fn not_asked(&mut self);
+}
+
 /// What is known of the hosts asked so far. One per process, shared by its
 /// loads, so the waits and robots.txt hold across them.
 #[derive(Default)]
-pub struct Hosts(Mutex<HashMap<String, Arc<Host>>>);
+pub struct Hosts {
+    known: Mutex<HashMap<String, Arc<Host>>>,
+    pace: Option<Arc<dyn HostPace>>,
+}
+
+/// Why a request has no answer.
+enum Unanswered {
+    Egress(EgressError),
+    /// The wait at the host could not be kept, so it was not asked.
+    Pace(String),
+}
+
+impl From<EgressError> for Unanswered {
+    fn from(e: EgressError) -> Unanswered {
+        Unanswered::Egress(e)
+    }
+}
 
 #[derive(Default)]
 struct Host {
@@ -62,8 +98,49 @@ struct Host {
 }
 
 impl Hosts {
+    /// Whose waits hold across processes too, by `pace`. The app's; without
+    /// it they hold in this process alone.
+    pub fn paced(pace: Arc<dyn HostPace>) -> Hosts {
+        Hosts {
+            known: Mutex::default(),
+            pace: Some(pace),
+        }
+    }
+
+    /// Waits until `host` may be asked again, `wait` after the request
+    /// before (another process's too), and notes that it is asked now. The
+    /// turn is held for the request alone, never while waiting: a wait may
+    /// be a day long (`rate_per_host`), and another process may owe less.
+    async fn turn(
+        &self,
+        host: &str,
+        last: Option<Instant>,
+        wait: Duration,
+    ) -> Result<Option<Box<dyn HostTurn>>, String> {
+        if let Some(last) = last {
+            tokio::time::sleep_until(last + wait).await;
+        }
+        let Some(pace) = &self.pace else {
+            return Ok(None);
+        };
+        let key = hex::encode(Sha256::digest(host));
+        loop {
+            let mut turn = pace.turn(key.clone()).await?;
+            let owed = match turn.since_last() {
+                Some(ago) => wait.saturating_sub(ago),
+                None => Duration::ZERO,
+            };
+            if owed.is_zero() {
+                turn.asked()?;
+                return Ok(Some(turn));
+            }
+            drop(turn);
+            tokio::time::sleep(owed).await;
+        }
+    }
+
     fn of(&self, url: &Url) -> Arc<Host> {
-        self.0
+        self.known
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(host_name(url))
@@ -76,7 +153,7 @@ impl Hosts {
     /// now is left alone.
     fn make_room(&self) {
         let hosts: Vec<Arc<Host>> = {
-            let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let all = self.known.lock().unwrap_or_else(PoisonError::into_inner);
             all.values().cloned().collect()
         };
         let now = Instant::now();
@@ -189,8 +266,11 @@ impl HttpFetcher {
                 .ask(&request, &url, "page", robots.delay(), request.max_bytes)
                 .await
                 .map_err(|e| match e {
-                    EgressError::Blocked(why) => refused(FetchRefused::Blocked(why)),
-                    other => FetchRefused::Failed(other.to_string()),
+                    Unanswered::Egress(EgressError::Blocked(why)) => {
+                        refused(FetchRefused::Blocked(why))
+                    }
+                    Unanswered::Egress(other) => FetchRefused::Failed(other.to_string()),
+                    Unanswered::Pace(why) => no_pace(&why),
                 })?;
             if let Some(next) = redirect(&answer, &url) {
                 url = next?;
@@ -290,11 +370,13 @@ impl HttpFetcher {
             {
                 Ok(answer) => answer,
                 // The page's own host is refused: a block, not an outage.
-                Err(EgressError::Blocked(why)) if hop == 0 => {
+                Err(Unanswered::Egress(EgressError::Blocked(why))) if hop == 0 => {
                     return Err(FetchRefused::Blocked(why));
                 }
-                Err(EgressError::Blocked(_)) => return Ok(elsewhere()),
-                Err(_) => return unread("could not be read".into()),
+                Err(Unanswered::Egress(EgressError::Blocked(_))) => return Ok(elsewhere()),
+                // This Mac's fault, never kept as the host's answer.
+                Err(Unanswered::Pace(why)) => return Err(no_pace(&why)),
+                Err(Unanswered::Egress(_)) => return unread("could not be read".into()),
             };
             match redirect(&answer, &url) {
                 Some(Ok(next)) => url = next,
@@ -323,15 +405,18 @@ impl HttpFetcher {
         kind: &str,
         delay: Duration,
         max_bytes: u64,
-    ) -> Result<Answer, EgressError> {
+    ) -> Result<Answer, Unanswered> {
         let wait = LEAST_WAIT
             .max(Duration::from_millis(request.min_interval_ms))
             .max(delay);
         let host = self.hosts.of(url);
         let mut last = host.last.lock().await;
-        if let Some(ended) = *last {
-            tokio::time::sleep_until(ended + wait).await;
-        }
+        // Before it is sent, here as below. Held until the answer is whole.
+        let mut turn = self
+            .hosts
+            .turn(&host_name(url), *last, wait)
+            .await
+            .map_err(Unanswered::Pace)?;
         let mut http = HttpRequest::get(url.as_str());
         http.headers = vec![
             ("user-agent".into(), USER_AGENT.into()),
@@ -368,6 +453,11 @@ impl HttpFetcher {
             Err(EgressError::Blocked(_)) => before,
             _ => Some(Instant::now()),
         };
+        match (&mut turn, &answer) {
+            (Some(turn), Err(EgressError::Blocked(_))) => turn.not_asked(),
+            (Some(turn), _) => turn.ended(),
+            (None, _) => {}
+        }
         let outcome = match &answer {
             Ok(Answer {
                 cut: Some(Cut::Broken(_)),
@@ -379,7 +469,7 @@ impl HttpFetcher {
         };
         asked.answered = true;
         self.note(request, &asked.host, kind, outcome, answer.as_ref().ok());
-        answer
+        Ok(answer?)
     }
 
     fn note(
@@ -417,6 +507,12 @@ impl Fetcher for HttpFetcher {
         let fetcher = self.clone();
         Box::pin(async move { fetcher.page(request).await })
     }
+}
+
+fn no_pace(why: &str) -> FetchRefused {
+    FetchRefused::Failed(format!(
+        "it was not asked for, because the wait of at least one second between two requests to its host cannot be kept: {why}"
+    ))
 }
 
 fn late() -> EgressError {
