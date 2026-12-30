@@ -9,7 +9,8 @@
 //! - `ConfigIntent::Commit` deletes the intent and inserts the History entry in
 //!   one transaction, audited `config.edited`, `config.undone`,
 //!   `config.restored`, `config.outside_edit` (story 1.9),
-//!   `config.migrated` (story 1.10; also a `removal`, story 2.13) or
+//!   `config.migrated` (story 1.10; also a `removal`, story 2.13),
+//!   `config.removed` (a seat's `removal`, story 5.10) or
 //!   `config.created` (story 2.1) by its kind;
 //!   `ConfigIntent::Reconcile` (crate-private, review round 1 of PR 217)
 //!   does the same at startup, audited `config.reconciled`; `DropConfigIntent` deletes an
@@ -414,7 +415,9 @@ pub(crate) fn complete(
             Some(HistoryKind::OutsideEdit) => "config.outside_edit",
             Some(HistoryKind::Migration) => "config.migrated",
             Some(HistoryKind::Create) => "config.created",
-            // A removal is a step of a `ConfigMigration` (story 2.13).
+            // A person's removal of a seat (story 5.10); any other one is a
+            // step of a `ConfigMigration` (story 2.13).
+            Some(HistoryKind::Removal) if s.file.starts_with("seats/") => "config.removed",
             Some(HistoryKind::Removal) => "config.migrated",
             None => return Err(invalid(format!("unknown kind '{}'", s.kind))),
         }

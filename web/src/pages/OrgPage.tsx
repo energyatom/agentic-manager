@@ -6,7 +6,10 @@
 //
 // Names and roles come from the project's config and are drawn as plain text
 // (React escapes them); nothing here renders Markdown or HTML.
-import { type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+//
+// Story 5.10: with `editor`, seats and teams are added, moved and removed here
+// (org/useOrgEditor.tsx): N, ⌥↑ and ⌥↓, a drag, a card's menu, + Add seat.
+import { type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BudgetsDto } from "../api/generated/BudgetsDto";
 import type { OrgDto } from "../api/generated/OrgDto";
 import type { SeatDto } from "../api/generated/SeatDto";
@@ -15,6 +18,7 @@ import { arrange, type Box, CONTAINER_HEADER } from "../org/geometry";
 import { daysWords, hatFact, hatFactName, type OpenItems, opensOf, withDays } from "../org/hats";
 import { fitZoom, GAP_ROW, ZOOM_MAX, ZOOM_MIN, zoomBy } from "../org/layout";
 import { type LiveState, moneyWords, seatSpend, seatStatus, type Status, teamSpend, teamStatus } from "../org/live";
+import { type OrgEditing, useOrgEditor } from "../org/useOrgEditor";
 import { seatWords } from "../app/words";
 import "../org/org.css";
 
@@ -36,6 +40,8 @@ export interface OrgPageProps {
   items?: OpenItems | null;
   /** Where the expanded teams are kept (page state; `localStorage` in the page). */
   storage?: Storage;
+  /** Story 5.10: with it, the chart can be changed. */
+  editor?: OrgEditing | undefined;
   /** Return on a seat or team: the sheet route (a later story). */
   onOpen(target: OpenTarget): void;
 }
@@ -95,7 +101,7 @@ function modelWords(seat: SeatDto): string {
   return seat.account === null ? seat.model : `${seat.model} on ${seat.account}`;
 }
 
-export function OrgPage({ org, live, waiting, budgets, items = null, storage = pageStorage(), onOpen }: OrgPageProps) {
+export function OrgPage({ org, live, waiting, budgets, items = null, storage = pageStorage(), editor, onOpen }: OrgPageProps) {
   const [expanded, setExpanded] = useState<Set<string>>(() => readExpanded(storage, org));
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -104,6 +110,13 @@ export function OrgPage({ org, live, waiting, budgets, items = null, storage = p
   const pageRef = useRef<HTMLElement>(null);
   const plane = useRef<HTMLDivElement>(null);
   const scrollTo = useRef<string | null>(null);
+  /** Story 5.10: the card the focus goes to once it is drawn. */
+  const focusTo = useRef<string | null>(null);
+  /** The focus was last in the chart: a card drawn elsewhere takes it along. */
+  const inChart = useRef(false);
+  const [entering, setEntering] = useState<string | null>(null);
+  const dragged = useRef<string | null>(null);
+  const [dropOn, setDropOn] = useState<string | null>(null);
 
   const seatsOf = useMemo(() => {
     const map = new Map<string, SeatDto[]>();
@@ -250,17 +263,91 @@ export function OrgPage({ org, live, waiting, budgets, items = null, storage = p
     onOpen({ kind: opens, id: n.seat!.id, ...(own ? {} : { card: n.id }) });
   };
 
+  const edit = useOrgEditor({
+    org,
+    editing: editor,
+    say: setNote,
+    focusCard: (id) => nodeElement(id)?.focus(),
+    open,
+  });
+
+  // Story 5.10: the chart shows a change made here. Its card is selected and
+  // has the focus, its team opened first; a card that is gone gives the focus
+  // to the selected one.
+  useEffect(() => {
+    const made = edit.made.current;
+    const seat = org.seats.find((s) => made?.id === `seat:${s.id}`);
+    if (made !== null && (seat !== undefined || org.teams.some((t) => made.id === `team:${t.id}`))) {
+      edit.made.current = null;
+      if (seat !== undefined && !expanded.has(seat.team)) commit(new Set([...expanded, seat.team]));
+      setSelectedId(made.id);
+      setEntering(made.fresh ? made.id : null);
+      focusTo.current = made.id;
+    } else if (inChart.current && document.activeElement === document.body && selected !== null) {
+      focusTo.current = selected.id;
+    }
+  }, [org]); // eslint-disable-line
+  useEffect(() => {
+    const el = focusTo.current === null ? undefined : nodeElement(focusTo.current);
+    if (el === undefined) return;
+    focusTo.current = null;
+    el.focus();
+  });
+  useEffect(() => {
+    const onFocus = (event: FocusEvent) => {
+      inChart.current = event.target instanceof Node && (plane.current?.contains(event.target) ?? false);
+    };
+    document.addEventListener("focusin", onFocus);
+    return () => document.removeEventListener("focusin", onFocus);
+  }, []);
+
+  const onContextMenu = (event: MouseEvent) => {
+    const n = nodeOf(event.target);
+    if (n === null || !edit.enabled) return;
+    event.preventDefault();
+    setSelectedId(n.id);
+    edit.menu(n, event.clientX, event.clientY);
+  };
+
+  const onDragStart = (event: DragEvent) => {
+    dragged.current = nodeOf(event.target)?.seat?.id ?? null;
+    event.dataTransfer.effectAllowed = "move";
+    // Some browsers start no drag without data.
+    event.dataTransfer.setData("text/plain", "");
+  };
+  const onDragOver = (event: DragEvent) => {
+    const n = nodeOf(event.target);
+    const ok = n !== null && dragged.current !== null && edit.takes(dragged.current, n);
+    if (ok) event.preventDefault();
+    setDropOn(ok ? n.id : null);
+  };
+  const onDragEnd = () => {
+    dragged.current = null;
+    setDropOn(null);
+  };
+  const onDrop = (event: DragEvent) => {
+    const n = nodeOf(event.target);
+    const id = dragged.current;
+    onDragEnd();
+    if (n === null || id === null) return;
+    event.preventDefault();
+    edit.drop(id, n);
+  };
+
   const onClick = (event: MouseEvent) => {
     const n = nodeOf(event.target);
     if (n === null) return;
     setSelectedId(n.id);
+    if (event.metaKey && edit.enabled) return edit.menu(n, event.clientX, event.clientY);
+    if ((event.target as HTMLElement).closest("[data-add]") !== null) return edit.addTo(n);
     if ((event.target as HTMLElement).closest("[data-toggle]") !== null && n.kind === "team") toggleTeam(n.team!.id);
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
     const n = nodeOf(event.target);
+    const here = n === null ? undefined : meta.get(n.id);
+    if (n !== null && edit.onKey(event, n, here?.siblings ?? [])) return event.preventDefault();
     if (n === null || event.metaKey || event.ctrlKey || event.altKey) return;
-    const here = meta.get(n.id);
     let to: ChartNode | undefined;
     switch (event.key) {
       case "ArrowDown": {
@@ -383,6 +470,7 @@ export function OrgPage({ org, live, waiting, budgets, items = null, storage = p
               {team.name} · {seatWords(seats.length)} · {moneyWords(teamSpend(budgets, seats.map((s) => s.id)))} this week
             </span>
             {n.note !== null && <span className="note-pill">{withDays(`◇ ${n.note.label}`, n.note)}</span>}
+            {edit.enabled && <span className="team-add">+ Add seat</span>}
           </div>
         </div>
       );
@@ -409,6 +497,7 @@ export function OrgPage({ org, live, waiting, budgets, items = null, storage = p
             </span>
           </div>
         )}
+        {seats.length === 0 && edit.enabled && <div className="team-add">+ Add a seat from a role template</div>}
         {/* A long note is cut; its days left never are. */}
         {n.note !== null && (
           <div className="note-strip">
@@ -435,11 +524,22 @@ export function OrgPage({ org, live, waiting, budgets, items = null, storage = p
         aria-selected={selected?.id === n.id}
         aria-expanded={isTeam && expandable.includes(n.team!.id) ? n.expanded : undefined}
         tabIndex={selected?.id === n.id ? 0 : -1}
+        draggable={edit.enabled && !isTeam ? true : undefined}
+        data-drop={dropOn === n.id ? "" : undefined}
         className={`tree-node tree-node-${n.kind}${n.expanded ? " is-container" : ""}`}
         style={{ left: box.x - parent.x, top: box.y - parent.y, width: box.width, height: box.height }}
       >
         {isTeam && expandable.includes(n.team!.id) && (
           <span className="team-toggle" data-toggle="" data-testid={`toggle-${n.team!.id}`} title={n.expanded ? "Collapse" : "Expand"} />
+        )}
+        {isTeam && edit.enabled && (n.expanded || !expandable.includes(n.team!.id)) && (
+          <span
+            className="team-add-target"
+            data-add=""
+            data-testid={`add-seat-${n.team!.id}`}
+            title="Add a seat (N)"
+            style={n.expanded ? { top: 0, height: CONTAINER_HEADER } : { bottom: 0, height: CONTAINER_HEADER }}
+          />
         )}
         {hasGroup && (
           <ul role="group" className="tree-group">
@@ -454,11 +554,24 @@ export function OrgPage({ org, live, waiting, budgets, items = null, storage = p
   const zoomed = { width: geometry.width * zoom, height: geometry.height * zoom };
   const origin: Box = { x: 0, y: 0, width: 0, height: 0 };
 
+  /** Where a new card slides from: its parent's place. */
+  const slideFrom = (id: string): CSSProperties => {
+    const box = geometry.boxes.get(id);
+    const parent = geometry.boxes.get(meta.get(id)?.parent?.id ?? "");
+    if (box === undefined || parent === undefined) return {};
+    return { "--from-x": `${parent.x - box.x}px`, "--from-y": `${parent.y - box.y}px` } as CSSProperties;
+  };
+
   return (
     <section className="page org-page" ref={pageRef}>
       <div className="org-bar">
         <h1 className="page-title">Org</h1>
         <div className="org-controls">
+          {edit.enabled && (
+            <button type="button" className="button-secondary" aria-haspopup="dialog" onClick={edit.addTeam}>
+              Add team
+            </button>
+          )}
           <div className="segmented" role="group" aria-label="Show">
             <button type="button" className="segment" aria-pressed={noneOpen} onClick={() => setAll(false)}>
               Teams
@@ -504,9 +617,9 @@ export function OrgPage({ org, live, waiting, budgets, items = null, storage = p
                   return box === undefined ? null : (
                     <div
                       key={n.id}
-                      className="card-slot"
+                      className={`card-slot${entering === n.id ? " is-new" : ""}`}
                       data-card-id={n.id}
-                      style={{ left: box.x, top: box.y, width: box.width, height: box.height }}
+                      style={{ left: box.x, top: box.y, width: box.width, height: box.height, ...(entering === n.id ? slideFrom(n.id) : {}) }}
                     >
                       {card(n)}
                     </div>
@@ -516,7 +629,7 @@ export function OrgPage({ org, live, waiting, budgets, items = null, storage = p
               <ul role="tree" aria-label="Org chart" className="chart-tree" onClick={onClick} onDoubleClick={(e) => {
                 const n = nodeOf(e.target);
                 if (n !== null) open(n);
-              }} onKeyDown={onKeyDown}>
+              }} onKeyDown={onKeyDown} onContextMenu={onContextMenu} onDragStart={onDragStart} onDragOver={onDragOver} onDragEnd={onDragEnd} onDrop={onDrop}>
                 {chart.map((n) => render(n, origin, 1))}
               </ul>
             </div>
@@ -524,8 +637,11 @@ export function OrgPage({ org, live, waiting, budgets, items = null, storage = p
         </div>
       )}
       <p className="org-hint" role="status">
-        {note === "" ? "Space expands the selected team · ⇧⌘E expands all · Return opens" : note}
+        {note === ""
+          ? `Space expands the selected team · ⇧⌘E expands all · Return opens${edit.enabled ? " · N adds a seat · ⌥↑ ⌥↓ move it" : ""}`
+          : note}
       </p>
+      {edit.overlay}
     </section>
   );
 }

@@ -373,6 +373,29 @@ function seedAccessSeats(project: string): void {
   );
 }
 
+/**
+ * `chart-seats` (story 5.10): `sheet-seats` with a company default model, an
+ * empty second team, two more seats under Lead (Reader may read web pages)
+ * and a workflow whose step names Scout.
+ */
+const CHART_SEATS = "chart-seats";
+
+function seedChartSeats(project: string): void {
+  seedSheetSeats(project);
+  const company = join(project, "company.yaml");
+  const model = "default_model:\n  account: local-lmstudio\n  model: google/gemma-4-e4b\nteams:\n";
+  writeFileSync(company, readFileSync(company, "utf8").replace("teams:\n", model) + "  - id: side\n    name: The side\n");
+  const seat = (name: string, on: string) =>
+    `---\nschema_version: 2\nname: ${name}\nrole: Analyst\nteam: desk\nreports_to: lead\ncapabilities:\n  ${on}\n---\nDo the work.\n`;
+  writeFileSync(join(project, "seats", "clerk.md"), seat("Clerk", "folder_access:\n    on: false"));
+  writeFileSync(join(project, "seats", "reader.md"), seat("Reader", "browse:\n    on: true"));
+  mkdirSync(join(project, "workflows"), { recursive: true });
+  writeFileSync(
+    join(project, "workflows", "weekly.yaml"),
+    "schema_version: 2\nname: Weekly\nteam: desk\nsteps:\n  - id: gather\n    seat: scout\n    instruction: List the items.\n",
+  );
+}
+
 /** `empty` (story 5.16): a folder with nothing in it. */
 const EMPTY = "empty";
 /** `seats-only` (story 5.16): one seat and no company.yaml. */
@@ -403,9 +426,9 @@ function seedOldAccountsSeats(project: string): void {
   writeFileSync(join(project, "models", "accounts.yaml"), OLD_ACCOUNTS);
 }
 
-/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `empty`, `seats-only`, `thirty-seats`, `sheet-seats`, `hat-seats`, `two-people`, `account-seats`, `model-seats`, `destination-seats`, `old-accounts-seats`, `old-files`, `old-hosts`, `meter-seats` or `access-seats`. */
+/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `empty`, `seats-only`, `thirty-seats`, `sheet-seats`, `hat-seats`, `two-people`, `account-seats`, `model-seats`, `destination-seats`, `old-accounts-seats`, `old-files`, `old-hosts`, `meter-seats`, `access-seats` or `chart-seats`. */
 function projectSource(fixture: string): string {
-  if ([THIRTY, SHEET, HAT_SEATS, TWO_PEOPLE, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS, OLD_ACCOUNTS_SEATS, OLD_FILES, OLD_HOSTS, METER_SEATS, ACCESS_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
+  if ([THIRTY, SHEET, HAT_SEATS, TWO_PEOPLE, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS, OLD_ACCOUNTS_SEATS, OLD_FILES, OLD_HOSTS, METER_SEATS, ACCESS_SEATS, CHART_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
   return fixture.includes("/") ? join(ROOT, fixture) : join(ROOT, "fixtures/projects", fixture);
 }
 
@@ -479,6 +502,7 @@ export async function start(
   if (fixture === OLD_HOSTS) seedOldHosts(project);
   if (fixture === METER_SEATS) seedMeterSeats(project);
   if (fixture === ACCESS_SEATS) seedAccessSeats(project);
+  if (fixture === CHART_SEATS) seedChartSeats(project);
   const home = join(scratch, "home");
   const dataHome = join(home, "data");
   const answersFile = join(scratch, "answers.json");

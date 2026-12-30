@@ -168,7 +168,7 @@ export function StopDialogs({ stop, waiter }: { stop: Stop; waiter: TokenWaiter 
 }
 
 /** A native modal dialog; `[data-first]` has the focus, and Escape is `onClose`. */
-function Popover({ title, onClose, children }: { title: string; onClose(): void; children: ReactNode }) {
+export function Popover({ title, onClose, children }: { title: string; onClose(): void; children: ReactNode }) {
   const titleId = `stop-${useId().replace(/[^A-Za-z0-9]/g, "")}-title`;
   const opener = useRef<Element | null>(null);
   const attach = useCallback((d: HTMLDialogElement | null) => {
@@ -176,7 +176,7 @@ function Popover({ title, onClose, children }: { title: string; onClose(): void;
     opener.current = document.activeElement;
     if (typeof d.showModal === "function") d.showModal();
     else d.setAttribute("open", "");
-    d.querySelector<HTMLButtonElement>("[data-first]")?.focus();
+    d.querySelector<HTMLElement>("[data-first]")?.focus();
   }, []);
   useEffect(
     () => () => {
@@ -207,7 +207,7 @@ function Popover({ title, onClose, children }: { title: string; onClose(): void;
   );
 }
 
-const Refused = ({ words }: { words: string | null }) =>
+export const Refused = ({ words }: { words: string | null }) =>
   words === null ? null : (
     <p className="widening-refusal" role="alert">
       {words}

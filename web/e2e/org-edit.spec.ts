@@ -1,0 +1,221 @@
+// Story 5.10 (EXPERIENCE "Add a seat in under 60 seconds", "Add-seat popover";
+// key-seat-sheet.html §5, key-org.html §2; owner, 2026-12-30, DR-545): seats
+// and teams are added, moved and removed on the org chart, end to end on the
+// test server `agentic-e2e`: no network, the Keychain is in memory. Written
+// first.
+//
+// The names these tests pin (the ticket and the mockup leave them open):
+// - the popover is the dialog "Add a seat under Lead" (or "to The desk") with
+//   the textbox "Name" (focused), the radios of "Role template", which ↑ and ↓
+//   in Name move too (Analyst first), and Create;
+// - a card's menu is the menu "Scout" (right-click, or Shift+F10); "Move to…"
+//   opens the dialog "Move Scout to…"; Remove opens "Remove Scout?";
+// - "+ Add seat" is drawn on an open or empty team and needs no key of its
+//   own: N on the team does the same.
+import type { Page } from "@playwright/test";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { axeFor } from "./axe";
+import { expect, test } from "./server";
+
+type Served = { origin: string; pairingCode: string; project: string };
+
+const MOD = process.platform === "darwin" ? "Meta" : "Control";
+
+test.use({ project: "chart-seats", answers: {} });
+
+async function openChart(page: Page, served: Served) {
+  await page.goto(served.origin + "/");
+  await page.getByLabel("Pairing code").fill(served.pairingCode);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  // Reader's web pages are granted, so the project opens on the held page (5.20).
+  await expect(page.getByRole("heading", { level: 1, name: "This project is held" })).toBeVisible();
+  await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Org" }).click();
+  await expect(page.getByRole("tree", { name: "Org chart" })).toBeVisible();
+  await page.getByRole("button", { name: "Seats" }).click();
+  await expect(card(page, "Scout")).toBeVisible();
+}
+
+const card = (page: Page, name: string) =>
+  page.getByRole("tree", { name: "Org chart" }).getByRole("treeitem", { name: new RegExp(`^${name},`) });
+const text = (served: Served, file: string) => readFileSync(join(served.project, file), "utf8");
+const has = (served: Served, file: string) => existsSync(join(served.project, file));
+const confirm = (page: Page) => page.getByRole("dialog", { name: "Review 1 change" });
+
+async function menu(page: Page, name: string, item: string) {
+  // Near its top: the middle of an open team is one of its seats.
+  await card(page, name).click({ button: "right", position: { x: 60, y: 12 } });
+  await page.getByRole("menu", { name }).getByRole("menuitem", { name: item }).click();
+}
+
+async function undo(page: Page) {
+  await page.keyboard.press(`${MOD}+z`);
+  await expect(page.getByRole("status").filter({ hasText: /^Undid / })).toBeVisible();
+}
+
+test("three keystrokes after N make a Researcher with all the role brings, no confirmation, and ⌘Z takes it back", async ({
+  page,
+  served,
+}) => {
+  await openChart(page, served);
+  await card(page, "Lead").focus();
+  await page.keyboard.press("n");
+  const popover = page.getByRole("dialog", { name: "Add a seat under Lead" });
+  await expect(popover.getByRole("textbox", { name: "Name" })).toBeFocused();
+  await expect(popover).toContainText("google/gemma-4-e4b · company default");
+  await expect(popover.getByRole("radio")).toHaveCount(8);
+  expect((await (await axeFor(page)).analyze()).violations).toEqual([]);
+
+  await page.keyboard.type("Finder");
+  await page.keyboard.press("ArrowDown");
+  await expect(popover.getByRole("radio", { name: "Researcher" })).toBeChecked();
+  await expect(popover).toContainText(/Researcher brings: .*Web search/);
+  await page.keyboard.press("Enter");
+
+  await expect(card(page, "Finder")).toBeFocused();
+  await expect(card(page, "Finder")).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  const file = text(served, "seats/finder.md");
+  for (const part of ["role: Researcher", "team: desk", "reports_to: lead", "web_search:", "goal: ", "backstory: "]) {
+    expect(file).toContain(part);
+  }
+  expect(file).not.toContain("model:");
+  await undo(page);
+  await expect(card(page, "Finder")).toHaveCount(0);
+  expect(has(served, "seats/finder.md")).toBe(false);
+});
+
+for (const by of ["mouse", "keyboard"] as const) {
+  test(`a Writer is added under a seat, renamed and its card closed within 60 seconds by ${by}`, async ({ page, served }) => {
+    await openChart(page, served);
+    const started = Date.now();
+    if (by === "mouse") {
+      await menu(page, "Lead", "Add seat…");
+      const popover = page.getByRole("dialog", { name: "Add a seat under Lead" });
+      await popover.getByRole("textbox", { name: "Name" }).fill("Wren");
+      await popover.getByRole("radio", { name: "Writer" }).click();
+      await popover.getByRole("button", { name: "Create" }).click();
+      await card(page, "Wren").dblclick();
+    } else {
+      await card(page, "Lead").focus();
+      await page.keyboard.press("n");
+      await expect(page.getByRole("textbox", { name: "Name" })).toBeFocused();
+      await page.keyboard.type("Wren");
+      for (let i = 0; i < 3; i += 1) await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("Enter");
+      await expect(card(page, "Wren")).toBeFocused();
+      await page.keyboard.press("Enter");
+    }
+    const sheet = page.getByRole("dialog", { name: "Wren seat sheet" });
+    // The sheet keeps Name under More (story 5.3).
+    if (by === "mouse") await sheet.getByRole("button", { name: "More" }).click();
+    else {
+      await sheet.getByRole("button", { name: "More" }).focus();
+      await page.keyboard.press("Enter");
+    }
+    await sheet.getByRole("textbox", { name: "Name" }).fill("Wren B");
+    await page.keyboard.press("Tab");
+    await expect.poll(() => text(served, "seats/wren.md")).toContain("name: Wren B");
+    if (by === "mouse") await page.getByRole("button", { name: "Close" }).click();
+    else await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(Date.now() - started).toBeLessThan(60_000);
+    expect(text(served, "seats/wren.md")).toContain("role: Writer");
+  });
+}
+
+test("a drag and ⌥↓ write the same change, and ⌘Z undoes each", async ({ page, served }) => {
+  await openChart(page, served);
+  const before = text(served, "seats/scout.md");
+  await card(page, "Scout").dragTo(card(page, "Reader"));
+  await expect.poll(() => text(served, "seats/scout.md")).toContain("reports_to: reader");
+  const dragged = text(served, "seats/scout.md");
+  await undo(page);
+  expect(text(served, "seats/scout.md")).toBe(before);
+
+  await card(page, "Scout").focus();
+  await page.keyboard.press("Alt+ArrowDown");
+  await expect.poll(() => text(served, "seats/scout.md")).toBe(dragged);
+  await expect(card(page, "Scout")).toBeFocused();
+  await page.keyboard.press("Alt+ArrowUp");
+  await expect.poll(() => text(served, "seats/scout.md")).toBe(before);
+});
+
+test("Move to… another team, and Duplicate, wait for the confirmation", async ({ page, served }) => {
+  await openChart(page, served);
+  const before = text(served, "seats/clerk.md");
+  await card(page, "Clerk").click({ button: "right", position: { x: 60, y: 12 } });
+  await expect(page.getByRole("menu", { name: "Clerk" })).toBeVisible();
+  expect((await (await axeFor(page)).analyze()).violations).toEqual([]);
+  await page.getByRole("menu", { name: "Clerk" }).getByRole("menuitem", { name: "Move to…" }).click();
+  const move = page.getByRole("dialog", { name: "Move Clerk to…" });
+  await expect(move).toBeVisible();
+  expect((await (await axeFor(page)).analyze()).violations).toEqual([]);
+  await move.getByRole("button", { name: "The side" }).click();
+  await expect(confirm(page)).toContainText("The side");
+  await page.keyboard.press("Enter");
+  await expect(confirm(page)).toBeHidden();
+  expect(text(served, "seats/clerk.md"), "Return keeps current access").toBe(before);
+
+  await menu(page, "Clerk", "Move to…");
+  await page.getByRole("dialog", { name: "Move Clerk to…" }).getByRole("button", { name: "The side" }).click();
+  await confirm(page).getByRole("button", { name: "Move Clerk" }).click();
+  await expect.poll(() => text(served, "seats/clerk.md")).toContain("team: side");
+
+  await menu(page, "Scout", "Duplicate…");
+  await confirm(page).getByRole("button", { name: "Duplicate Scout" }).click();
+  await expect(card(page, "Scout copy")).toBeFocused();
+  expect(text(served, "seats/scout-copy.md")).toBe(text(served, "seats/scout.md").replace("name: Scout", "name: Scout copy"));
+});
+
+test("removing asks first, names each use of a used seat, and ⌘Z brings a removed one back confirmed", async ({ page, served }) => {
+  await openChart(page, served);
+  await menu(page, "Scout", "Remove…");
+  const used = page.getByRole("dialog", { name: "Remove Scout?" });
+  await expect(used).toContainText("Weekly, step gather");
+  await expect(used.getByRole("button", { name: "Remove Scout" })).toHaveCount(0);
+  await used.getByRole("button", { name: "Keep Scout" }).click();
+  expect(has(served, "seats/scout.md")).toBe(true);
+
+  // Reader may read web pages, so putting it back gives that again.
+  const before = text(served, "seats/reader.md");
+  await menu(page, "Reader", "Remove…");
+  const asked = page.getByRole("dialog", { name: "Remove Reader?" });
+  await expect(asked.getByRole("button", { name: "Keep Reader" })).toBeFocused();
+  expect((await (await axeFor(page)).analyze()).violations).toEqual([]);
+  expect(has(served, "seats/reader.md")).toBe(true);
+  await asked.getByRole("button", { name: "Remove Reader" }).click();
+  await expect(card(page, "Reader")).toHaveCount(0);
+  expect(has(served, "seats/reader.md")).toBe(false);
+
+  await page.keyboard.press(`${MOD}+z`);
+  const review = page.getByRole("dialog", { name: /^Review \d+ changes?$/ });
+  await expect(review).toBeVisible();
+  expect(has(served, "seats/reader.md")).toBe(false);
+  await review.getByRole("button", { name: "Undo it" }).click();
+  await expect(card(page, "Reader")).toBeVisible();
+  expect(text(served, "seats/reader.md")).toBe(before);
+});
+
+test("a team is added, takes its first seat by + Add seat, and is refused removal until it is empty", async ({ page, served }) => {
+  await openChart(page, served);
+  const before = text(served, "company.yaml");
+  await page.getByRole("button", { name: "Add team" }).click();
+  await page.getByRole("dialog", { name: "Add a team" }).getByRole("textbox", { name: "Name" }).fill("The annex");
+  await page.keyboard.press("Enter");
+  await expect(card(page, "The annex")).toBeFocused();
+  await page.getByTestId("add-seat-the-annex").click();
+  await page.getByRole("dialog", { name: "Add a seat to The annex" }).getByRole("textbox", { name: "Name" }).fill("First");
+  await page.keyboard.press("Enter");
+  await expect(card(page, "First")).toBeFocused();
+  expect(text(served, "seats/first.md")).toContain("team: the-annex");
+
+  await menu(page, "The annex", "Remove team");
+  await expect(page.getByRole("status").filter({ hasText: "The annex has 1 seat; move or remove it first." })).toBeVisible();
+  await menu(page, "First", "Remove…");
+  await page.getByRole("button", { name: "Remove First" }).click();
+  await expect(card(page, "First")).toHaveCount(0);
+  await menu(page, "The annex", "Remove team");
+  await expect(card(page, "The annex")).toHaveCount(0);
+  expect(text(served, "company.yaml")).toBe(before);
+});

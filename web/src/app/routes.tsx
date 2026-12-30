@@ -79,7 +79,9 @@ export const ROUTES: AppRoute[] = [
   {
     path: "/",
     label: "Org",
-    render: ({ org, api, bus, openSheet }) => <OrgRoute org={org} api={api} bus={bus} onOpen={openSheet} />,
+    render: ({ org, api, bus, edits, openSheet, navigate }) => (
+      <OrgRoute org={org} api={api} bus={bus} edits={edits} onOpen={openSheet} onAccounts={() => navigate("/models")} />
+    ),
   },
   // Epic org-seats-ui story 7: the Workflows list, with Run now and its estimate.
   {

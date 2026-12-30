@@ -7,7 +7,7 @@
 // is drawn in the untrusted well and only as text. Each run started from the
 // app's own window stands among them (epic org-seats-ui story 7).
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { Answer, Api } from "../api/client";
+import type { Api } from "../api/client";
 import type { AppStartDto } from "../api/generated/AppStartDto";
 import type { HistoryDto } from "../api/generated/HistoryDto";
 import type { HistoryEntryDto } from "../api/generated/HistoryEntryDto";
@@ -71,7 +71,7 @@ function StartItem({ start }: { start: AppStartDto }) {
 
 interface EntryItemProps {
   entry: HistoryEntryDto;
-  act(path: string, body: unknown, verb: string): Promise<void>;
+  act(path: string, body: object, verb: string): Promise<void>;
 }
 
 function EntryItem({ entry, act }: EntryItemProps) {
@@ -131,18 +131,17 @@ export function HistoryPage({ api, edits }: { api: Api; edits: EditsStore }) {
     };
   }, [api, snap.revision]);
 
-  const act = async (path: string, body: unknown, verb: string): Promise<void> => {
+  const act = async (path: string, body: object, verb: string): Promise<void> => {
     if (busy.current) return;
     busy.current = true;
     setRefusal(null);
     setNote(null);
-    const answer: Answer<UndoneDto> = await api.post<UndoneDto>(path, body);
+    // Story 5.10: an undo that gives access back waits for the confirmation.
+    const out = await edits.run<UndoneDto>(path, body, "Undo it");
     busy.current = false;
-    if (!answer.ok) {
-      setRefusal(words(answer.error));
-      return;
-    }
-    setNote(`${verb} ${answer.data.label}.`);
+    if (out.kind === "refused") setRefusal(out.words);
+    if (out.kind !== "done") return;
+    setNote(`${verb} ${out.data.label}.`);
     edits.bump();
   };
 

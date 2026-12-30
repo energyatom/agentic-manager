@@ -46,7 +46,7 @@ pub struct Patch {
     /// An Account rename migration's `old` → `new` ids (AD-15 *Migrate*):
     /// a reference renamed by it is the same reference.
     pub(crate) renames: BTreeMap<String, String>,
-    /// The seat created by `ConfigWriter::create_from_role_template` from a
+    /// The seat created by `ConfigWriter::create_seat` from a
     /// role template shipped in the binary: its capabilities and their
     /// tools are the template's own, so not widening (AD-15).
     pub(crate) shipped_seat: Option<String>,

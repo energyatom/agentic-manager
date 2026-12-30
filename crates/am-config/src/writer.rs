@@ -24,9 +24,10 @@
 //! whose file holds its new bytes is completed, any other is dropped; stale
 //! temp files are removed when a writer opens. One edit runs at a time. The
 //! writer remembers the (file, sha256) of its own writes for the watcher.
-//! It never deletes or renames a config file (the one removal is a
-//! migration's, below), and it makes a new one only through a
-//! [`ConfigCreate`].
+//! It never renames a config file; it deletes one only in a migration
+//! (below) and, for a person, a seat's file (story 5.10, `writer/seats.rs`);
+//! and it makes a new one only through a [`ConfigCreate`], a [`NewSeat`] or
+//! the Undo of a seat's removal.
 //!
 //! [`ConfigWriter::create`] (a [`ConfigCreate`], story 2.1, AD-16) writes a
 //! new config file through the same intent and commit, under
@@ -36,7 +37,7 @@
 //! create and stays as it is), removed, and the folder is fsynced. Missing
 //! parent folders inside the project are created. A volume that refuses
 //! hard links refuses the create in words, and Undo of a create is refused
-//! in words, because the writer never deletes a file. A write may carry
+//! in words but for a seat's (story 5.10). A write may carry
 //! [`AuditNote`]s ([`ConfigWriter::apply_with_audit`], `ConfigCreate.audit`):
 //! the History port writes them with the commit (AD-15, AD-25).
 //!
@@ -51,7 +52,7 @@
 //! Story 2.13 (AD-15 *Migrate*, AD-16): [`ConfigWriter::apply_migration`]
 //! applies a [`ConfigMigration`]: its Account renames (one `migration`
 //! entry per file) and then the removal of the old `models/accounts.yaml`,
-//! the one file the writer ever removes, as a `removal` entry whose intent
+//! as a `removal` entry whose intent
 //! is committed before the unlink (reconcile treats an absent file as
 //! written). [`ConfigWriter::restore_legacy_accounts`] puts that file back
 //! byte for byte from a backup (the card's *Put the old file back…*), as a
@@ -80,6 +81,7 @@ use crate::widening::Patch;
 
 mod guard;
 mod identity;
+mod seats;
 use crate::canon::{self, FileKind};
 use crate::department::ImportWrite;
 use crate::finding::Report;
@@ -92,6 +94,7 @@ use crate::{
 pub(crate) use guard::classify_project;
 pub(crate) use guard::note as widened_note;
 pub use identity::ConfigIdentityDecision;
+pub use seats::{NewSeat, NewSeatModel};
 
 /// One change to a file's tree. A path names mapping keys, and list items by
 /// their number from 0 (`["teams", "1", "name"]`).
@@ -392,6 +395,9 @@ pub struct ReconcileReport {
     pub completed: Vec<HistoryEntry>,
     /// Ids of intents whose file was never written.
     pub dropped: Vec<String>,
+    /// Files a stopped removal left aside that could not be put back when
+    /// the writer was opened: where each is and what to do, in words.
+    pub left_aside: Vec<String>,
 }
 
 /// Widenings, one sentence per line.
@@ -449,6 +455,75 @@ fn secret_lines_of(kind: Option<FileKind>, file: &str, bytes: &[u8]) -> Vec<u32>
 const OWN_WRITES: usize = 1024;
 const TMP_SUFFIX: &str = ".am-tmp";
 
+/// A file a removal holds while it compares it: `.<name>.am-removing`.
+const ASIDE_SUFFIX: &str = ".am-removing";
+
+/// Deletes the file at `path` (`file` in the project) only while it holds
+/// `before`: it is taken from its name first, so nothing saved there since
+/// the last read is lost. Bytes that differ go back under the name.
+fn take_away(
+    path: &Path,
+    file: &str,
+    before: &[u8],
+    gap: Option<&PutBackHook>,
+) -> Result<(), WriteError> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let aside = path.with_file_name(format!(".{name}{ASIDE_SUFFIX}"));
+    if std::fs::symlink_metadata(&aside).is_ok() {
+        return Err(WriteError::Io {
+            context: format!(
+                "cannot remove {file}: an earlier removal left {} beside it; move that file away first",
+                aside.display()
+            ),
+            source: std::io::ErrorKind::AlreadyExists.into(),
+        });
+    }
+    std::fs::rename(path, &aside).map_err(io(format!("cannot remove {file}")))?;
+    let same = std::fs::symlink_metadata(&aside).is_ok_and(|m| m.is_file())
+        && std::fs::read(&aside).is_ok_and(|now| now == before);
+    if same {
+        return std::fs::remove_file(&aside).map_err(|e| {
+            let context = match bring_back(&aside, path, gap) {
+                Ok(()) => format!("cannot remove {file}"),
+                Err(_) => format!("cannot remove {file}; {}", kept_aside(&aside, file)),
+            };
+            io(context)(e)
+        });
+    }
+    bring_back(&aside, path, gap).map_err(io(format!(
+        "{file} changed while it was removed, so it was not deleted; {}",
+        kept_aside(&aside, file)
+    )))?;
+    Err(WriteError::ChangedOnDisk {
+        files: vec![file.to_string()],
+    })
+}
+
+/// Gives the file at `aside` its name `path` back, never replacing a file:
+/// by a hard link alone. When the name is taken, or the volume has no hard
+/// links, nothing is written and the file stays aside; the caller says so
+/// ([`kept_aside`]). `gap` is set by tests only: it runs in place of the
+/// link, which then fails as on such a volume.
+fn bring_back(aside: &Path, path: &Path, gap: Option<&PutBackHook>) -> std::io::Result<()> {
+    if let Some(gap) = gap {
+        gap();
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    std::fs::hard_link(aside, path)?;
+    std::fs::remove_file(aside)
+}
+
+/// Where a file that did not go back to `file` is, and what to do with it.
+fn kept_aside(aside: &Path, file: &str) -> String {
+    format!(
+        "it is kept as {}: move it back to {file} unless a newer file stands there, or delete it",
+        aside.display()
+    )
+}
+
+/// The test-only hook of [`bring_back`].
+type PutBackHook = dyn Fn() + Send + Sync;
+
 /// The argument of an [`AuditNote`] whose value says in words what the
 /// change did beyond the file (story 4.52: what became of a removed
 /// Account's key). The words also open the text of its History entry's diff.
@@ -468,6 +543,8 @@ pub struct ConfigWriter {
     /// The writer of the user Accounts file: `root` is the app data dir and
     /// `accounts.yaml` the one file it writes (AD-17).
     user: bool,
+    /// What [`ConfigWriter::open`] could not put back, in words.
+    left_aside: Vec<String>,
     history: Arc<dyn ConfigHistory>,
     /// Runs each intent, write and commit sequence alone.
     serial: Mutex<()>,
@@ -483,6 +560,10 @@ pub struct ConfigWriter {
     fail: Mutex<Option<FailPoint>>,
     #[cfg(feature = "test-support")]
     after_classify: Mutex<Option<ClassifyHook>>,
+    #[cfg(feature = "test-support")]
+    before_removal: Mutex<Option<ClassifyHook>>,
+    #[cfg(feature = "test-support")]
+    before_put_back: Mutex<Option<ClassifyHook>>,
 }
 
 /// How a write's intent is opened.
@@ -512,6 +593,7 @@ impl ConfigWriter {
                 reason: "there is no project folder here".into(),
             });
         }
+        let mut left_aside = Vec::new();
         for dir in config_dirs(root) {
             let Ok(read) = std::fs::read_dir(&dir) else {
                 continue;
@@ -524,11 +606,29 @@ impl ConfigWriter {
                     std::fs::remove_file(e.path())
                         .map_err(io(format!("cannot remove {}", e.path().display())))?;
                 }
+                // A removal stopped while it held the file: the file goes
+                // back, or stays aside and is named by the next reconcile.
+                if let Some(file) = name
+                    .strip_prefix('.')
+                    .and_then(|n| n.strip_suffix(ASIDE_SUFFIX))
+                    .filter(|_| removable)
+                {
+                    let path = dir.join(file);
+                    if let Err(why) = bring_back(&e.path(), &path, None) {
+                        let file = path.strip_prefix(root).unwrap_or(&path);
+                        let file = file.display().to_string();
+                        left_aside.push(format!(
+                            "a stopped removal of {file} could not put the file back ({why}); {}",
+                            kept_aside(&e.path(), &file)
+                        ));
+                    }
+                }
             }
         }
         Ok(ConfigWriter {
             root: root.to_path_buf(),
             user: false,
+            left_aside,
             history,
             serial: Mutex::new(()),
             own: Mutex::new(VecDeque::new()),
@@ -538,6 +638,10 @@ impl ConfigWriter {
             fail: Mutex::new(None),
             #[cfg(feature = "test-support")]
             after_classify: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            before_removal: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            before_put_back: Mutex::new(None),
         })
     }
 
@@ -566,6 +670,7 @@ impl ConfigWriter {
         Ok(ConfigWriter {
             root: app_data.to_path_buf(),
             user: true,
+            left_aside: Vec::new(),
             history,
             serial: Mutex::new(()),
             own: Mutex::new(VecDeque::new()),
@@ -575,6 +680,10 @@ impl ConfigWriter {
             fail: Mutex::new(None),
             #[cfg(feature = "test-support")]
             after_classify: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            before_removal: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            before_put_back: Mutex::new(None),
         })
     }
 
@@ -645,6 +754,24 @@ impl ConfigWriter {
     #[cfg(feature = "test-support")]
     pub fn after_classify(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         if let Ok(mut h) = self.after_classify.lock() {
+            *h = hook;
+        }
+    }
+
+    /// Runs `hook` after a removal's last check of its file, right before
+    /// the file is taken from its name (tests only; story 5.10).
+    #[cfg(feature = "test-support")]
+    pub fn before_removal(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut h) = self.before_removal.lock() {
+            *h = hook;
+        }
+    }
+
+    /// Runs `hook` where a changed file would be put back, and refuses the
+    /// hard link as a volume without them does (tests only; story 5.10).
+    #[cfg(feature = "test-support")]
+    pub fn before_put_back(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut h) = self.before_put_back.lock() {
             *h = hook;
         }
     }
@@ -909,8 +1036,8 @@ impl ConfigWriter {
     ) -> Result<HistoryEntry, WriteError> {
         Self::refuse_agent(&actor)?;
         let _one = self.serial()?;
-        let file = create.file;
-        let kind = self.plain_config_path(&file)?;
+        let file = create.file.clone();
+        self.plain_config_path(&file)?;
         // An intent of this file left pending is settled first, as at the
         // next start: a create interrupted after placing is then an entry,
         // and this create finds its file.
@@ -919,6 +1046,22 @@ impl ConfigWriter {
                 self.settle(p)?;
             }
         }
+        let (mut change, found, tracked) = self.checked_create(create, patch)?;
+        self.classified();
+        change.audit.extend(self.consented(found, consent)?);
+        self.place_step(actor, &file, change, tracked)
+    }
+
+    /// Every check of `create` but the consent, writing nothing: the change
+    /// it makes, what that widens and the hash of the tracked files it was
+    /// judged against.
+    fn checked_create(
+        &self,
+        create: ConfigCreate,
+        patch: &Patch,
+    ) -> Result<(Change, Vec<Widening>, Option<String>), WriteError> {
+        let file = create.file;
+        let kind = self.plain_config_path(&file)?;
         self.resolve_absent(&file)?;
         // No key may reach a config file, an intent or a diff.
         let secret = |bytes: &[u8]| {
@@ -967,28 +1110,39 @@ impl ConfigWriter {
         }
         let tracked = self.tracked_hash_of(&now);
         let found = self.classify_files(&file, now, with, patch)?;
-        self.classified();
-        let mut audit = create.audit;
-        audit.extend(self.consented(found, consent)?);
-        self.place_step(actor, &file, after, audit, tracked)
+        let change = Change {
+            kind: HistoryKind::Create,
+            ref_entry: None,
+            before: Vec::new(),
+            after,
+            audit: create.audit,
+        };
+        Ok((change, found, tracked))
     }
 
-    /// A create's intent, placement and commit, its checks done: the
+    /// The intent, placement and commit of a file that is not there (a
+    /// create, or the Undo of a seat's removal), its checks done: the
     /// intent first, then the hard link (never replacing a file), then
     /// History.
     fn place_step(
         &self,
         actor: Actor,
         file: &str,
-        after: Vec<u8>,
-        audit: Vec<AuditNote>,
+        change: Change,
         tracked: Option<String>,
     ) -> Result<HistoryEntry, WriteError> {
+        let Change {
+            kind,
+            ref_entry,
+            before: _,
+            after,
+            audit,
+        } = change;
         let after_sha256 = sha256_hex(&after);
         let intent = NewIntent {
             file: file.to_string(),
-            kind: HistoryKind::Create,
-            ref_entry: None,
+            kind,
+            ref_entry,
             before_sha256: sha256_hex(b""),
             after_sha256: after_sha256.clone(),
             diff: linediff::unified(file, b"", &after),
@@ -1120,7 +1274,18 @@ impl ConfigWriter {
             state.insert(w.path.clone(), w.after.clone());
             let audit = std::mem::take(&mut notes);
             let done = match &w.before {
-                None => self.place_step(by.clone(), &w.path, w.after.clone(), audit, tracked),
+                None => self.place_step(
+                    by.clone(),
+                    &w.path,
+                    Change {
+                        kind: HistoryKind::Create,
+                        ref_entry: None,
+                        before: Vec::new(),
+                        after: w.after.clone(),
+                        audit,
+                    },
+                    tracked,
+                ),
                 Some(before) => self.write_step(
                     by.clone(),
                     &w.path,
@@ -1409,7 +1574,9 @@ impl ConfigWriter {
     }
 
     /// Writes entry `id`'s before-bytes back, as a new `undo` entry. Refused
-    /// when the file no longer holds that entry's after-bytes.
+    /// when the file no longer holds that entry's after-bytes. The Undo of a
+    /// seat's create deletes its file, and of its removal puts it back, for
+    /// a person only (story 5.10).
     pub fn undo(&self, actor: Actor, id: &str) -> Result<HistoryEntry, WriteError> {
         self.undo_with(actor, id, None)
     }
@@ -1425,6 +1592,28 @@ impl ConfigWriter {
         Self::refuse_agent(&actor)?;
         let _one = self.serial()?;
         let entry = self.entry(id)?;
+        let file = entry.file.clone();
+        if self.is_seat_step(&entry) {
+            return self.seat_step(actor, &file, || self.undo_change(entry), consent);
+        }
+        let change = self.undo_change(entry)?;
+        self.step_with(actor, &file, change, consent)
+    }
+
+    /// The change the Undo of `entry` makes, or why it makes none. An empty
+    /// side means no file, and only a seat's step has one.
+    fn undo_change(&self, entry: HistoryEntry) -> Result<Change, WriteError> {
+        let undo = |entry: HistoryEntry, before: Vec<u8>| Change {
+            kind: HistoryKind::Undo,
+            ref_entry: Some(entry.id),
+            before,
+            after: entry.before,
+            audit: Vec::new(),
+        };
+        if self.is_seat_step(&entry) && entry.after.is_empty() {
+            self.resolve_absent(&entry.file)?;
+            return Ok(undo(entry, Vec::new()));
+        }
         refuse_removal(&entry, "undo")?;
         refuse_absent(&entry, true)?;
         // Story 4.48 (AD-15 *Key replacement*): a confirmation that changed
@@ -1437,9 +1626,9 @@ impl ConfigWriter {
                 entry.file, entry.id
             )));
         }
-        if entry.kind == HistoryKind::Create {
+        if entry.kind == HistoryKind::Create && !self.is_seat_step(&entry) {
             return Err(WriteError::BadEdit(format!(
-                "{}: entry {} created the file, and to undo it would delete the file; the app never deletes a config file, so delete it by hand (and remove what names it first)",
+                "{}: entry {} created the file, and to undo it would delete the file; the app never deletes a config file but a seat's, so delete it by hand (and remove what names it first)",
                 entry.file, entry.id
             )));
         }
@@ -1453,18 +1642,7 @@ impl ConfigWriter {
         }
         refuse_lone_update(&entry.file, &current, &entry.before)?;
         self.refuse_account_move(&entry, &current, &entry.before, "undo")?;
-        self.step_with(
-            actor,
-            &entry.file,
-            Change {
-                kind: HistoryKind::Undo,
-                ref_entry: Some(entry.id.clone()),
-                before: current,
-                after: entry.before,
-                audit: Vec::new(),
-            },
-            consent,
-        )
+        Ok(undo(entry, current))
     }
 
     /// Writes entry `id`'s after-bytes back, as a new `restore` entry.
@@ -2044,7 +2222,14 @@ impl ConfigWriter {
         }
         if let Some((file, before)) = removal {
             let tracked = self.tracked_hash_of(&state);
-            match self.remove_step(actor, &file, before, tracked) {
+            let change = Change {
+                kind: HistoryKind::Removal,
+                ref_entry: None,
+                before,
+                after: Vec::new(),
+                audit: Vec::new(),
+            };
+            match self.remove_step(actor, &file, change, tracked) {
                 Ok(entry) => entries.push(entry),
                 Err(e) => {
                     let written = !self.root.join(&file).exists();
@@ -2058,25 +2243,34 @@ impl ConfigWriter {
     /// A removal's intent, unlink and commit (story 2.13): the intent is
     /// committed first; the file is read once more, and a change since
     /// refuses with nothing removed; a crash after the unlink leaves the
-    /// intent, which reconcile completes (the file is absent).
+    /// intent, which reconcile completes (the file is absent). The file is
+    /// compared a last time under a name of its own (story 5.10), so what
+    /// another program saved up to then is put back, not deleted.
     fn remove_step(
         &self,
         actor: Actor,
         file: &str,
-        before: Vec<u8>,
+        change: Change,
         tracked: Option<String>,
     ) -> Result<HistoryEntry, WriteError> {
+        let Change {
+            kind,
+            ref_entry,
+            before,
+            after: _,
+            audit,
+        } = change;
         let empty = sha256_hex(b"");
         let intent = NewIntent {
             file: file.to_string(),
-            kind: HistoryKind::Removal,
-            ref_entry: None,
+            kind,
+            ref_entry,
             before_sha256: sha256_hex(&before),
             after_sha256: empty.clone(),
             diff: linediff::unified(file, &before, b""),
             before: before.clone(),
             after: Vec::new(),
-            audit: Vec::new(),
+            audit,
             tracked_before_sha256: tracked,
         };
         for p in self.history.pending_intents()? {
@@ -2114,12 +2308,20 @@ impl ConfigWriter {
             let _ = self.history.drop_intent(actor, id);
             return Err(e);
         }
-        if let Err(e) = std::fs::remove_file(&path) {
+        #[cfg(feature = "test-support")]
+        {
+            let hook = self.before_removal.lock().ok().and_then(|h| h.clone());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        #[cfg(feature = "test-support")]
+        let gap = self.before_put_back.lock().ok().and_then(|h| h.clone());
+        #[cfg(not(feature = "test-support"))]
+        let gap: Option<Arc<PutBackHook>> = None;
+        if let Err(e) = take_away(&path, file, &before, gap.as_deref()) {
             let _ = self.history.drop_intent(actor, id);
-            return Err(WriteError::Io {
-                context: format!("cannot remove {file}"),
-                source: e,
-            });
+            return Err(e);
         }
         let dir = path.parent().unwrap_or(&self.root).to_path_buf();
         std::fs::File::open(&dir)
@@ -2224,6 +2426,7 @@ impl ConfigWriter {
         let mut report = ReconcileReport {
             completed: Vec::new(),
             dropped: Vec::new(),
+            left_aside: self.left_aside.clone(),
         };
         for p in self.history.pending_intents()? {
             let id = p.id.clone();
@@ -2252,7 +2455,7 @@ impl ConfigWriter {
     ) -> Result<Option<HistoryEntry>, WriteError> {
         let path = self.root.join(&p.intent.file);
         let holds_new = self.kind_of(&p.intent.file).is_some()
-            && if p.intent.kind == HistoryKind::Removal {
+            && if deletes(p.intent.kind, &p.intent.after) {
                 // A removal is written once the file is gone (story 2.13).
                 matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
             } else {
@@ -3393,13 +3596,25 @@ fn insert_after_schema_version(text: &str, line: &str) -> Option<String> {
 /// way back is Put the old file back… on the Account card, which re-creates
 /// the file byte for byte from its backup.
 fn refuse_removal(entry: &HistoryEntry, action: &str) -> Result<(), WriteError> {
-    if entry.kind != HistoryKind::Removal {
+    if !deletes(entry.kind, &entry.after) {
         return Ok(());
+    }
+    if canon::kind_of(&entry.file) == Some(FileKind::Seat) {
+        return Err(WriteError::BadEdit(format!(
+            "{}: entry {} deleted the file, so there is nothing of it to {action}; undo that entry to bring the file back",
+            entry.file, entry.id
+        )));
     }
     Err(WriteError::BadEdit(format!(
         "{}: entry {} removed the file when its Accounts moved to this Mac, so an {action} of it is refused; use Put the old file back… on the Account card in Models & Costs, which re-creates it from its backup",
         entry.file, entry.id
     )))
+}
+
+/// Whether a write of `kind` leaving `after` is written once its file is
+/// gone: a removal, or the Undo of a seat's create (story 5.10).
+fn deletes(kind: HistoryKind, after: &[u8]) -> bool {
+    kind == HistoryKind::Removal || (kind == HistoryKind::Undo && after.is_empty())
 }
 
 /// Refuses an Undo or Restore of an outside edit that would create or

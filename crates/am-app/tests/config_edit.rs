@@ -558,6 +558,34 @@ fn a_restore_over_an_outside_change_is_refused_as_changed() {
     );
 }
 
+/// Story 5.10: an Undo that would delete dropped files again asks for no
+/// confirmation, because only a Reload with the Source's id typed takes that
+/// in: it is refused, and says so.
+#[test]
+fn an_undo_that_would_delete_dropped_files_leads_to_reload() {
+    let r = rig("drop-folder");
+    let file = "sources/kept.yaml";
+    let deletes = read(&r.root, file).replace("cleanup: keep", "cleanup: delete");
+    std::fs::write(r.root.join(file), deletes).unwrap();
+    let kept = writer_of(&r)
+        .apply(
+            owner(),
+            am_config::ConfigEdit {
+                file: file.into(),
+                ops: vec![am_config::EditOp::Set {
+                    path: vec!["cleanup".into()],
+                    value: "keep".into(),
+                }],
+                body: None,
+            },
+        )
+        .unwrap();
+    let e = r.ed.plan_undo(Some(&kept.id), false).unwrap_err();
+    assert_eq!(e.kind, EditRefusalKind::Refused, "{}", e.words);
+    assert!(e.words.contains("Reload"), "{}", e.words);
+    assert!(read(&r.root, file).contains("cleanup: keep"));
+}
+
 #[test]
 fn an_undo_or_restore_that_would_widen_is_refused_and_writes_nothing() {
     let r = rig("valid");

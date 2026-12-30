@@ -1480,13 +1480,51 @@ pub struct GuidanceValueDto {
 
 /// Story 5.3: `POST /api/v1/config/undo`'s body: `{}` undoes the last edit
 /// of this run of the app; `{entryId}` undoes that History entry (the
-/// latest of its file).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+/// latest of its file). Story 5.10: the second call of one that widens
+/// carries the confirm token, which `Debug` never shows.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct UndoBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub confirm_token: Option<String>,
+}
+
+impl std::fmt::Debug for UndoBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UndoBody")
+            .field("entry_id", &self.entry_id)
+            .field(
+                "confirm_token",
+                &self.confirm_token.as_ref().map(|_| "<token>"),
+            )
+            .finish()
+    }
+}
+
+/// Story 5.10: `POST /api/v1/config/redo`'s body: `{}`, or the confirm
+/// token of a redo that widens. `Debug` never shows it.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct RedoBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub confirm_token: Option<String>,
+}
+
+impl std::fmt::Debug for RedoBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedoBody")
+            .field(
+                "confirm_token",
+                &self.confirm_token.as_ref().map(|_| "<token>"),
+            )
+            .finish()
+    }
 }
 
 /// Story 5.3: `POST /api/v1/config/restore`'s body.
@@ -2089,6 +2127,115 @@ impl std::fmt::Debug for SetAccessBody {
             )
             .finish()
     }
+}
+
+/// Story 5.10: one change of the org chart, one config edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[ts(export)]
+pub enum OrgChangeDto {
+    /// A seat from the role template `role`. No `model`: the company's
+    /// default, or the role's own when there is none.
+    CreateSeat {
+        name: String,
+        role: String,
+        team: String,
+        reports_to: Option<String>,
+        model: Option<ModelRefDto>,
+    },
+    /// A second seat with this one's file, under another name.
+    DuplicateSeat { seat: String },
+    /// `under`: reports to that seat, on its team. `team`: on that team,
+    /// reporting to no seat.
+    MoveSeat {
+        seat: String,
+        under: Option<String>,
+        team: Option<String>,
+    },
+    /// Deletes the seat's file while it still has the hash it was read at.
+    RemoveSeat { seat: String, before_sha256: String },
+    AddTeam {
+        name: String,
+        parent: Option<String>,
+    },
+    /// Only an empty team.
+    RemoveTeam { team: String },
+}
+
+/// Story 5.10: `POST /api/v1/org/change`'s body: the change and, only on the
+/// second call of one that is confirmed, its token. `Debug` never shows the
+/// token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct OrgChangeBody {
+    pub change: OrgChangeDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub confirm_token: Option<String>,
+}
+
+impl std::fmt::Debug for OrgChangeBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OrgChangeBody")
+            .field("change", &self.change)
+            .field(
+                "confirm_token",
+                &self.confirm_token.as_ref().map(|_| "<token>"),
+            )
+            .finish()
+    }
+}
+
+/// Story 5.10: an org change's answer. `node` is the chart node it made
+/// (`seat:<id>`, `team:<id>`), if any.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OrgChangedDto {
+    pub edited: EditedDto,
+    pub node: Option<String>,
+}
+
+/// Story 5.10: one role template as the add-seat popover lists it: what it
+/// brings, in words, and the model a new seat of it runs on (`modelFrom`
+/// says whose choice that is). A Human seat has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RoleDto {
+    pub id: String,
+    pub name: String,
+    pub human: bool,
+    pub capabilities: Vec<String>,
+    pub model: Option<String>,
+    pub model_from: Option<String>,
+}
+
+/// Story 5.10: `GET /api/v1/roles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RolesDto {
+    pub roles: Vec<RoleDto>,
+}
+
+/// Story 5.10: `GET /api/v1/seats/{id}/removal`: what still uses the seat
+/// (nothing is removed while anything does) and its file's hash, which the
+/// removal carries back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SeatRemovalDto {
+    pub seat: String,
+    pub name: String,
+    pub uses: Vec<String>,
+    pub before_sha256: String,
 }
 
 /// Story 5.9: `GET /api/v1/seats/{id}/access`: what the seat has, what it

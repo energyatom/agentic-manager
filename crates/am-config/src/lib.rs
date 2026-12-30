@@ -130,9 +130,9 @@ pub use writer::FailPoint;
 pub use writer::create_project_from_template_with;
 pub use writer::{
     ConfigCreate, ConfigEdit, ConfigIdentityAssign, ConfigIdentityDecision, ConfigWriter, EditOp,
-    LocalAccounts, NotPutBack, NotPutBackWhy, ReconcileReport, SAID, WriteError, canonical_bytes,
-    config_files, create_project_from_template, seed_project_id, set_every_seat_model,
-    set_seat_models, sha256_hex,
+    LocalAccounts, NewSeat, NewSeatModel, NotPutBack, NotPutBackWhy, ReconcileReport, SAID,
+    WriteError, canonical_bytes, config_files, create_project_from_template, seed_project_id,
+    set_every_seat_model, set_seat_models, sha256_hex,
 };
 
 use finding::Report;

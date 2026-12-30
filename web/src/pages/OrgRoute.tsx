@@ -14,6 +14,7 @@ import { IgnoreOffer } from "../decision/IgnoreOffer";
 import { countOpen, type OpenItems, opensOf } from "../org/hats";
 import { applyEvent, applyRead, EMPTY_LIVE, endRunningBefore, type LiveState } from "../org/live";
 import { cloudSeats, useOffline } from "../org/network";
+import type { EditsStore } from "../sheet/edits";
 import { OrgPage, type OpenTarget } from "./OrgPage";
 
 /** How long after an event the budgets are read again (events come in bursts). */
@@ -39,7 +40,18 @@ function stepId(step: unknown): string | null {
   return typeof id === "string" ? id : null;
 }
 
-export function OrgRoute({ org, api, bus, onOpen }: { org: OrgDto; api: Api; bus: EventBus; onOpen(target: OpenTarget): void }) {
+export interface OrgRouteProps {
+  org: OrgDto;
+  api: Api;
+  bus: EventBus;
+  /** Story 5.10: with it, seats and teams are added, moved and removed here. */
+  edits?: EditsStore;
+  onOpen(target: OpenTarget): void;
+  /** Where Accounts are added and managed. */
+  onAccounts?(): void;
+}
+
+export function OrgRoute({ org, api, bus, edits, onOpen, onAccounts = () => {} }: OrgRouteProps) {
   const [live, setLive] = useState<LiveState>(EMPTY_LIVE);
   const [budgets, setBudgets] = useState<BudgetsDto | null>(null);
   const [items, setItems] = useState<OpenItems | null>(null);
@@ -138,7 +150,15 @@ export function OrgRoute({ org, api, bus, onOpen }: { org: OrgDto; api: Api; bus
   return (
     <>
       <IgnoreOffer api={api} />
-      <OrgPage org={org} live={live} waiting={waiting} budgets={budgets} items={items} onOpen={onOpen} />
+      <OrgPage
+        org={org}
+        live={live}
+        waiting={waiting}
+        budgets={budgets}
+        items={items}
+        editor={edits === undefined ? undefined : { api, edits, onAccounts }}
+        onOpen={onOpen}
+      />
     </>
   );
 }

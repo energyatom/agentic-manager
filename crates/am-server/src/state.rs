@@ -79,6 +79,8 @@ struct Shared {
     model_desk: Mutex<Option<Arc<dyn crate::models::ModelDesk>>>,
     /// Story 5.9: am-app's access desk, released with the writer.
     access_desk: Mutex<Option<Arc<dyn crate::seat_access::AccessDesk>>>,
+    /// Story 5.10: am-app's org desk, released with the writer.
+    org_desk: Mutex<Option<Arc<dyn crate::org_change::OrgDesk>>>,
     run_driver: Mutex<Option<Arc<dyn am_domain::RunDriver>>>,
     budget_source: Mutex<Option<Arc<dyn BudgetSource>>>,
     workflow_source: Mutex<Option<Arc<dyn WorkflowSource>>>,
@@ -133,6 +135,7 @@ pub struct AppStateBuilder {
     accounts_desk: Option<Arc<dyn crate::accounts::AccountsDesk>>,
     model_desk: Option<Arc<dyn crate::models::ModelDesk>>,
     access_desk: Option<Arc<dyn crate::seat_access::AccessDesk>>,
+    org_desk: Option<Arc<dyn crate::org_change::OrgDesk>>,
     run_driver: Option<Arc<dyn am_domain::RunDriver>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     workflow_source: Option<Arc<dyn WorkflowSource>>,
@@ -376,6 +379,14 @@ impl AppStateBuilder {
         self
     }
 
+    /// Story 5.10 (R3, AD-15): am-app's org desk, the one way the UI-class
+    /// routes of the org chart's changes read and make them. Without one,
+    /// every such route refuses.
+    pub fn org_desk(mut self, desk: Arc<dyn crate::org_change::OrgDesk>) -> Self {
+        self.org_desk = Some(desk);
+        self
+    }
+
     /// Allow another origin (the Tauri origin in desktop builds).
     pub fn allow_origin(mut self, origin: &str) -> Self {
         self.extra_origins.push(origin.to_string());
@@ -408,6 +419,7 @@ impl AppStateBuilder {
                 accounts_desk: Mutex::new(self.accounts_desk),
                 model_desk: Mutex::new(self.model_desk),
                 access_desk: Mutex::new(self.access_desk),
+                org_desk: Mutex::new(self.org_desk),
                 run_driver: Mutex::new(self.run_driver),
                 budget_source: Mutex::new(self.budget_source),
                 workflow_source: Mutex::new(self.workflow_source),
@@ -452,6 +464,7 @@ impl AppState {
             accounts_desk: None,
             model_desk: None,
             access_desk: None,
+            org_desk: None,
             run_driver: None,
             budget_source: None,
             workflow_source: None,
@@ -571,6 +584,7 @@ impl AppState {
         install(&s.accounts_desk, parts.accounts_desk);
         install(&s.model_desk, parts.model_desk);
         install(&s.access_desk, parts.access_desk);
+        install(&s.org_desk, parts.org_desk);
         install(&s.run_driver, parts.run_driver);
         install(&s.budget_source, parts.budget_source);
         install(&s.workflow_source, parts.workflow_source);
@@ -702,6 +716,15 @@ impl AppState {
             .clone()
     }
 
+    /// Story 5.10: the org desk, if the server was given one.
+    pub(crate) fn org_desk(&self) -> Option<Arc<dyn crate::org_change::OrgDesk>> {
+        self.shared
+            .org_desk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Story 5.9: the access desk, if the server was given one.
     pub(crate) fn access_desk(&self) -> Option<Arc<dyn crate::seat_access::AccessDesk>> {
         self.shared
@@ -769,8 +792,9 @@ impl AppState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        // Story 5.9: and the access desk.
+        // Stories 5.9 and 5.10: and the access and org desks.
         install(&self.shared.access_desk, None);
+        install(&self.shared.org_desk, None);
         // Story 5.16: so do the opener and the drop folders' status.
         install(&self.shared.project_opener, None);
         install(&self.shared.source_status, None);

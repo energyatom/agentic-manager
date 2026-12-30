@@ -38,13 +38,13 @@ pub enum HistoryKind {
     /// entry.
     Migration,
     /// A new config file written by a `ConfigCreate` (story 2.1, AD-16):
-    /// `before` is empty and it names no earlier entry. The writer never
-    /// deletes a file, so a create has no Undo.
+    /// `before` is empty and it names no earlier entry. Only a seat's create
+    /// has an Undo, which deletes its file (story 5.10).
     Create,
-    /// The one file removal the writer makes (story 2.13, AD-15 *Migrate*,
-    /// AD-16): a project's old `models/accounts.yaml`, removed as a step of
-    /// a `ConfigMigration`. `before` is the removed bytes, `after` empty,
-    /// and it names no earlier entry.
+    /// A file removal: a project's old `models/accounts.yaml`, a step of a
+    /// `ConfigMigration` (story 2.13, AD-15 *Migrate*, AD-16), or a seat's
+    /// file, removed by a person (story 5.10). `before` is the removed
+    /// bytes, `after` empty, and it names no earlier entry.
     Removal,
 }
 
@@ -175,7 +175,8 @@ pub trait ConfigHistory: Send + Sync {
     fn begin_intent(&self, actor: Actor, intent: NewIntent) -> Result<String, HistoryError>;
     /// Deletes the intent and inserts its History entry (with the audit
     /// entry `config.edited`, `config.undone`, `config.restored`,
-    /// `config.outside_edit`, `config.migrated` or `config.created`, then
+    /// `config.outside_edit`, `config.migrated`, `config.removed` or
+    /// `config.created`, then
     /// the intent's [`AuditNote`]s) in one transaction.
     fn commit_entry(&self, actor: Actor, intent_id: String) -> Result<HistoryEntry, HistoryError>;
     /// Removes an intent whose file was never written (`config.intent_dropped`).

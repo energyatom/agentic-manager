@@ -14,7 +14,10 @@ use am_api::{
     SeatSheetDto, UndoneDto, UntrustedTextDto,
 };
 use am_domain::Actor;
-use am_server::{AppState, ConfigEditor, EditRefusal, EditRefusalKind, bind, router, serve_router};
+use am_domain::widening::WideningConsent;
+use am_server::{
+    AppState, ConfigEditor, EditRefusal, EditRefusalKind, UndoPlan, bind, router, serve_router,
+};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -164,6 +167,24 @@ impl ConfigEditor for Fake {
                 label: "Instructions".into(),
             },
         )
+    }
+    // Story 5.10: nothing here widens; `model_routes.rs` confirms one.
+    fn plan_undo(&self, entry_id: Option<&str>, _redo: bool) -> Result<UndoPlan, EditRefusal> {
+        Ok(UndoPlan {
+            entry: entry_id.unwrap_or("e1").into(),
+            diff: String::new(),
+            words: String::new(),
+            widenings: Vec::new(),
+        })
+    }
+    fn undo_confirmed(
+        &self,
+        _by: Actor,
+        _entry: &str,
+        _redo: bool,
+        _consent: &WideningConsent,
+    ) -> Result<UndoneDto, EditRefusal> {
+        unimplemented!()
     }
     fn restore(&self, by: Actor, entry_id: &str) -> Result<UndoneDto, EditRefusal> {
         self.answer(
@@ -380,7 +401,8 @@ async fn undo_redo_and_restore_name_what_they_act_on() {
         .iter()
         .map(|c| c.1.clone())
         .collect();
-    assert_eq!(asked, vec!["undo -", "undo e1", "redo", "restore e1"]);
+    // The first names no entry, so it acts on the one its plan found.
+    assert_eq!(asked, vec!["undo e1", "undo e1", "redo", "restore e1"]);
 }
 
 #[tokio::test]

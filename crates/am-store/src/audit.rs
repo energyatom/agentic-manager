@@ -685,12 +685,13 @@ pub const RECORDED_KINDS: [&str; 2] = ["account_removed", "account_key_set"];
 /// The History entries whose notes may follow them in the same commit (the
 /// same `at`). `config.recorded` (story 2.14): notes committed with no
 /// History entry, naming the file's latest one.
-const NOTE_HEADS: [&str; 8] = [
+const NOTE_HEADS: [&str; 9] = [
     "config.edited",
     "config.undone",
     "config.restored",
     "config.outside_edit",
     "config.migrated",
+    "config.removed",
     "config.created",
     "config.reconciled",
     "config.recorded",
@@ -716,7 +717,7 @@ JOIN audit_log AS h ON h.seq = ( \
           WHERE b.seq < n.seq AND b.at <> n.at \
           ORDER BY b.seq DESC LIMIT 1), 0) \
       AND p.action IN ('config.edited', 'config.undone', 'config.restored', \
-          'config.outside_edit', 'config.migrated', 'config.created', \
+          'config.outside_edit', 'config.migrated', 'config.removed', 'config.created', \
           'config.reconciled', 'config.recorded') \
     ORDER BY p.seq DESC LIMIT 1) \
 WHERE n.target = ?2 AND n.action = ?1 \

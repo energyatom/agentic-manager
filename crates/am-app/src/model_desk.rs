@@ -324,6 +324,31 @@ impl ModelDesk for SeatModels {
         })
     }
 
+    fn role_models(&self, role: &str) -> BoxFuture<Result<Option<ModelPickerDto>, String>> {
+        let (desk, id) = (self.0.clone(), role.to_string());
+        Box::pin(async move {
+            let templates = am_config::role_templates::seats();
+            let Some(mut seat) = templates.into_iter().find(|s| s.id == id) else {
+                return Ok(None);
+            };
+            let reader = desk.clone();
+            let project = blocking(move || reader.project()).await?;
+            // As the new seat's file would name it (org_desk.rs).
+            if project.snapshot.company().default_model.is_some() {
+                (seat.model, seat.fallback) = (None, Vec::new());
+            }
+            let discovery = if seat.role == crate::routing::HUMAN_ROLE {
+                Discovery::new()
+            } else {
+                desk.discover().await
+            };
+            // There is no file to hash: a new seat's pick is not `set`'s.
+            blocking(move || desk.picker(&project, &seat, String::new(), discovery))
+                .await
+                .map(Some)
+        })
+    }
+
     fn plan_set(&self, ask: &SetModelAsk) -> Result<SetModelPlan, EditRefusal> {
         let (diff, widenings) = self.0.parts.editor.plan_model(ask)?;
         let slot = match ask.slot {

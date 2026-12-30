@@ -32,9 +32,9 @@ use am_api::{
 use am_config::{
     ConfigEdit, ConfigSnapshot, ConfigWriter, EditOp, Severity, USER_ACCOUNTS_FILE, WriteError,
 };
-use am_domain::widening::{Widening, WideningConsent};
+use am_domain::widening::{Widening, WideningConsent, WideningKind};
 use am_domain::{Actor, Clock, ConfigHistory, HistoryEntry, HistoryKind};
-use am_server::{ConfigEditor, EditRefusal, EditRefusalKind, ModelSlot, SetModelAsk};
+use am_server::{ConfigEditor, EditRefusal, EditRefusalKind, ModelSlot, SetModelAsk, UndoPlan};
 use am_store::{Store, StoreConfigHistory};
 
 use crate::runtime::Places;
@@ -148,11 +148,11 @@ pub struct Editor {
 }
 
 /// The file the CEO goals and guidance notes are in (story 5.8).
-const COMPANY: &str = "company.yaml";
+pub(crate) const COMPANY: &str = "company.yaml";
 /// How many days a guidance note may last.
 const NOTE_DAYS: std::ops::RangeInclusive<i32> = 1..=3650;
 
-fn refuse(kind: EditRefusalKind, words: impl Into<String>) -> EditRefusal {
+pub(crate) fn refuse(kind: EditRefusalKind, words: impl Into<String>) -> EditRefusal {
     EditRefusal {
         kind,
         words: words.into(),
@@ -178,7 +178,7 @@ fn label_of(field: &str) -> &'static str {
     }
 }
 
-fn invalid(words: &str) -> EditRefusal {
+pub(crate) fn invalid(words: &str) -> EditRefusal {
     refuse(
         EditRefusalKind::Invalid,
         format!("{words} Nothing was written."),
@@ -275,6 +275,24 @@ const UNDOABLE: [HistoryKind; 4] = [
     HistoryKind::OutsideEdit,
 ];
 
+/// Story 5.10 (DR-545): a seat's file coming or going is undone too, by the
+/// person at the page; no other file's is. An Undo that deletes the file is
+/// allowed by the owner for a seat added on the chart, not for one an
+/// import brought: `here` says the edit was made in this session.
+fn undoable(e: &HistoryEntry, here: bool) -> bool {
+    if brought_a_seat(e) {
+        return here;
+    }
+    UNDOABLE.contains(&e.kind) || (e.kind == HistoryKind::Removal && e.file.starts_with("seats/"))
+}
+
+/// Whether `e` made a seat's file, by a create or by the Undo of a removal:
+/// undoing it would delete the file.
+fn brought_a_seat(e: &HistoryEntry) -> bool {
+    e.file.starts_with("seats/")
+        && (e.kind == HistoryKind::Create || (e.kind == HistoryKind::Undo && e.before.is_empty()))
+}
+
 fn entry_dto(e: &HistoryEntry, can_undo: bool, can_restore: bool) -> HistoryEntryDto {
     HistoryEntryDto {
         id: e.id.clone(),
@@ -295,7 +313,7 @@ fn entry_dto(e: &HistoryEntry, can_undo: bool, can_restore: bool) -> HistoryEntr
 }
 
 /// The words of a write the writer refused, and what kind of refusal.
-fn refusal_of(e: WriteError) -> EditRefusal {
+pub(crate) fn refusal_of(e: WriteError) -> EditRefusal {
     use EditRefusalKind as K;
     let kind = match &e {
         WriteError::AgentWrite { .. }
@@ -320,35 +338,8 @@ fn refusal_of(e: WriteError) -> EditRefusal {
     refuse(kind, words)
 }
 
-/// Takes `target` off `stack`, with the entries of its file that cannot be
-/// undone while it stands: the writer undoes an entry only from the bytes it
-/// wrote, so those down to the first that wrote what the file holds now.
-fn give_up(stack: &mut Vec<Done>, target: &str, entries: &[HistoryEntry]) {
-    let find = |id: &str| entries.iter().find(|e| e.id == id);
-    let refused = find(target);
-    let mut blocked = true;
-    let mut kept: Vec<Done> = Vec::new();
-    for done in stack.drain(..).rev() {
-        if done.entry == target {
-            continue;
-        }
-        if let (Some(e), Some(refused)) = (find(&done.entry), refused)
-            && e.file == refused.file
-            && blocked
-        {
-            if e.after_sha256 != refused.after_sha256 {
-                continue;
-            }
-            blocked = false;
-        }
-        kept.push(done);
-    }
-    kept.reverse();
-    *stack = kept;
-}
-
 impl Editor {
-    fn writer(&self) -> Result<&ConfigWriter, EditRefusal> {
+    pub(crate) fn writer(&self) -> Result<&ConfigWriter, EditRefusal> {
         self.writer.as_ref().map_err(|why| {
             refuse(
                 EditRefusalKind::Failed,
@@ -357,7 +348,7 @@ impl Editor {
         })
     }
 
-    fn entries(&self) -> Result<Vec<HistoryEntry>, String> {
+    pub(crate) fn entries(&self) -> Result<Vec<HistoryEntry>, String> {
         let history = self.history.as_ref().map_err(Clone::clone)?;
         history.entries(None).map_err(|e| e.to_string())
     }
@@ -378,6 +369,36 @@ impl Editor {
             changes_identity(&e.file, &e.after, &e.before)
         };
         if hit { Err(identity_refusal()) } else { Ok(()) }
+    }
+
+    /// Whether this session wrote the entry `id` through this editor.
+    fn made_here(&self, id: &str) -> bool {
+        self.stacks().labels.contains_key(id)
+    }
+
+    /// What an Undo (or redo) of `entry_id` may never do: change the
+    /// project's identity, or delete a seat that was not added here.
+    fn guard_undo(&self, entry_id: &str) -> Result<(), EditRefusal> {
+        self.guard_identity(entry_id, false)?;
+        if self.made_here(entry_id) {
+            return Ok(());
+        }
+        let entries = self.entries().map_err(|why| {
+            refuse(
+                EditRefusalKind::Failed,
+                format!("History cannot be read: {why}. Nothing was written."),
+            )
+        })?;
+        if entries
+            .iter()
+            .any(|e| e.id == entry_id && brought_a_seat(e))
+        {
+            return Err(refuse(
+                EditRefusalKind::Refused,
+                "Undo deletes a seat only when it was added or put back since the app was started. Remove it on the org chart instead. Nothing was written.",
+            ));
+        }
+        Ok(())
     }
 
     fn stacks(&self) -> std::sync::MutexGuard<'_, Stacks> {
@@ -421,7 +442,7 @@ impl Editor {
     }
 
     /// The writer, refused when `file` changed outside the app.
-    fn writer_of(&self, file: &str) -> Result<&ConfigWriter, EditRefusal> {
+    pub(crate) fn writer_of(&self, file: &str) -> Result<&ConfigWriter, EditRefusal> {
         let writer = self.writer()?;
         let outside = self.changed().map_err(|why| {
             refuse(
@@ -441,7 +462,7 @@ impl Editor {
     /// Story 5.36 (DR-492): why the config does not load for an edit. While
     /// older files wait for their update that is the reason, and the words
     /// lead to the page that takes it.
-    fn does_not_load(&self) -> EditRefusal {
+    pub(crate) fn does_not_load(&self) -> EditRefusal {
         let waits = am_config::migration_listing(&self.root).is_ok_and(|listing| listing.waits());
         if waits {
             return invalid(
@@ -525,7 +546,7 @@ impl Editor {
     }
 
     /// `entry`, just written, as the next thing Undo takes back.
-    fn edited(&self, entry: &HistoryEntry, label: &str) -> EditedDto {
+    pub(crate) fn edited(&self, entry: &HistoryEntry, label: &str) -> EditedDto {
         let mut stacks = self.stacks();
         stacks.undo.push(Done {
             entry: entry.id.clone(),
@@ -540,52 +561,66 @@ impl Editor {
         }
     }
 
-    /// The refusal of an Undo or a redo of `target`. One that would widen is
-    /// never written; it leaves its stack, so it does not block the older
-    /// ones.
-    fn not_put_back(&self, e: WriteError, target: &str) -> EditRefusal {
-        if !matches!(e, WriteError::Widening { .. }) {
-            return refusal_of(e);
+    /// The entry an undo (or, with `redo`, a redo) takes back: `entry_id`, or
+    /// the last one of its stack.
+    fn target(&self, entry_id: Option<&str>, redo: bool) -> Result<String, EditRefusal> {
+        if let Some(id) = entry_id {
+            return Ok(id.to_string());
         }
-        let entries = self.entries().unwrap_or_default();
+        let stacks = self.stacks();
+        let stack = if redo { &stacks.redo } else { &stacks.undo };
+        stack.last().map(|d| d.entry.clone()).ok_or_else(|| {
+            if redo {
+                refuse(
+                    EditRefusalKind::NothingToRedo,
+                    "There is nothing to put back.",
+                )
+            } else {
+                refuse(
+                    EditRefusalKind::NothingToUndo,
+                    "There is nothing to undo from this session. Settings › History lists older changes.",
+                )
+            }
+        })
+    }
+
+    /// Takes `target` back as `by`: an undo, or the undo of an undo (a
+    /// redo). One that widens is refused by the writer unless `consent`
+    /// covers exactly what it widens now, and stays on its stack.
+    fn take_back(
+        &self,
+        by: Actor,
+        target: &str,
+        redo: bool,
+        consent: Option<&WideningConsent>,
+    ) -> Result<UndoneDto, EditRefusal> {
+        let writer = self.writer()?;
+        self.guard_undo(target)?;
+        let entry = match consent {
+            Some(consent) => writer.undo_confirmed(by, target, consent),
+            None => writer.undo(by, target),
+        }
+        .map_err(refusal_of)?;
         let mut stacks = self.stacks();
-        let Stacks { undo, redo, labels } = &mut *stacks;
-        let mut lost = false;
-        if undo.iter().any(|d| d.entry == target) {
-            let before = undo.len();
-            give_up(undo, target, &entries);
-            lost = before - undo.len() > 1;
-        }
-        if redo.iter().any(|d| d.entry == target) {
-            give_up(redo, target, &entries);
-        }
-        let label = labels.get(target).map(String::as_str);
-        let choose = match label {
-            Some(TOOLS | HOSTS | BUDGET | ACCESS) => Some("Change it on the seat's sheet."),
-            Some(MODEL) => Some("Choose the model again on the seat's sheet."),
-            Some(FALLBACK) => Some(
-                "Choose the fallback again on the seat's sheet; it takes the place of the first one, if there is one.",
-            ),
-            _ => None,
-        };
-        let mut refusal = match choose {
-            Some(choose) => refuse(
-                EditRefusalKind::Refused,
-                format!(
-                    "Putting this back widens what the seat can {}, so it needs a confirmation. {choose} Nothing was written.",
-                    if label == Some(BUDGET) {
-                        "spend"
-                    } else {
-                        "call"
-                    }
-                ),
-            ),
-            None => refusal_of(e),
-        };
-        if lost {
-            refusal.words.push_str(" Some earlier changes to this file can no longer be undone here either; Settings › History lists them.");
-        }
-        refusal
+        let label = stacks
+            .labels
+            .get(target)
+            .cloned()
+            .unwrap_or_else(|| entry.file.clone());
+        stacks.labels.insert(entry.id.clone(), label.clone());
+        let Stacks {
+            undo, redo: again, ..
+        } = &mut *stacks;
+        let (from, to) = if redo { (again, undo) } else { (undo, again) };
+        from.retain(|d| d.entry != target);
+        to.push(Done {
+            entry: entry.id.clone(),
+        });
+        drop(stacks);
+        Ok(UndoneDto {
+            entry: entry_dto(&entry, false, false),
+            label,
+        })
     }
 
     /// The edit a pick makes in `file`: its model, or its first fallback
@@ -968,77 +1003,55 @@ impl ConfigEditor for Editor {
         self.write_item(writer, by, "guidance", (at, ids.len()), value, sha, &label)
     }
 
-    fn undo(&self, by: Actor, entry_id: Option<&str>) -> Result<UndoneDto, EditRefusal> {
+    fn plan_undo(&self, entry_id: Option<&str>, redo: bool) -> Result<UndoPlan, EditRefusal> {
         let writer = self.writer()?;
-        let target = match entry_id {
-            Some(id) => id.to_string(),
-            None => self
-                .stacks()
-                .undo
-                .last()
-                .map(|d| d.entry.clone())
-                .ok_or_else(|| {
-                    refuse(
-                        EditRefusalKind::NothingToUndo,
-                        "There is nothing to undo from this session. Settings › History lists older changes.",
-                    )
-                })?,
-        };
-        self.guard_identity(&target, false)?;
-        let entry = writer
-            .undo(by, &target)
-            .map_err(|e| self.not_put_back(e, &target))?;
-        let mut stacks = self.stacks();
-        stacks.undo.retain(|d| d.entry != target);
-        let label = stacks
-            .labels
-            .get(&target)
-            .cloned()
-            .unwrap_or_else(|| entry.file.clone());
-        stacks.redo.push(Done {
-            entry: entry.id.clone(),
-        });
-        stacks.labels.insert(entry.id.clone(), label.clone());
-        drop(stacks);
-        Ok(UndoneDto {
-            entry: entry_dto(&entry, false, false),
-            label,
+        let target = self.target(entry_id, redo)?;
+        self.guard_undo(&target)?;
+        let (entry, diff, widenings) = writer.check_undo(&target).map_err(refusal_of)?;
+        // No consent covers this one (AD-15): only a Reload takes it in.
+        if widenings
+            .iter()
+            .any(|w| w.kind == WideningKind::CleanupDelete)
+        {
+            return Err(refuse(
+                EditRefusalKind::Refused,
+                format!(
+                    "Undoing this would delete dropped files after each load again. Set it in {} and Reload, which asks for the Source's id. Nothing was written.",
+                    entry.file
+                ),
+            ));
+        }
+        let label = self.stacks().labels.get(&target).cloned();
+        Ok(UndoPlan {
+            entry: target,
+            diff,
+            words: format!(
+                "This puts {} back as it was, in {}.",
+                label.as_deref().unwrap_or("the file"),
+                entry.file
+            ),
+            widenings,
         })
     }
 
+    fn undo_confirmed(
+        &self,
+        by: Actor,
+        entry_id: &str,
+        redo: bool,
+        consent: &WideningConsent,
+    ) -> Result<UndoneDto, EditRefusal> {
+        self.take_back(by, entry_id, redo, Some(consent))
+    }
+
+    fn undo(&self, by: Actor, entry_id: Option<&str>) -> Result<UndoneDto, EditRefusal> {
+        let target = self.target(entry_id, false)?;
+        self.take_back(by, &target, false, None)
+    }
+
     fn redo(&self, by: Actor) -> Result<UndoneDto, EditRefusal> {
-        let writer = self.writer()?;
-        let target = self
-            .stacks()
-            .redo
-            .last()
-            .map(|d| d.entry.clone())
-            .ok_or_else(|| {
-                refuse(
-                    EditRefusalKind::NothingToRedo,
-                    "There is nothing to put back.",
-                )
-            })?;
-        self.guard_identity(&target, false)?;
-        let entry = writer
-            .undo(by, &target)
-            .map_err(|e| self.not_put_back(e, &target))?;
-        let mut stacks = self.stacks();
-        stacks.redo.retain(|d| d.entry != target);
-        let label = stacks
-            .labels
-            .get(&target)
-            .cloned()
-            .unwrap_or_else(|| entry.file.clone());
-        stacks.undo.push(Done {
-            entry: entry.id.clone(),
-        });
-        stacks.labels.insert(entry.id.clone(), label.clone());
-        drop(stacks);
-        Ok(UndoneDto {
-            entry: entry_dto(&entry, false, false),
-            label,
-        })
+        let target = self.target(None, true)?;
+        self.take_back(by, &target, true, None)
     }
 
     fn restore(&self, by: Actor, entry_id: &str) -> Result<UndoneDto, EditRefusal> {
@@ -1104,15 +1117,18 @@ impl ConfigEditor for Editor {
             .iter()
             .map(|e| {
                 let is_latest = latest.get(e.file.as_str()) == Some(&e.seq);
-                let kind_ok = UNDOABLE.contains(&e.kind);
-                let now = std::fs::read(self.root.join(&e.file)).unwrap_or_default();
+                let on_disk = std::fs::read(self.root.join(&e.file)).ok();
+                // A Restore writes bytes over a file that is there.
+                let restorable =
+                    UNDOABLE.contains(&e.kind) && on_disk.is_some() && !e.after.is_empty();
+                let now = on_disk.unwrap_or_default();
                 // Story 5.33: a file's version changes only with the others'.
                 let can_undo = is_latest
-                    && kind_ok
+                    && undoable(e, self.made_here(&e.id))
                     && !changes_identity(&e.file, &e.after, &e.before)
                     && !am_config::updates(&e.file, &e.after, &e.before);
                 let can_restore = !is_latest
-                    && kind_ok
+                    && restorable
                     && !changes_identity(&e.file, &now, &e.after)
                     && !am_config::updates(&e.file, &now, &e.after);
                 entry_dto(e, can_undo, can_restore)

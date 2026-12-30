@@ -3,6 +3,7 @@
 /**
  * Story 5.3: `POST /api/v1/config/undo`'s body: `{}` undoes the last edit
  * of this run of the app; `{entryId}` undoes that History entry (the
- * latest of its file).
+ * latest of its file). Story 5.10: the second call of one that widens
+ * carries the confirm token, which `Debug` never shows.
  */
-export type UndoBody = { entryId?: string | null, };
+export type UndoBody = { entryId?: string | null, confirmToken?: string, };

@@ -23,18 +23,22 @@
 //! (AD-15).
 
 use am_api::{
-    ConfigEditBody, EditedDto, GoalEditBody, GuidanceEditBody, HistoryDto, OutsideDto, RestoreBody,
-    SeatSheetDto, UndoBody, UndoneDto,
+    ConfigEditBody, EditedDto, GoalEditBody, GuidanceEditBody, HistoryDto, OutsideDto, RedoBody,
+    RestoreBody, SeatSheetDto, UndoBody, UndoneDto,
 };
 use am_domain::Actor;
+use am_domain::widening::{Widening, WideningConsent};
+use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 
 use crate::envelope;
+use crate::guard::Authed;
 use crate::redacted;
 use crate::state::AppState;
+use crate::two_step::{Shown, Token};
 
 /// Why the editor refused, as the route answers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +70,17 @@ pub struct EditRefusal {
     pub words: String,
 }
 
+/// Story 5.10: what an undo or a redo would write and widen, for the person
+/// to read first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoPlan {
+    /// The History entry it takes back.
+    pub entry: String,
+    pub diff: String,
+    pub words: String,
+    pub widenings: Vec<Widening>,
+}
+
 /// Story 5.3: am-app's seat sheet editor. Its writes' only callers are this
 /// module's UI-class handlers, which hand in the person.
 pub trait ConfigEditor: Send + Sync {
@@ -88,6 +103,18 @@ pub trait ConfigEditor: Send + Sync {
     fn set_goal(&self, by: Actor, body: GoalEditBody) -> Result<EditedDto, EditRefusal>;
     /// Story 5.8 (R8): the same for a guidance note.
     fn set_guidance(&self, by: Actor, body: GuidanceEditBody) -> Result<EditedDto, EditRefusal>;
+    /// Story 5.10: every check of that undo (or, with `redo`, of the redo),
+    /// and what it would widen. Writes nothing.
+    fn plan_undo(&self, entry_id: Option<&str>, redo: bool) -> Result<UndoPlan, EditRefusal>;
+    /// Story 5.10: the undo or redo of `entry_id` that `plan_undo` named,
+    /// refused when it widens anything `consent` does not cover exactly.
+    fn undo_confirmed(
+        &self,
+        by: Actor,
+        entry_id: &str,
+        redo: bool,
+        consent: &WideningConsent,
+    ) -> Result<UndoneDto, EditRefusal>;
     /// Undoes `entry_id`, or (`None`) the last edit of this run of the app.
     fn undo(&self, by: Actor, entry_id: Option<&str>) -> Result<UndoneDto, EditRefusal>;
     /// Puts back what the last undo took away.
@@ -348,32 +375,87 @@ fn answer(done: Option<Result<UndoneDto, EditRefusal>>) -> Response {
     }
 }
 
+/// The body of an undo or a redo; an empty one is `{}`.
+fn body_or_default<T: serde::de::DeserializeOwned + Default>(body: &[u8]) -> Option<T> {
+    if body.is_empty() {
+        return Some(T::default());
+    }
+    serde_json::from_slice(body).ok()
+}
+
 /// `POST /api/v1/config/undo`.
-pub(crate) async fn undo(State(state): State<AppState>, body: Bytes) -> Response {
-    let Some(editor) = state.config_editor() else {
-        return unavailable();
+pub(crate) async fn undo(
+    State(state): State<AppState>,
+    authed: Option<Extension<Authed>>,
+    body: Bytes,
+) -> Response {
+    let Some(UndoBody {
+        entry_id,
+        confirm_token,
+    }) = body_or_default(&body)
+    else {
+        crate::guard::burn_in(&state, &body);
+        return envelope::bad_request(
+            "The body must be JSON {} or {\"entryId\": \"<History entry>\"}; the second call of one you confirm adds \"confirmToken\".",
+        );
     };
-    let parsed: UndoBody = if body.is_empty() {
-        UndoBody::default()
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(b) => b,
-            Err(_) => {
-                return envelope::bad_request(
-                    "The body must be JSON {} or {\"entryId\": \"<History entry>\"}.",
-                );
-            }
-        }
-    };
-    answer(blocking(move || editor.undo(owner(), parsed.entry_id.as_deref())).await)
+    put_back(state, authed, confirm_token, entry_id, false).await
 }
 
 /// `POST /api/v1/config/redo`.
-pub(crate) async fn redo(State(state): State<AppState>) -> Response {
+pub(crate) async fn redo(
+    State(state): State<AppState>,
+    authed: Option<Extension<Authed>>,
+    body: Bytes,
+) -> Response {
+    let Some(RedoBody { confirm_token }) = body_or_default(&body) else {
+        crate::guard::burn_in(&state, &body);
+        return envelope::bad_request(
+            "The body must be JSON {}; the second call of a redo you confirm adds \"confirmToken\".",
+        );
+    };
+    put_back(state, authed, confirm_token, None, true).await
+}
+
+/// An undo or a redo: one call, or two when it widens (story 5.10; DR-545;
+/// owner, 2026-12-30: it opens the confirmation, never silent or refused).
+async fn put_back(
+    state: AppState,
+    authed: Option<Extension<Authed>>,
+    confirm_token: Option<String>,
+    entry_id: Option<String>,
+    redo: bool,
+) -> Response {
+    let token = Token::new(&state, confirm_token);
     let Some(editor) = state.config_editor() else {
         return unavailable();
     };
-    answer(blocking(move || editor.redo(owner())).await)
+    let planner = editor.clone();
+    let plan = match blocking(move || planner.plan_undo(entry_id.as_deref(), redo)).await {
+        Some(Ok(plan)) => plan,
+        Some(Err(refusal)) => return token.refused(refusal_response(refusal, true)),
+        None => return envelope::internal(),
+    };
+    let shown = Shown {
+        item: if redo { "config-redo" } else { "config-undo" },
+        ask: plan.entry.clone(),
+        diff: plan.diff,
+        words: plan.words,
+        effects: plan.widenings.iter().map(|w| w.sentence.clone()).collect(),
+        confirm: false,
+        widenings: plan.widenings,
+    };
+    let consent = match token.step(authed.as_ref(), &shown) {
+        Ok(consent) => consent,
+        Err(answer) => return *answer,
+    };
+    let done = blocking(move || match consent {
+        Some(consent) => editor.undo_confirmed(owner(), &plan.entry, redo, &consent),
+        None if redo => editor.redo(owner()),
+        // The entry that was planned, not whatever is the last one by now.
+        None => editor.undo(owner(), Some(&plan.entry)),
+    });
+    answer(done.await)
 }
 
 /// `POST /api/v1/config/restore {entryId}`.

@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::entities::ModelRef;
+use crate::entities::{ModelRef, Seat};
 use crate::finding::Report;
 use crate::{frontmatter, kinds, refs::Refs, seat_fix};
 
@@ -22,23 +22,20 @@ pub(crate) fn seat_text(role: &str) -> Option<&'static str> {
         .map(|(_, text)| *text)
 }
 
-/// Each role template's seat file: its folder name and its bytes.
+/// Each role template's seat file, in the order the app lists the roles:
+/// its folder name and its bytes.
 const ROLE_SEATS: [(&str, &str); 8] = [
     (
-        "analyst",
-        include_str!("../../../templates/roles/analyst/seats/analyst.md"),
+        "head",
+        include_str!("../../../templates/roles/head/seats/head.md"),
     ),
     (
         "coordinator",
         include_str!("../../../templates/roles/coordinator/seats/coordinator.md"),
     ),
     (
-        "head",
-        include_str!("../../../templates/roles/head/seats/head.md"),
-    ),
-    (
-        "human",
-        include_str!("../../../templates/roles/human/seats/human.md"),
+        "analyst",
+        include_str!("../../../templates/roles/analyst/seats/analyst.md"),
     ),
     (
         "researcher",
@@ -49,21 +46,38 @@ const ROLE_SEATS: [(&str, &str); 8] = [
         include_str!("../../../templates/roles/reviewer/seats/reviewer.md"),
     ),
     (
+        "writer",
+        include_str!("../../../templates/roles/writer/seats/writer.md"),
+    ),
+    (
         "specialist",
         include_str!("../../../templates/roles/specialist/seats/specialist.md"),
     ),
     (
-        "writer",
-        include_str!("../../../templates/roles/writer/seats/writer.md"),
+        "human",
+        include_str!("../../../templates/roles/human/seats/human.md"),
     ),
 ];
 
 /// Role (the template seat's `role:`) → its preferred models: the template's
 /// `model`, then its `fallback`, in order. The Human seat's role maps to an
-/// empty list. A template that does not parse is left out (the template
-/// tests keep them clean).
+/// empty list.
 pub fn preferences() -> BTreeMap<String, Vec<ModelRef>> {
-    let mut out = BTreeMap::new();
+    seats()
+        .into_iter()
+        .map(|seat| {
+            let mut prefs: Vec<ModelRef> = seat.model.iter().cloned().collect();
+            prefs.extend(seat.fallback.iter().cloned());
+            (seat.role, prefs)
+        })
+        .collect()
+}
+
+/// Story 5.10: each role template's seat as the loader reads it, its id the
+/// template's folder name, in the order the app lists the roles. A template
+/// that does not parse is left out (the template tests keep them clean).
+pub fn seats() -> Vec<Seat> {
+    let mut out = Vec::new();
     for (stem, text) in ROLE_SEATS {
         let rel = format!("seats/{stem}.md");
         let mut rep = Report::new(&rel);
@@ -83,9 +97,7 @@ pub fn preferences() -> BTreeMap<String, Vec<ModelRef>> {
         let Some(seat) = kinds::seat(&mut rep, &mut refs, &places, stem, &node, body) else {
             continue;
         };
-        let mut prefs: Vec<ModelRef> = seat.model.iter().cloned().collect();
-        prefs.extend(seat.fallback.iter().cloned());
-        out.insert(seat.role, prefs);
+        out.push(seat);
     }
     out
 }

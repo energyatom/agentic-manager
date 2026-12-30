@@ -20,22 +20,35 @@
 //! GET  /api/v1/seats/{id}/access      200 | 404 seat-not-found
 //! POST /api/v1/seats/{id}/access      200 | 202, then 200 with the token
 //! ```
+//!
+//! Story 5.10 (R3, R23; AD-15; DR-545) adds the org chart's changes and the
+//! confirmed Undo and redo, over the same client:
+//!
+//! ```text
+//! GET  /api/v1/roles                  200
+//! GET  /api/v1/roles/{id}/models      200 | 404 role-not-found
+//! GET  /api/v1/seats/{id}/removal     200 | 404 seat-not-found
+//! POST /api/v1/org/change             200 | 202, then 200 with the token
+//! POST /api/v1/config/undo, redo      200 | 202, then 200 with the token
+//! ```
 #![forbid(unsafe_code)]
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use am_api::{
-    EditedDto, FallbackDto, HistoryEntryDto, ModelChipDto, ModelGroupDto, ModelPickerDto,
-    ModelRefDto, ModelRowDto, ModelSetDto, ModelTestedDto, SeatAccessDto, SeatBudgetDto,
-    SeatTouchDto, SendDto, UntrustedTextDto,
+    EditedDto, FallbackDto, GoalEditBody, GuidanceEditBody, HistoryDto, HistoryEntryDto,
+    ModelChipDto, ModelGroupDto, ModelPickerDto, ModelRefDto, ModelRowDto, ModelSetDto,
+    ModelTestedDto, OrgChangeDto, OrgChangedDto, OutsideDto, RolesDto, SeatAccessDto,
+    SeatBudgetDto, SeatRemovalDto, SeatSheetDto, SeatTouchDto, SendDto, UndoneDto,
+    UntrustedTextDto,
 };
 use am_domain::widening::{Widening, WideningConsent, WideningKind};
 use am_domain::{Actor, BoxFuture};
 use am_server::{
-    AccessDesk, AppState, EditRefusal, EditRefusalKind, ModelDesk, ModelSlot, SetAccessAsk,
-    SetAccessPlan, SetModelAsk, SetModelPlan, TestModelAsk, TestRefusal, TestRefusalKind, bind,
-    router, serve_router,
+    AccessDesk, AppState, ConfigEditor, EditRefusal, EditRefusalKind, ModelDesk, ModelSlot,
+    OrgDesk, OrgPlan, SetAccessAsk, SetAccessPlan, SetModelAsk, SetModelPlan, TestModelAsk,
+    TestRefusal, TestRefusalKind, UndoPlan, bind, router, serve_router,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -251,6 +264,11 @@ impl ModelDesk for Fake {
         Box::pin(async move { Ok(found) })
     }
 
+    fn role_models(&self, role: &str) -> BoxFuture<Result<Option<ModelPickerDto>, String>> {
+        let found = (role == "writer").then(picker);
+        Box::pin(async move { Ok(found) })
+    }
+
     fn plan_set(&self, _ask: &SetModelAsk) -> Result<SetModelPlan, EditRefusal> {
         if let Some(kind) = *self.refuse_plan.lock().unwrap() {
             return Err(EditRefusal {
@@ -318,6 +336,127 @@ impl ModelDesk for Fake {
                 }),
             }
         })
+    }
+}
+
+/// Story 5.10: the org desk, over the same record of calls.
+impl OrgDesk for Fake {
+    fn roles(&self) -> Result<RolesDto, String> {
+        Ok(RolesDto { roles: Vec::new() })
+    }
+
+    fn removal(&self, seat: &str) -> Result<Option<SeatRemovalDto>, String> {
+        Ok((seat == "scout").then(|| SeatRemovalDto {
+            seat: "scout".into(),
+            name: "Scout".into(),
+            uses: vec!["Weekly, step gather".into()],
+            before_sha256: SHA.into(),
+        }))
+    }
+
+    fn plan(&self, change: &OrgChangeDto) -> Result<OrgPlan, EditRefusal> {
+        if let Some(kind) = *self.refuse_plan.lock().unwrap() {
+            return Err(EditRefusal {
+                kind,
+                words: "Words from the desk.".into(),
+            });
+        }
+        let widenings = self.widenings.lock().unwrap().clone();
+        let copy = matches!(change, OrgChangeDto::DuplicateSeat { .. });
+        Ok(OrgPlan {
+            diff: "+name: New\n".into(),
+            words: "Changes the chart.".into(),
+            effects: vec!["Makes a second seat.".into()],
+            confirm: copy || !widenings.is_empty(),
+            widenings,
+        })
+    }
+
+    fn apply(
+        &self,
+        by: Actor,
+        change: OrgChangeDto,
+        consent: Option<WideningConsent>,
+    ) -> Result<OrgChangedDto, EditRefusal> {
+        let consent = self.consent(consent.as_ref());
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("{change:?} by {} with {consent}", who(&by)));
+        Ok(OrgChangedDto {
+            edited: edited("Seat"),
+            node: Some("seat:new".into()),
+        })
+    }
+}
+
+/// Story 5.10: Undo and redo alone; `config_edit_routes.rs` has the rest.
+impl ConfigEditor for Fake {
+    fn seat(&self, _: &str) -> Result<Option<SeatSheetDto>, String> {
+        unimplemented!()
+    }
+    fn edit(&self, _: Actor, _: &str, _: &str, _: &str, _: &str) -> Result<EditedDto, EditRefusal> {
+        unimplemented!()
+    }
+    fn set_goal(&self, _: Actor, _: GoalEditBody) -> Result<EditedDto, EditRefusal> {
+        unimplemented!()
+    }
+    fn set_guidance(&self, _: Actor, _: GuidanceEditBody) -> Result<EditedDto, EditRefusal> {
+        unimplemented!()
+    }
+    fn plan_undo(&self, entry_id: Option<&str>, redo: bool) -> Result<UndoPlan, EditRefusal> {
+        Ok(UndoPlan {
+            entry: entry_id.unwrap_or(if redo { "r1" } else { "u1" }).into(),
+            diff: "+allowed_hosts:\n".into(),
+            words: "Puts it back.".into(),
+            widenings: self.widenings.lock().unwrap().clone(),
+        })
+    }
+    fn undo(&self, by: Actor, entry_id: Option<&str>) -> Result<UndoneDto, EditRefusal> {
+        Ok(self.undone(format!("undo {entry_id:?} by {}", who(&by))))
+    }
+    fn redo(&self, by: Actor) -> Result<UndoneDto, EditRefusal> {
+        Ok(self.undone(format!("redo by {}", who(&by))))
+    }
+    fn undo_confirmed(
+        &self,
+        by: Actor,
+        entry: &str,
+        redo: bool,
+        consent: &WideningConsent,
+    ) -> Result<UndoneDto, EditRefusal> {
+        let (what, consent) = (
+            if redo { "redo" } else { "undo" },
+            self.consent(Some(consent)),
+        );
+        Ok(self.undone(format!("{what} {entry} by {} with {consent}", who(&by))))
+    }
+    fn restore(&self, _: Actor, _: &str) -> Result<UndoneDto, EditRefusal> {
+        unimplemented!()
+    }
+    fn history(&self) -> Result<HistoryDto, String> {
+        unimplemented!()
+    }
+    fn outside(&self) -> Result<OutsideDto, String> {
+        unimplemented!()
+    }
+}
+
+impl Fake {
+    fn consent(&self, consent: Option<&WideningConsent>) -> &'static str {
+        match consent {
+            None => "no consent",
+            Some(c) if c.covers(&self.widenings.lock().unwrap()) => "consent to the list",
+            Some(_) => "consent to another list",
+        }
+    }
+
+    fn undone(&self, call: String) -> UndoneDto {
+        self.calls.lock().unwrap().push(call);
+        UndoneDto {
+            entry: edited("Undo").entry,
+            label: "Allowed hosts".into(),
+        }
     }
 }
 
@@ -497,6 +636,8 @@ async fn serve() -> Served {
     let state = AppState::builder(port)
         .model_desk(fake.clone())
         .access_desk(fake.clone())
+        .org_desk(fake.clone())
+        .config_editor(fake.clone())
         .build();
     let app = router(state.clone());
     tokio::spawn(async move {
@@ -1074,6 +1215,170 @@ async fn a_body_that_is_not_changes_is_refused() {
     assert_eq!((r.status, r.code().as_str()), (409, "config-changed"));
     assert!(r.body.contains("Words from the desk."), "{}", r.body);
     assert!(s.fake.calls().is_empty());
+}
+
+// ------------------------------------------- the org chart's changes (5.10)
+
+const CHANGE: &str = "/api/v1/org/change";
+const UNDO: &str = "/api/v1/config/undo";
+const REDO: &str = "/api/v1/config/redo";
+
+fn create_seat(name: &str) -> Value {
+    json!({ "change": {
+        "kind": "create-seat", "name": name, "role": "writer", "team": "core",
+        "reportsTo": null, "model": null,
+    } })
+}
+
+fn copy() -> Value {
+    json!({ "change": { "kind": "duplicate-seat", "seat": "scout" } })
+}
+
+/// A change the desk asks nothing for is one call, by the owner; one that
+/// widens, and a copy that widens nothing, take the token.
+#[tokio::test]
+async fn an_org_change_is_one_call_or_confirmed() {
+    let s = serve().await;
+    let session = s.session().await;
+    let r = session.post(CHANGE, &create_seat("New")).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["node"], "seat:new");
+    let calls = s.fake.calls();
+    assert!(
+        calls[0].ends_with("by owner/Owner with no consent"),
+        "{calls:?}"
+    );
+
+    let mut socket = session.connect().await;
+    let r = session.post(CHANGE, &copy()).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let shown = &r.json()["preview"]["widenings"][0];
+    assert_eq!(
+        (&shown["text"], &shown["untrusted"]),
+        (&json!("Makes a second seat."), &json!(true))
+    );
+    assert_eq!(s.fake.calls().len(), 1, "call 1 writes nothing");
+    let frame = socket.token(Duration::from_secs(5)).await.unwrap();
+    let body = with(copy(), json!({ "confirmToken": frame["token"] }));
+    assert_eq!(session.post(CHANGE, &body).await.status, 200);
+
+    s.widens();
+    let token = session
+        .token_for(&mut socket, CHANGE, &create_seat("New"))
+        .await;
+    let body = with(create_seat("New"), json!({ "confirmToken": token }));
+    assert_eq!(session.post(CHANGE, &body).await.status, 200);
+    let calls = s.fake.calls();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[2].ends_with("with consent to the list"), "{calls:?}");
+}
+
+/// Matrix 11: an Undo or a redo that widens nothing is one call; one that
+/// widens names its sentences first and is written with the consent.
+#[tokio::test]
+async fn an_undo_that_widens_is_two_calls() {
+    let s = serve().await;
+    let session = s.session().await;
+    assert_eq!(session.post(UNDO, &json!({})).await.status, 200);
+    assert_eq!(session.post(REDO, &json!({})).await.status, 200);
+    s.widens();
+    let mut socket = session.connect().await;
+    for (path, ask, call) in [
+        (UNDO, json!({}), "undo u1"),
+        (UNDO, json!({ "entryId": "e7" }), "undo e7"),
+        (REDO, json!({}), "redo r1"),
+    ] {
+        let before = s.fake.calls().len();
+        let r = session.post(path, &ask).await;
+        assert_eq!(r.status, 202, "{}", r.body);
+        assert_eq!(r.json()["preview"]["widenings"][0]["text"], SENTENCE);
+        assert_eq!(s.fake.calls().len(), before, "call 1 writes nothing");
+        let frame = socket.token(Duration::from_secs(5)).await.unwrap();
+        let body = with(ask, json!({ "confirmToken": frame["token"] }));
+        let r = session.post(path, &body).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(
+            s.fake.calls().last().unwrap(),
+            &format!("{call} by owner/Owner with consent to the list")
+        );
+        let r = session.post(path, &body).await;
+        assert_eq!(r.code(), "confirm-token-invalid", "one use: {}", r.body);
+    }
+}
+
+/// A token is good for its own change alone, once, and only on its own
+/// command; a list that grew meanwhile was not confirmed.
+#[tokio::test]
+async fn an_org_token_is_good_for_its_own_change_once() {
+    let s = serve().await;
+    s.widens();
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    for (path, other) in [
+        (CHANGE, create_seat("Other")),
+        (CHANGE, copy()),
+        (UNDO, json!({})),
+        (REDO, json!({})),
+        (SET, cloud()),
+    ] {
+        let ask = create_seat("New");
+        let token = session.token_for(&mut socket, CHANGE, &ask).await;
+        for (path, body) in [(path, &other), (CHANGE, &ask)] {
+            let body = with(body.clone(), json!({ "confirmToken": token }));
+            let r = session.post(path, &body).await;
+            assert_eq!(r.status, 403, "{path}: {}", r.body);
+            assert_eq!(r.code(), "confirm-token-invalid", "{path}");
+        }
+    }
+    for (path, ask) in [(CHANGE, copy()), (UNDO, json!({}))] {
+        let token = session.token_for(&mut socket, path, &ask).await;
+        let more = named("more", "Gives seat scout the tool more.");
+        s.fake.widenings.lock().unwrap().push(more);
+        let body = with(ask, json!({ "confirmToken": token }));
+        assert_eq!(session.post(path, &body).await.status, 403, "{path}");
+    }
+    assert!(s.fake.calls().is_empty(), "{:?}", s.fake.calls());
+}
+
+/// The CLI token opens none of the routes, a body that is no change never
+/// reaches the desk, and a refusal keeps its words.
+#[tokio::test]
+async fn an_org_change_is_the_pages_alone() {
+    let s = serve().await;
+    let cli = vec![("X-AM-CLI-Token", s.state.cli_token().expose().to_string())];
+    let session = s.session().await;
+    for path in [
+        "/api/v1/roles",
+        "/api/v1/roles/writer/models",
+        "/api/v1/seats/scout/removal",
+    ] {
+        let r = send(s.port, "GET", path, &cli, "").await;
+        assert_eq!(r.code(), "ui-class-only", "{path}");
+        assert_eq!(session.get(path).await.status, 200, "{path}");
+    }
+    for (path, code) in [
+        ("/api/v1/roles/nobody/models", "role-not-found"),
+        ("/api/v1/seats/nobody/removal", "seat-not-found"),
+    ] {
+        let r = session.get(path).await;
+        assert_eq!((r.status, r.code().as_str()), (404, code));
+    }
+    let body = create_seat("New").to_string();
+    let r = send(s.port, "POST", CHANGE, &cli, &body).await;
+    assert_eq!(r.code(), "ui-class-only");
+    for body in [
+        json!({}),
+        json!({ "change": { "kind": "delete-all" } }),
+        json!({ "change": { "kind": "duplicate-seat", "seat": "scout", "extra": 1 } }),
+        with(copy(), json!({ "field": "x" })),
+    ] {
+        assert_eq!(session.post(CHANGE, &body).await.status, 400, "{body}");
+    }
+    *s.fake.refuse_plan.lock().unwrap() = Some(EditRefusalKind::Invalid);
+    let r = session.post(CHANGE, &create_seat("New")).await;
+    assert_eq!((r.status, r.code().as_str()), (422, "config-invalid"));
+    assert!(r.body.contains("Words from the desk."), "{}", r.body);
+    assert!(s.fake.calls().is_empty(), "{:?}", s.fake.calls());
 }
 
 /// The desk takes the choice as the page sent it (the shared DTO).

@@ -445,11 +445,12 @@ impl PreOpen {
         let history = StoreConfigHistory::new(&store).map_err(store_words)?;
         let writer = ConfigWriter::open(&self.root, std::sync::Arc::new(history)).map_err(words)?;
         // An intent an earlier create left without its file is dropped.
-        writer
+        let reconciled = writer
             .reconcile(Actor::System {
                 component: "config-writer".into(),
             })
             .map_err(words)?;
+        lines.extend(reconciled.left_aside);
         #[cfg(feature = "test-support")]
         {
             writer.fail_at(testing::writer_fail_point(&self.root));

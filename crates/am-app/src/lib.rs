@@ -22,6 +22,7 @@
 //! Story 4.11 adds [`department`]: `agentic export` and `agentic import`.
 //! Story 5.4 adds [`model_desk`]: the seat sheet's model picker and test.
 //! Story 5.9 adds [`access_desk`]: its tools, budget and touch panel.
+//! Story 5.10 adds [`org_desk`]: seats and teams added, moved and removed.
 #![forbid(unsafe_code)]
 
 // The composition root depends on every adapter (Design Paradigm table); the
@@ -59,6 +60,7 @@ pub mod model_desk;
 pub mod open_cli;
 mod opener;
 pub mod org;
+pub mod org_desk;
 mod prices;
 pub mod projects;
 pub mod proposal_apply;
