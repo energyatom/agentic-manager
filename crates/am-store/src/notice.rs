@@ -41,9 +41,12 @@ pub struct MissedFires {
     pub last: String,
 }
 
+/// Story 12.26: why a Source's fire past its daily limit starts no load.
+pub(crate) const DAILY_LIMIT_WORDS: &str = "the Source has started as many loads in the last 24 hours as `max_loads_per_day` in its file allows";
+
 /// The notice of a schedule fire skipped on time (workflow busy, Stop
-/// everything, refused start): one per workflow and reason while it is
-/// open, so a frequent schedule does not fill the list.
+/// everything, refused start, a Source's daily limit): one per workflow and
+/// reason while it is open, so a frequent schedule does not fill the list.
 pub(crate) fn fire_skipped(
     tx: &Transaction,
     workflow: &str,
@@ -52,7 +55,12 @@ pub(crate) fn fire_skipped(
     blocking_run: Option<&str>,
     now: &str,
 ) -> Result<Option<Entry>, StoreError> {
+    let source = am_domain::source_of_workflow(workflow).is_some();
     let (cause, why) = match (reason, blocking_run) {
+        ("unfinished_run", Some(run)) if source => (
+            "loading already",
+            format!("a load of the Source was running already (run {run})"),
+        ),
         ("unfinished_run", Some(run)) => (
             "workflow busy",
             format!("the workflow had the unfinished run {run}"),
@@ -60,11 +68,18 @@ pub(crate) fn fire_skipped(
         ("stopped", _) => ("Stop everything", "Stop everything holds".to_string()),
         ("not_started", _) => (
             "not started",
-            "the run could not be started; `agentic serve`'s log says why".to_string(),
+            format!(
+                "the {} could not be started; `agentic serve`'s log says why",
+                if source { "load" } else { "run" }
+            ),
         ),
+        ("daily_limit", _) => ("daily limit", DAILY_LIMIT_WORDS.to_string()),
         _ => return Ok(None),
     };
-    let title = format!("A scheduled fire was skipped ({cause}): workflow `{workflow}`");
+    let title = format!(
+        "A scheduled fire was skipped ({cause}): {}",
+        crate::scheduled_words(workflow)
+    );
     let open: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM notices WHERE kind = ?1 AND status = 'open' AND title = ?2)",
         params![NOTICE_FIRE_SKIPPED, title],
@@ -199,7 +214,10 @@ pub(crate) fn catch_up_skipped(
         detail: UntrustedData::text(format!("notice:{id}"), detail),
         id,
         kind: NOTICE_FIRE_SKIPPED.into(),
-        title: format!("Missed schedule fires were skipped: workflow `{workflow}`"),
+        title: format!(
+            "Missed schedule fires were skipped: {}",
+            crate::scheduled_words(workflow)
+        ),
         body: format!(
             "{lead}{} missed; ran {ran}; skipped {bound}{skipped}. {why} The skipped fires are not run later. `agentic schedules list` shows the schedule.",
             missed.count

@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use am_domain::{
-    Actor, Clock, InboxKind, RunDriver, RunStartRequest, RunStarted, RuntimeLayout, Taint,
+    Actor, Clock, InboxKind, RunDriver, RunDriverError, RunStartRequest, RunStarted, RuntimeLayout,
+    Taint,
 };
 use am_store::{
     ACTIVE, CatchUpRun, DroppedFires, MissedFires, NOTICE_CONFIG_INVALID, NOTICE_SCHEDULE_INVALID,
@@ -599,10 +600,17 @@ pub fn config_notice(paused: usize, problems: &[ConfigProblem], project: &Path) 
 /// the zone and the error (config text) are only in the untrusted detail.
 pub fn schedule_notice(spec: &ScheduleSpec, error: &str, project: &Path) -> NewNotice {
     let id = new_id();
+    let named = am_store::scheduled_words(&spec.workflow);
+    // Story 12.26: a Source has one trigger, not a list.
+    let (at, subject) = match am_domain::source_of_workflow(&spec.workflow) {
+        Some(_) => ("`trigger:` in its file".to_string(), named.clone()),
+        None => (
+            format!("trigger {} in its `triggers:` list", spec.index),
+            format!("{named} trigger {}", spec.index),
+        ),
+    };
     let body = format!(
-        "The schedule of workflow `{}` (trigger {} in its `triggers:` list) was paused: its timing cannot be worked out from its cron and time zone (the detail shows them and why). Fix that trigger's `cron:` or `timezone:` and run `{}`; the schedule then stays paused until a person resumes it, and `agentic schedules list` shows it.",
-        spec.workflow,
-        spec.index,
+        "The schedule of {named} ({at}) was paused: its timing cannot be worked out from its cron and time zone (the detail shows them and why). Fix that trigger's `cron:` or `timezone:` and run `{}`; the schedule then stays paused until a person resumes it, and `agentic schedules list` shows it.",
         validate_words(project)
     );
     let detail = format!(
@@ -613,10 +621,7 @@ pub fn schedule_notice(spec: &ScheduleSpec, error: &str, project: &Path) -> NewN
         detail: am_domain::UntrustedData::text(format!("notice:{id}"), detail),
         id,
         kind: NOTICE_SCHEDULE_INVALID.into(),
-        title: format!(
-            "Schedule paused: workflow `{}` trigger {} has timing that cannot be worked out",
-            spec.workflow, spec.index
-        ),
+        title: format!("Schedule paused: {subject} has timing that cannot be worked out"),
         body,
     }
 }
@@ -694,6 +699,16 @@ pub struct ScheduleEntry {
 pub const HELD_WORDS: &str =
     "held: Stop everything holds it, so it does not fire until `agentic stop --release`";
 
+/// The catch-up policy `row` goes by. Story 12.26: a load reads what is
+/// there now, so a Source starts at most one for all the fires it missed,
+/// and `all` is `once` for it.
+fn policy_of(row: &ScheduleRow) -> CatchUp {
+    match CatchUp::parse(&row.catch_up) {
+        CatchUp::All if am_domain::source_of_workflow(&row.workflow).is_some() => CatchUp::Once,
+        policy => policy,
+    }
+}
+
 fn entry_of(row: ScheduleRow, stopped: bool) -> ScheduleEntry {
     let catch_up = CatchUp::parse(&row.catch_up);
     // Story 4.3 (DR-318): the command refuses while `agentic serve` holds
@@ -707,7 +722,7 @@ fn entry_of(row: ScheduleRow, stopped: bool) -> ScheduleEntry {
     let held = (stopped && row.state == ACTIVE).then(|| HELD_WORDS.to_string());
     ScheduleEntry {
         held,
-        words: describe(&row.cron, catch_up),
+        words: describe(&row.cron, policy_of(&row)),
         id: row.id,
         workflow: row.workflow,
         index: row.index,
@@ -1472,9 +1487,41 @@ impl ScheduleLoop {
             .map(|r| r.id))
     }
 
+    /// Starts what a fire asks for. Story 12.26: a Source's checks take a
+    /// while, so a stop asked for from a terminal is taken meanwhile, not
+    /// at the next tick; the start then sees that it holds.
+    async fn start(&mut self, request: RunStartRequest) -> Result<RunStarted, RunDriverError> {
+        let load = matches!(
+            &request,
+            RunStartRequest::Scheduled { workflow, .. } | RunStartRequest::CatchUp { workflow, .. }
+                if am_domain::source_of_workflow(workflow).is_some()
+        );
+        let mut starting = self.parts.driver.start(request);
+        loop {
+            tokio::select! {
+                biased;
+                started = &mut starting => return started,
+                () = tokio::time::sleep(LOOP_TICK) => self.take_stop(),
+            }
+            // A load reads the flag, which could not be written; it starts
+            // nothing before it answers. (A workflow's start was told.)
+            if load && self.unpersisted {
+                return Err(RunDriverError::stopped());
+            }
+        }
+    }
+
+    /// Whether the fire read when the tick began is still due: an earlier
+    /// start of the tick may have paused the schedule, or taken long enough
+    /// for a person to. One resumed since has a new next fire.
+    fn is_active_now(&self, row: &ScheduleRow) -> Result<bool, ScheduleError> {
+        let now = self.parts.store.reader()?.trigger(&row.id)?;
+        Ok(now.is_some_and(|t| t.state == ACTIVE && t.next_fire == row.next_fire))
+    }
+
     /// Fires every due active schedule (AD-18's catch-up policy); while
     /// held, a due fire is skipped and never caught up.
-    async fn fire(&self, now: Timestamp) -> Result<(), ScheduleError> {
+    async fn fire(&mut self, now: Timestamp) -> Result<(), ScheduleError> {
         let rows = self.parts.store.reader()?.schedules()?;
         for row in rows.into_iter().filter(|r| r.state == ACTIVE) {
             let Some(next) = row.next_fire.as_deref() else {
@@ -1484,7 +1531,7 @@ impl ScheduleLoop {
                 tracing::warn!(trigger = %row.id, "the schedule's next fire `{next}` is not a time");
                 continue;
             };
-            let policy = CatchUp::parse(&row.catch_up);
+            let policy = policy_of(&row);
             let (fires, new_next) = match due(&row.cron, &row.tz, policy, next, now) {
                 Ok(d) => d,
                 Err(e) => {
@@ -1521,9 +1568,11 @@ impl ScheduleLoop {
                     self.skip(&row, at, new_next, None, "stopped")?;
                     continue;
                 }
+                // Paused meanwhile: as one paused before the tick.
+                if !self.is_active_now(&row)? {
+                    continue;
+                }
                 let started = self
-                    .parts
-                    .driver
                     .start(RunStartRequest::Scheduled {
                         workflow: row.workflow.clone(),
                         trigger_id: row.id.clone(),
@@ -1542,6 +1591,10 @@ impl ScheduleLoop {
                     Ok(RunStarted::Busy { blocking_run }) => {
                         self.skip(&row, at, new_next, Some(&blocking_run), "unfinished_run")?;
                         self.notice(&row, at, &blocking_run)?;
+                    }
+                    Ok(RunStarted::Skipped { reason, why }) => {
+                        tracing::info!(trigger = %row.id, "a scheduled fire did not start its load: {why}");
+                        self.skip(&row, at, new_next, None, reason.as_str())?;
                     }
                     Err(e) if e.is_stopped() => {
                         self.skip(&row, at, new_next, None, "stopped")?;
@@ -1563,7 +1616,7 @@ impl ScheduleLoop {
     /// everything, a pause or a refused start skips them all. Every fire
     /// not run is said in a notice the same command raises.
     async fn catch_up(
-        &self,
+        &mut self,
         row: &ScheduleRow,
         missed: &Missed,
         fires: &[(Timestamp, FireKind)],
@@ -1573,7 +1626,7 @@ impl ScheduleLoop {
             return Ok(());
         };
         let times: Vec<Timestamp> = fires.iter().map(|(at, _)| *at).collect();
-        let over = (CatchUp::parse(&row.catch_up) == CatchUp::All)
+        let over = (policy_of(row) == CatchUp::All)
             .then(|| missed.count.saturating_sub(fires.len()))
             .filter(|n| *n > 0);
         let dropped = over.map(|count| {
@@ -1590,13 +1643,7 @@ impl ScheduleLoop {
             }
         });
         // Read again: a budget pause of an earlier start in this tick.
-        let state = self
-            .parts
-            .store
-            .reader()?
-            .trigger(&row.id)?
-            .map(|t| t.state);
-        let (blocking, reason, error) = if state.as_deref() != Some(ACTIVE) {
+        let (blocking, reason, error) = if !self.is_active_now(row)? {
             (None, "not_active", None)
         } else if self.held {
             (None, "stopped", None)
@@ -1605,7 +1652,7 @@ impl ScheduleLoop {
                 workflow: row.workflow.clone(),
                 trigger_id: row.id.clone(),
             };
-            match self.parts.driver.start(request).await {
+            match self.start(request).await {
                 Ok(RunStarted::Started { run_id } | RunStarted::Queued { run_id }) => {
                     tracing::info!(trigger = %row.id, run = %run_id, "a missed schedule fire started a catch-up run");
                     let queued = times
@@ -1632,6 +1679,7 @@ impl ScheduleLoop {
                 Ok(RunStarted::Busy { blocking_run }) => {
                     (Some(blocking_run), "unfinished_run", None)
                 }
+                Ok(RunStarted::Skipped { reason, why }) => (None, reason.as_str(), Some(why)),
                 Err(e) if e.is_stopped() => (None, "stopped", None),
                 Err(e) => {
                     tracing::warn!(trigger = %row.id, "a catch-up fire did not start its run: {e}");

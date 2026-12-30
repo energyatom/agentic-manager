@@ -370,17 +370,121 @@ fn end_left(store: &Store, id: &str) -> Result<(), String> {
         .map_err(|e| format!("an earlier load of Source {id} could not be ended: {e}"))
 }
 
+/// Who starts a load, and the origin its run records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadStart {
+    by: Actor,
+    origin: &'static str,
+}
+
+impl LoadStart {
+    /// The Source's schedule (story 12.26, AD-18): a fire on time, or a
+    /// missed one (`catch_up`).
+    pub fn by_schedule(catch_up: bool) -> LoadStart {
+        LoadStart {
+            by: Actor::System {
+                component: "scheduler".into(),
+            },
+            origin: if catch_up {
+                am_store::ORIGIN_CATCH_UP
+            } else {
+                am_store::ORIGIN_SCHEDULED
+            },
+        }
+    }
+}
+
+/// A person, or the app for a file that waits.
+impl From<Actor> for LoadStart {
+    fn from(by: Actor) -> LoadStart {
+        let origin = if matches!(by, Actor::Human { .. }) {
+            "manual"
+        } else {
+            "trigger"
+        };
+        LoadStart { by, origin }
+    }
+}
+
+/// Why a load did not start: nothing was written or asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotStarted {
+    pub cause: NotStartedCause,
+    pub words: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotStartedCause {
+    /// Stop everything holds, or was pressed since the load was asked for.
+    Stopped,
+    DailyLimit,
+    /// The Source's schedule, which asked for it, is paused.
+    NotActive,
+    /// Another load of the Source runs.
+    Busy {
+        run_id: String,
+    },
+    Other,
+}
+
+impl NotStarted {
+    fn because(cause: NotStartedCause, words: String) -> NotStarted {
+        NotStarted { cause, words }
+    }
+}
+
+impl std::fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+impl From<String> for NotStarted {
+    fn from(words: String) -> NotStarted {
+        NotStarted::because(NotStartedCause::Other, words)
+    }
+}
+
+impl From<NotStarted> for String {
+    fn from(not: NotStarted) -> String {
+        not.words
+    }
+}
+
+/// Why the writer refused `start` a load of Source `id`, read after it did.
+fn refused_because(store: &Store, id: &str, start: &LoadStart) -> NotStartedCause {
+    let Ok(reader) = store.reader() else {
+        return NotStartedCause::Other;
+    };
+    if start.origin != "manual" && matches!(reader.global_stop(), Ok(Some(_))) {
+        return NotStartedCause::Stopped;
+    }
+    let workflow = am_domain::source_workflow(id);
+    if am_store::is_scheduler_origin(start.origin)
+        && matches!(reader.has_active_schedule(&workflow), Ok(false))
+    {
+        return NotStartedCause::NotActive;
+    }
+    match reader.running_load_of(id) {
+        Ok(Some(run_id)) => NotStartedCause::Busy { run_id },
+        _ => NotStartedCause::Other,
+    }
+}
+
 /// Starts a load run of `spec`, within its loads a day, unless Stop
 /// everything was pressed since `mark`.
 pub(crate) fn begin(
     store: &Store,
-    by: Actor,
+    start: LoadStart,
     spec: &SourceSpec,
     mark: StopMark,
-) -> Result<Begun, String> {
+) -> Result<Begun, NotStarted> {
     let id = &spec.id;
     if let Some(why) = mark.stopped(store) {
-        return Err(format!("{why}; nothing was loaded"));
+        return Err(NotStarted::because(
+            NotStartedCause::Stopped,
+            format!("{why}; nothing was loaded"),
+        ));
     }
     end_left(store, id)?;
     if let Some(max) = spec.limits.max_loads_per_day {
@@ -390,16 +494,14 @@ pub(crate) fn begin(
             .and_then(|r| r.loads_since(id, &since))
             .map_err(|e| e.to_string())?;
         if n >= max {
-            return Err(format!(
-                "Source {id} has started {n} loads in the last 24 hours, its limit of {max} a day; nothing was loaded"
+            return Err(NotStarted::because(
+                NotStartedCause::DailyLimit,
+                format!(
+                    "Source {id} has started {n} loads in the last 24 hours, its limit of {max} a day; nothing was loaded"
+                ),
             ));
         }
     }
-    let origin = if matches!(by, Actor::Human { .. }) {
-        "manual"
-    } else {
-        "trigger"
-    };
     let run_id = am_store::new_id();
     let begun = Begun {
         // Before the run is written, so that no other load takes it for one
@@ -412,15 +514,20 @@ pub(crate) fn begin(
     store
         .writer()
         .exec(
-            by,
+            start.by.clone(),
             WriteCommand::Load(LoadCommand::Begin {
                 run_id: begun.run_id.clone(),
                 step_run_id: begun.step_run_id.clone(),
                 source_id: id.clone(),
-                origin: origin.into(),
+                origin: start.origin.into(),
             }),
         )
-        .map_err(|e| format!("the load of Source {id} did not start: {e}"))?;
+        .map_err(|e| {
+            NotStarted::because(
+                refused_because(store, id, &start),
+                format!("the load of Source {id} did not start: {e}"),
+            )
+        })?;
     Ok(begun)
 }
 
@@ -434,25 +541,51 @@ pub async fn run_load(
     deps: &LoadDeps,
     mark: StopMark,
 ) -> Result<LoadOutcome, String> {
+    let begun = begin_files(store, by.into(), spec, deps, mark)?;
+    finish_files(store, begun, spec, deps).await
+}
+
+/// Starts a load of the drop folder of `spec`, asked for at `mark`;
+/// [`finish_files`] loads its files (story 12.26).
+pub fn begin_files(
+    store: &Store,
+    start: LoadStart,
+    spec: &SourceSpec,
+    deps: &LoadDeps,
+    mark: StopMark,
+) -> Result<Begun, NotStarted> {
     let id = &spec.id;
     if spec.table_output {
         return Err(format!(
             "Source {id} writes to a table, and table loads come later (epic 12); nothing was loaded"
-        ));
+        )
+        .into());
     }
     if spec.connector != "local-repository" || deps.connector.kind() != spec.connector {
         return Err(format!(
             "Source {id} is a {} Source; only local-repository and http-reader Sources load in this version, so nothing was loaded",
             spec.connector
-        ));
+        )
+        .into());
     }
+    begin(store, start, spec, mark)
+}
+
+/// Loads the files of a load that has started, and ends it.
+pub async fn finish_files(
+    store: &Store,
+    begun: Begun,
+    spec: &SourceSpec,
+    deps: &LoadDeps,
+) -> Result<LoadOutcome, String> {
+    let id = &spec.id;
     let states = am_store::StoreSourceState::new(store);
     let Begun {
         run_id,
         step_run_id,
+        mark,
         carried: _carried,
-        ..
-    } = begin(store, by, spec, mark)?;
+    } = begun;
     let w = store.writer();
     let exec = |cmd: LoadCommand| w.exec(system(), WriteCommand::Load(cmd));
 

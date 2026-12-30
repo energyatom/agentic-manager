@@ -2,8 +2,8 @@
 //! AD-12, AD-13): what a Source file asks for, checked before the first
 //! request, and the connector over the owner seat's egress client, the
 //! audited fetcher and the sandboxed parser. [`ProjectSources`] is `agentic
-//! serve`'s desk: the list, a person's test and a person's load, which goes
-//! on after its run id was answered.
+//! serve`'s desk: the list, a person's test, and a person's or a schedule's
+//! load, which goes on after its run id was answered.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,8 +16,10 @@ use am_connectors::{Hosts, HttpFetcher, HttpReader, HttpSource};
 use am_domain::capability::AccountKind;
 use am_domain::money::ServicePrice;
 use am_domain::rows::{ColumnKind, ColumnSpec};
-use am_domain::{BoxFuture, HostPattern, PageConnector, SourceSpec};
-use am_engine::sources::StopMark;
+use am_domain::{
+    BoxFuture, HostPattern, PageConnector, RunDriverError, RunStarted, SourceSpec, StartSkipped,
+};
+use am_engine::sources::{LoadStart, NotStarted, NotStartedCause, StopMark};
 use am_engine::web_load::{self, PageCounts, PaidService, TableTarget, Tested};
 use am_server::SourceRefusal;
 use am_store::{LoadPageRow, Reader, Store, Writer};
@@ -424,13 +426,31 @@ pub struct ProjectSources {
     egress: RunEgress,
     hosts: Arc<Hosts>,
     /// The loads running now; `None` once the project closes.
-    loads: Arc<Mutex<Option<JoinSet<()>>>>,
+    loads: Arc<Mutex<Option<Loads>>>,
     /// Tests only: what the self-test answers, in place of running it.
     #[cfg(feature = "test-support")]
     pub parser: Option<Result<IsolatedCommand, String>>,
 }
 
-/// A Source ready to be read.
+/// The loads this process runs.
+#[derive(Default)]
+struct Loads {
+    pages: JoinSet<()>,
+    /// Of drop folders: waited for when the project closes, as the watch's
+    /// are. One broken off twice within a file would fail that file for good.
+    files: JoinSet<()>,
+}
+
+impl Loads {
+    /// Forgets the loads that have ended.
+    fn swept(&mut self) -> &mut Loads {
+        while self.pages.try_join_next().is_some() {}
+        while self.files.try_join_next().is_some() {}
+        self
+    }
+}
+
+/// A Source whose pages are ready to be read.
 struct Ready {
     plan: WebPlan,
     connector: Arc<dyn PageConnector>,
@@ -444,6 +464,16 @@ enum For {
     Test,
 }
 
+impl For {
+    /// What a refusal says did not happen.
+    fn not_done(self) -> &'static str {
+        match self {
+            For::Load => "Nothing was loaded",
+            For::Test => "Nothing was read",
+        }
+    }
+}
+
 impl ProjectSources {
     pub fn new(places: Places, root: PathBuf, store: Arc<Store>, egress: RunEgress) -> Self {
         ProjectSources {
@@ -452,7 +482,7 @@ impl ProjectSources {
             root,
             store,
             egress,
-            loads: Arc::new(Mutex::new(Some(JoinSet::new()))),
+            loads: Arc::new(Mutex::new(Some(Loads::default()))),
             #[cfg(feature = "test-support")]
             parser: None,
         }
@@ -466,8 +496,9 @@ impl ProjectSources {
         isolated(&self.places).await
     }
 
-    /// Ends the loads still running and starts no more. Each one's run is
-    /// ended as interrupted; the pages it had stored stay.
+    /// Ends the loads of pages still running, waits for those of drop
+    /// folders, and starts no more. Each run it ends is ended as
+    /// interrupted; the pages it had stored stay.
     pub async fn close(&self) {
         let running = self
             .loads
@@ -475,40 +506,46 @@ impl ProjectSources {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(mut running) = running {
-            running.shutdown().await;
+            running.pages.shutdown().await;
+            while running.files.join_next().await.is_some() {}
         }
         if let Err(e) = am_engine::sources::end_interrupted_loads(&self.store) {
             tracing::warn!("the loads this server was running could not be ended: {e}");
         }
     }
 
-    /// Checks everything a load needs before a request is made, in a
-    /// load's own order. `None`: no such Source.
-    async fn ready(&self, id: &str, what: For) -> Result<Option<Ready>, SourceRefusal> {
-        let not_done = match what {
-            For::Load => "Nothing was loaded",
-            For::Test => "Nothing was read",
-        };
-        let refused = SourceRefusal::Refused;
+    /// The parser, and the project's config unless something holds it.
+    async fn checked(
+        &self,
+        not_done: &str,
+    ) -> Result<(Result<IsolatedCommand, String>, ConfigSnapshot), String> {
         // Its self-test takes a while: the files are read after it, so that
         // the plan is made from what was checked. (The seat's allowed hosts
         // are read once more, by the network's own directory.)
         let extract = self.parser().await;
-        let snapshot = {
-            let (this, not_done) = (self.clone(), not_done.to_string());
-            tokio::task::spawn_blocking(move || {
-                crate::run::held_snapshot_of(
-                    &this.places,
-                    &this.root,
-                    &this.root,
-                    &this.store,
-                    &not_done,
-                )
-            })
+        let (this, not_done) = (self.clone(), not_done.to_string());
+        let snapshot = tokio::task::spawn_blocking(move || {
+            crate::run::held_snapshot_of(
+                &this.places,
+                &this.root,
+                &this.root,
+                &this.store,
+                &not_done,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok((extract, snapshot))
+    }
+
+    /// Checks everything a person's load or test needs before a request is
+    /// made, in a load's own order. `None`: no such Source.
+    async fn ready(&self, id: &str, what: For) -> Result<Option<Ready>, SourceRefusal> {
+        let not_done = what.not_done();
+        let (extract, snapshot) = self
+            .checked(not_done)
             .await
-            .map_err(|e| refused(e.to_string()))?
-            .map_err(refused)?
-        };
+            .map_err(SourceRefusal::Refused)?;
         let Some(source) = snapshot.sources().get(id) else {
             return Ok(None);
         };
@@ -517,18 +554,32 @@ impl ProjectSources {
                 "a drop folder is loaded by you, on an interactive terminal, or by its own watch: run `agentic sources load {id}` there. {not_done}"
             )));
         }
+        self.pages_ready(&snapshot, source, &extract, what)
+            .map(Some)
+            .map_err(SourceRefusal::Refused)
+    }
+
+    /// The checks of a Source whose pages are read.
+    fn pages_ready(
+        &self,
+        snapshot: &ConfigSnapshot,
+        source: &Source,
+        extract: &Result<IsolatedCommand, String>,
+        what: For,
+    ) -> Result<Ready, String> {
+        let not_done = what.not_done();
         if source.source_type != HttpReader::KIND {
-            return Err(refused(format!(
-                "Source {id} is a {} Source, which this version cannot load. {not_done}",
-                source.source_type
-            )));
+            return Err(format!(
+                "Source {} is a {} Source, which this version cannot load. {not_done}",
+                source.id, source.source_type
+            ));
         }
-        let say = |e: String| refused(format!("{e}. {not_done}"));
+        let say = |e: String| format!("{e}. {not_done}");
         if what == For::Test {
-            test_is_free(&self.places, &snapshot, source).map_err(say)?;
+            test_is_free(&self.places, snapshot, source).map_err(say)?;
         }
-        let paid = paid_service(&self.places, &snapshot, source).map_err(say)?;
-        let plan = plan(&snapshot, source).map_err(say)?;
+        let paid = paid_service(&self.places, snapshot, source).map_err(say)?;
+        let plan = plan(snapshot, source).map_err(say)?;
         let connector = connector(
             &plan,
             &self.root,
@@ -537,15 +588,15 @@ impl ProjectSources {
                 places: &self.places,
                 egress: &self.egress,
                 hosts: self.hosts.clone(),
-                extract: &extract,
+                extract,
             },
         )
         .map_err(say)?;
-        Ok(Some(Ready {
+        Ok(Ready {
             plan,
             connector,
             paid,
-        }))
+        })
     }
 
     /// When a person asked, before the checks: they take a while, and Stop
@@ -556,35 +607,118 @@ impl ProjectSources {
 
     async fn start(self, id: String) -> Result<Option<String>, SourceRefusal> {
         let mark = self.mark()?;
-        let Some(Ready {
+        let Some(ready) = self.ready(&id, For::Load).await? else {
+            return Ok(None);
+        };
+        self.load_pages(ready, crate::runtime::owner().into(), mark)
+            .map(Some)
+            .map_err(|not| SourceRefusal::Refused(not.words))
+    }
+
+    /// Starts the load of `ready`, which goes on after this answers its run.
+    fn load_pages(
+        &self,
+        ready: Ready,
+        start: LoadStart,
+        mark: StopMark,
+    ) -> Result<String, NotStarted> {
+        let Ready {
             plan,
             connector,
             paid,
-        }) = self.ready(&id, For::Load).await?
-        else {
-            return Ok(None);
-        };
+        } = ready;
         let mut loads = self.loads.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(loads) = loads.as_mut() else {
-            return Err(SourceRefusal::Refused(
-                "the project is closing. Nothing was loaded".into(),
-            ));
-        };
-        // Forget the loads that have ended.
-        while loads.try_join_next().is_some() {}
-        let begun = web_load::begin_load(&self.store, crate::runtime::owner(), &plan.spec, mark)
-            .map_err(SourceRefusal::Refused)?;
+        let loads = loads.as_mut().ok_or_else(closing)?.swept();
+        let begun = web_load::begin_load(&self.store, start, &plan.spec, mark)?;
         let run_id = begun.run_id.clone();
         let store = self.store.clone();
-        loads.spawn(async move {
+        loads.pages.spawn(async move {
             let (spec, target) = (&plan.spec, &plan.target);
             let load = web_load::finish_load(&store, begun, spec, connector, target, paid.as_ref());
             if let Err(e) = load.await {
                 tracing::warn!("a load of Source {}: {e}", plan.spec.id);
             }
         });
-        Ok(Some(run_id))
+        Ok(run_id)
     }
+
+    /// The same for the files in a drop folder.
+    fn load_files(
+        &self,
+        source: &Source,
+        extract: &Result<IsolatedCommand, String>,
+        start: LoadStart,
+        mark: StopMark,
+    ) -> Result<String, NotStarted> {
+        let layout = crate::runtime::find_runtime(&self.places, &self.root)
+            .map_err(|e| NotStarted::from(e.to_string()))?;
+        let deps = crate::sources::deps_of(&layout, &source.id, extract)?;
+        let spec = crate::sources::spec_of(source);
+        let mut loads = self.loads.lock().unwrap_or_else(PoisonError::into_inner);
+        let loads = loads.as_mut().ok_or_else(closing)?.swept();
+        let begun = am_engine::sources::begin_files(&self.store, start, &spec, &deps, mark)?;
+        let run_id = begun.run_id.clone();
+        let store = self.store.clone();
+        loads.files.spawn(async move {
+            let load = am_engine::sources::finish_files(&store, begun, &spec, &deps);
+            if let Err(e) = load.await {
+                tracing::warn!("a load of Source {}: {e}", spec.id);
+            }
+        });
+        Ok(run_id)
+    }
+
+    /// Story 12.26 (AD-18, AD-39): a fire of Source `id`'s schedule, on time
+    /// or a missed one, starts one load under a load's own checks and
+    /// limits. It resolves once the load's run is written, or was refused.
+    pub(crate) async fn scheduled(
+        self,
+        id: String,
+        catch_up: bool,
+    ) -> Result<RunStarted, RunDriverError> {
+        // Before the checks: a stop pressed during them ends the load.
+        let mark = StopMark::now(&self.store).map_err(RunDriverError)?;
+        let held = self.store.reader().and_then(|r| r.global_stop());
+        if held.map_err(|e| RunDriverError(e.to_string()))?.is_some() {
+            return Err(RunDriverError::stopped());
+        }
+        let not_done = For::Load.not_done();
+        let (extract, snapshot) = self.checked(not_done).await.map_err(RunDriverError)?;
+        let source = snapshot
+            .sources()
+            .get(&id)
+            .ok_or_else(|| RunDriverError(format!("the project has no Source {id}. {not_done}")))?;
+        let start = LoadStart::by_schedule(catch_up);
+        let started = if source.source_type == am_connectors::LocalRepository::KIND {
+            self.load_files(source, &extract, start, mark)
+        } else {
+            self.pages_ready(&snapshot, source, &extract, For::Load)
+                .map_err(NotStarted::from)
+                .and_then(|ready| self.load_pages(ready, start, mark))
+        };
+        let NotStarted { cause, words } = match started {
+            Ok(run_id) => return Ok(RunStarted::Started { run_id }),
+            Err(not) => not,
+        };
+        let reason = match cause {
+            NotStartedCause::Stopped => return Err(RunDriverError::stopped()),
+            NotStartedCause::Other => return Err(RunDriverError(words)),
+            NotStartedCause::Busy { run_id } => {
+                return Ok(RunStarted::Busy {
+                    blocking_run: run_id,
+                });
+            }
+            NotStartedCause::DailyLimit => StartSkipped::DailyLimit,
+            NotStartedCause::NotActive => StartSkipped::NotActive,
+        };
+        Ok(RunStarted::Skipped { reason, why: words })
+    }
+}
+
+fn closing() -> NotStarted {
+    "the project is closing. Nothing was loaded"
+        .to_string()
+        .into()
 }
 
 impl am_server::SourceDesk for ProjectSources {

@@ -69,6 +69,7 @@ pub mod routing;
 pub mod run;
 pub mod runtime;
 pub mod sample_seed;
+pub mod schedule_driver;
 pub mod schedules;
 pub mod serve;
 pub mod serve_driver;

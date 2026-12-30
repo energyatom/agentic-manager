@@ -35,8 +35,9 @@ pub enum LoadCommand {
     /// load runner knows that.
     EndLeft { run_id: String },
     /// A load run of `source_id` (`running`, its step `running`); refused
-    /// while another load of the Source runs, and while Stop everything
-    /// holds for anyone but a person.
+    /// while another load of the Source runs, while Stop everything holds
+    /// for anyone but a person, and, for a schedule's (story 12.26), unless
+    /// the Source's schedule is `active`.
     Begin {
         run_id: String,
         step_run_id: String,
@@ -329,17 +330,29 @@ pub(crate) fn apply(
             origin,
         } => {
             // The origin follows the actor: only a person's load is
-            // `manual` (and passes Stop everything); the app's is `trigger`.
-            match (actor, origin.as_str()) {
-                (Actor::Human { .. }, "manual") | (Actor::System { .. }, "trigger") => {}
+            // `manual` (and passes Stop everything); a schedule's is the
+            // scheduler's own, and the app's other loads are `trigger`.
+            let scheduled = crate::is_scheduler_origin(origin);
+            match actor {
+                Actor::Human { .. } if origin == "manual" => {}
+                Actor::System { .. } if origin == "trigger" => {}
+                Actor::System { component } if scheduled && component == "scheduler" => {}
                 _ => {
                     return Err(refused(format!(
-                        "{} cannot start a load with origin `{origin}`: a person's load is manual, the app's is trigger",
+                        "{} cannot start a load with origin `{origin}`: a person's load is manual, a schedule's is the scheduler's, the app's others are trigger",
                         actor.describe()
                     )));
                 }
             }
             crate::stop_flag::refuse_unless_a_persons(tx, origin)?;
+            let workflow = am_domain::source_workflow(source_id);
+            // Read here, not before: the checks of a load take a while, and
+            // a pause (a person's, a cap's) may land meanwhile.
+            if scheduled && !crate::schedule::is_active(tx, &workflow)? {
+                return Err(refused(format!(
+                    "the schedule of Source {source_id} is not active, so it starts no load"
+                )));
+            }
             let busy: Option<String> = tx
                 .query_row(
                     "SELECT id FROM runs WHERE kind = 'load' AND source_id = ?1 AND status = 'running'",
@@ -354,7 +367,7 @@ pub(crate) fn apply(
             }
             tx.execute(
                 "INSERT INTO runs (id, workflow, origin, status, created_at, updated_at, kind, source_id) VALUES (?1, ?2, ?3, 'running', ?4, ?4, 'load', ?5)",
-                params![run_id, format!("source:{source_id}"), origin, now, source_id],
+                params![run_id, workflow, origin, now, source_id],
             )?;
             tx.execute(
                 "INSERT INTO step_runs (id, run_id, step_key, seq, status, updated_at) VALUES (?1, ?2, ?3, 0, 'queued', ?4)",

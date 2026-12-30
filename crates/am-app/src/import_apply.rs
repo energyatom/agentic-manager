@@ -203,14 +203,20 @@ impl Applier {
     /// once it ran: those it paused and (round 2 of PR 220, L3) those
     /// already paused, such as by an earlier attempt that was refused.
     fn pause(&self, by: &Actor, plan: &ImportPlan) -> Result<Vec<String>, String> {
-        let workflows: Vec<&str> = plan
-            .files
-            .iter()
-            .filter_map(|f| {
-                f.path
-                    .strip_prefix("workflows/")
-                    .and_then(|w| w.strip_suffix(".yaml"))
-            })
+        let named = |dir: &str| -> Vec<&str> {
+            plan.files
+                .iter()
+                .filter_map(|f| f.path.strip_prefix(dir)?.strip_suffix(".yaml"))
+                .collect()
+        };
+        // Story 12.26: and every active schedule of a Source it brings.
+        let sources: Vec<String> = named("sources/")
+            .into_iter()
+            .map(am_domain::source_workflow)
+            .collect();
+        let workflows: Vec<&str> = named("workflows/")
+            .into_iter()
+            .chain(sources.iter().map(String::as_str))
             .chain(plan.outside_paused.iter().map(|o| o.workflow.as_str()))
             .collect();
         let reader = self.store.reader().map_err(|e| e.to_string())?;
@@ -434,11 +440,11 @@ fn words(plan: &ImportPlan) -> String {
         );
     }
     w.push_str(
-        " Every active schedule and event trigger of a workflow it brings is paused until you resume it, before anything is written: if the apply is then refused, they stay paused.",
+        " Every active schedule and event trigger of a workflow or Source it brings is paused until you resume it, before anything is written: if the apply is then refused, they stay paused.",
     );
     // Verify-only check of PR 220 (2): the answer's list.
     w.push_str(
-        " The answer lists every paused schedule and event trigger of the workflows named here, including any paused before this apply.",
+        " The answer lists every paused schedule and event trigger of the workflows and Sources named here, including any paused before this apply.",
     );
     // Story 4.38: the outside workflows, by their ids in this project (the
     // diff, marked untrusted, says why for each).
@@ -609,7 +615,7 @@ impl ImportApplier for Applier {
         let last = self.pause(&by, &written).map_err(|e| {
             refuse(
                 ImportRefusalKind::Failed,
-                format!("The project's files were written, but a schedule or event trigger could not be paused after the write ({e}); the import is not marked applied. Check its workflows' schedules and event triggers before resuming any."),
+                format!("The project's files were written, but a schedule or event trigger could not be paused after the write ({e}); the import is not marked applied. Check its workflows' and Sources' schedules and event triggers before resuming any."),
             )
         })?;
         merge(&mut paused, last);

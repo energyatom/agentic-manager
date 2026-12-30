@@ -176,6 +176,13 @@ pub(crate) async fn start(
             )),
             None,
         ),
+        // Only a schedule's start is skipped.
+        Ok(RunStarted::Skipped { why, .. }) => envelope::error(
+            StatusCode::CONFLICT,
+            "run-not-started",
+            &redacted::text(&format!("The run was not started: {why}")),
+            None,
+        ),
         Err(e) if e.is_stopped() => envelope::error(
             StatusCode::CONFLICT,
             "server-stopped",

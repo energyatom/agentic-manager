@@ -470,7 +470,20 @@ does and stores nothing.
   it means no request is made.
 - Not loaded yet, and refused in words before any request: `render: true`,
   `account`, `scope.include` and `scope.exclude`, and an output of `records`
-  or `knowledge`. A `trigger` does not start a load yet.
+  or `knowledge`.
+
+The schedule of a Source (`trigger`), a drop folder's too:
+
+- Each fire starts one load, under the same checks and limits as a person's.
+  The schedule arrives paused, as a workflow's does, until a person resumes it:
+  `agentic schedules list` names it, and `agentic schedules resume <id>`
+  resumes it while `agentic serve` is stopped. It follows the workflows' rules
+  for time zones, sleep, pauses, Stop everything and spend caps.
+- Fires missed while the Mac slept start at most one load, also with
+  `catch_up: all`; with `catch_up: skip`, none.
+- A fire past `limits.max_loads_per_day`, or while a load of the Source runs,
+  is skipped, and a notice in the Inbox says why. It is not run later.
+- An import that brings a Source pauses that Source's schedule.
 
 ## Workflow steps
 

@@ -267,3 +267,31 @@ fn the_project_config_gives_the_loop_its_schedules() {
         other => panic!("a broken workflow gives Invalid: {other:?}"),
     }
 }
+
+/// Story 12.26 (DR-529): a Source's schedule is trigger 0 of `source:<id>`,
+/// in the company's timezone unless it names one; a Source without one has
+/// none.
+#[test]
+fn the_project_config_gives_the_loop_its_sources_schedules() {
+    let cli = cli();
+    let root = cli.copy_of("web-pages");
+    let add = |source: &str, more: &str| {
+        let file = root.join(format!("sources/{source}.yaml"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        let cron = "trigger:\n  schedule:\n    cron: \"0 8 * * 2\"\n";
+        std::fs::write(&file, format!("{text}{cron}{more}")).unwrap();
+    };
+    add("listing", "");
+    add("whole", "    timezone: Asia/Kolkata\n    catch_up: skip\n");
+    assert_eq!(
+        am_app::schedules::schedule_config(&root),
+        ScheduleConfig::Valid(vec![
+            spec("source:listing", 0, TUESDAY_8),
+            ScheduleSpec {
+                timezone: "Asia/Kolkata".into(),
+                catch_up: CatchUp::Skip,
+                ..spec("source:whole", 0, TUESDAY_8)
+            },
+        ])
+    );
+}

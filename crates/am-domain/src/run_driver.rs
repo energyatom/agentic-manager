@@ -41,6 +41,42 @@ pub enum RunStarted {
     /// A scheduled start the writer refused: the workflow has the unfinished
     /// run `blocking_run`; nothing was written.
     Busy { blocking_run: String },
+    /// Story 12.26: a Source's scheduled load that did not start, for a
+    /// reason its schedule's history keeps, and why in words; nothing was
+    /// written.
+    Skipped { reason: StartSkipped, why: String },
+}
+
+/// Why a scheduled load did not start (story 12.26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartSkipped {
+    /// The Source started as many loads as its limit allows in a day.
+    DailyLimit,
+    /// The schedule was paused while the load got ready.
+    NotActive,
+}
+
+impl StartSkipped {
+    /// The reason as the store records it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StartSkipped::DailyLimit => "daily_limit",
+            StartSkipped::NotActive => "not_active",
+        }
+    }
+}
+
+const SOURCE: &str = "source:";
+
+/// The workflow a Source's loads and its schedule go by (AD-39). No
+/// workflow has such an id: a config id has no colon.
+pub fn source_workflow(source: &str) -> String {
+    format!("{SOURCE}{source}")
+}
+
+/// The Source whose loads go by `workflow`; `None` for a workflow.
+pub fn source_of_workflow(workflow: &str) -> Option<&str> {
+    workflow.strip_prefix(SOURCE)
 }
 
 /// Why a start did not happen, in words.
