@@ -699,6 +699,24 @@ pub struct ScheduleEntry {
 pub const HELD_WORDS: &str =
     "held: Stop everything holds it, so it does not fire until `agentic stop --release`";
 
+/// The fire of `row` due at `at`, started at `now`. Its day is a calendar
+/// day of the schedule's zone, so one of 23 hours holds a daily fire too.
+fn fire_of(
+    row: &ScheduleRow,
+    at: Timestamp,
+    now: Timestamp,
+) -> Result<am_domain::Fire, ScheduleError> {
+    let day_from = now
+        .in_tz(&row.tz)
+        .map_err(|_| ScheduleError::Tz(row.tz.clone()))?
+        .checked_sub(jiff::Span::new().days(1))
+        .map_err(|e| ScheduleError::Time(e.to_string()))?;
+    Ok(am_domain::Fire {
+        scheduled_for: ts(at),
+        day_from: ts(day_from.timestamp()),
+    })
+}
+
 /// The catch-up policy `row` goes by. Story 12.26: a load reads what is
 /// there now, so a Source starts at most one for all the fires it missed,
 /// and `all` is `once` for it.
@@ -1560,7 +1578,7 @@ impl ScheduleLoop {
             if fires.first().is_some_and(|(_, k)| *k == FireKind::CatchUp) {
                 let missed = missed_fires(&row.cron, &row.tz, next, now)?;
                 log_missed(&row, &missed);
-                self.catch_up(&row, &missed, &fires, new_next).await?;
+                self.catch_up(&row, &missed, &fires, new_next, now).await?;
                 continue;
             }
             for (at, kind) in fires {
@@ -1576,6 +1594,7 @@ impl ScheduleLoop {
                     .start(RunStartRequest::Scheduled {
                         workflow: row.workflow.clone(),
                         trigger_id: row.id.clone(),
+                        fire: fire_of(&row, at, now)?,
                     })
                     .await;
                 match started {
@@ -1621,6 +1640,7 @@ impl ScheduleLoop {
         missed: &Missed,
         fires: &[(Timestamp, FireKind)],
         new_next: Timestamp,
+        now: Timestamp,
     ) -> Result<(), ScheduleError> {
         let Some(&(first_at, _)) = fires.first() else {
             return Ok(());
@@ -1651,6 +1671,7 @@ impl ScheduleLoop {
             let request = RunStartRequest::CatchUp {
                 workflow: row.workflow.clone(),
                 trigger_id: row.id.clone(),
+                fire: fire_of(row, first_at, now)?,
             };
             match self.start(request).await {
                 Ok(RunStarted::Started { run_id } | RunStarted::Queued { run_id }) => {

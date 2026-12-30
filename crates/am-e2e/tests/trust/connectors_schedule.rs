@@ -33,8 +33,8 @@ use am_app::runtime::Opened;
 use am_app::schedule_driver::ScheduleDriver;
 use am_app::web_sources::{ProjectSources, paid_service};
 use am_domain::{
-    Actor, BoxFuture, CleanupPolicy, LoadLimits, PageConnector, PageRead, PageRows, RunDriver,
-    RunDriverError, RunStartRequest, RunStarted, SourceSpec, StartSkipped,
+    Actor, BoxFuture, CleanupPolicy, Fire, LoadLimits, PageConnector, PageRead, PageRows,
+    RunDriver, RunDriverError, RunStartRequest, RunStarted, SourceSpec, StartSkipped,
 };
 use am_engine::scheduler::{LoopParts, ScheduleEntry, ScheduleLoop, list};
 use am_engine::sources::{LoadStart, StopMark};
@@ -52,6 +52,18 @@ const FIRST: &str = "2026-12-15T08:00:01Z";
 const SECOND: &str = "2026-12-22T08:00:01Z";
 const THIRD: &str = "2026-12-29T08:00:01Z";
 const FOURTH: &str = "2027-01-05T08:00:01Z";
+
+/// The fire of [`FIRST`].
+fn first_fire() -> Fire {
+    Fire {
+        scheduled_for: "2026-12-15T08:00:00.000Z".into(),
+        day_from: "2026-12-14T08:00:01.000Z".into(),
+    }
+}
+
+fn first_schedule() -> LoadStart {
+    LoadStart::by_schedule(false, first_fire())
+}
 
 fn owner() -> Actor {
     Actor::Human {
@@ -306,6 +318,7 @@ async fn a_pause_or_a_stop_while_a_load_gets_ready_sends_nothing() {
     let request = || RunStartRequest::Scheduled {
         workflow: "source:timed".into(),
         trigger_id: rig.entry().id,
+        fire: first_fire(),
     };
     // Polled once: it waits in its checks, which run on another thread.
     let mut asked = rig.driver.start(request());
@@ -365,6 +378,97 @@ async fn a_fire_past_the_daily_limit_is_skipped_with_its_reason() {
         assert!(n.title.contains("Source `timed`"), "{}", n.title);
         assert!(n.body.contains("`max_loads_per_day`"), "{}", n.body);
     }
+    rig.desk.close().await;
+}
+
+/// A Source `timed` with one load a day, on `cron` in Berlin, resumed on
+/// 27 March 2026. Summer time starts there on 29 March.
+async fn one_a_day(cron: &str) -> (Web, Rig) {
+    let w = Web::new();
+    w.add_source("timed", 1, "  max_loads_per_day: 1\n");
+    let lines = format!(
+        "trigger:\n  schedule:\n    cron: \"{cron}\"\n    timezone: Europe/Berlin\n    catch_up: once\n"
+    );
+    append(&w.env, "timed", &lines);
+    let mut rig = Rig::web(&w);
+    rig.tick_at("2026-03-27T12:00:00Z").await;
+    rig.resume();
+    (w, rig)
+}
+
+/// The day is counted from fire to fire, on the loop's clock: yesterday's
+/// load does not hold today's, also when it fired late, and on a day of 23
+/// hours.
+#[tokio::test]
+async fn a_daily_schedule_with_one_load_a_day_loads_every_day() {
+    let (_w, mut rig) = one_a_day("0 8 * * *").await;
+    let mut expected = Vec::new();
+    for at in [
+        "2026-03-28T07:00:40Z",
+        "2026-03-29T06:00:00Z",
+        "2026-03-30T06:00:01Z",
+        "2026-03-31T06:00:00Z",
+    ] {
+        rig.tick_at(at).await;
+        expected.push(loaded("scheduled"));
+        assert_eq!(rig.loads("timed").await, expected, "{at}");
+    }
+    // Two were missed; the load on wake counts for the fire it makes up for.
+    rig.tick_at("2026-04-02T18:00:00Z").await;
+    expected.push(loaded("catch-up"));
+    assert_eq!(rig.loads("timed").await, expected);
+    rig.tick_at("2026-04-03T06:00:00Z").await;
+    expected.push(loaded("scheduled"));
+    assert_eq!(rig.loads("timed").await, expected);
+    assert!(rig.skips().is_empty(), "{:?}", rig.skips());
+    rig.desk.close().await;
+}
+
+/// A second fire within the day is past the limit.
+#[tokio::test]
+async fn a_schedule_never_loads_more_often_a_day_than_its_limit() {
+    let (_w, mut rig) = one_a_day("0 8,20 * * *").await;
+    for at in [
+        "2026-03-27T19:00:00Z",
+        "2026-03-28T07:00:00Z",
+        "2026-03-28T19:00:00Z",
+        "2026-03-29T06:00:00Z",
+    ] {
+        rig.tick_at(at).await;
+        // It ends before the next fire.
+        rig.loads("timed").await;
+    }
+    assert_eq!(rig.loads("timed").await, vec![loaded("scheduled"); 2]);
+    assert_eq!(rig.skips(), ["daily_limit"; 2]);
+    rig.desk.close().await;
+}
+
+/// `agentic stop` whose flag cannot be written: the driver's own stop ends
+/// a load that runs, with no word of it in the store.
+#[tokio::test]
+async fn the_drivers_stop_ends_a_running_load() {
+    let w = Web::new();
+    // One second passes between two pages.
+    w.add_source("long", 8, "");
+    w.add_source("later", 1, "");
+    let rig = Rig::web(&w);
+    let run = rig.desk.load("long".into()).await.unwrap().unwrap();
+    for _ in 0..500 {
+        if !w.pages_requested().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    rig.driver.cancel_all();
+    rig.loads("long").await;
+    let asked = w.pages_requested().len();
+    assert!((1..8).contains(&asked), "{asked} pages were asked for");
+    assert!(rig.reader().global_stop().unwrap().is_none());
+    assert!(!rig.reader().load_runs("long").unwrap().is_empty(), "{run}");
+
+    // It ends what ran then, not what a person starts after it.
+    rig.desk.load("later".into()).await.unwrap().unwrap();
+    assert_eq!(rig.loads("later").await, [loaded("manual")]);
     rig.desk.close().await;
 }
 
@@ -489,6 +593,15 @@ async fn a_person_or_another_part_of_the_app_starts_no_scheduled_load() {
         let writer = rig.opened.store.writer();
         let refused = writer.exec(by.clone(), WriteCommand::Load(begin));
         assert!(refused.is_err(), "{by:?} {origin}");
+        let begin = am_store::LoadCommand::BeginScheduled {
+            run_id: am_store::new_id(),
+            step_run_id: am_store::new_id(),
+            source_id: "timed".into(),
+            catch_up: origin == "catch-up",
+            scheduled_for: first_fire().scheduled_for,
+        };
+        let refused = writer.exec(by.clone(), WriteCommand::Load(begin));
+        assert!(refused.is_err(), "{by:?} {origin}");
     }
 }
 
@@ -558,8 +671,7 @@ impl RunDriver for PaidLoads {
         self.asks.lock().unwrap().push("start".into());
         Box::pin(async move {
             let mark = StopMark::now(&store).unwrap();
-            let begun =
-                begin_load(&store, LoadStart::by_schedule(false), &paid_spec(), mark).unwrap();
+            let begun = begin_load(&store, first_schedule(), &paid_spec(), mark).unwrap();
             let run_id = begun.run_id.clone();
             let target = TableTarget {
                 table_id: "pages".into(),
@@ -648,7 +760,7 @@ async fn a_budget_breach_pauses_the_sources_schedule() {
     assert_eq!(driver.asks.lock().unwrap().len(), 1);
     // The writer refuses one too, whoever asks for it.
     let mark = StopMark::now(&store).unwrap();
-    let refused = begin_load(&store, LoadStart::by_schedule(false), &paid_spec(), mark);
+    let refused = begin_load(&store, first_schedule(), &paid_spec(), mark);
     assert!(refused.is_err());
 
     resume("2027-01-20T12:00:00Z");

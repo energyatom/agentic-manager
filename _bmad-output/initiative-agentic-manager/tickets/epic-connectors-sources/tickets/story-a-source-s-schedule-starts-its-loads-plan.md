@@ -18,7 +18,7 @@ context:
   - '{project-root}/docs/owner-standing-rules.md'
 warnings: []
 deferred: []
-source_seal: 525506c633d586aa5a13521917ec1d451b47c60af67a16b47b75667330c8d78a
+source_seal: c7df2dba11a1797e8fd79908642c563b361b95bb968a2f1109bccc2cd7f0583e
 ---
 
 <intent-contract>
@@ -130,6 +130,22 @@ Before the fixes of review round 1, `cargo nextest run -p am-e2e --no-fail-fast 
      Summary [  27.418s] 11 tests run: 9 passed, 2 failed, 0 skipped
 ```
 
+Before the fixes of the PR's verify-only review, `cargo nextest run -p am-e2e --no-fail-fast --test connectors_schedule`:
+
+```text
+        FAIL [   2.833s] ( 6/14) am-e2e::connectors_schedule a_schedule_never_loads_more_often_a_day_than_its_limit
+    panicked at crates/am-e2e/tests/trust/connectors_schedule.rs:426:5:
+      left: [("scheduled", "succeeded")]
+     right: [("scheduled", "succeeded"), ("scheduled", "succeeded")]
+        FAIL [   2.908s] ( 7/14) am-e2e::connectors_schedule a_daily_schedule_with_one_load_a_day_loads_every_day
+    assertion `left == right` failed: 2026-03-29T06:00:00Z
+      left: [("scheduled", "succeeded")]
+     right: [("scheduled", "succeeded"), ("scheduled", "succeeded")]
+        FAIL [   9.703s] (13/14) am-e2e::connectors_schedule the_drivers_stop_ends_a_running_load
+    8 pages were asked for
+     Summary [  13.273s] 14 tests run: 11 passed, 3 failed, 0 skipped
+```
+
 ## Plan Change Log
 
 - 2026-12-30, review round 1: the loop takes a terminal's stop request while a start gets ready, and reads a schedule's state again before each on-time fire. Both hold for workflows too: a schedule paused earlier in the same tick no longer fires.
@@ -158,7 +174,16 @@ Before the fixes of review round 1, `cargo nextest run -p am-e2e --no-fail-fast 
 
 Its failing run, before the fixes: `a_schedule_resumed_while_an_earlier_start_gets_ready_does_not_fire` (left `["source:slow", "wf"]`, right `["source:slow"]`) and `a_stop_that_cannot_be_written_ends_a_sources_start` ("it started"); 13 run, 11 passed, 2 failed.
 
+### 2026-12-30 — The PR's verify-only review
+
+- verdicts: 6 findings — 0 high, 1 medium, 5 low, 0 false, 0 maybe-false
+- `[medium]` `[patch]` a daily schedule with a limit of 1 skipped a day's fire when it got ready faster than the day before, and on a 23-hour day — a fire's day is a calendar day in the schedule's zone on the loop's clock, and a load a fire started counts at the time it was due; failing test first. A person's and the drop folder's loads count as before
+- `[low]` `[patch]` a stop whose flag cannot be written left a running load going — the driver's stop tells this process's loads too; failing test first
+- `[low]` `[defer]` the other four: the register's, by the manager's decision
+
 ## Design Notes
+
+A load on wake counts at the missed fire's due time, so it can be followed by the next fire's within 24 hours. Counted at the wake time, a late wake would cost the next day's load.
 
 The active check sits in the writer because the checks before a load take seconds; a state read by the loop at the start of its tick could be old by then.
 
@@ -185,3 +210,4 @@ A drop folder's load is let finish when the project closes, as the folder's own 
 ## Finishes
 
 - finished 2026-12-30T03:38:38Z, source 525506c633d5
+- finished 2026-12-30T04:29:38Z, source c7df2dba11a1

@@ -5,6 +5,15 @@
 
 use crate::{Actor, BoxFuture};
 
+/// Story 12.26: when a fire was due, and since when its day counts, on the
+/// loop's clock (UTC RFC 3339, as the store writes times).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Fire {
+    pub scheduled_for: String,
+    /// One calendar day before the loop's now, in the schedule's time zone.
+    pub day_from: String,
+}
+
 /// What to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunStartRequest {
@@ -12,12 +21,14 @@ pub enum RunStartRequest {
     Scheduled {
         workflow: String,
         trigger_id: String,
+        fire: Fire,
     },
     /// Story 4.5: a missed fire's start on wake: origin `catch-up`, as
     /// `System(scheduler)`; else as [`RunStartRequest::Scheduled`].
     CatchUp {
         workflow: String,
         trigger_id: String,
+        fire: Fire,
     },
     /// A person's start with an idempotency key: origin `manual`; the same
     /// key again names the run it started.

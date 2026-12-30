@@ -88,6 +88,7 @@ async fn a_catch_up_start_is_held() {
         .start(RunStartRequest::CatchUp {
             workflow: WORKFLOW.into(),
             trigger_id: "hold-test".into(),
+            fire: Default::default(),
         })
         .await;
     let RunDriverError(words) = started.expect_err("a catch-up got through the hold");

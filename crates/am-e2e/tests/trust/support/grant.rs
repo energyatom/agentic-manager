@@ -311,6 +311,7 @@ impl Served {
             .start(RunStartRequest::Scheduled {
                 workflow: WORKFLOW.into(),
                 trigger_id: "hold-test".into(),
+                fire: Default::default(),
             })
             .await
     }

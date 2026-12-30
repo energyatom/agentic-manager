@@ -113,7 +113,7 @@ pub use net::{
     HttpMethod, HttpRequest, HttpResponse, reserved_local_account,
 };
 pub use run_driver::{
-    DRIVER_STOPPED, RunDriver, RunDriverError, RunStartRequest, RunStarted, StartSkipped,
+    DRIVER_STOPPED, Fire, RunDriver, RunDriverError, RunStartRequest, RunStarted, StartSkipped,
     source_of_workflow, source_workflow,
 };
 pub use runtime::{

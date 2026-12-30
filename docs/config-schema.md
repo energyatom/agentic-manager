@@ -460,7 +460,7 @@ does and stores nothing.
   ("Stopped at the 5-page budget"). The next load asks first for the pages
   never asked for, then for those asked for longest ago.
 - `limits.max_loads_per_day` counts the loads started in the last 24 hours,
-  a person's included.
+  a person's included (a schedule's fire counts as said below).
 - At least one second passes between two requests to a host, also when two
   processes of the app make them (`host-pace/` in the app's data folder). When
   that cannot be kept, the page is not asked for.
@@ -481,6 +481,9 @@ The schedule of a Source (`trigger`), a drop folder's too:
   for time zones, sleep, pauses, Stop everything and spend caps.
 - Fires missed while the Mac slept start at most one load, also with
   `catch_up: all`; with `catch_up: skip`, none.
+- For a fire, `limits.max_loads_per_day` counts a calendar day back in the
+  schedule's time zone, and a load that a fire started counts at the time the
+  fire was due. So a daily schedule with a limit of 1 loads every day.
 - A fire past `limits.max_loads_per_day`, or while a load of the Source runs,
   is skipped, and a notice in the Inbox says why. It is not run later.
 - An import that brings a Source pauses that Source's schedule.

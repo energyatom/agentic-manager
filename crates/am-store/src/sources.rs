@@ -35,14 +35,23 @@ pub enum LoadCommand {
     /// load runner knows that.
     EndLeft { run_id: String },
     /// A load run of `source_id` (`running`, its step `running`); refused
-    /// while another load of the Source runs, while Stop everything holds
-    /// for anyone but a person, and, for a schedule's (story 12.26), unless
-    /// the Source's schedule is `active`.
+    /// while another load of the Source runs, and while Stop everything holds
+    /// for anyone but a person.
     Begin {
         run_id: String,
         step_run_id: String,
         source_id: String,
         origin: String,
+    },
+    /// Story 12.26: the same for a fire of the Source's schedule, by the
+    /// scheduler alone; refused too unless the schedule is `active`.
+    BeginScheduled {
+        run_id: String,
+        step_run_id: String,
+        source_id: String,
+        catch_up: bool,
+        /// When the fire was due (UTC RFC 3339, as the store writes times).
+        scheduled_for: String,
     },
     /// Claims a file's content before it is read: a new claim, or the one
     /// retry of a claim whose load ended without committing it.
@@ -307,6 +316,43 @@ fn end_running(
     Ok(entries)
 }
 
+/// Writes the run and the step of a load that starts, unless another load of
+/// the Source runs.
+fn started(
+    tx: &Transaction,
+    (run_id, step_run_id): (&str, &str),
+    source_id: &str,
+    origin: &str,
+    now: &str,
+) -> Result<(), StoreError> {
+    let busy: Option<String> = tx
+        .query_row(
+            "SELECT id FROM runs WHERE kind = 'load' AND source_id = ?1 AND status = 'running'",
+            params![source_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(busy) = busy {
+        return Err(refused(format!(
+            "a load of Source {source_id} is running already (run {busy})"
+        )));
+    }
+    let workflow = am_domain::source_workflow(source_id);
+    tx.execute(
+        "INSERT INTO runs (id, workflow, origin, status, created_at, updated_at, kind, source_id) VALUES (?1, ?2, ?3, 'running', ?4, ?4, 'load', ?5)",
+        params![run_id, workflow, origin, now, source_id],
+    )?;
+    tx.execute(
+        "INSERT INTO step_runs (id, run_id, step_key, seq, status, updated_at) VALUES (?1, ?2, ?3, 0, 'queued', ?4)",
+        params![step_run_id, run_id, LOAD_STEP, now],
+    )?;
+    tx.execute(
+        "UPDATE step_runs SET status = 'running', started_at = ?2, updated_at = ?2 WHERE id = ?1",
+        params![step_run_id, now],
+    )?;
+    Ok(())
+}
+
 /// Applies one load command in the writer's transaction.
 pub(crate) fn apply(
     tx: &Transaction,
@@ -330,57 +376,62 @@ pub(crate) fn apply(
             origin,
         } => {
             // The origin follows the actor: only a person's load is
-            // `manual` (and passes Stop everything); a schedule's is the
-            // scheduler's own, and the app's other loads are `trigger`.
-            let scheduled = crate::is_scheduler_origin(origin);
-            match actor {
-                Actor::Human { .. } if origin == "manual" => {}
-                Actor::System { .. } if origin == "trigger" => {}
-                Actor::System { component } if scheduled && component == "scheduler" => {}
+            // `manual` (and passes Stop everything), the app's is `trigger`.
+            match (actor, origin.as_str()) {
+                (Actor::Human { .. }, "manual") | (Actor::System { .. }, "trigger") => {}
                 _ => {
                     return Err(refused(format!(
-                        "{} cannot start a load with origin `{origin}`: a person's load is manual, a schedule's is the scheduler's, the app's others are trigger",
+                        "{} cannot start a load with origin `{origin}`: a person's load is manual, the app's is trigger",
                         actor.describe()
                     )));
                 }
             }
             crate::stop_flag::refuse_unless_a_persons(tx, origin)?;
-            let workflow = am_domain::source_workflow(source_id);
-            // Read here, not before: the checks of a load take a while, and
-            // a pause (a person's, a cap's) may land meanwhile.
-            if scheduled && !crate::schedule::is_active(tx, &workflow)? {
-                return Err(refused(format!(
-                    "the schedule of Source {source_id} is not active, so it starts no load"
-                )));
-            }
-            let busy: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM runs WHERE kind = 'load' AND source_id = ?1 AND status = 'running'",
-                    params![source_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(busy) = busy {
-                return Err(refused(format!(
-                    "a load of Source {source_id} is running already (run {busy})"
-                )));
-            }
-            tx.execute(
-                "INSERT INTO runs (id, workflow, origin, status, created_at, updated_at, kind, source_id) VALUES (?1, ?2, ?3, 'running', ?4, ?4, 'load', ?5)",
-                params![run_id, workflow, origin, now, source_id],
-            )?;
-            tx.execute(
-                "INSERT INTO step_runs (id, run_id, step_key, seq, status, updated_at) VALUES (?1, ?2, ?3, 0, 'queued', ?4)",
-                params![step_run_id, run_id, LOAD_STEP, now],
-            )?;
-            tx.execute(
-                "UPDATE step_runs SET status = 'running', started_at = ?2, updated_at = ?2 WHERE id = ?1",
-                params![step_run_id, now],
-            )?;
+            started(tx, (run_id, step_run_id), source_id, origin, now)?;
             Ok(vec![(
                 "load.started".into(),
                 run_id.clone(),
                 Some(json!({"source": source_id, "origin": origin})),
+            )])
+        }
+        LoadCommand::BeginScheduled {
+            run_id,
+            step_run_id,
+            source_id,
+            catch_up,
+            scheduled_for,
+        } => {
+            if !matches!(actor, Actor::System { component } if component == "scheduler") {
+                return Err(refused(format!(
+                    "{} cannot start a schedule's load: only the scheduler does",
+                    actor.describe()
+                )));
+            }
+            if scheduled_for.parse::<jiff::Timestamp>().is_err() {
+                return Err(refused(format!(
+                    "a schedule's load names no time it was due (`{scheduled_for}`)"
+                )));
+            }
+            let origin = if *catch_up {
+                crate::ORIGIN_CATCH_UP
+            } else {
+                crate::ORIGIN_SCHEDULED
+            };
+            crate::stop_flag::refuse_unless_a_persons(tx, origin)?;
+            // Read here, not before: the checks of a load take a while, and
+            // a pause (a person's, a cap's) may land meanwhile.
+            if !crate::schedule::is_active(tx, &am_domain::source_workflow(source_id))? {
+                return Err(refused(format!(
+                    "the schedule of Source {source_id} is not active, so it starts no load"
+                )));
+            }
+            started(tx, (run_id, step_run_id), source_id, origin, now)?;
+            Ok(vec![(
+                "load.started".into(),
+                run_id.clone(),
+                Some(
+                    json!({"source": source_id, "origin": origin, "scheduled_for": scheduled_for}),
+                ),
             )])
         }
         LoadCommand::Claim {
@@ -1177,6 +1228,17 @@ impl Reader {
     pub fn loads_since(&self, source: &str, since: &str) -> Result<u32, StoreError> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM runs WHERE kind = 'load' AND source_id = ?1 AND created_at >= ?2",
+            params![source, since],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Story 12.26: the same for a fire of the schedule. A load that a fire
+    /// started counts at the time the fire was due, not when its checks
+    /// ended: one due at `since` or before is not counted.
+    pub fn loads_since_by_fire(&self, source: &str, since: &str) -> Result<u32, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM runs WHERE kind = 'load' AND source_id = ?1 AND created_at >= ?2 AND id NOT IN (SELECT target FROM audit_log WHERE action = 'load.started' AND json_extract(args, '$.scheduled_for') <= ?2)",
             params![source, since],
             |r| r.get(0),
         )?)

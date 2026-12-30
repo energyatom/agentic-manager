@@ -674,7 +674,7 @@ impl ProjectSources {
     pub(crate) async fn scheduled(
         self,
         id: String,
-        catch_up: bool,
+        start: LoadStart,
     ) -> Result<RunStarted, RunDriverError> {
         // Before the checks: a stop pressed during them ends the load.
         let mark = StopMark::now(&self.store).map_err(RunDriverError)?;
@@ -688,7 +688,6 @@ impl ProjectSources {
             .sources()
             .get(&id)
             .ok_or_else(|| RunDriverError(format!("the project has no Source {id}. {not_done}")))?;
-        let start = LoadStart::by_schedule(catch_up);
         let started = if source.source_type == am_connectors::LocalRepository::KIND {
             self.load_files(source, &extract, start, mark)
         } else {

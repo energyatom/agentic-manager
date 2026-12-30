@@ -20,11 +20,12 @@
 //! or prompt.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use am_domain::{
     Acquired, Actor, ClaimState, CleanupDone, CleanupPolicy, Connector, ExtractAs, FileExtract,
-    KeptCopy, SourceSpec, SourceState,
+    Fire, KeptCopy, SourceSpec, SourceState,
 };
 use am_store::{
     LoadCommand, LoadFailure, NewSourceRecord, Reader, START_FAILURES_MAX, Store, WriteCommand,
@@ -285,7 +286,20 @@ async fn cleanup(
 /// checks still run. One that held before does not: a person asked for the
 /// load since (AD-20). Take it before the first check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StopMark(i64);
+pub struct StopMark {
+    audit: i64,
+    told: u64,
+}
+
+/// How often this process was told to stop its loads.
+static TOLD: AtomicU64 = AtomicU64::new(0);
+
+/// Ends every load and test this process carries on or gets ready, as Stop
+/// everything does (AD-20), also when its flag could not be written. One
+/// asked for later runs.
+pub fn stop_loads() {
+    TOLD.fetch_add(1, Ordering::SeqCst);
+}
 
 impl StopMark {
     pub fn now(store: &Store) -> Result<StopMark, String> {
@@ -295,14 +309,20 @@ impl StopMark {
 
     /// The same, for a caller that has not opened the project.
     pub fn read(reader: &Reader) -> Result<StopMark, String> {
-        reader.audit_mark().map(StopMark).map_err(|e| e.to_string())
+        let told = TOLD.load(Ordering::SeqCst);
+        let audit = reader.audit_mark().map_err(|e| e.to_string())?;
+        Ok(StopMark { audit, told })
     }
 
     /// Why nothing may go on; `None` while it may.
     pub(crate) fn stopped(self, store: &Store) -> Option<String> {
-        match store.reader().and_then(|r| r.stopped_since(self.0)) {
+        const PRESSED: &str = "Stop everything was pressed";
+        if TOLD.load(Ordering::SeqCst) != self.told {
+            return Some(PRESSED.into());
+        }
+        match store.reader().and_then(|r| r.stopped_since(self.audit)) {
             Ok(false) => None,
-            Ok(true) => Some("Stop everything was pressed".into()),
+            Ok(true) => Some(PRESSED.into()),
             Err(e) => Some(format!(
                 "Whether Stop everything was pressed cannot be read: {e}"
             )),
@@ -370,39 +390,66 @@ fn end_left(store: &Store, id: &str) -> Result<(), String> {
         .map_err(|e| format!("an earlier load of Source {id} could not be ended: {e}"))
 }
 
-/// Who starts a load, and the origin its run records.
+/// Who starts a load.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoadStart {
-    by: Actor,
-    origin: &'static str,
+pub enum LoadStart {
+    /// A person, or the app for a file that waits.
+    By(Actor),
+    /// The Source's schedule (story 12.26, AD-18): a fire on time, or a
+    /// missed one (`catch_up`).
+    Schedule { catch_up: bool, fire: Fire },
 }
 
 impl LoadStart {
-    /// The Source's schedule (story 12.26, AD-18): a fire on time, or a
-    /// missed one (`catch_up`).
-    pub fn by_schedule(catch_up: bool) -> LoadStart {
-        LoadStart {
-            by: Actor::System {
+    pub fn by_schedule(catch_up: bool, fire: Fire) -> LoadStart {
+        LoadStart::Schedule { catch_up, fire }
+    }
+
+    fn actor(&self) -> Actor {
+        match self {
+            LoadStart::By(actor) => actor.clone(),
+            LoadStart::Schedule { .. } => Actor::System {
                 component: "scheduler".into(),
             },
-            origin: if catch_up {
-                am_store::ORIGIN_CATCH_UP
-            } else {
-                am_store::ORIGIN_SCHEDULED
+        }
+    }
+
+    /// The loads of Source `id` that count towards its limit a day.
+    fn loads_today(&self, reader: &Reader, id: &str) -> Result<u32, am_store::StoreError> {
+        match self {
+            LoadStart::By(_) => {
+                let since = am_store::now() - jiff::SignedDuration::from_hours(24);
+                reader.loads_since(id, &am_store::ts(since))
+            }
+            LoadStart::Schedule { fire, .. } => reader.loads_since_by_fire(id, &fire.day_from),
+        }
+    }
+
+    fn command(&self, run_id: String, step_run_id: String, source_id: String) -> LoadCommand {
+        match self {
+            LoadStart::By(actor) => LoadCommand::Begin {
+                run_id,
+                step_run_id,
+                source_id,
+                origin: match actor {
+                    Actor::Human { .. } => "manual".into(),
+                    _ => "trigger".into(),
+                },
+            },
+            LoadStart::Schedule { catch_up, fire } => LoadCommand::BeginScheduled {
+                run_id,
+                step_run_id,
+                source_id,
+                catch_up: *catch_up,
+                scheduled_for: fire.scheduled_for.clone(),
             },
         }
     }
 }
 
-/// A person, or the app for a file that waits.
 impl From<Actor> for LoadStart {
     fn from(by: Actor) -> LoadStart {
-        let origin = if matches!(by, Actor::Human { .. }) {
-            "manual"
-        } else {
-            "trigger"
-        };
-        LoadStart { by, origin }
+        LoadStart::By(by)
     }
 }
 
@@ -456,11 +503,12 @@ fn refused_because(store: &Store, id: &str, start: &LoadStart) -> NotStartedCaus
     let Ok(reader) = store.reader() else {
         return NotStartedCause::Other;
     };
-    if start.origin != "manual" && matches!(reader.global_stop(), Ok(Some(_))) {
+    let a_persons = matches!(start, LoadStart::By(Actor::Human { .. }));
+    if !a_persons && matches!(reader.global_stop(), Ok(Some(_))) {
         return NotStartedCause::Stopped;
     }
     let workflow = am_domain::source_workflow(id);
-    if am_store::is_scheduler_origin(start.origin)
+    if matches!(start, LoadStart::Schedule { .. })
         && matches!(reader.has_active_schedule(&workflow), Ok(false))
     {
         return NotStartedCause::NotActive;
@@ -488,10 +536,9 @@ pub(crate) fn begin(
     }
     end_left(store, id)?;
     if let Some(max) = spec.limits.max_loads_per_day {
-        let since = am_store::ts(am_store::now() - jiff::SignedDuration::from_hours(24));
         let n = store
             .reader()
-            .and_then(|r| r.loads_since(id, &since))
+            .and_then(|r| start.loads_today(&r, id))
             .map_err(|e| e.to_string())?;
         if n >= max {
             return Err(NotStarted::because(
@@ -511,17 +558,10 @@ pub(crate) fn begin(
         step_run_id: am_store::new_id(),
         mark,
     };
+    let command = start.command(begun.run_id.clone(), begun.step_run_id.clone(), id.clone());
     store
         .writer()
-        .exec(
-            start.by.clone(),
-            WriteCommand::Load(LoadCommand::Begin {
-                run_id: begun.run_id.clone(),
-                step_run_id: begun.step_run_id.clone(),
-                source_id: id.clone(),
-                origin: start.origin.into(),
-            }),
-        )
+        .exec(start.actor(), WriteCommand::Load(command))
         .map_err(|e| {
             NotStarted::because(
                 refused_because(store, id, &start),
