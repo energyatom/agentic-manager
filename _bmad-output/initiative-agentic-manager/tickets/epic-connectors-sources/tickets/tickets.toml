@@ -131,6 +131,35 @@ notes = [
   "Stop everything: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
 ]
 
+# 2026-12-31 (from PR 380's review): 32 waits for the owner's answer (DR-586), so it is hitl; 33 can build.
+[[entry]]
+id = 32
+type = "story"
+title = "A Stop all in the app that could not be saved says and does the same thing"
+description = "(From story 30's review, 2026-12-31; register DR-586, must close.) **Waits for the owner's answer; no code before it.** When Stop all in the app cannot be saved, it ends what is running, but then neither the scheduler nor the drop folders hold (`stop` in `crates/am-server/src/stop.rs`), so a schedule or a waiting file can start a new load and spend. Its message, 'it does not hold across a restart', reads as if they held until then. **Question:** should it hold until the server restarts, as an `agentic stop` that was not saved does? **Recommended: yes,** by the same shared hold (`UnsavedStop` in `crates/am-engine/src/scheduler.rs`), because a person who presses Stop all expects that nothing starts. The cost: the app's release cannot end that hold, only a restart can, so the app has to say that. If the answer is no, only the message changes and says plainly that new work can still start. **In both cases** the story also covers this: after a stop that was not saved, a later stop that is saved and then released says 'released' while the scheduler and the drop folders still hold. The app, its release and `agentic status` then say that the hold is still there and that a restart ends it. The log line that names `agentic stop --release` for such a hold is corrected too (DR-589). **Limits.** A stop that was saved and its release work as before, and a load or run that a person starts is treated as today."
+verify = "Written first, failing, after the owner's answer: the write of the stop flag is made to fail and Stop all is pressed in the app. If the answer is yes: no schedule fires and no file in a drop folder starts a load until the server restarts, and the message says so. If it is no: the message says that schedules and drop folders can still start work. In both cases: after an unsaved `agentic stop`, a saved stop and its release, the app and `agentic status` say that the hold is still there and what ends it, and the release does not say 'released' alone; no log line names `--release` for a hold that it cannot end."
+covers = ["R1", "R13"]
+after = [30]
+hitl = true
+risk = "high"
+notes = [
+  "Stop everything: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
+]
+
+[[entry]]
+id = 33
+type = "story"
+title = "A file copied into a drop folder never keeps the app from starting"
+description = "(From story 30's review, 2026-12-31; register DR-587.) A copied file is usually readable by other users (mode 644). When one lies in a drop folder, the next `agentic serve` refuses to start and asks for a `chmod` (`owner_only_entry` in `crates/am-app/src/serving.rs`). Dropping a file is the normal use of that folder, so a person meets this without doing anything wrong. **This story:** at the start, the app itself makes the person's own files in a drop folder readable by the owner only, and then starts. **Limits.** The check is not loosened: nothing in the runtime folder stays readable by others after the start, and every other place, a symbolic link, a folder with the wrong mode and a file of another owner are refused as today. The content of a file, its name and its time are not changed. If this cannot be done without loosening the check, the story stops and asks the owner."
+verify = "Written first, failing: with a file of mode 644 in a drop folder `agentic serve` starts, the file has mode 600 and the same bytes, and it is loaded as usual; today the start is refused. The same for a file in a folder inside the drop folder, if drop folders allow one. Also: a file of mode 644 anywhere else in the runtime folder, a symbolic link in a drop folder and a file whose mode cannot be changed are refused in words, as today."
+covers = ["R1", "R13"]
+after = []
+hitl = false
+risk = "medium"
+notes = [
+  "It touches a security check at the start, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+]
+
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
 [[entry]]
 id = 27
@@ -414,7 +443,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check` and CI on main are green, including the connectors_* trust tests and the injection pack, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 24, 2, 25, 26, 30, 31, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
+after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
 hitl = false
 risk = "low"
 
