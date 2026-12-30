@@ -396,6 +396,27 @@ function seedChartSeats(project: string): void {
   );
 }
 
+/**
+ * `card-seats` (story 5.17): Company A with a skill that asks for
+ * `read_pdf_url`, a seat with no `capabilities` block, and a folder `shared`
+ * beside the project, which a seat may be let write in.
+ */
+const CARD_SEATS = "card-seats";
+
+function seedCardSeats(project: string): void {
+  mkdirSync(join(project, "skills", "asking"), { recursive: true });
+  writeFileSync(
+    join(project, "skills", "asking", "SKILL.md"),
+    "---\nname: asking\ndescription: Reads a PDF at an address first.\nlicense: MIT\nallowed-tools: read_pdf_url\n---\nRead the PDF first.\n",
+  );
+  writeFileSync(
+    join(project, "seats", "bare.md"),
+    "---\nschema_version: 2\nname: Bare\nrole: Analyst\nteam: d1\nreports_to: d1-head\n---\nDo the work.\n",
+  );
+  mkdirSync(join(project, "..", "shared"));
+  writeFileSync(join(project, "..", "shared", "note.txt"), "A note.\n");
+}
+
 /** `empty` (story 5.16): a folder with nothing in it. */
 const EMPTY = "empty";
 /** `seats-only` (story 5.16): one seat and no company.yaml. */
@@ -426,8 +447,9 @@ function seedOldAccountsSeats(project: string): void {
   writeFileSync(join(project, "models", "accounts.yaml"), OLD_ACCOUNTS);
 }
 
-/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `empty`, `seats-only`, `thirty-seats`, `sheet-seats`, `hat-seats`, `two-people`, `account-seats`, `model-seats`, `destination-seats`, `old-accounts-seats`, `old-files`, `old-hosts`, `meter-seats`, `access-seats` or `chart-seats`. */
+/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `empty`, `seats-only`, `thirty-seats`, `sheet-seats`, `hat-seats`, `two-people`, `account-seats`, `model-seats`, `destination-seats`, `old-accounts-seats`, `old-files`, `old-hosts`, `meter-seats`, `access-seats`, `chart-seats` or `card-seats`. */
 function projectSource(fixture: string): string {
+  if (fixture === CARD_SEATS) return join(ROOT, "templates/samples/company-a");
   if ([THIRTY, SHEET, HAT_SEATS, TWO_PEOPLE, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS, OLD_ACCOUNTS_SEATS, OLD_FILES, OLD_HOSTS, METER_SEATS, ACCESS_SEATS, CHART_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
   return fixture.includes("/") ? join(ROOT, fixture) : join(ROOT, "fixtures/projects", fixture);
 }
@@ -503,6 +525,7 @@ export async function start(
   if (fixture === METER_SEATS) seedMeterSeats(project);
   if (fixture === ACCESS_SEATS) seedAccessSeats(project);
   if (fixture === CHART_SEATS) seedChartSeats(project);
+  if (fixture === CARD_SEATS) seedCardSeats(project);
   const home = join(scratch, "home");
   const dataHome = join(home, "data");
   const answersFile = join(scratch, "answers.json");

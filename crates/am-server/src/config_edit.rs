@@ -182,7 +182,9 @@ pub(crate) fn refusal_response(r: EditRefusal, entry: bool) -> Response {
             StatusCode::BAD_REQUEST,
             "field-not-editable",
             &words,
-            Some("The sheet edits name, description, goal, backstory and instructions."),
+            Some(
+                "The sheet edits name, role, description, goal, backstory, tint and instructions.",
+            ),
         ),
         EditRefusalKind::Changed => envelope::error(
             StatusCode::CONFLICT,

@@ -7,6 +7,10 @@
 // Show diff, and nothing is overwritten. Esc saves a field being edited and
 // closes the sheet. Instructions are the seat's own text, so they are drawn
 // as plain text in the field and never as markup.
+// Story 5.17 (key-seat-sheet.html §1; DESIGN "Agent card"): the sheet is the
+// Agent card. Under the header a jump row of five groups (Option and 1 to 5);
+// Identity first, then Brain with the instructions, then the sections of
+// AccessSection.
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Answer, Api } from "../api/client";
 import type { ConfigEditBody } from "../api/generated/ConfigEditBody";
@@ -14,19 +18,25 @@ import type { EditedDto } from "../api/generated/EditedDto";
 import type { SeatSheetDto } from "../api/generated/SeatSheetDto";
 import { DialogPortal } from "../app/DialogRoot";
 import { AccessSection } from "./AccessSection";
-import { type EditsStore, fieldLabel } from "./edits";
+import { type EditsStore, fieldLabel, inTextField } from "./edits";
+import { type DropCounts, InboxOnly } from "./KnowledgeSection";
 import { type BrainProps, type Change, ModelSection } from "./ModelSection";
 import { heldApi } from "./press";
+import { type Group, GROUPS, JumpRow, jumpTo, Section } from "./Section";
 import "./sheet.css";
 
-type Field = "instructions" | "goal" | "backstory" | "description" | "name";
+type Field = "instructions" | "goal" | "backstory" | "description" | "name" | "role" | "tint";
 
+const TINTS = ["Slate", "Steel", "Sage", "Stone", "Plum", "Clay"];
+
+/** A file put in a drop folder is counted once it has stood still for 2 s. */
+const SETTLE_MS = 2_500;
 type Load =
   | { kind: "loading" }
   | { kind: "failed"; message: string }
   | { kind: "ready"; sheet: SeatSheetDto };
 
-const FIELDS: Field[] = ["instructions", "goal", "backstory", "description", "name"];
+const FIELDS: Field[] = ["instructions", "goal", "backstory", "description", "name", "role", "tint"];
 
 function valuesOf(sheet: SeatSheetDto): Record<Field, string> {
   return {
@@ -35,22 +45,9 @@ function valuesOf(sheet: SeatSheetDto): Record<Field, string> {
     backstory: sheet.backstory ?? "",
     description: sheet.description ?? "",
     name: sheet.name,
+    role: sheet.role,
+    tint: sheet.tint ?? "",
   };
-}
-
-function policyWords(cleanup: string): string {
-  switch (cleanup) {
-    case "delete":
-      return "Files are deleted after a load.";
-    case "keep":
-      return "Files are left where they are after a load.";
-    default:
-      return "Files are moved to the archive after a load.";
-  }
-}
-
-function waitingWords(count: number): string {
-  return count === 1 ? "1 file waiting" : `${count} files waiting`;
 }
 
 export interface SeatSheetProps {
@@ -73,9 +70,14 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
     backstory: "",
     description: "",
     name: "",
+    role: "",
+    tint: "",
   });
-  const [waiting, setWaiting] = useState<Record<string, number | null>>({});
+  const [waiting, setWaiting] = useState<DropCounts>({});
   const [more, setMore] = useState(false);
+  /** The group of the section that has, or last had, the focus. */
+  const [at, setAt] = useState<Group | null>(null);
+  const root = useRef<HTMLElement | null>(null);
   // The refusal of each field, kept until that field is saved, discarded or
   // takes the file's text: a later save of another field hides none of them.
   const [errors, setErrors] = useState<Partial<Record<Field, string>>>({});
@@ -94,8 +96,23 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
   // The portal mounts after the first render, so focus is taken when the
   // element appears (a stable callback: it runs once, never on a re-render).
   const attach = useCallback((el: HTMLElement | null) => {
+    root.current = el;
     el?.focus();
   }, []);
+
+  const countDrop = useCallback(
+    async (source: string) => {
+      const status = await api.get<{ filesWaiting: number }>(`/api/v1/sources/${encodeURIComponent(source)}/status`);
+      setWaiting((w) => ({ ...w, [source]: status.ok ? status.data.filesWaiting : null }));
+    },
+    [api],
+  );
+  const settling = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(settling.current), []);
+  const onDropped = (source: string) => {
+    clearTimeout(settling.current);
+    settling.current = setTimeout(() => void countDrop(source), SETTLE_MS);
+  };
 
   // Reads the seat when it opens and whenever the config was changed by an
   // undo, a redo or a Reload (the revision moves).
@@ -132,18 +149,12 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
       );
       setErrors({});
       setLoad({ kind: "ready", sheet });
-      for (const source of sheet.dropSources) {
-        void api
-          .get<{ filesWaiting: number }>(`/api/v1/sources/${encodeURIComponent(source.id)}/status`)
-          .then((status) => {
-            if (live) setWaiting((w) => ({ ...w, [source.id]: status.ok ? status.data.filesWaiting : null }));
-          });
-      }
+      for (const source of sheet.dropSources) void countDrop(source.id);
     });
     return () => {
       live = false;
     };
-  }, [api, seatId, snap.revision]);
+  }, [api, seatId, snap.revision, countDrop]);
 
   // True when the field is saved (or was never changed), false when refused.
   const commit = (field: Field, value: string): Promise<boolean> => {
@@ -207,6 +218,10 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
           const others = now.sheet.alsoReceives.filter((r) => r.kind !== "goal" && r.kind !== "backstory");
           return { kind: "ready", sheet: { ...next, alsoReceives: [...received, ...others] } };
         });
+      }
+      // The header says the name and the role.
+      if (field === "name" || field === "role") {
+        setLoad((now) => (now.kind === "ready" ? { kind: "ready", sheet: { ...now.sheet, [field]: value } } : now));
       }
       edits.saved(fieldLabel(field));
       return true;
@@ -337,7 +352,20 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
     });
   };
 
+  const jump = (group: Group) => {
+    if (root.current !== null) jumpTo(root.current, group);
+  };
+
   const onKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    // Option changes what a number key types, so the key's place counts. In a
+    // field it types: `[` and `@` are there on some keyboards.
+    const digit = /^Digit([1-5])$/.exec(event.code ?? "");
+    if (digit !== null && event.altKey && !event.metaKey && !event.ctrlKey && !inTextField(event.target as Element)) {
+      event.preventDefault();
+      const group = GROUPS[Number(digit[1]) - 1];
+      if (group !== undefined) jump(group.id);
+      return;
+    }
     if (event.key !== "Escape") return;
     event.stopPropagation();
     const target = event.target as HTMLElement;
@@ -362,12 +390,13 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
   const sheet = load.kind === "ready" ? load.sheet : null;
   const label = sheet !== null ? `${sheet.name} seat sheet` : load.kind === "failed" ? `${seatId} seat sheet` : "Seat sheet";
 
-  const textInput = (field: Field, title: string) => (
+  const textInput = (field: Field, title: string, asks?: { placeholder: string; maxLength: number }) => (
     <label className="sheet-field">
       <span className="sheet-field-label">{title}</span>
       <input
         className="sheet-input"
         type="text"
+        {...asks}
         data-field={field}
         value={drafts[field]}
         onChange={(event) => {
@@ -381,12 +410,13 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
     </label>
   );
 
-  const area = (field: Field, title: string, rows: number) => (
+  const area = (field: Field, title: string, asks: { placeholder: string; maxLength: number }) => (
     <label className="sheet-field">
       <span className="sheet-field-label">{title}</span>
       <textarea
-        className="sheet-input"
-        rows={rows}
+        className="sheet-input card-area"
+        rows={1}
+        {...asks}
         data-field={field}
         value={drafts[field]}
         onChange={(event) => {
@@ -398,6 +428,80 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
       />
       {note(field)}
     </label>
+  );
+
+  const identity = (seat: SeatSheetDto) => (
+    <Section name="Identity" group="identity" className="card-tight" note="Reaches every prompt after the role instructions">
+      <div className="card-fields">
+        <div className="card-pair">
+          {textInput("name", "Name")}
+          {textInput("role", "Role")}
+        </div>
+        {textInput("goal", "Goal", { placeholder: `What should ${seat.name} achieve?`, maxLength: 500 })}
+        {area("backstory", "Backstory", {
+          placeholder: `Who is ${seat.name}? Experience, judgement, voice.`,
+          maxLength: 2000,
+        })}
+        <div className="sheet-field">
+          <span className="sheet-field-label" aria-hidden="true">
+            Tint
+          </span>
+          <div className="card-tints" role="radiogroup" aria-label="Initials on a tint">
+            {TINTS.map((tint) => {
+              const id = tint.toLowerCase();
+              return (
+                <input
+                  key={id}
+                  type="radio"
+                  className="card-tint"
+                  name={`tint-${seatId}`}
+                  aria-label={tint}
+                  title={tint}
+                  style={{ backgroundColor: `var(--avatar-${id})` }}
+                  // A seat with no tint of its own is drawn on the first.
+                  checked={(drafts.tint || "slate") === id}
+                  onChange={() => {
+                    setDrafts((d) => ({ ...d, tint: id }));
+                    void commit("tint", id);
+                  }}
+                />
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </Section>
+  );
+
+  const instructions = (received: SeatSheetDto["alsoReceives"]) => (
+    <>
+      <textarea
+        className="sheet-input sheet-instructions card-area"
+        aria-label="Instructions"
+        title="Saves when you leave the field. Cmd+Return saves now."
+        rows={2}
+        data-field="instructions"
+        value={drafts.instructions}
+        onChange={(event) => {
+          const value = event.target.value;
+          setDrafts((d) => ({ ...d, instructions: value }));
+        }}
+        onBlur={leave("instructions")}
+        onKeyDown={fieldKeys("instructions", true)}
+      />
+      {note("instructions")}
+      {received.length > 0 && (
+        // It scrolls, so the keyboard must reach it.
+        <ul className="sheet-received card-received" aria-label="Also receives" tabIndex={0}>
+          {received.map((item) => (
+            <li key={`${item.kind} ${item.label}`}>
+              <span className="sheet-received-label">{item.label}</span>
+              <span className="sheet-received-text">{item.text}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
   );
 
   return (
@@ -431,70 +535,42 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
           </p>
         )}
         {sheet !== null && (
-          <div className="sheet-body">
-            <section className="sheet-section" aria-label="Instructions section">
-              <h3 className="sheet-heading">Instructions</h3>
-              <textarea
-                className="sheet-input sheet-instructions"
-                aria-label="Instructions"
-                rows={10}
-                data-field="instructions"
-                value={drafts.instructions}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  setDrafts((d) => ({ ...d, instructions: value }));
-                }}
-                onBlur={leave("instructions")}
-                onKeyDown={fieldKeys("instructions", true)}
-              />
-              {note("instructions")}
-              <p className="sheet-hint">Saves when you leave the field. Cmd+Return saves now.</p>
-            </section>
-            {sheet.alsoReceives.length > 0 && (
-              <section className="sheet-section">
-                <h3 className="sheet-heading">Also receives</h3>
-                <ul className="sheet-received" aria-label="Also receives">
-                  {sheet.alsoReceives.map((item) => (
-                    <li key={`${item.kind} ${item.label}`}>
-                      <span className="sheet-received-label">{item.label}</span>
-                      <span className="sheet-received-text">{item.text}</span>
-                    </li>
-                  ))}
-                </ul>
-              </section>
+          <div
+            className="sheet-body card-body"
+            onFocus={(event) => {
+              const section = (event.target as Element).closest("section");
+              const group = section?.querySelector<HTMLElement>("[data-group]")?.dataset["group"];
+              if (group !== undefined) setAt(group as Group);
+            }}
+          >
+            <JumpRow at={at} onJump={jump} />
+            {identity(sheet)}
+            {brain === undefined ? (
+              <>
+                <Section name="Brain" group="brain">
+                  {instructions(sheet.alsoReceives)}
+                </Section>
+                <InboxOnly name={sheet.name} drops={sheet.dropSources} counts={waiting} />
+              </>
+            ) : (
+              <>
+                <ModelSection api={api} seatId={seatId} edits={edits} change={change} {...brain}>
+                  {instructions(sheet.alsoReceives)}
+                </ModelSection>
+                <AccessSection
+                  api={api}
+                  seatId={seatId}
+                  edits={edits}
+                  change={change}
+                  waiter={brain.waiter}
+                  name={sheet.name}
+                  drops={sheet.dropSources}
+                  counts={waiting}
+                  onDropped={onDropped}
+                  onChooseModel={() => root.current?.querySelector<HTMLElement>(".brain-models button")?.focus()}
+                />
+              </>
             )}
-            {brain !== undefined && (
-              <ModelSection api={api} seatId={seatId} edits={edits} change={change} {...brain} />
-            )}
-            {brain !== undefined && (
-              <AccessSection api={api} seatId={seatId} edits={edits} change={change} waiter={brain.waiter} />
-            )}
-            <section className="sheet-section">
-              <h3 className="sheet-heading">Drop folder</h3>
-              {sheet.dropSources.length === 0 ? (
-                <p className="sheet-note">{`${sheet.name} has no drop folder.`}</p>
-              ) : (
-                <ul className="sheet-drops">
-                  {sheet.dropSources.map((source) => (
-                    <li key={source.id}>
-                      <span className="sheet-drop-name">{source.name}</span>
-                      <span className="sheet-drop-count">
-                        {waiting[source.id] === undefined
-                          ? "Reading…"
-                          : waiting[source.id] === null
-                            ? "Files waiting: not readable"
-                            : waitingWords(waiting[source.id] as number)}
-                      </span>
-                      <span className="sheet-drop-policy">{policyWords(source.cleanup)}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-            <section className="sheet-section">
-              <h3 className="sheet-heading">Memory notes</h3>
-              <p className="sheet-note">No memory notes yet. A seat's notes will show here once seats keep them.</p>
-            </section>
             <section className="sheet-section">
               <button
                 type="button"
@@ -506,10 +582,7 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
               </button>
               {more && (
                 <div className="sheet-more-fields">
-                  {textInput("name", "Name")}
                   {textInput("description", "Description")}
-                  {textInput("goal", "Goal")}
-                  {area("backstory", "Backstory", 4)}
                 </div>
               )}
             </section>

@@ -9,7 +9,7 @@ use am_api::{PairBody, SessionBody};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{FromRequestParts, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Request, State};
 use axum::handler::Handler;
 use axum::http::{StatusCode, header};
 use axum::middleware;
@@ -109,6 +109,14 @@ impl Route {
         Route {
             spec: RouteSpec::new("POST", path, class, true),
             handler: post(h),
+        }
+    }
+
+    /// This route alone reads a body of up to `most` bytes.
+    fn taking(self, most: usize) -> Route {
+        Route {
+            spec: self.spec,
+            handler: self.handler.layer(DefaultBodyLimit::max(most)),
         }
     }
 }
@@ -291,6 +299,19 @@ fn shipped() -> Vec<Route> {
             "/api/v1/seats/{id}/access",
             UiClass,
             crate::seat_access::set,
+        ),
+        // Story 5.17 (AD-30, AD-35): the copy of a reference file, sent as
+        // its own bytes, and links pasted into a drop folder of the seat's.
+        Route::change(
+            "/api/v1/seats/{id}/reference/{name}",
+            UiClass,
+            crate::seat_access::keep_file,
+        )
+        .taking(crate::seat_access::LARGEST_FILE),
+        Route::change(
+            "/api/v1/seats/{id}/links",
+            UiClass,
+            crate::seat_access::paste_links,
         ),
         // Story 5.10 (R3, R23, AD-15): seats and teams added, moved and
         // removed on the org chart, the owner's alone.

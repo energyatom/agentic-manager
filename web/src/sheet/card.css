@@ -1,0 +1,381 @@
+/* Story 5.17: the Agent card (key-seat-sheet.html §1; DESIGN "Agent card"):
+   the jump row, sections with a header that stays, the capability chips and
+   the rows of folders, skills, files and links. DESIGN.md tokens only.
+
+   Identity and Brain are packed tight: at 1440 × 900 the capability chips
+   start within the first 600 px, below a visible Brain. */
+
+.seat-sheet:has(.card-jump) {
+  --card-jump-height: calc(var(--hit-target-min) + var(--space-2) * 2);
+
+  scroll-padding-block: calc(var(--card-jump-height) + var(--hit-target-min)) calc(var(--hit-target-min) * 4);
+}
+
+.seat-sheet:has(.card-jump) .sheet-head {
+  padding-block: var(--space-2);
+}
+
+.card-body {
+  gap: var(--space-3);
+  padding-top: 0;
+}
+
+.card-jump {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  gap: var(--space-1);
+  box-sizing: border-box;
+  height: var(--card-jump-height);
+  margin-inline: calc(var(--space-2) * -1);
+  padding-block: var(--space-2);
+  background: var(--surface);
+}
+
+.card-jump-to {
+  min-height: var(--hit-target-min);
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-2);
+  font: var(--weight-medium) var(--callout-size) / var(--callout-line) var(--font-text);
+  cursor: pointer;
+}
+
+.card-jump-to[aria-current="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.card-head {
+  position: sticky;
+  top: var(--card-jump-height, 0);
+  z-index: 1;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  background: var(--surface);
+}
+
+.card-tight {
+  gap: var(--space-1);
+}
+
+/* An empty line for what a test will say takes no room. */
+.card-tight .model-result:empty {
+  margin-top: calc(var(--space-1) * -1);
+}
+
+/* A panel that floats lies over the headers that stay. */
+.card-body .model-picker {
+  z-index: 2;
+}
+
+/* A field with its label beside it. */
+.card-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.card-fields .sheet-field {
+  display: grid;
+  grid-template-columns: calc(var(--hit-target-min) * 3) 1fr;
+  align-items: center;
+}
+
+.card-fields .sheet-differs {
+  grid-column: 1 / -1;
+}
+
+.card-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-3);
+}
+
+.card-pair .sheet-field + .sheet-field {
+  grid-template-columns: calc(var(--hit-target-min) * 1.5) 1fr;
+}
+
+.card-area {
+  resize: vertical;
+}
+
+.card-tints {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.card-tint {
+  width: var(--hit-target-min);
+  height: var(--hit-target-min);
+  margin: 0;
+  appearance: none;
+  border: var(--focus-ring-width) solid var(--surface);
+  border-radius: var(--radius-full);
+  cursor: pointer;
+}
+
+.card-tint:checked {
+  border-color: var(--surface);
+  outline: var(--focus-ring-width) solid var(--ink);
+}
+
+.card-tint:focus-visible {
+  outline: var(--focus-ring-width) solid var(--accent);
+}
+
+/* The goal, the backstory and what else reaches the prompt, in two lines
+   that scroll. */
+.card-received {
+  gap: 0;
+  max-height: calc(var(--hit-target-min) * 2);
+  overflow-y: auto;
+}
+
+.card-received li {
+  padding-block: var(--space-1);
+}
+
+/* One panel for both, as wide as the two. */
+.brain-models {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-2);
+}
+
+.brain-models > .model-slot {
+  position: static;
+  min-width: 0;
+}
+
+.brain-models .model-button .model-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The capabilities, on as few lines as the sheet's width allows. */
+.cap-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cap-chip {
+  display: inline-flex;
+  align-items: center;
+  border: var(--line-width) solid var(--control);
+  border-radius: var(--radius-full);
+  background: var(--surface);
+}
+
+.cap-chip[data-on="true"] {
+  border-color: var(--accent-soft);
+  background: var(--accent-soft);
+}
+
+.cap-chip[data-waiting="true"] {
+  border-color: var(--warn-dot);
+  background: var(--surface);
+}
+
+.cap-chip-name,
+.cap-chip-more {
+  min-width: var(--hit-target-min);
+  min-height: var(--hit-target-min);
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--ink);
+  font: var(--weight-regular) var(--callout-size) / var(--callout-line) var(--font-text);
+  cursor: pointer;
+}
+
+.cap-chip-name {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0 0 0 var(--space-2);
+}
+
+.cap-chip-more {
+  padding: 0;
+  color: var(--ink-2);
+}
+
+.cap-note {
+  color: var(--ink-2);
+}
+
+.cap-chip[data-waiting="true"] .cap-note {
+  color: var(--warn);
+}
+
+.cap-dot {
+  width: var(--dot-size);
+  height: var(--dot-size);
+  border-radius: var(--radius-full);
+  background: var(--warn-dot);
+}
+
+/* Folders, skills, files and links. */
+.card-rows {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.card-rows:empty {
+  display: none;
+}
+
+.card-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+
+.card-row .model-chips {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.model-chip[data-reads="no"] {
+  color: var(--warn);
+}
+
+.card-pill {
+  min-height: var(--hit-target-min);
+  padding: 0 var(--space-2);
+  border: var(--hairline-width) solid var(--control);
+  border-radius: var(--radius-full);
+  background: var(--surface);
+  color: var(--ink);
+  font: var(--weight-regular) var(--callout-size) / var(--callout-line) var(--font-text);
+  cursor: pointer;
+}
+
+.card-text-button,
+.card-line {
+  min-height: var(--hit-target-min);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font: var(--weight-regular) var(--callout-size) / var(--callout-line) var(--font-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.card-text-button {
+  margin-left: auto;
+  text-decoration: underline;
+}
+
+.card-part {
+  margin: 0;
+  font-weight: var(--weight-medium);
+}
+
+.card-add {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.card-add .button-secondary {
+  flex: none;
+}
+
+.card-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.card-switch {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--hit-target-min);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: var(--weight-regular) var(--body-size) / var(--body-line) var(--font-text);
+  cursor: pointer;
+}
+
+.card-switch-box {
+  width: var(--space-4);
+  height: var(--space-4);
+  border: var(--line-width) solid var(--control);
+  border-radius: var(--radius-xs);
+  color: var(--accent);
+  line-height: 1;
+}
+
+.card-switch[aria-checked="true"] .card-switch-box {
+  background: var(--accent-soft);
+}
+
+/* The browser's own file field, drawn as a button: it keeps the focus. */
+.card-file {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  min-height: var(--control-height);
+  padding: 0 var(--space-3);
+  border: var(--hairline-width) solid var(--control);
+  border-radius: var(--radius-sm);
+}
+
+.card-file input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.card-file:focus-within {
+  outline: var(--focus-ring-width) solid var(--accent);
+}
+
+/* What waits, a refusal and the summary stay at the foot of the sheet. */
+.card-bottom {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-inline: calc(var(--space-5) * -1);
+  padding: var(--space-2) var(--space-5);
+  border-top: var(--hairline-width) solid var(--hairline);
+  background: var(--surface);
+}
+
+.card-foot {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+}

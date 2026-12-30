@@ -15,11 +15,11 @@ use am_api::{
 };
 use am_config::user_accounts::LoadedAccounts;
 use am_config::{ConfigSnapshot, McpServer, McpTool, ModelRef, Seat};
-use am_domain::Access;
 use am_domain::capability::{
     AccountKind, BUILTIN_PROVIDER, Capability, FOLDER_WRITE_TOOL, SKILL_TOOL, capability_of_tool,
 };
 use am_domain::tool_manifest::{ActionClass, NetworkNeed, builtin_tool};
+use am_domain::{Access, ModelCapabilities};
 
 use crate::accounts::one_line;
 use crate::prices::Place;
@@ -80,14 +80,14 @@ pub(crate) fn tool_name(id: &str) -> String {
 pub(crate) fn capability_name(c: Capability) -> &'static str {
     match c {
         Capability::WebSearch => "Web search",
-        Capability::Browse => "Browse",
+        Capability::Browse => "Browse & read pages",
         Capability::Crawl => "Crawl",
         Capability::FolderAccess => "Folder access",
-        Capability::Files => "Files",
+        Capability::Files => "Files workspace",
         Capability::Tables => "Tables",
         Capability::WriteDocuments => "Write documents",
         Capability::Memory => "Memory",
-        Capability::HandoffAsk => "Ask a seat",
+        Capability::HandoffAsk => "Hand-off & ask",
         Capability::Calculate => "Calculate & analyse",
     }
 }
@@ -190,15 +190,91 @@ impl View<'_> {
     /// The seat's models: its own (or the company's default) and its
     /// fallbacks.
     fn models<'s>(&'s self, seat: &'s Seat) -> impl Iterator<Item = &'s ModelRef> {
+        self.model(seat).into_iter().chain(&seat.fallback)
+    }
+
+    /// The model it asks first.
+    pub(crate) fn model<'s>(&'s self, seat: &'s Seat) -> Option<&'s ModelRef> {
         seat.model
             .as_ref()
             .or(self.snapshot.company().default_model.as_ref())
-            .into_iter()
-            .chain(&seat.fallback)
+    }
+
+    /// The provider an Account calls; its own id when this Mac does not have
+    /// the Account.
+    fn provider_id<'s>(&'s self, account: &'s str) -> &'s str {
+        crate::routing::provider_of(account, self.accounts).unwrap_or(account)
+    }
+
+    /// [`Self::model_hosts`], each with its provider's name when it has one:
+    /// `Anthropic (api.anthropic.com)`.
+    pub(crate) fn model_places(&self, seat: &Seat) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for m in self.models(seat) {
+            let Some(host) = self.off_mac(m) else {
+                continue;
+            };
+            let place = match self.provider_id(&m.account) {
+                "anthropic" => format!("Anthropic ({host})"),
+                "openai" => format!("OpenAI ({host})"),
+                _ => host,
+            };
+            if !out.contains(&place) {
+                out.push(place);
+            }
+        }
+        out
+    }
+
+    /// Which files the seat's model gets as they are (AD-31): what the
+    /// capability files say, else what its adapter goes by.
+    pub(crate) fn file_reads(&self, seat: &Seat) -> ModelCapabilities {
+        let Some(m) = self.model(seat) else {
+            return ModelCapabilities::default();
+        };
+        let provider = self.provider_id(&m.account);
+        let known = am_config::merged_file_inputs(provider, &m.model, self.snapshot.capabilities())
+            .filter(|k| {
+                k.reads_pdf.is_some()
+                    || k.reads_images.is_some()
+                    || k.reads_office.is_some()
+                    || k.reads_audio.is_some()
+            });
+        match known {
+            Some(known) => known.inputs().reads,
+            None => ModelCapabilities {
+                reads_pdf: provider == "anthropic",
+                reads_images: provider == "anthropic",
+                ..ModelCapabilities::default()
+            },
+        }
+    }
+
+    /// An Account by the name this Mac has for it, else its id.
+    pub(crate) fn account_name(&self, id: &str) -> String {
+        let named = self
+            .accounts
+            .accounts
+            .get(id)
+            .and_then(|a| a.name.as_deref());
+        one_line(named.unwrap_or(id))
+    }
+
+    /// The host an Account of a search or crawl service calls, or the
+    /// Account itself when its address is not known here.
+    pub(crate) fn service_host(&self, id: &str) -> String {
+        self.accounts
+            .accounts
+            .get(id)
+            .and_then(|a| a.base_url.as_deref())
+            .and_then(|url| am_net::url_endpoint(url).ok())
+            .map(|e| e.host)
+            .filter(|host| !host.is_empty())
+            .unwrap_or_else(|| format!("the provider of the Account {}", one_line(id)))
     }
 
     /// Every way off this Mac of the seat's models.
-    fn model_hosts(&self, seat: &Seat) -> Vec<String> {
+    pub(crate) fn model_hosts(&self, seat: &Seat) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for host in self.models(seat).filter_map(|m| self.off_mac(m)) {
             if !out.contains(&host) {

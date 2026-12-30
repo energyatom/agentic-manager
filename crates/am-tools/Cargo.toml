@@ -12,6 +12,8 @@ workspace = true
 
 [dependencies]
 am-domain.workspace = true
+# Story 5.17: a linked folder's include and exclude patterns (AD-30).
+am-glob.workspace = true
 sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true

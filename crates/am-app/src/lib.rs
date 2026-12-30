@@ -72,6 +72,8 @@ pub mod run;
 pub mod runtime;
 pub mod sample_seed;
 pub mod schedules;
+mod seat_card;
+mod seat_files;
 pub mod serve;
 pub mod serve_driver;
 pub mod service;

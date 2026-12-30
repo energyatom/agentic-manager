@@ -91,10 +91,9 @@ test("the toast's Undo puts the old bytes back", async ({ page, served }) => {
   await expect.poll(() => text(served.project)).toBe(original);
 });
 
-test("a goal in More saves on Return and is listed under Also receives", async ({ page, served }) => {
+test("a goal saves on Return and is listed under Also receives", async ({ page, served }) => {
   await openOrg(page, served.origin, served.pairingCode);
   const sheet = await openSheet(page);
-  await sheet.getByText("More", { exact: true }).click();
   const goal = sheet.getByRole("textbox", { name: "Goal" });
   await goal.fill("List every new item by noon.");
   await goal.press("Enter");
@@ -139,15 +138,15 @@ test("one press of More opens it though the seat's models arrive while it is pre
   await (await models).finished();
   await drawn(page);
   await page.mouse.up();
-  await expect(sheet.getByRole("region", { name: "Brain" })).toBeVisible();
+  await expect(sheet.getByRole("button", { name: /^Model: / })).toBeVisible();
   await expect(more).toHaveAttribute("aria-expanded", "true");
-  await expect(sheet.getByRole("textbox", { name: "Goal" })).toBeVisible();
+  await expect(sheet.getByRole("textbox", { name: "Description" })).toBeVisible();
 });
 
 test("one press of More closes it though it saves a goal that adds Also receives", async ({ page, served }) => {
   await openOrg(page, served.origin, served.pairingCode);
   const sheet = await openSheet(page);
-  await expect(sheet.getByRole("region", { name: "Brain" })).toBeVisible();
+  await expect(sheet.getByRole("button", { name: /^Model: / })).toBeVisible();
   const more = sheet.getByRole("button", { name: "More", exact: true });
   await more.click();
   await sheet.getByRole("textbox", { name: "Goal" }).fill("List every new item by noon.");

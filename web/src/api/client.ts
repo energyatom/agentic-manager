@@ -28,11 +28,15 @@ export function createApi(doFetch: typeof fetch, csrf: string): Api {
   };
   return {
     get: <T>(path: string) => send<T>(path, { headers: { "x-am-csrf": csrf } }),
+    // A file goes as its own bytes (story 5.17); all else is JSON.
     post: <T>(path: string, body: unknown) =>
       send<T>(path, {
         method: "POST",
-        headers: { "x-am-csrf": csrf, "content-type": "application/json" },
-        body: JSON.stringify(body),
+        headers: {
+          "x-am-csrf": csrf,
+          "content-type": body instanceof Blob ? "application/octet-stream" : "application/json",
+        },
+        body: body instanceof Blob ? body : JSON.stringify(body),
       }),
   };
 }

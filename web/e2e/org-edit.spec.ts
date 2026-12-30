@@ -107,12 +107,7 @@ for (const by of ["mouse", "keyboard"] as const) {
       await page.keyboard.press("Enter");
     }
     const sheet = page.getByRole("dialog", { name: "Wren seat sheet" });
-    // The sheet keeps Name under More (story 5.3).
-    if (by === "mouse") await sheet.getByRole("button", { name: "More" }).click();
-    else {
-      await sheet.getByRole("button", { name: "More" }).focus();
-      await page.keyboard.press("Enter");
-    }
+    // Name is in the Agent card's first section (story 5.17).
     await sheet.getByRole("textbox", { name: "Name" }).fill("Wren B");
     await page.keyboard.press("Tab");
     await expect.poll(() => text(served, "seats/wren.md")).toContain("name: Wren B");
