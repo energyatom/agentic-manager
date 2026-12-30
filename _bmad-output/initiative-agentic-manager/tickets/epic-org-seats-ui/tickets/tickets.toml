@@ -456,6 +456,7 @@ risk = "medium"
 notes = [
   "Builder: Opus, because the cause may lie in the app's own order of events.",
   "DR-542 (Firefox) and DR-552 (WebKit) are about another test, a tool dragged onto a seat in `web/e2e/seat-access.spec.ts`. They close with this story only if the plan shows the same cause.",
+  "Merged on 2026-12-30 (PR 373, commit dad148d). DR-571 is closed; DR-542 and DR-552 stay open, because they have another cause.",
 ]
 
 [[entry]]
