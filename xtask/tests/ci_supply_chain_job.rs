@@ -69,9 +69,29 @@ fn supply_chain_runs_in_its_own_linux_job_with_a_retry() {
         .iter()
         .find(|l| l.starts_with("tool:"))
         .expect("an install-action tool line");
-    for tool in ["just", "cargo-deny@0.21.0", "cargo-audit@0.23.0"] {
+    // The recipe's last line is `cargo nextest run -p xtask --run-ignored only`.
+    for tool in [
+        "just",
+        "cargo-deny@0.21.0",
+        "cargo-audit@0.23.0",
+        "cargo-nextest@0.9.152",
+    ] {
         assert!(tools.contains(tool), "{tools}");
     }
+    // The checkout keeps no credential, crates are fetched locked and retried,
+    // and the xtask test build is cached like the other Rust jobs.
+    assert!(job.iter().any(|l| l == "persist-credentials: false"));
+    assert!(
+        job.iter()
+            .any(|l| l == "run: bash .github/retry.sh cargo fetch --locked")
+    );
+    let rc = at(
+        &job,
+        "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+    );
+    assert!(rc < at(&job, "run: bash .github/retry.sh just supply-chain"));
+    assert_eq!(job[rc + 1..rc + 3], ["with:", "cache-on-failure: true"]);
+    assert!(job.iter().any(|l| l == "restore-keys: advisory-db-"));
 }
 
 /// The same rule as macOS: skipped on a docs-only pull request (a skipped job
