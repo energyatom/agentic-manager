@@ -1,10 +1,10 @@
 # CI baseline (E1 story 1.2, R7). macOS arm64 runs `just check` (fmt, clippy,
-# nextest, check-deps, check-forbid, the AD-23 denylist), `just supply-chain`
-# (cargo-deny licences/bans/sources on both graphs, cargo-audit), builds the
+# nextest, check-deps, check-forbid, the AD-23 denylist), builds the
 # `agentic` binary and its extract child `agentic-extract` (AD-30; its own
 # binary since 2026-12-13; story 4.16 ad hoc signs it into the App
 # Sandbox, and `just check`'s `sandbox` recipe runs its self-test) and
-# uploads both. A Linux portability job builds every crate
+# uploads both. A Linux supply-chain job runs `just supply-chain` (cargo-deny
+# licences/bans/sources on both graphs, cargo-audit; DR-572). A Linux portability job builds every crate
 # but am-desktop and runs the tests (AD-47); it catches a macOS-only API outside
 # a cfg gate; it also runs `just hook-tests` (DR-372). Story 3.13 (DR-112): a parallel Linux coverage job runs them under
 # cargo-llvm-cov and fails under 80% of the lines of am-engine and am-store.
@@ -102,8 +102,6 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: just check
         run: just check
-      - name: just supply-chain (retried; it downloads the advisory database)
-        run: bash .github/retry.sh just supply-chain
       # Story 5.1, review round 1: the binary uploaded below embeds web/dist.
       # Without the UI built first it would answer `/` with the 503
       # `ui-not-built` envelope, and every Rust gate would still pass.
@@ -130,6 +128,44 @@ jobs:
           retention-days: 14
       - name: Desktop shell (criterion 8 stand-in) lint and build
         run: cargo clippy -p am-desktop --all-targets -- -D warnings
+
+  # DR-572 (owner, 2026-12-30): `just supply-chain` (cargo-deny on both graphs
+  # and fuzz/, cargo-audit) moved out of the macOS job, which overran its 60
+  # minutes when the advisory-database download was slow. It runs here alone,
+  # on Linux (it only reads manifests and the lock files; the macOS target is
+  # a --target flag), with the advisory database cached for the day. The same
+  # docs-only rule as macOS: skipped on a docs-only pull request, which a
+  # required check counts as success. A new job: adding "Supply chain (just
+  # supply-chain)" to the required checks is the owner's setting.
+  supply:
+    name: Supply chain (just supply-chain)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: bash .github/retry.sh rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: just@1.59.0,cargo-deny@0.21.0,cargo-audit@0.23.0
+      - name: Today's date (the advisory database cache key)
+        id: day
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      # The first run of a UTC day saves the database cargo-audit downloads;
+      # every later run that day restores it and only checks for a newer one.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/advisory-db
+          key: advisory-db-${{ steps.day.outputs.day }}
+          restore-keys: advisory-db-
+      - name: Fetch crates (retried)
+        run: bash .github/retry.sh cargo fetch --locked
+      - name: just supply-chain (retried; it downloads the advisory database)
+        run: bash .github/retry.sh just supply-chain
 
   linux:
     name: Linux portability (core build + tests)
