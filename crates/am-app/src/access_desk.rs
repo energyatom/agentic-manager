@@ -14,19 +14,22 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use am_api::{EditedDto, SeatAccessDto, SeatBudgetDto, SeatChangeDto};
+use am_api::{EditedDto, KeptFileDto, PastedLinksDto, SeatAccessDto, SeatBudgetDto, SeatChangeDto};
 use am_config::{ConfigEdit, ConfigSnapshot, EditOp, OnBreach, Seat};
+use am_connectors::LocalRepository;
 use am_domain::capability::{BUILTIN_PROVIDER, Capability, capability_of_tool};
 use am_domain::widening::{Widening, WideningConsent, WideningKind};
-use am_domain::{Actor, HostPattern};
+use am_domain::{Access, Actor, HostPattern, RuntimeLayout};
 use am_server::{AccessDesk, EditRefusal, EditRefusalKind, SetAccessAsk, SetAccessPlan};
 use am_store::Store;
 use serde_json::Value;
 
 use crate::accounts::one_line;
-use crate::config_edit::{ACCESS, BUDGET, Editor, HOSTS, TOOLS};
+use crate::config_edit::{ACCESS, BUDGET, Editor, FOLDERS, HOSTS, KNOWLEDGE, LINKS, SKILLS, TOOLS};
 use crate::run::PinnedAccounts;
 use crate::runtime::Places;
+use crate::seat_card::{self, Lists};
+use crate::seat_files;
 use crate::touch::{NAMED_TOOLS, View, capability_name, money, named_words, tool_name};
 
 /// What the desk works with: the open project.
@@ -70,16 +73,23 @@ struct Drafted {
 
 /// One change: the widenings it accounts for, its effect in words when it
 /// is one of them, and what it does when it gives nothing more.
-struct Said {
-    kinds: Vec<(WideningKind, String)>,
-    effect: String,
-    otherwise: String,
+pub(crate) struct Said {
+    pub(crate) kinds: Vec<(WideningKind, String)>,
+    pub(crate) effect: String,
+    pub(crate) otherwise: String,
 }
 
-fn invalid(words: impl std::fmt::Display) -> EditRefusal {
+pub(crate) fn invalid(words: impl std::fmt::Display) -> EditRefusal {
     EditRefusal {
         kind: EditRefusalKind::Invalid,
         words: format!("{words} Nothing was written."),
+    }
+}
+
+fn no_seat() -> EditRefusal {
+    EditRefusal {
+        kind: EditRefusalKind::NotFound,
+        words: "There is no such seat in this project. Nothing was written.".into(),
     }
 }
 
@@ -102,7 +112,7 @@ fn cap_of(seat: &Seat, key: &str) -> Option<i64> {
     }
 }
 
-fn path(parts: &[&str]) -> Vec<String> {
+pub(crate) fn path(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|p| p.to_string()).collect()
 }
 
@@ -146,6 +156,29 @@ impl Desk {
         })
     }
 
+    /// The project's runtime folder, when this Mac has one.
+    fn layout(&self) -> Option<RuntimeLayout> {
+        crate::runtime::find_runtime(&self.0.places, &self.0.root).ok()
+    }
+
+    /// The config and the runtime folder for a file `id` is given: a seat
+    /// that is there and is no person's.
+    fn for_files(&self, id: &str) -> Result<(Project, RuntimeLayout), EditRefusal> {
+        let project = self
+            .project()
+            .map_err(|why| invalid(format!("The project's config cannot be read: {why}.")))?;
+        let Some(seat) = project.snapshot.seats().get(id) else {
+            return Err(no_seat());
+        };
+        if project.view().person(seat) {
+            return Err(invalid("A person's seat keeps no files."));
+        }
+        let layout = self
+            .layout()
+            .ok_or_else(|| invalid("The project has no runtime folder on this Mac."))?;
+        Ok((project, layout))
+    }
+
     /// The edit of `ask`, on the config as it is now. Every change is
     /// checked before any is written.
     fn draft(&self, ask: &SetAccessAsk) -> Result<Drafted, EditRefusal> {
@@ -154,10 +187,7 @@ impl Desk {
             .project()
             .map_err(|why| invalid(format!("The project's config cannot be read: {why}.")))?;
         let Some(seat) = project.snapshot.seats().get(&ask.seat) else {
-            return Err(EditRefusal {
-                kind: EditRefusalKind::NotFound,
-                words: "There is no such seat in this project. Nothing was written.".into(),
-            });
+            return Err(no_seat());
         };
         let view = project.view();
         if view.person(seat) {
@@ -170,6 +200,8 @@ impl Desk {
         let mut hosts: Vec<HostPattern> = seat.allowed_hosts.clone();
         let mut ops: Vec<EditOp> = Vec::new();
         let mut said: Vec<Said> = Vec::new();
+        let mut lists = Lists::of(seat);
+        let layout = self.layout();
         let after = with_hosts(seat, &ask.changes);
         let mut seen: BTreeSet<String> = BTreeSet::new();
         for change in &ask.changes {
@@ -179,6 +211,16 @@ impl Desk {
                 SeatChangeDto::Host { host, .. } => format!("host {}", host.to_lowercase()),
                 SeatChangeDto::Cap { cap, .. } => format!("cap {cap}"),
                 SeatChangeDto::OnBreach { .. } => "on breach".into(),
+                SeatChangeDto::LinkFolder { path } => format!("folder at {path}"),
+                // Written in and taken off are one thing about a folder.
+                SeatChangeDto::FolderAccess { folder, .. }
+                | SeatChangeDto::UnlinkFolder { folder } => format!("folder {folder}"),
+                SeatChangeDto::TextFallback { .. } => "text fallback".into(),
+                SeatChangeDto::Skill { skill, .. } => format!("skill {skill}"),
+                SeatChangeDto::AddLink { url, .. } | SeatChangeDto::RemoveLink { url } => {
+                    format!("link {}", url.trim())
+                }
+                SeatChangeDto::Reference { file, .. } => format!("reference file {file}"),
             };
             if !seen.insert(about.clone()) {
                 return Err(invalid(format!(
@@ -225,8 +267,31 @@ impl Desk {
                         ),
                     }
                 }
+                SeatChangeDto::LinkFolder { path } => {
+                    seat_card::link_folder(&view, seat, &self.0.root, path, &mut lists)?
+                }
+                SeatChangeDto::FolderAccess { folder, write } => {
+                    seat_card::folder_access(seat, &self.0.root, folder, *write, &mut lists)?
+                }
+                SeatChangeDto::UnlinkFolder { folder } => {
+                    seat_card::unlink_folder(seat, folder, &mut lists)?
+                }
+                SeatChangeDto::TextFallback { on } => {
+                    seat_card::text_fallback(&view, seat, *on, &mut ops)
+                }
+                SeatChangeDto::Skill { skill, on } => {
+                    seat_card::skill(&view, seat, skill, *on, &mut lists)?
+                }
+                SeatChangeDto::AddLink { title, url, group } => {
+                    seat_card::add_link(&after, title, url, group.as_deref(), &mut lists)?
+                }
+                SeatChangeDto::RemoveLink { url } => seat_card::remove_link(seat, url, &mut lists)?,
+                SeatChangeDto::Reference { file, on } => {
+                    seat_card::reference(layout.as_ref(), seat, file, *on, &mut lists)?
+                }
             });
         }
+        ops.extend(lists.ops());
         if tools != seat.tools {
             ops.push(whole_list("tools", tools));
         }
@@ -278,6 +343,20 @@ fn changes_something(seat: &Seat, changes: &[SeatChangeDto]) -> bool {
                 .as_ref()
                 .is_some_and(|b| b.on_breach == OnBreach::Stop);
             stops != *stop
+        }
+        // Each was refused above when there is nothing to add or take off.
+        SeatChangeDto::LinkFolder { .. }
+        | SeatChangeDto::UnlinkFolder { .. }
+        | SeatChangeDto::AddLink { .. }
+        | SeatChangeDto::RemoveLink { .. } => true,
+        SeatChangeDto::FolderAccess { folder, write } => seat
+            .folders
+            .iter()
+            .any(|f| f.id == *folder && (f.access == Access::ReadWrite) != *write),
+        SeatChangeDto::TextFallback { on } => seat.text_fallback != *on,
+        SeatChangeDto::Skill { skill, on } => seat.skills.contains(skill) != *on,
+        SeatChangeDto::Reference { file, on } => {
+            seat.knowledge.iter().any(|k| k.file == *file) != *on
         }
     })
 }
@@ -364,7 +443,8 @@ fn capability_change(
     let words = view.capability_words(after, c, provider);
     let effect = match provider {
         Some(p) => format!(
-            "{who} {gets} {name}, run by the Account {} ({}). {words}",
+            "{}{who} {gets} {name}, run by the Account {} ({}). {words}",
+            seat_card::account_first(view, seat, c, provider),
             one_line(p),
             view.price(p)
         ),
@@ -604,6 +684,13 @@ fn label(changes: &[SeatChangeDto]) -> &'static str {
         SeatChangeDto::Capability { .. } | SeatChangeDto::Tool { .. } => TOOLS,
         SeatChangeDto::Host { .. } => HOSTS,
         SeatChangeDto::Cap { .. } | SeatChangeDto::OnBreach { .. } => BUDGET,
+        SeatChangeDto::LinkFolder { .. }
+        | SeatChangeDto::FolderAccess { .. }
+        | SeatChangeDto::UnlinkFolder { .. }
+        | SeatChangeDto::TextFallback { .. } => FOLDERS,
+        SeatChangeDto::Skill { .. } => SKILLS,
+        SeatChangeDto::AddLink { .. } | SeatChangeDto::RemoveLink { .. } => LINKS,
+        SeatChangeDto::Reference { .. } => KNOWLEDGE,
     };
     let first = changes.first().map_or(ACCESS, of);
     if changes.iter().all(|c| of(c) == first) {
@@ -649,6 +736,7 @@ impl AccessDesk for Desk {
                 stop_on_breach: budget.on_breach == OnBreach::Stop,
             },
             touch: view.touch(seat),
+            card: seat_card::card(&view, seat, &self.0.root, self.layout().as_ref()),
         }))
     }
 
@@ -679,12 +767,7 @@ impl AccessDesk for Desk {
         ask: SetAccessAsk,
         consent: Option<WideningConsent>,
     ) -> Result<EditedDto, EditRefusal> {
-        if !matches!(by, Actor::Human { .. }) {
-            return Err(EditRefusal {
-                kind: EditRefusalKind::Refused,
-                words: "Only a person changes what a seat can touch. Nothing was written.".into(),
-            });
-        }
+        by_a_person(&by)?;
         let edit = self.draft(&ask)?.edit;
         self.0.editor.set_access(
             by,
@@ -695,6 +778,53 @@ impl AccessDesk for Desk {
             label(&ask.changes),
         )
     }
+
+    fn keep_file(
+        &self,
+        by: Actor,
+        seat: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<KeptFileDto, EditRefusal> {
+        by_a_person(&by)?;
+        let (project, layout) = self.for_files(seat)?;
+        let seat = &project.snapshot.seats()[seat];
+        seat_files::keep(&self.0.store, &layout, by, seat, name, bytes)
+    }
+
+    fn paste_links(
+        &self,
+        by: Actor,
+        seat: &str,
+        source: &str,
+        text: &str,
+    ) -> Result<PastedLinksDto, EditRefusal> {
+        by_a_person(&by)?;
+        let (project, layout) = self.for_files(seat)?;
+        let owned = project
+            .snapshot
+            .sources()
+            .get(source)
+            .is_some_and(|s| s.owner_seat == seat && s.source_type == LocalRepository::KIND);
+        if !owned {
+            return Err(invalid(format!(
+                "{} is not a drop folder of this seat.",
+                one_line(source)
+            )));
+        }
+        let seat = &project.snapshot.seats()[seat];
+        seat_files::paste(&self.0.store, &layout, by, seat, source, text)
+    }
+}
+
+fn by_a_person(by: &Actor) -> Result<(), EditRefusal> {
+    if matches!(by, Actor::Human { .. }) {
+        return Ok(());
+    }
+    Err(EditRefusal {
+        kind: EditRefusalKind::Refused,
+        words: "Only a person changes what a seat can touch. Nothing was written.".into(),
+    })
 }
 
 #[cfg(test)]

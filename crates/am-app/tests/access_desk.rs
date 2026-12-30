@@ -892,6 +892,619 @@ fn a_model_served_on_this_mac_is_said_to_be_taken_at_its_word() {
     );
 }
 
+// ------------------------------------------- the seat's card (story 5.17)
+
+/// A local text model, a linked folder, the plain-text switch on.
+const LINKED: &str = "model:\n  account: local-lmstudio\n  model: example-text\nfolders:\n  - id: inputs\n    path: files/inputs\n    access: read\ntext_fallback: true\n";
+const CLOUD: &str = "model:\n  account: anthropic\n  model: example-large\n";
+
+fn put(root: &Path, file: &str, text: &str) {
+    let path = root.join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// `project(more)` with files to read and two skills, one asking for tools.
+fn card(more: &str) -> Rig {
+    let r = project(more);
+    for file in [
+        "a.csv",
+        "sub/b.csv",
+        "c.pdf",
+        "d.png",
+        "e.docx",
+        ".hidden",
+        "f",
+    ] {
+        put(&r.root, &format!("files/inputs/{file}"), "x");
+    }
+    put(&r.root, "files/more/one.txt", "x");
+    for (id, asks) in [("plain", ""), ("asking", "allowed-tools: read_pdf_url\n")] {
+        put(
+            &r.root,
+            &format!("skills/{id}/SKILL.md"),
+            &format!(
+                "---\nname: {id}\ndescription: Says how to be {id}.\nlicense: MIT\n{asks}---\nWrite so.\n"
+            ),
+        );
+    }
+    put(&r.root, "skills/plain/references/form.md", "A form.\n");
+    r
+}
+
+fn link_folder(path: &str) -> SeatChangeDto {
+    SeatChangeDto::LinkFolder { path: path.into() }
+}
+
+fn folder(id: &str, write: bool) -> SeatChangeDto {
+    SeatChangeDto::FolderAccess {
+        folder: id.into(),
+        write,
+    }
+}
+
+fn unlink(id: &str) -> SeatChangeDto {
+    SeatChangeDto::UnlinkFolder { folder: id.into() }
+}
+
+fn skill(id: &str, on: bool) -> SeatChangeDto {
+    SeatChangeDto::Skill {
+        skill: id.into(),
+        on,
+    }
+}
+
+fn save_link(title: &str, url: &str) -> SeatChangeDto {
+    SeatChangeDto::AddLink {
+        title: title.into(),
+        url: url.into(),
+        group: Some("Read first".into()),
+    }
+}
+
+fn reference(file: &str, on: bool) -> SeatChangeDto {
+    SeatChangeDto::Reference {
+        file: file.into(),
+        on,
+    }
+}
+
+impl Rig {
+    fn effects(&self, changes: Vec<SeatChangeDto>) -> Vec<String> {
+        self.desk
+            .plan(&self.ask(changes))
+            .unwrap_or_else(|e| panic!("{}", e.words))
+            .effects
+    }
+
+    fn refused(&self, changes: Vec<SeatChangeDto>) -> String {
+        let before = self.text();
+        let e = self.desk.plan(&self.ask(changes)).unwrap_err();
+        assert_eq!(e.kind, EditRefusalKind::Invalid, "{}", e.words);
+        assert_eq!(self.text(), before);
+        e.words
+    }
+}
+
+/// Every capability in the core's order; a file with no block has Folder
+/// access alone on, and the provider is named only when it is an Account.
+#[test]
+fn the_card_lists_every_capability_and_what_is_on() {
+    let r = project("");
+    let list = r.access("scout").card.capabilities;
+    let want: Vec<&str> = am_domain::capability::Capability::all()
+        .iter()
+        .map(|c| c.id())
+        .collect();
+    assert_eq!(list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), want);
+    let on: Vec<&str> = list
+        .iter()
+        .filter(|c| c.on)
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(on, ["folder_access"]);
+    assert!(list.iter().all(|c| c.lets.starts_with("Lets Scout ")));
+
+    let r = project("capabilities:\n  web_search:\n    on: true\n    provider: tavily\n");
+    let list = r.access("scout").card.capabilities;
+    let search = list.iter().find(|c| c.id == "web_search").unwrap();
+    assert_eq!(search.provider.as_deref(), Some("tavily"));
+    let choices: Vec<_> = search
+        .providers
+        .iter()
+        .map(|p| (p.account.as_deref(), p.price.as_str(), p.current))
+        .collect();
+    assert_eq!(
+        choices,
+        [
+            (None, "Free · no key", false),
+            (Some("tavily"), "≈ 0.70 INR per search", true)
+        ]
+    );
+    let tables = list.iter().find(|c| c.id == "tables").unwrap();
+    assert!(tables.providers.is_empty() && tables.provider.is_none());
+}
+
+/// Matrix row 2: files are counted by extension from their names alone, and
+/// each says how the seat's own model gets it.
+#[test]
+fn a_linked_folder_says_what_the_model_reads_of_it() {
+    let r = card(LINKED);
+    let c = r.access("scout").card;
+    assert!(c.text_fallback && c.leaves_to.is_empty(), "{c:?}");
+    let f = &c.folders[0];
+    assert_eq!(
+        (f.id.as_str(), f.path.as_str(), f.write, f.files),
+        ("inputs", "files/inputs", false, Some(6))
+    );
+    let badges: Vec<_> = f
+        .badges
+        .iter()
+        .map(|b| (b.ext.as_str(), b.files, b.reads.as_str()))
+        .collect();
+    assert_eq!(
+        badges,
+        [
+            ("CSV", 2, "text"),
+            ("DOCX", 1, "no"),
+            ("PDF", 1, "text-layer"),
+            ("PNG", 1, "no"),
+            ("no extension", 1, "no")
+        ]
+    );
+    let why = f.badges[1].reason.as_deref().unwrap();
+    assert!(
+        why.contains("Scout's model example-text cannot read .docx files"),
+        "{why}"
+    );
+    assert!(f.badges[0].reason.is_none());
+
+    // Without the switch a PDF is refused too; plain text never is.
+    r.apply(vec![SeatChangeDto::TextFallback { on: false }]);
+    let f = r.access("scout").card.folders.remove(0);
+    let reads = |ext: &str| {
+        f.badges
+            .iter()
+            .find(|b| b.ext == ext)
+            .unwrap()
+            .reads
+            .clone()
+    };
+    assert_eq!((reads("PDF"), reads("CSV")), ("no".into(), "native".into()));
+    let on = r.effects(vec![SeatChangeDto::TextFallback { on: true }]);
+    assert!(on[0].contains("plain text"), "{on:?}");
+}
+
+/// A link inside the folder that leads out of it is not followed, and a
+/// folder that is not there says so instead of a count.
+#[cfg(unix)]
+#[test]
+fn a_folder_is_never_counted_past_its_own_edge() {
+    let r = card(LINKED);
+    let out = r.home.dir.path().join("elsewhere");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("secret.txt"), "x").unwrap();
+    std::os::unix::fs::symlink(&out, r.root.join("files/inputs/way-out")).unwrap();
+    let f = r.access("scout").card.folders.remove(0);
+    assert_eq!(f.files, Some(6), "{f:?}");
+    assert!(f.badges.iter().all(|b| b.ext != "TXT"));
+
+    std::fs::remove_dir_all(r.root.join("files/inputs")).unwrap();
+    let f = r.access("scout").card.folders.remove(0);
+    assert!(f.files.is_none() && f.problem.is_some(), "{f:?}");
+}
+
+/// Matrix row 3: one sentence names the folder and the host its files go
+/// to; without the consent nothing is written.
+#[test]
+fn a_folder_linked_on_a_cloud_seat_names_where_its_files_go() {
+    let r = card(CLOUD);
+    let before = r.text();
+    let ask = r.ask(vec![link_folder("files/inputs")]);
+    let plan = r.desk.plan(&ask).unwrap();
+    assert_eq!(plan.effects.len(), 1, "{:?}", plan.effects);
+    for part in [
+        "Files in files/inputs will be sent to",
+        "api.anthropic.com",
+        "when Scout reads them. They leave this Mac.",
+    ] {
+        assert!(plan.effects[0].contains(part), "{part}: {:?}", plan.effects);
+    }
+    assert!(r.desk.set(owner(), ask, None).is_err());
+    assert_eq!(r.text(), before);
+
+    r.apply(vec![link_folder("files/inputs")]);
+    let c = r.access("scout").card;
+    assert_eq!(c.folders[0].id, "inputs");
+    assert!(!c.folders[0].write, "linked read only");
+    assert_eq!(c.leaves_to, ["api.anthropic.com"]);
+    // A second one of the same name gets an id of its own.
+    put(&r.root, "other/inputs/a.txt", "x");
+    r.apply(vec![link_folder("other/inputs/")]);
+    let ids: Vec<String> = r
+        .access("scout")
+        .card
+        .folders
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids, ["inputs", "inputs-2"]);
+    // On this Mac, nothing is said to leave.
+    let r = card("model:\n  account: local-lmstudio\n  model: example-text\n");
+    let said = r.effects(vec![link_folder("files/inputs")]);
+    assert!(!said[0].contains("leave"), "{said:?}");
+}
+
+/// Matrix row 4: writing is confirmed in the words of the ticket; taking it
+/// back and unlinking are plain edits that touch no file.
+#[test]
+fn writing_in_a_folder_is_confirmed_and_unlinking_touches_no_file() {
+    // Beside the project: a folder inside one is only read (AD-30).
+    let r = card("folders:\n  - id: shared\n    path: ../shared\n");
+    put(&r.root, "../shared/sub/b.csv", "x");
+    assert_eq!(
+        r.effects(vec![folder("shared", true)]),
+        ["Scout may create and replace files in ../shared. It never deletes or moves them."]
+    );
+    r.apply(vec![folder("shared", true)]);
+    let a = r.access("scout");
+    assert!(a.card.folders[0].write);
+    assert!(a.touch.writes.contains(&"Folder ../shared".to_string()));
+    for change in [folder("shared", false), unlink("shared")] {
+        assert!(r.effects(vec![change.clone()]).is_empty(), "{change:?}");
+        r.apply(vec![change]);
+    }
+    assert!(r.access("scout").card.folders.is_empty());
+    assert!(!r.text().contains("folders:"), "{}", r.text());
+    assert!(r.root.join("../shared/sub/b.csv").is_file());
+
+    let words = card(LINKED).refused(vec![folder("inputs", true)]);
+    assert!(words.contains("is inside the project"), "{words}");
+}
+
+/// Matrix row 5: in one list each change lands on its own folder, whichever
+/// goes first.
+#[test]
+fn folder_changes_in_one_list_keep_to_their_folders() {
+    let r = card(&format!(
+        "{CLOUD}folders:\n  - id: one\n    path: files/inputs\n    include:\n      - \"*.csv\"\n  - id: two\n    path: ../shared\n"
+    ));
+    put(&r.root, "../shared/a.txt", "x");
+    r.apply(vec![
+        unlink("one"),
+        folder("two", true),
+        link_folder("files/more"),
+    ]);
+    let folders = r.access("scout").card.folders;
+    let now: Vec<_> = folders
+        .iter()
+        .map(|f| (f.id.as_str(), f.path.as_str(), f.write))
+        .collect();
+    assert_eq!(
+        now,
+        [("two", "../shared", true), ("more", "files/more", false)]
+    );
+    let twice = r.refused(vec![folder("two", false), unlink("two")]);
+    assert!(twice.contains("twice"), "{twice}");
+}
+
+/// The patterns of a folder decide what is counted.
+#[test]
+fn a_folders_patterns_are_shown_and_counted() {
+    let r = card(
+        "folders:\n  - id: one\n    path: files/inputs\n    include:\n      - \"**/*.csv\"\n      - \"*.pdf\"\n    exclude:\n      - \"sub/**\"\n",
+    );
+    let f = r.access("scout").card.folders.remove(0);
+    assert_eq!(f.include, ["**/*.csv", "*.pdf"]);
+    assert_eq!(f.exclude, ["sub/**"]);
+    assert_eq!(f.files, Some(2), "{:?}", f.badges);
+}
+
+/// Matrix row 6: the config's own rules judge the path.
+#[test]
+fn a_folder_that_may_not_be_linked_is_refused() {
+    let r = card(LINKED);
+    for path in ["~", "~/Library", "/etc", "../up", "", "  "] {
+        r.refused(vec![link_folder(path)]);
+    }
+    let words = r.refused(vec![link_folder("./files/inputs/")]);
+    assert!(words.contains("linked already"), "{words}");
+    let words = r.refused(vec![link_folder("files/nowhere")]);
+    assert!(words.contains("no folder"), "{words}");
+    r.refused(vec![folder("other", true)]);
+    r.refused(vec![unlink("other")]);
+}
+
+/// Matrix rows 7 and 8. A skill gives words, never a tool it asks for: with
+/// one there already, neither the grants nor the panel move by a byte.
+#[test]
+fn a_skill_is_attached_without_the_tool_it_asks_for() {
+    let r = card("skills:\n  - plain\n");
+    let panel = |r: &Rig| {
+        let a = r.access("scout");
+        let grants = am_config::load(&r.root).unwrap().snapshot.unwrap().seats()["scout"]
+            .grants
+            .clone();
+        (
+            serde_json::to_string(&(&a.touch, &a.groups)).unwrap(),
+            grants,
+        )
+    };
+    let (before, text) = (panel(&r), r.text());
+    let cards = r.access("scout").card.skills;
+    let by = |id: &str| cards.iter().find(|s| s.id == id).unwrap();
+    assert_eq!((by("plain").attached, by("plain").references), (true, 1));
+    assert!(by("plain").asks.is_empty() && !by("asking").attached);
+    assert_eq!(by("asking").description, "Says how to be asking.");
+    let ask = &by("asking").asks[0];
+    assert_eq!((ask.tool.as_str(), ask.granted), ("read_pdf_url", false));
+
+    assert!(r.effects(vec![skill("asking", true)]).is_empty());
+    let entries = r.entries();
+    r.apply(vec![skill("asking", true)]);
+    assert_eq!(r.entries(), entries + 1);
+    assert_eq!(panel(&r), before);
+    let changed: Vec<String> = r
+        .text()
+        .lines()
+        .filter(|l| !text.contains(*l))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(changed, ["  - asking"], "skills: only");
+    r.apply(vec![skill("asking", false)]);
+    assert_eq!(panel(&r), before);
+    assert_eq!(r.text(), text);
+    r.refused(vec![skill("nothing", true)]);
+
+    // The first skill brings the tool that reads its files, so the writer
+    // asks for a person's yes.
+    let r = card("");
+    let said = r.effects(vec![skill("plain", true)]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("Read skill file"), "{said:?}");
+}
+
+/// Matrix row 9.
+#[test]
+fn a_saved_link_says_whether_its_host_is_allowed() {
+    let r = card(SEAT);
+    let far = save_link("Far", "https://far.example/page");
+    let said = r.effects(vec![far.clone()]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("far.example"), "{said:?}");
+    r.apply(vec![far.clone()]);
+    r.apply(vec![save_link("Near", "https://site-a.example/x")]);
+    let links = r.access("scout").card.links;
+    let seen: Vec<_> = links
+        .iter()
+        .map(|l| (l.title.as_str(), l.host.as_str(), l.allowed))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("Far", "far.example", false),
+            ("Near", "site-a.example", true)
+        ]
+    );
+    assert_eq!(links[0].group.as_deref(), Some("Read first"));
+    r.apply(vec![host("far.example", true)]);
+    assert!(r.access("scout").card.links[0].allowed);
+
+    // Readers open the web's usual ports alone, so allowing the host would
+    // widen the seat and open nothing: the card is told not to offer it.
+    let odd = save_link("Odd", "https://odd.example:8443/");
+    let said = r.effects(vec![odd.clone()]);
+    assert!(!said[0].contains("until you allow"), "{said:?}");
+    assert!(said[0].contains("would not change that"), "{said:?}");
+    r.apply(vec![odd]);
+    let links = r.access("scout").card.links;
+    let can: Vec<_> = links.iter().map(|l| l.can_allow).collect();
+    assert_eq!(can, [true, true, false]);
+    r.apply(vec![SeatChangeDto::RemoveLink {
+        url: "https://odd.example:8443/".into(),
+    }]);
+
+    assert!(r.refused(vec![far]).contains("saved already"));
+    r.refused(vec![save_link("No", "file:///etc/hosts")]);
+    r.refused(vec![save_link("No", "https://name:word@far.example/")]);
+    r.refused(vec![save_link(" ", "https://far.example/two")]);
+    let gone = SeatChangeDto::RemoveLink {
+        url: "https://far.example/page".into(),
+    };
+    assert!(r.effects(vec![gone.clone()]).is_empty());
+    r.apply(vec![gone]);
+    assert_eq!(r.access("scout").card.links.len(), 1);
+}
+
+/// Matrix rows 10 and 11: the copy is the seat's own and only its owner
+/// reads it; the same file twice is one copy, another of that name is
+/// refused; taking it off the list leaves the copy.
+#[test]
+fn a_reference_file_is_copied_kept_and_listed() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = card(SEAT);
+    let kept = r
+        .desk
+        .keep_file(owner(), "scout", "guide one.md", b"Read me.")
+        .unwrap();
+    assert_eq!((kept.file.as_str(), kept.size), ("guide one.md", 8));
+    let copy = r._opened.layout.knowledge("scout").join("guide one.md");
+    assert_eq!(std::fs::read(&copy).unwrap(), b"Read me.");
+    let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let entries = r.entries();
+    assert!(r.effects(vec![reference("guide one.md", true)]).is_empty());
+    r.apply(vec![reference("guide one.md", true)]);
+    assert_eq!(r.entries(), entries + 1);
+    let listed = r.access("scout").card.references;
+    assert_eq!(listed[0].file, "guide one.md");
+    assert_eq!(listed[0].size, Some(8));
+
+    r.desk
+        .keep_file(owner(), "scout", "guide one.md", b"Read me.")
+        .expect("the same bytes");
+    let e = r
+        .desk
+        .keep_file(owner(), "scout", "guide one.md", b"Other.")
+        .unwrap_err();
+    assert_eq!(e.kind, EditRefusalKind::Invalid);
+    assert_eq!(std::fs::read(&copy).unwrap(), b"Read me.");
+
+    r.apply(vec![reference("guide one.md", false)]);
+    assert!(r.access("scout").card.references.is_empty());
+    assert!(copy.is_file(), "the copy stays");
+    // One that is not there is not listed.
+    let nowhere = r.refused(vec![reference("nowhere.md", true)]);
+    // A path is refused in the same words, whether or not it is there.
+    std::fs::write(r._opened.layout.knowledge_dir().join("up.md"), "x").unwrap();
+    let up = r.refused(vec![reference("../up.md", true)]);
+    assert_eq!(up, nowhere.replace("nowhere.md", "../up.md"));
+    for name in ["../up.md", "a/b.md", ".hidden", "", "a\\b", "a\nb"] {
+        let e = r.desk.keep_file(owner(), "scout", name, b"x").unwrap_err();
+        assert_eq!(e.kind, EditRefusalKind::Invalid, "{name:?}");
+    }
+    assert!(r.desk.keep_file(owner(), "nobody", "a.md", b"x").is_err());
+    assert!(r.desk.keep_file(owner(), "person", "a.md", b"x").is_err());
+    let engine = Actor::System {
+        component: "engine".into(),
+    };
+    assert!(r.desk.keep_file(engine, "scout", "b.md", b"x").is_err());
+}
+
+/// The seat's knowledge folder swapped for a link: nothing goes through it.
+#[test]
+fn a_reference_file_never_goes_through_a_link() {
+    let r = card(SEAT);
+    let out = r.home.dir.path().join("elsewhere");
+    std::fs::create_dir_all(&out).unwrap();
+    let top = r._opened.layout.knowledge_dir();
+    std::fs::create_dir_all(&top).unwrap();
+    std::os::unix::fs::symlink(&out, top.join("scout")).unwrap();
+    assert!(r.desk.keep_file(owner(), "scout", "a.md", b"x").is_err());
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+}
+
+/// Matrix row 12: three links are one list in the drop folder; the hosts
+/// the seat may not open are named.
+#[test]
+fn pasted_links_make_one_list_in_the_drop_folder() {
+    let r = card(SEAT);
+    put(
+        &r.root,
+        "seats/other.md",
+        "---\nschema_version: 2\nname: Other\nrole: Analyst\nteam: core\n---\nWork.\n",
+    );
+    put(
+        &r.root,
+        "tables/items.yaml",
+        "schema_version: 2\nname: Items\nteam: core\nkey: ref\ncolumns:\n  - id: ref\n    type: text\n    required: true\n",
+    );
+    for (id, seat) in [("mine", "scout"), ("theirs", "other")] {
+        put(
+            &r.root,
+            &format!("sources/{id}.yaml"),
+            &format!(
+                "schema_version: 2\nname: {id}\ntype: local-repository\nowner_seat: {seat}\noutput:\n  table: items\n  key: ref\n  mapping:\n    ref: ref\n"
+            ),
+        );
+    }
+    let loaded = am_config::load(&r.root).unwrap();
+    assert!(loaded.snapshot.is_some(), "{:#?}", loaded.findings);
+    let text = "https://site-a.example/one\n\n  https://far.example/two  \nhttps://site-a.example/one\nhttp://near.example/three\n";
+    let done = r.desk.paste_links(owner(), "scout", "mine", text).unwrap();
+    assert_eq!(done.links, 3, "one is there twice");
+    assert_eq!(done.not_allowed, ["far.example", "near.example"]);
+    assert!(
+        done.file.starts_with("links-") && done.file.ends_with(".txt"),
+        "{}",
+        done.file
+    );
+    let folder = r._opened.layout.drop("mine");
+    let files: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(files, std::slice::from_ref(&done.file));
+    assert_eq!(
+        std::fs::read_to_string(folder.join(&done.file)).unwrap(),
+        "https://site-a.example/one\nhttps://far.example/two\nhttp://near.example/three\n"
+    );
+    let many: String = (0..51)
+        .map(|i| format!("https://site-a.example/{i}\n"))
+        .collect();
+    for (source, text) in [
+        ("theirs", text),
+        ("nowhere", text),
+        ("../mine", text),
+        ("mine", ""),
+        ("mine", "not a link"),
+        ("mine", "https://site-a.example/x\nfile:///etc/hosts"),
+        ("mine", many.as_str()),
+    ] {
+        let e = r
+            .desk
+            .paste_links(owner(), "scout", source, text)
+            .unwrap_err();
+        assert_eq!(e.kind, EditRefusalKind::Invalid, "{source}: {}", e.words);
+    }
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+}
+
+/// The two new files are in the audit log, by the person, with no content.
+#[test]
+fn a_kept_file_and_a_pasted_list_are_audited() {
+    let r = card(SEAT);
+    r.desk
+        .keep_file(owner(), "scout", "guide.md", b"CANARY-TEXT")
+        .unwrap();
+    let mut out = Vec::new();
+    r._opened
+        .store
+        .handle()
+        .reader()
+        .unwrap()
+        .export_audit_jsonl(&mut out)
+        .unwrap();
+    let log = String::from_utf8(out).unwrap();
+    let line = log
+        .lines()
+        .find(|l| l.contains("knowledge.file-kept"))
+        .expect("an entry");
+    assert!(line.contains("scout/guide.md"), "{line}");
+    assert!(!log.contains("CANARY-TEXT"));
+}
+
+/// The card says when the budget is still the role template's.
+#[test]
+fn a_budget_as_the_role_brings_it_is_said_to_be_so() {
+    let r = project("budget:\n  per_run: 30\n  per_week: 120\n");
+    assert!(r.access("scout").card.budget_is_template);
+    r.apply(vec![cap("per_run", Some(20 * UNIT))]);
+    assert!(!r.access("scout").card.budget_is_template);
+}
+
+/// With an Account the search words' host is said first.
+#[test]
+fn a_search_accounts_host_comes_first() {
+    let r = project(SEAT);
+    std::fs::create_dir_all(r.home.places.user.accounts_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        r.home.places.user.accounts_file(),
+        "schema_version: 2\naccounts:\n  - id: finder\n    provider: tavily\n    name: Finder\n    base_url: https://search.example/v1\n    secret_ref: finder\n",
+    )
+    .unwrap();
+    let said = r.effects(vec![SeatChangeDto::Capability {
+        capability: "web_search".into(),
+        on: true,
+        provider: Some("finder".into()),
+    }]);
+    assert!(
+        said[0].starts_with("Scout may send search queries to search.example."),
+        "{said:?}"
+    );
+}
+
 /// What the sheet never sends is refused before a write: an unknown
 /// capability, tool or cap, a bad host, a negative cap, nothing at all, the
 /// same thing twice; and a stale hash is `Changed`.

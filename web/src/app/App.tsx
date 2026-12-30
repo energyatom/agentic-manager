@@ -214,6 +214,15 @@ function Ready({
     void readOrg();
   }, [snap.revision, readOutside, readOrg]);
 
+  // Story 5.17: a name, a role, a tint or a model saved in the sheet is on the
+  // card behind it at once.
+  const lastSaves = useRef(snap.saves);
+  useEffect(() => {
+    if (snap.saves === lastSaves.current) return;
+    lastSaves.current = snap.saves;
+    void readOrg();
+  }, [snap.saves, readOrg]);
+
   // Cmd+Z and Shift+Cmd+Z act on the config from anywhere but a text field,
   // which keeps its own undo.
   useEffect(() => {

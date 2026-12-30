@@ -11,6 +11,10 @@ import type { ReceivedDto } from "./ReceivedDto";
  */
 export type SeatSheetDto = { id: string, name: string, role: string, team: string, teamName: string, reportsTo: string | null, description: string | null, goal: string | null, backstory: string | null, 
 /**
+ * The avatar's tint, when the file names one.
+ */
+tint: string | null, 
+/**
  * The seat file's Markdown body.
  */
 instructions: string, 

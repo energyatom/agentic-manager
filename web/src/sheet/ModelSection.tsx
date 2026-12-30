@@ -3,8 +3,9 @@
 // the one picker; a pick is saved at once with Undo, or after the two-step
 // confirmation when it widens what the seat can call (the server decides).
 // Test this model says its cost first and never blocks a pick. A person has
-// no model, so a human seat has no Brain.
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+// no model, so a human seat has no Brain. Story 5.17: the seat's instructions
+// are its `children`, there before the models are read; a person's stand alone.
+import { type ReactNode, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Api } from "../api/client";
 import type { ModelPickerDto } from "../api/generated/ModelPickerDto";
 import type { ModelRefDto } from "../api/generated/ModelRefDto";
@@ -17,6 +18,7 @@ import type { EditsStore } from "./edits";
 import { Chips, ModelPicker } from "./ModelPicker";
 import { confirmPick, errorWords, pick, type Picked, type PickReview, readable, seatPath, type Slot } from "./models";
 import { afterPress } from "./press";
+import { Section } from "./Section";
 import "./models.css";
 
 export interface BrainProps {
@@ -38,6 +40,7 @@ export interface ModelSectionProps extends BrainProps {
   seatId: string;
   edits: EditsStore;
   change: Change;
+  children?: ReactNode;
 }
 
 /** What the last test of `of` came to. */
@@ -53,6 +56,7 @@ export function ModelSection({
   change,
   onReview,
   onManageAccounts,
+  children,
 }: ModelSectionProps) {
   const { revision } = useSyncExternalStore(edits.subscribe, edits.getSnapshot);
   const [picker, setPicker] = useState<ModelPickerDto | null>(null);
@@ -94,7 +98,14 @@ export function ModelSection({
     };
   }, [refresh, revision]);
 
-  if (picker?.human) return null;
+  // One frame for every answer, so a field in `children` keeps its focus and text.
+  const frame = (name: string, body: ReactNode, note?: string) => (
+    <Section name={name} group="brain" className="card-tight" note={note} aria-busy={saving}>
+      {body}
+      {children}
+    </Section>
+  );
+  if (picker?.human) return children === undefined ? null : frame("Instructions", null);
   const again = unread !== null && (
     <>
       <p className="sheet-note">{unread}</p>
@@ -104,14 +115,7 @@ export function ModelSection({
     </>
   );
   if (picker === null) {
-    return (
-      again && (
-        <section className="sheet-section" aria-label="Brain">
-          <h3 className="sheet-heading">Brain</h3>
-          {again}
-        </section>
-      )
-    );
+    return again || children !== undefined ? frame("Brain", again) : null;
   }
 
   const closePicker = () => {
@@ -217,13 +221,22 @@ export function ModelSection({
   );
 
   const warnings = [...new Set([...picker.warnings, ...(current?.warnings ?? [])])];
+  const warned = warnings.map((words) => (
+    <p key={words} className="model-warning">
+      {words}
+    </p>
+  ));
+  const counted = warnings.length > 1 ? `${warnings.length} warnings` : undefined;
   const last = tested !== null && same(tested.of, current) ? tested : null;
-  return (
-    <section className="sheet-section" aria-label="Brain" aria-busy={saving}>
-      <h3 className="sheet-heading">Brain</h3>
+  return frame(
+    "Brain",
+    <>
       {/* What follows may be old: the last read failed. */}
       {again}
-      {slotButton("model", "Model", picker.currentLabel ?? "None")}
+      <div className="brain-models">
+        {slotButton("model", "Model", picker.currentLabel ?? "None")}
+        {slotButton("fallback", "Fallback", fallback[0]?.label ?? "None")}
+      </div>
       {picker.notes.map((words) => (
         <p key={words} className="sheet-note">
           {words}
@@ -235,11 +248,15 @@ export function ModelSection({
           <span className="model-cost">{current.cost}</span>
         </div>
       )}
-      {warnings.map((words) => (
-        <p key={words} className="model-warning">
-          {words}
-        </p>
-      ))}
+      {/* Several share a few lines that scroll, or they push the capabilities
+          off the first screen. Their number is beside the section's name. */}
+      {counted === undefined ? (
+        warned
+      ) : (
+        <div className="brain-warnings" role="group" aria-label={counted} tabIndex={0}>
+          {warned}
+        </div>
+      )}
       {picker.review !== null && (
         <div className="model-review">
           <p className="model-warning">{picker.review}</p>
@@ -255,22 +272,39 @@ export function ModelSection({
           </button>
         </div>
       )}
-      {current !== null && (
+      {(current !== null || fallback.length > 0) && (
         <div className="model-line">
-          <button
-            type="button"
-            className="button-secondary"
-            // Not `disabled` while it runs: that would drop the focus, and
-            // with it the sheet's Escape. `runTest` refuses a second press.
-            aria-disabled={testing || undefined}
-            disabled={current.testCost === null}
-            onClick={() => void runTest()}
-          >
-            Test this model
-          </button>
-          <span className="sheet-hint">
-            {testing ? "Testing…" : current.testCost !== null ? `Cost: ${current.testCost}` : current.testBlocked}
-          </span>
+          {current !== null && (
+            <>
+              <button
+                type="button"
+                className="button-secondary"
+                // Not `disabled` while it runs: that would drop the focus, and
+                // with it the sheet's Escape. `runTest` refuses a second press.
+                aria-disabled={testing || undefined}
+                disabled={current.testCost === null}
+                onClick={() => void runTest()}
+              >
+                Test this model
+              </button>
+              <span className="sheet-hint">
+                {testing ? "Testing…" : current.testCost !== null ? `Cost: ${current.testCost}` : current.testBlocked}
+              </span>
+            </>
+          )}
+          {fallback.length > 0 && (
+            <button
+              type="button"
+              className="card-text-button"
+              onClick={() => {
+                // The button may go away with the last fallback.
+                buttons.current.fallback?.focus();
+                void choose("fallback", null);
+              }}
+            >
+              Remove fallback
+            </button>
+          )}
         </div>
       )}
       <div className="model-result" role="status">
@@ -292,25 +326,11 @@ export function ModelSection({
             </>
           ))}
       </div>
-      {slotButton("fallback", "Fallback", fallback[0]?.label ?? "None")}
       {fallback.length > 1 && (
         <p className="sheet-note">{`Then ${fallback
           .slice(1)
           .map((f) => f.label)
           .join(", then ")}.`}</p>
-      )}
-      {fallback.length > 0 && (
-        <button
-          type="button"
-          className="button-secondary model-alone"
-          onClick={() => {
-            // The button may go away with the last fallback.
-            buttons.current.fallback?.focus();
-            void choose("fallback", null);
-          }}
-        >
-          Remove fallback
-        </button>
       )}
       {error !== null && (
         <p className="sheet-error" role="alert">
@@ -348,6 +368,7 @@ export function ModelSection({
           />
         )}
       </div>
-    </section>
+    </>,
+    counted,
   );
 }

@@ -361,6 +361,7 @@ name = "am-tools"
 version = "0.1.0"
 dependencies = [
  "am-domain",
+ "am-glob",
  "am-testkit",
  "hex",
  "serde_json",

@@ -49,7 +49,7 @@ async function openSheet(page: Page, served: Served) {
   await expect(tools(sheet)).toBeVisible();
   // It comes with an answer of its own, above the tools, and moves them down:
   // a press aimed at a tool before that lands beside it.
-  await expect(sheet.getByRole("region", { name: "Brain" })).toBeVisible();
+  await expect(sheet.getByRole("button", { name: /^Model: / })).toBeVisible();
   return sheet;
 }
 
@@ -100,7 +100,7 @@ test("Read website is added after its confirmation, and the panel gains its host
 
   const before = await entries(page, served);
   await reviewButton(sheet, 1).click();
-  await dialog(page).getByRole("button", { name: "Switch on Browse" }).click();
+  await dialog(page).getByRole("button", { name: "Switch on Browse & read pages" }).click();
   await expect(dialog(page)).toBeHidden();
   const chip = list(sheet, "Readers").getByRole("button", { name: /^Read website/ });
   await expect(chip).toContainText("2 allowed hosts");
@@ -301,6 +301,9 @@ test("the sections have no axe violation in light and dark, and stand still unde
     await page.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
     for (const open of [false, true]) {
       if (open) await tools(sheet).getByRole("button", { name: "Add tool" }).click();
+      // From the top: axe counts a button scrolled half under a header that
+      // stays (5.17) as a small one.
+      await sheet.evaluate((el) => el.scrollTo(0, 0));
       const axe = await axeFor(page);
       const seen = await axe.withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
       expect(

@@ -96,6 +96,90 @@ pub fn link_folder(id: &str, path: &Path, access: Access) -> Result<GrantRoot, F
     Ok(GrantRoot::new(id, canonical, access))
 }
 
+/// The files of a linked folder by name alone (story 5.17).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderNames {
+    /// Relative to the folder, with forward slashes, sorted.
+    pub files: Vec<String>,
+    /// The folder holds more than was looked at.
+    pub more: bool,
+}
+
+/// Names every file under `root` that `include` (all, when empty) and
+/// `exclude` let through, as [`FolderAccess::list_files`] walks it: hidden
+/// names and links that leave the root are left out, and a folder is walked
+/// once. No file is opened. At most `most` entries are looked at.
+pub fn folder_names(
+    root: &GrantRoot,
+    include: &[String],
+    exclude: &[String],
+    most: usize,
+) -> Result<FolderNames, FolderError> {
+    let globs = |patterns: &[String]| -> Result<Vec<am_glob::Glob>, FolderError> {
+        patterns
+            .iter()
+            .map(|p| {
+                am_glob::Glob::case_insensitive(p)
+                    .map_err(|e| FolderError::Io(p.clone(), e.to_string()))
+            })
+            .collect()
+    };
+    let (include, exclude) = (globs(include)?, globs(exclude)?);
+    let mut out = FolderNames::default();
+    let mut seen = 0;
+    let mut stack = vec![String::new()];
+    let mut visited = std::collections::HashSet::from([root.path().to_path_buf()]);
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(root.path().join(&dir)) {
+            Ok(entries) => entries,
+            Err(e) if dir.is_empty() => return Err(FolderError::Io(dir, e.to_string())),
+            // A folder inside that may not be read has no files to show.
+            Err(_) => continue,
+        };
+        for entry in entries.filter_map(Result::ok) {
+            seen += 1;
+            if seen > most {
+                out.more = true;
+                out.files.sort();
+                return Ok(out);
+            }
+            // A name that is not text cannot be asked for by a seat.
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let rel = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            let Ok(canonical) = root.path().join(&rel).canonicalize() else {
+                continue;
+            };
+            let Ok(path) = WorkspacePath::confine(root, &rel, canonical) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(path.absolute()) else {
+                continue;
+            };
+            if meta.is_dir() {
+                if visited.insert(path.absolute().to_path_buf()) {
+                    stack.push(rel);
+                }
+            } else if meta.is_file()
+                && (include.is_empty() || include.iter().any(|g| g.is_match(&rel)))
+                && !exclude.iter().any(|g| g.is_match(&rel))
+            {
+                out.files.push(rel);
+            }
+        }
+    }
+    out.files.sort();
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
     pub name: String,

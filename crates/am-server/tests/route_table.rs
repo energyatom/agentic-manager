@@ -258,6 +258,20 @@ fn expected() -> Vec<RouteSpec> {
             RouteClass::UiClass,
             true,
         ),
+        // Story 5.17 (AD-30, AD-35): a person adds a reference file, and
+        // pastes links into a drop folder the seat owns.
+        spec(
+            "POST",
+            "/api/v1/seats/{id}/reference/{name}",
+            RouteClass::UiClass,
+            true,
+        ),
+        spec(
+            "POST",
+            "/api/v1/seats/{id}/links",
+            RouteClass::UiClass,
+            true,
+        ),
         // Story 5.10 (AD-15): the org chart's changes are a person's (one
         // that widens takes a second, confirmed call), with the three reads
         // its popover and its Remove dialog need.

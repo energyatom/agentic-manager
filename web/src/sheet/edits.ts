@@ -28,6 +28,8 @@ const LABELS: Record<string, string> = {
   backstory: "Backstory",
   description: "Description",
   name: "Name",
+  role: "Role",
+  tint: "Tint",
 };
 
 /** A field's name as the sheet and its toast say it. */

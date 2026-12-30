@@ -4,10 +4,17 @@
 // three; nothing here works out what a seat can reach. What takes access away
 // is saved at once with Undo. What gives more waits on the sheet, drawn as
 // off, until one review confirms everything that waits, by one token.
+// Story 5.17 adds the rest of the Agent card below Brain, from the same read
+// and through the same changes: Capabilities, Skills, Knowledge & inbox. A
+// folder, a host of a link and a skill are asked for one at a time, from the
+// button that names them.
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { AddDialog } from "../accounts/AddDialog";
 import type { Api } from "../api/client";
+import type { DropSourceDto } from "../api/generated/DropSourceDto";
 import type { LibraryRowDto } from "../api/generated/LibraryRowDto";
 import type { SeatAccessDto } from "../api/generated/SeatAccessDto";
+import type { SeatBudgetDto } from "../api/generated/SeatBudgetDto";
 import type { SeatChangeDto } from "../api/generated/SeatChangeDto";
 import type { ToolChipDto } from "../api/generated/ToolChipDto";
 import { reviewLabel, type TokenWaiter } from "../confirm/confirm";
@@ -29,17 +36,21 @@ import {
   type TouchRow,
   touchLines,
 } from "./access";
+import { CapabilityChips } from "./CapabilityChips";
 import { type EditsStore, inTextField } from "./edits";
+import { type DropCounts, InboxOnly, KnowledgeSection, LaterSections } from "./KnowledgeSection";
 import type { Change } from "./ModelSection";
 import { errorWords, readable } from "./models";
 import { afterPress } from "./press";
+import { Section } from "./Section";
+import { SkillsSection } from "./SkillsSection";
 import { classWords, ToolsLibrary } from "./ToolsLibrary";
 import "./access.css";
 
 /** A change that gives more, not made yet. */
 interface Waiting {
   change: SeatChangeDto;
-  /** The tool group it is drawn in, or `hosts` or `budget`. */
+  /** The tool group it is drawn in, or `hosts`, `budget` or `capabilities`. */
   group: string;
   name: string;
   /** The name of the button that confirms it alone. */
@@ -56,20 +67,51 @@ const TOUCH: Array<{ row: TouchRow; name: string }> = [
 
 const hostsWords = (n: number) => (n === 1 ? "1 allowed host" : `${n} allowed hosts`);
 
+/** The budget in one line, while it is as its template has it or caps nothing. */
+function budgetLine(budget: SeatBudgetDto, isTemplate: boolean): string | null {
+  const capped = CAPS.some(({ field }) => budget[field] !== null);
+  if (capped && !isTemplate) return null;
+  const run = budget.perRun === null ? "no cap per run" : `${moneyWords(budget.perRun, budget.currency)} a run`;
+  const week = budget.perWeek === null ? "no cap a week" : `${moneyWords(budget.perWeek, budget.currency)} a week`;
+  return `Budget · ${run} · ${week}${isTemplate ? " · template default" : ""}`;
+}
+
 export interface AccessSectionProps {
   api: Api;
   seatId: string;
   edits: EditsStore;
   waiter: TokenWaiter;
   change: Change;
+  /** The seat's name, until its access is read. */
+  name?: string | undefined;
+  /** Its drop folders, and the files waiting in each. */
+  drops?: DropSourceDto[] | undefined;
+  counts?: DropCounts | undefined;
+  /** Links were put in this drop folder. */
+  onDropped?: ((source: string) => void) | undefined;
+  /** Takes the person to the model. */
+  onChooseModel?: (() => void) | undefined;
 }
 
-export function AccessSection({ api, seatId, edits, waiter, change }: AccessSectionProps) {
+export function AccessSection({
+  api,
+  seatId,
+  edits,
+  waiter,
+  change,
+  name = seatId,
+  drops = [],
+  counts = {},
+  onDropped,
+  onChooseModel,
+}: AccessSectionProps) {
   const { revision, saves } = useSyncExternalStore(edits.subscribe, edits.getSnapshot);
   const [access, setAccess] = useState<SeatAccessDto | null>(null);
   const [unread, setUnread] = useState<string | null>(null);
   const [fresh, setFresh] = useState<Set<string>>(new Set());
   const [open, setOpen] = useState(false);
+  const [attaching, setAttaching] = useState(false);
+  const [adding, setAdding] = useState(false);
   const [detail, setDetail] = useState<string | null>(null);
   const [waiting, setWaiting] = useState<Waiting[]>([]);
   const [drafts, setDrafts] = useState<Partial<Record<CapKey, string>>>({});
@@ -89,6 +131,17 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
   const unsent = useRef<Set<CapKey>>(new Set());
   /** What waited when the changes in the open review were sent. */
   const sent = useRef<Waiting[]>([]);
+  /** The words of the button that confirms a change asked for on its own. */
+  const alone = useRef<string | undefined>(undefined);
+  /** Changes are asked for one after another, and none while a confirmation
+      is open: the dialog in view is never swapped for another. */
+  const asking = useRef<Promise<unknown>>(Promise.resolve());
+  const closed = useRef<() => void>(() => {});
+  /** The newest request, until it is answered and its dialog is closed. */
+  const last = useRef<string | null>(null);
+  useEffect(() => {
+    if (review === null) closed.current();
+  }, [review]);
 
   // Only the newest read is shown: an older one may answer after it.
   const refresh = useCallback(async () => {
@@ -130,18 +183,20 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
     };
   }, [refresh, revision, saves]);
 
-  // A opens the library from anywhere on the sheet but a field.
+  // A opens the tools library and S the skills, from anywhere on the sheet but a field.
   const ready = access !== null && !access.human;
   useEffect(() => {
     const sheet = root.current?.closest(".seat-sheet");
     if (!ready || !sheet) return;
     const press = (event: Event) => {
       const key = event as KeyboardEvent;
-      if (key.key.toLowerCase() !== "a" || key.metaKey || key.ctrlKey || key.altKey) return;
+      const letter = key.key.toLowerCase();
+      if ((letter !== "a" && letter !== "s") || key.metaKey || key.ctrlKey || key.altKey) return;
       const at = key.target as Element;
       if (inTextField(at) || at instanceof HTMLSelectElement) return;
       key.preventDefault();
-      setOpen(true);
+      setOpen(letter === "a");
+      setAttaching(letter === "s");
     };
     sheet.addEventListener("keydown", press);
     return () => sheet.removeEventListener("keydown", press);
@@ -182,9 +237,43 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
     );
   };
 
-  const ask = async (changes: SeatChangeDto[]) => {
-    setError(null);
+  /** Sends `changes`; whether they were saved at once. `action` names the
+      button that confirms a change that did not wait on the sheet. */
+  const ask = (changes: SeatChangeDto[], action?: string): Promise<boolean> => {
     const held = waiting;
+    const key = JSON.stringify(changes);
+    // Pressed twice, it is asked once.
+    if (last.current === key) return Promise.resolve(false);
+    last.current = key;
+    setError(null);
+    const settled = () => {
+      if (last.current === key) last.current = null;
+    };
+    let shut: Promise<void> | undefined;
+    const run = asking.current.then(() =>
+      askNow(changes, action, held, () => {
+        shut = new Promise((done) => {
+          closed.current = () => {
+            settled();
+            done();
+          };
+        });
+      }),
+    );
+    asking.current = run
+      .catch(() => false)
+      .then(() => {
+        if (shut === undefined) settled();
+        return shut;
+      });
+    return run;
+  };
+  const askNow = async (
+    changes: SeatChangeDto[],
+    action: string | undefined,
+    held: Waiting[],
+    opens: () => void,
+  ): Promise<boolean> => {
     const done = await write((sha) => afterPress(askChanges(api, waiter, seatId, changes, sha)));
     if (done.kind === "refused" && alive.current) {
       // A refused cap is sent again when its field is left again.
@@ -197,15 +286,18 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
         waiter.clear();
         edits.warn("Your change to the seat gives it more, so it needs a review. Nothing was saved.");
       }
-      return;
+      return false;
     }
     if (done.kind === "saved") settle(changes, held);
     if (done.kind === "refused") setError(done.words);
     if (done.kind === "review") {
       sent.current = held;
+      alone.current = action;
       setRefusal(null);
+      opens();
       setReview(done.review);
     }
+    return done.kind === "saved";
   };
 
   const confirm = async (asked: AccessReview) => {
@@ -276,6 +368,7 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
     alive.current = true;
     return () => {
       alive.current = false;
+      closed.current();
       flush.current();
     };
   }, []);
@@ -291,15 +384,17 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
   if (access === null) {
     return (
       again && (
-        <section className="sheet-section" aria-label="Tools & connectors">
-          <h3 className="sheet-heading">Tools & connectors</h3>
-          {again}
-        </section>
+        <>
+          <Section name="Tools & connectors" group="powers">
+            {again}
+          </Section>
+          <InboxOnly name={name} drops={drops} counts={counts} />
+        </>
       )
     );
   }
 
-  const { budget, touch } = access;
+  const { budget, card, touch } = access;
   const waits = (key: string) => waiting.find((w) => changeKey(w.change) === key);
   const rows = access.library.filter(
     (row) => !waiting.some((w) => JSON.stringify(w.change) === JSON.stringify(row.change)),
@@ -388,9 +483,39 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
   return (
     <div ref={root} className="access" aria-busy={saving > 0}>
       {!access.human && (
-        <section
-          className="sheet-section"
-          aria-label="Tools & connectors"
+        <CapabilityChips
+          card={card}
+          waits={(id) => waits(`capability:${id}`)?.change}
+          onOff={(id) => void ask([{ kind: "capability", capability: id, on: false }])}
+          onWait={(next, chip, action) => wait({ change: next, group: "capabilities", name: chip, action })}
+          onDrop={(id) => drop(`capability:${id}`)}
+          onAddAccount={() => setAdding(true)}
+          folders={{
+            onLink: (path) => void ask([{ kind: "link-folder", path }], "Link folder"),
+            onUnlink: (folder) => void ask([{ kind: "unlink-folder", folder }]),
+            onWrite: (folder, write, path) =>
+              void ask([{ kind: "folder-access", folder, write }], `Let it write in ${path}`),
+            onTextFallback: (on) => void ask([{ kind: "text-fallback", on }], "Switch on Text fallback"),
+            onChooseModel: () => onChooseModel?.(),
+          }}
+        />
+      )}
+      {!access.human && (
+        <SkillsSection
+          skills={card.skills}
+          attaching={attaching}
+          onAttaching={setAttaching}
+          onChange={(skill, on) => void ask([{ kind: "skill", skill: skill.id, on }], `Attach ${skill.name}`)}
+          onAddTool={() => {
+            addButton.current?.focus();
+            setOpen(true);
+          }}
+        />
+      )}
+      {!access.human && (
+        <Section
+          name="Tools & connectors"
+          group="powers"
           onDragEnter={takeDrag}
           onDragOver={takeDrag}
           onDrop={(event) => {
@@ -402,7 +527,6 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
             pickTool(row);
           }}
         >
-          <h3 className="sheet-heading">Tools & connectors</h3>
           {/* What follows may be old: the last read failed. */}
           {again}
           {access.groups.map((group) => {
@@ -511,11 +635,30 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
             Sources run on their own schedule, without a model. To watch pages for changes, add a Crawler or HTTP Reader
             Source; it loads only what changed.
           </p>
-        </section>
+        </Section>
+      )}
+      {access.human ? (
+        <InboxOnly name={access.seatName} drops={drops} counts={counts} />
+      ) : (
+        <>
+          <KnowledgeSection
+            api={api}
+            access={access}
+            drops={drops}
+            counts={counts}
+            onDropped={(source) => onDropped?.(source)}
+            onAsk={(next, action) => ask([next], action)}
+          />
+          <LaterSections />
+        </>
       )}
       {!access.human && (
-        <section className="sheet-section" aria-label="Budget">
-          <h3 className="sheet-heading">Budget</h3>
+        <Section
+          name="Budget"
+          group="limits"
+          summary={budgetLine(budget, card.budgetIsTemplate)}
+          open={waiting.some((w) => w.group === "budget")}
+        >
           <div className="budget-grid">
             {CAPS.map(({ key, field, label }) => {
               const text = drafts[key] ?? amountText(budget[field]);
@@ -596,30 +739,9 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
             </select>
             {breachWaits && <span className="model-warning">Not saved until you review it.</span>}
           </label>
-        </section>
+        </Section>
       )}
-      {waiting.length > 0 && (
-        <div className="access-review">
-          <button
-            type="button"
-            className="button-secondary"
-            aria-disabled={saving > 0 || undefined}
-            onClick={() => {
-              if (saving === 0) void ask(waiting.map((w) => w.change));
-            }}
-          >
-            {reviewLabel(waiting.length)}
-          </button>
-          <span className="sheet-hint">Nothing here is on until you confirm it.</span>
-        </div>
-      )}
-      {error !== null && (
-        <p className="sheet-error" role="alert">
-          {error}
-        </p>
-      )}
-      <section className="sheet-section touch" aria-label="What this seat can touch">
-        <h3 className="sheet-heading">What this seat can touch</h3>
+      <Section name="What this seat can touch" group="limits" className="touch">
         <p className="sheet-hint">Worked out by the app from the seat's tools, hosts, folders and models. Read-only.</p>
         {TOUCH.map(({ row, name }) => (
           <div key={row} className="touch-row">
@@ -639,25 +761,60 @@ export function AccessSection({ api, seatId, edits, waiter, change }: AccessSect
           </div>
         ))}
         {touch.note !== null && <p className="sheet-hint">{touch.note}</p>}
-        <p className="sheet-note">{touch.summary}</p>
-      </section>
+      </Section>
+      {/* In view wherever the card is scrolled to: what waits, why the last
+          change was refused, and what the seat can touch in one sentence. */}
+      <div className="card-bottom">
+        {waiting.length > 0 && (
+          <div className="access-review">
+            <button
+              type="button"
+              className="button-secondary"
+              aria-disabled={saving > 0 || undefined}
+              onClick={() => {
+                if (saving === 0) void ask(waiting.map((w) => w.change));
+              }}
+            >
+              {reviewLabel(waiting.length)}
+            </button>
+            <span className="sheet-hint">Nothing here is on until you confirm it.</span>
+          </div>
+        )}
+        {error !== null && (
+          <p className="sheet-error" role="alert">
+            {error}
+          </p>
+        )}
+        <p className="card-foot">{touch.summary}</p>
+      </div>
       {/* The dialog mounts outside the sheet, but its keys would still reach
           it through React: an Escape there is its alone. */}
       <div className="model-dialogs" onKeyDown={(event) => event.stopPropagation()}>
+        {adding && (
+          <AddDialog
+            api={api}
+            waiter={waiter}
+            onClose={() => setAdding(false)}
+            onDone={() => {
+              setAdding(false);
+              void refresh();
+            }}
+          />
+        )}
         {review !== null && (
           <WideningDialog
             open
             sentences={review.sentences}
             words={review.words}
             // One of a list may give nothing more.
-            listLead="Taken together, these changes widen what this seat can touch. They apply together, or not at all."
+            listLead="Taken together, these changes give this seat more than it has now. They apply together, or not at all."
             sourceIdsToType={[]}
             pageCount={review.sentences.length}
             busy={saving > 0}
             refusal={refusal === null ? null : { message: refusal }}
             confirmWords={
               review.body.changes.length === 1
-                ? sent.current.find((w) => w.change === review.body.changes[0])?.action
+                ? alone.current ?? sent.current.find((w) => w.change === review.body.changes[0])?.action
                 : `Make these ${review.body.changes.length} changes`
             }
             onKeep={() => {

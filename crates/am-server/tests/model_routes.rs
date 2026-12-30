@@ -38,10 +38,10 @@ use std::time::Duration;
 
 use am_api::{
     EditedDto, FallbackDto, GoalEditBody, GuidanceEditBody, HistoryDto, HistoryEntryDto,
-    ModelChipDto, ModelGroupDto, ModelPickerDto, ModelRefDto, ModelRowDto, ModelSetDto,
-    ModelTestedDto, OrgChangeDto, OrgChangedDto, OutsideDto, RolesDto, SeatAccessDto,
-    SeatBudgetDto, SeatRemovalDto, SeatSheetDto, SeatTouchDto, SendDto, UndoneDto,
-    UntrustedTextDto,
+    KeptFileDto, ModelChipDto, ModelGroupDto, ModelPickerDto, ModelRefDto, ModelRowDto,
+    ModelSetDto, ModelTestedDto, OrgChangeDto, OrgChangedDto, OutsideDto, PastedLinksDto, RolesDto,
+    SeatAccessDto, SeatBudgetDto, SeatCardDto, SeatRemovalDto, SeatSheetDto, SeatTouchDto, SendDto,
+    UndoneDto, UntrustedTextDto,
 };
 use am_domain::widening::{Widening, WideningConsent, WideningKind};
 use am_domain::{Actor, BoxFuture};
@@ -213,7 +213,51 @@ impl AccessDesk for Fake {
                 note: None,
                 summary: "Can touch".into(),
             },
+            card: SeatCardDto::default(),
         }))
+    }
+
+    fn keep_file(
+        &self,
+        by: Actor,
+        seat: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<KeptFileDto, EditRefusal> {
+        if let Some(kind) = *self.refuse_set.lock().unwrap() {
+            return Err(EditRefusal {
+                kind,
+                words: "Words from the desk.".into(),
+            });
+        }
+        self.calls.lock().unwrap().push(format!(
+            "keep by {} {seat} {name} {} bytes",
+            who(&by),
+            bytes.len()
+        ));
+        Ok(KeptFileDto {
+            file: name.into(),
+            size: bytes.len() as u64,
+        })
+    }
+
+    fn paste_links(
+        &self,
+        by: Actor,
+        seat: &str,
+        source: &str,
+        text: &str,
+    ) -> Result<PastedLinksDto, EditRefusal> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("links by {} {seat} {source} {text:?}", who(&by)));
+        Ok(PastedLinksDto {
+            file: "links-1.txt".into(),
+            links: 1,
+            not_allowed: vec!["far.example".into()],
+            cannot_open: vec![],
+        })
     }
 
     fn plan(&self, ask: &SetAccessAsk) -> Result<SetAccessPlan, EditRefusal> {
@@ -1215,6 +1259,98 @@ async fn a_body_that_is_not_changes_is_refused() {
     assert_eq!((r.status, r.code().as_str()), (409, "config-changed"));
     assert!(r.body.contains("Words from the desk."), "{}", r.body);
     assert!(s.fake.calls().is_empty());
+}
+
+/// Story 5.17: the card's changes are the same list, each its own kind.
+#[tokio::test]
+async fn the_cards_changes_are_kinds_of_the_same_list() {
+    let s = serve().await;
+    let session = s.session().await;
+    let changes = json!([
+        { "kind": "link-folder", "path": "files/inputs" },
+        { "kind": "folder-access", "folder": "inputs", "write": true },
+        { "kind": "unlink-folder", "folder": "old" },
+        { "kind": "text-fallback", "on": true },
+        { "kind": "skill", "skill": "plain", "on": true },
+        { "kind": "add-link", "title": "One", "url": "https://site-a.example/" },
+        { "kind": "remove-link", "url": "https://site-a.example/x" },
+        { "kind": "reference", "file": "a.md", "on": false },
+    ]);
+    let body = json!({ "changes": changes, "beforeSha256": SHA });
+    let r = session.post(ACCESS, &body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(s.fake.calls().len(), 1);
+}
+
+/// Story 5.17: a reference file is the request's own bytes, named in the
+/// path, from the window alone; one too large never reaches the desk.
+#[tokio::test]
+async fn a_reference_file_is_sent_as_its_own_bytes() {
+    let s = serve().await;
+    let session = s.session().await;
+    let path = "/api/v1/seats/scout/reference/guide%20one.md";
+    let r = send(s.port, "POST", path, &session.headers, "Read me.").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json(), json!({ "file": "guide one.md", "size": 8 }));
+    // Larger than any other route takes.
+    let large = "x".repeat(3 * 1024 * 1024);
+    let r = send(s.port, "POST", path, &session.headers, &large).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        s.fake.calls(),
+        [
+            "keep by owner/Owner scout guide one.md 8 bytes",
+            "keep by owner/Owner scout guide one.md 3145728 bytes"
+        ]
+    );
+    let declared = 33 * 1024 * 1024;
+    let mut headers = session.headers.clone();
+    headers.push(("X-Padding", "1".into()));
+    let r = declared_body(s.port, path, &headers, declared).await;
+    assert_eq!((r.status, r.code().as_str()), (413, "file-too-large"));
+    *s.fake.refuse_set.lock().unwrap() = Some(EditRefusalKind::Invalid);
+    let r = send(s.port, "POST", path, &session.headers, "x").await;
+    assert_eq!((r.status, r.code().as_str()), (422, "config-invalid"));
+
+    let cli = vec![("X-AM-CLI-Token", s.state.cli_token().expose().to_string())];
+    let r = send(s.port, "POST", path, &cli, "x").await;
+    assert_eq!((r.status, r.code().as_str()), (403, "ui-class-only"));
+    assert_eq!(s.fake.calls().len(), 2);
+}
+
+/// A POST that declares `len` bytes and sends them until it is answered.
+async fn declared_body(port: u16, path: &str, extra: &Headers, len: usize) -> Resp {
+    let mut head = format!(
+        "POST {path} HTTP/1.1\r\nConnection: close\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {len}\r\n"
+    );
+    for (k, v) in extra {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    c.write_all(head.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut buf)).await;
+    parse(&String::from_utf8_lossy(&buf))
+}
+
+/// Story 5.17: pasted links go to one Source, by the person.
+#[tokio::test]
+async fn pasted_links_reach_the_desk() {
+    let s = serve().await;
+    let session = s.session().await;
+    let path = "/api/v1/seats/scout/links";
+    let body = json!({ "source": "drop", "text": "https://far.example/" });
+    let r = session.post(path, &body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["notAllowed"], json!(["far.example"]));
+    assert_eq!(
+        s.fake.calls(),
+        ["links by owner/Owner scout drop \"https://far.example/\""]
+    );
+    for bad in [json!({}), with(body, json!({ "folder": "/tmp" }))] {
+        assert_eq!(session.post(path, &bad).await.status, 400);
+    }
 }
 
 // ------------------------------------------- the org chart's changes (5.10)

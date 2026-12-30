@@ -12,20 +12,25 @@
 //!   file hash and widening list; anything else is 403
 //!   `confirm-token-invalid`, nothing written, the token used up.
 //!
-//! Both are UI class. The consent to a widening comes only from taking its
+//! - Story 5.17: `POST /api/v1/seats/{id}/reference/{name}` keeps a copy of
+//!   the body as a reference file, and `POST /api/v1/seats/{id}/links` saves
+//!   pasted links in a drop folder of the seat's. Neither changes the config.
+//!
+//! All are UI class. The consent to a widening comes only from taking its
 //! token (`confirm.rs`; `cargo xtask check-deps`).
 
 use std::sync::Arc;
 
 use am_api::{
-    ApplyPreviewDto, EditedDto, SeatAccessDto, SeatChangeDto, SetAccessBody, UntrustedTextDto,
+    ApplyPreviewDto, EditedDto, KeptFileDto, PasteLinksBody, PastedLinksDto, SeatAccessDto,
+    SeatChangeDto, SetAccessBody, UntrustedTextDto,
 };
 use am_domain::Actor;
 use am_domain::widening::{Widening, WideningConsent};
 use axum::Extension;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{FromRequest, Path, Request, State};
+use axum::http::{StatusCode, header};
 use axum::response::Response;
 
 use crate::config_edit::{
@@ -77,7 +82,30 @@ pub trait AccessDesk: Send + Sync {
         ask: SetAccessAsk,
         consent: Option<WideningConsent>,
     ) -> Result<EditedDto, EditRefusal>;
+    /// Story 5.17: the app's own copy of a reference file, by `by`. No
+    /// config is written: the seat's list has it once a `reference` change
+    /// does.
+    fn keep_file(
+        &self,
+        by: Actor,
+        seat: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<KeptFileDto, EditRefusal>;
+    /// The links of `text`, one a line, as one file in the drop folder of
+    /// `source`, a Source the seat owns.
+    fn paste_links(
+        &self,
+        by: Actor,
+        seat: &str,
+        source: &str,
+        text: &str,
+    ) -> Result<PastedLinksDto, EditRefusal>;
 }
+
+/// The largest reference file, in bytes: what a step may read of one file
+/// (AD-30).
+pub(crate) const LARGEST_FILE: usize = 32 * 1024 * 1024;
 
 fn token_invalid() -> Response {
     envelope::error(
@@ -164,6 +192,65 @@ async fn write(
     consent: Option<WideningConsent>,
 ) -> Response {
     match tokio::task::spawn_blocking(move || desk.set(owner(), ask, consent)).await {
+        Ok(Ok(dto)) => redacted::json(StatusCode::OK, &dto),
+        Ok(Err(refusal)) => refused(refusal),
+        Err(_) => envelope::internal(),
+    }
+}
+
+fn too_large() -> Response {
+    envelope::error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "file-too-large",
+        "A reference file is at most 32 MB. Nothing was written.",
+        Some("Split the file, or link the folder it is in under Folder access."),
+    )
+}
+
+/// `POST /api/v1/seats/{id}/reference/{name}`: the body is the file. The
+/// guard has checked the session, its CSRF value and the Origin (UI class).
+pub(crate) async fn keep_file(
+    State(state): State<AppState>,
+    Path((id, name)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    let declared = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > LARGEST_FILE as u64) {
+        return too_large();
+    }
+    let body = match Bytes::from_request(request, &state).await {
+        Ok(body) => body,
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return too_large(),
+        Err(_) => return envelope::bad_request("The file did not arrive whole."),
+    };
+    let Some(desk) = state.access_desk() else {
+        return unavailable();
+    };
+    match tokio::task::spawn_blocking(move || desk.keep_file(owner(), &id, &name, &body)).await {
+        Ok(Ok(dto)) => redacted::json(StatusCode::OK, &dto),
+        Ok(Err(refusal)) => refused(refusal),
+        Err(_) => envelope::internal(),
+    }
+}
+
+/// `POST /api/v1/seats/{id}/links`: guarded as [`keep_file`] is.
+pub(crate) async fn paste_links(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let Ok(PasteLinksBody { source, text }) = serde_json::from_slice(&body) else {
+        return envelope::bad_request("The body must be JSON {\"source\", \"text\"}.");
+    };
+    let Some(desk) = state.access_desk() else {
+        return unavailable();
+    };
+    let done =
+        tokio::task::spawn_blocking(move || desk.paste_links(owner(), &id, &source, &text)).await;
+    match done {
         Ok(Ok(dto)) => redacted::json(StatusCode::OK, &dto),
         Ok(Err(refusal)) => refused(refusal),
         Err(_) => envelope::internal(),

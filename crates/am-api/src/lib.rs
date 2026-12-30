@@ -1384,6 +1384,8 @@ pub struct SeatSheetDto {
     pub description: Option<String>,
     pub goal: Option<String>,
     pub backstory: Option<String>,
+    /// The avatar's tint, when the file names one.
+    pub tint: Option<String>,
     /// The seat file's Markdown body.
     pub instructions: String,
     /// The seat file, project-relative (`seats/<id>.md`).
@@ -2081,9 +2083,15 @@ pub enum SeatChangeDto {
     },
     /// A tool the seat's file names (a connector's, or one no capability
     /// gives).
-    Tool { tool: String, on: bool },
+    Tool {
+        tool: String,
+        on: bool,
+    },
     /// An allowed host.
-    Host { host: String, on: bool },
+    Host {
+        host: String,
+        on: bool,
+    },
     /// `per_run`, `scheduled_per_run`, `per_week` or `per_month`, in
     /// company-currency micro-units; `null` (never left out) removes it.
     Cap {
@@ -2093,7 +2101,48 @@ pub enum SeatChangeDto {
         micro: Option<i64>,
     },
     /// What reaching one of the seat's own caps does.
-    OnBreach { stop: bool },
+    OnBreach {
+        stop: bool,
+    },
+    /// Story 5.17: links the folder at `path` (`~/…` or project-relative),
+    /// read only.
+    LinkFolder {
+        path: String,
+    },
+    /// Whether the seat may write in a linked folder.
+    FolderAccess {
+        folder: String,
+        write: bool,
+    },
+    /// Takes a folder off the seat. No file is touched.
+    UnlinkFolder {
+        folder: String,
+    },
+    /// Plain text for a model that cannot read a file itself.
+    TextFallback {
+        on: bool,
+    },
+    /// One of the project's skills attached or detached.
+    Skill {
+        skill: String,
+        on: bool,
+    },
+    /// A saved link; one address is saved once.
+    AddLink {
+        title: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        group: Option<String>,
+    },
+    RemoveLink {
+        url: String,
+    },
+    /// A kept reference file on the seat's list or off it. The copy stays.
+    Reference {
+        file: String,
+        on: bool,
+    },
 }
 
 /// An `Option` whose field must be there.
@@ -2256,6 +2305,162 @@ pub struct SeatAccessDto {
     pub hosts: Vec<String>,
     pub budget: SeatBudgetDto,
     pub touch: SeatTouchDto,
+    pub card: SeatCardDto,
+}
+
+/// Story 5.17: the rest of the seat's card: its capabilities, linked
+/// folders, skills, reference files and saved links. Empty for a person.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SeatCardDto {
+    pub capabilities: Vec<CapabilityChipDto>,
+    pub folders: Vec<SeatFolderDto>,
+    pub text_fallback: bool,
+    /// The hosts its models' calls go to, off this Mac.
+    pub leaves_to: Vec<String>,
+    /// Every skill of the project, the attached ones first.
+    pub skills: Vec<SkillCardDto>,
+    pub references: Vec<ReferenceFileDto>,
+    pub links: Vec<SeatLinkDto>,
+    /// The budget is still what the seat's role template brings.
+    pub budget_is_template: bool,
+}
+
+/// One capability, on or off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CapabilityChipDto {
+    pub id: String,
+    pub name: String,
+    pub on: bool,
+    /// The Account that runs it; none for the built-in provider.
+    pub provider: Option<String>,
+    /// What it lets the seat do.
+    pub lets: String,
+    /// Who can run it, the built-in one first; empty when nobody else can.
+    pub providers: Vec<ProviderChoiceDto>,
+}
+
+/// One provider of a capability. `account`: none for the built-in one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProviderChoiceDto {
+    pub account: Option<String>,
+    pub name: String,
+    pub price: String,
+    pub current: bool,
+}
+
+/// A linked folder, its files counted by name only. No count, and `problem`,
+/// when it cannot be listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SeatFolderDto {
+    pub id: String,
+    pub path: String,
+    pub write: bool,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub files: Option<u32>,
+    pub badges: Vec<FileBadgeDto>,
+    pub problem: Option<String>,
+}
+
+/// The files of one extension, and how the seat's model gets them: `native`,
+/// `text`, `text-layer` or `no`, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct FileBadgeDto {
+    pub ext: String,
+    pub files: u32,
+    pub reads: String,
+    pub reason: Option<String>,
+}
+
+/// One skill of the project, and whether the seat has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SkillCardDto {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub references: u32,
+    pub asks: Vec<SkillAskDto>,
+    pub attached: bool,
+}
+
+/// A tool a skill says it uses. Attaching the skill never gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SkillAskDto {
+    pub tool: String,
+    pub granted: bool,
+}
+
+/// A reference file on the seat's list; no `size` when its copy is gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReferenceFileDto {
+    pub file: String,
+    pub note: Option<String>,
+    #[ts(type = "number | null")]
+    pub size: Option<u64>,
+}
+
+/// A saved link, and whether the seat may open pages on its host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SeatLinkDto {
+    pub title: String,
+    pub url: String,
+    pub group: Option<String>,
+    pub host: String,
+    pub allowed: bool,
+    /// Whether allowing `host` would open the link: readers open named hosts
+    /// on the web's usual ports alone.
+    pub can_allow: bool,
+}
+
+/// Story 5.17: the answer of `POST /api/v1/seats/{id}/reference/{name}`: the
+/// copy the app keeps. The seat's list has it once a `reference` change does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct KeptFileDto {
+    pub file: String,
+    #[ts(type = "number")]
+    pub size: u64,
+}
+
+/// Story 5.17: `POST /api/v1/seats/{id}/links`'s body: links, one a line,
+/// for the drop folder of a Source the seat owns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct PasteLinksBody {
+    pub source: String,
+    pub text: String,
+}
+
+/// The list that was written, and the hosts in it the seat may not open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PastedLinksDto {
+    pub file: String,
+    pub links: u32,
+    pub not_allowed: Vec<String>,
+    /// The hosts of links that allowing the host would not open.
+    pub cannot_open: Vec<String>,
 }
 
 /// `built-in`, `connectors` or `readers`, with the seat's tools in it.

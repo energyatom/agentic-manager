@@ -1,10 +1,9 @@
 /* Story 5.9: the seat sheet's Tools & connectors, Budget and "What this seat
    can touch" (key-seat-sheet.html §1). DESIGN.md tokens only. */
 
+/* Its sections are the sheet's own, so its foot stays in view over them all. */
 .access {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-5);
+  display: contents;
 }
 
 .tool-group {
