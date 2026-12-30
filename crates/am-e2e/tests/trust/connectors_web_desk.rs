@@ -165,11 +165,10 @@ async fn a_load_that_panics_is_ended_as_failed() {
     let mark = StopMark::now(&store).unwrap();
     let begun = begin_load(&store, owner(), &spec, mark).unwrap();
     let run = begun.run_id.clone();
-    let ended =
-        tokio::spawn(
-            async move { finish_load(&store, begun, &spec, Arc::new(Panics), &target).await },
-        )
-        .await;
+    let ended = tokio::spawn(async move {
+        finish_load(&store, begun, &spec, Arc::new(Panics), &target, None).await
+    })
+    .await;
     assert!(ended.is_err(), "the panic is not hidden");
     let runs = w.env.reader().load_runs("listing").unwrap();
     assert_eq!(

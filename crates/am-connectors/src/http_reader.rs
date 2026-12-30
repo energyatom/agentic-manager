@@ -65,6 +65,7 @@ impl HttpReader {
             Ok(page) => PageRead {
                 bytes: page.body.len() as u64,
                 rows: self.rows(page).await,
+                used: None,
             },
             Err(why) => PageRead {
                 bytes: match &why {
@@ -72,6 +73,7 @@ impl HttpReader {
                     _ => 0,
                 },
                 rows: Err(why),
+                used: None,
             },
         }
     }

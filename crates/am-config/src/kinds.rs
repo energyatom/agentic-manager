@@ -1078,7 +1078,7 @@ pub(crate) fn prices(rep: &mut Report, root: &Node) -> Prices {
             });
         }
     }
-    let mut services = Vec::new();
+    let mut services: Vec<ServicePrice> = Vec::new();
     for item in f.list(rep, "services") {
         let Some(s) = fields(rep, item, "service price") else {
             continue;
@@ -1094,6 +1094,29 @@ pub(crate) fn prices(rep: &mut Report, root: &Node) -> Prices {
                 "add `usd_per_unit:` in USD",
             );
         }
+        // Story 12.25: rounded to 0, a paid service would be reserved as free.
+        if price == Some(0)
+            && let Some(node) = s.get("usd_per_unit")
+            && matches!(node.kind, Kind::Float(f) if f > 0.0)
+        {
+            rep.error(
+                node.line,
+                "'usd_per_unit' is below 0.000001 USD, the smallest price that can be counted",
+                "round the price up to 0.000001",
+            );
+            continue;
+        }
+        // Story 12.25: as for a model, money is reserved at one price.
+        if let Some(id) = &id
+            && services.iter().any(|p| p.id == id.value)
+        {
+            rep.error(
+                id.line,
+                format!("the service `{}` is priced twice", id.value),
+                "keep one price per service, and remove this entry",
+            );
+            continue;
+        }
         if let (Some(id), Some(unit), Some(p)) = (id, unit, price) {
             services.push(ServicePrice {
                 id: id.value,
@@ -1103,7 +1126,7 @@ pub(crate) fn prices(rep: &mut Report, root: &Node) -> Prices {
         }
     }
     let rates = rates(rep, &f);
-    if updated.is_none() && !models.is_empty() {
+    if updated.is_none() && (!models.is_empty() || !services.is_empty()) {
         rep.warning(
             1,
             "these prices have no `updated:` date, so status cannot say when they were checked",

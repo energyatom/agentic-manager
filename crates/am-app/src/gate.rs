@@ -561,6 +561,16 @@ fn raise_words(reader: &Reader, item: &InboxItemRow, run: &RunRow) -> Result<Str
     };
     let seat =
         |key: &str| format!("seats/{}.md", one_line(&b.scope_key)) + &format!(" (`budget.{key}`)");
+    // Story 12.25: a load has ended, so its own caps are raised in the file
+    // alone; `raise_once_reach` names it.
+    if b.load_source.is_some()
+        && matches!(
+            CapScope::parse(&b.scope),
+            Some(CapScope::Run | CapScope::SeatRun)
+        )
+    {
+        return Ok(format!("  {}\n", one_line(&am_store::raise_once_reach(&b))));
+    }
     let workflow = |key: &str| {
         let wf = match CapScope::parse(&b.scope) {
             Some(CapScope::WorkflowWeek | CapScope::WorkflowMonth) => b.scope_key.clone(),
@@ -1670,7 +1680,7 @@ impl Gate<'_> {
             .leave_stopped(HumanActor::new("owner", "Owner"), &item.id)
             .map_err(|e| format!("the decision was not recorded: {e}"))?;
         self.show(
-            "Left stopped by You (Owner): its step keeps waiting and the schedules it paused stay paused until you resume them (`agentic schedules resume <id>`).\n",
+            "Left stopped by You (Owner): what it stopped does not go on, and the schedules it paused stay paused until you resume them (`agentic schedules resume <id>`).\n",
         );
         Ok(Next::Go)
     }

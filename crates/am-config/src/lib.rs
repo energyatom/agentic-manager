@@ -101,7 +101,7 @@ pub use account_migration::{
 };
 pub use base_url::{
     COMPATIBLE_BASE_URL_FORMS, CompatibleBaseUrl, base_url_path_is_plain, compatible_base_url,
-    ollama_base_url_is_root,
+    ollama_base_url_is_root, service_is_on_this_mac,
 };
 pub use checks::SCHEMA_VERSION;
 pub use entities::*;

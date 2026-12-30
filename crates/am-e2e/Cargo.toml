@@ -1198,6 +1198,16 @@ path = "tests/trust/connectors_web_load.rs"
 name = "connectors_web_desk"
 path = "tests/trust/connectors_web_desk.rs"
 
+# Story 12.25 (AD-9, AD-39; RULE-11): paid service use is reserved, capped
+# and settled, by a load and in the writer.
+[[test]]
+name = "connectors_caps_spend"
+path = "tests/trust/connectors_caps_spend.rs"
+
+[[test]]
+name = "rule_11_service_spend"
+path = "tests/trust/rule_11_service_spend.rs"
+
 # Story 12.2 (AD-39, AD-20, AD-11): the page and byte budgets and going on
 # after them, a stop while a load gets ready, the wait at a host across
 # processes, and a tool's uses per step.

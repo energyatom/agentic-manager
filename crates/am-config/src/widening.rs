@@ -622,16 +622,15 @@ impl Cx<'_> {
                 micros_per_unit,
             } = s;
             let Some(old) = b.services.iter().find(|o| &o.id == id) else {
-                // Nothing reads a service price at run time yet; an added
-                // one is still classified, the conservative reading (PR
-                // question).
+                // A Source's load through a service with no price is refused
+                // (story 12.25); a price makes it usable, as for a model.
                 self.push(
                     WideningKind::PriceAdded,
                     f,
                     id,
                     "price",
                     format!(
-                        "Adds a price for {id} ({} USD per {unit}), which had none: its use is now counted at that price.",
+                        "Adds a price for {id} ({} USD per {unit}): use of it that was refused for having no price can now run and spend.",
                         money(*micros_per_unit)
                     ),
                 );

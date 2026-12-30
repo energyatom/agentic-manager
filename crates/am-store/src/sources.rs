@@ -295,6 +295,7 @@ fn end_running(
             "UPDATE step_runs SET status = 'failed', output = ?2, finished_at = ?3, updated_at = ?3 WHERE id = ?1 AND status = 'running'",
             params![step, why, now],
         )?;
+        entries.extend(crate::service_spend::close_run(tx, actor, &run, now)?);
         crate::finish_run(tx, &run, "failed", now)?;
         entries.push((
             "load.interrupted".into(),
@@ -626,7 +627,7 @@ pub(crate) fn apply(
             } else {
                 "succeeded"
             };
-            let mut entries = Vec::new();
+            let mut entries = crate::service_spend::close_run(tx, actor, run_id, now)?;
             crate::finish_step(tx, step_run_id, status, &Some(output.clone()), now)?;
             if let Some(f) = failure {
                 let item = NewInboxItem {

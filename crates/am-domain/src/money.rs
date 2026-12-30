@@ -146,6 +146,63 @@ pub fn cost(
     })
 }
 
+/// Story 12.25: the price terms of one unit of a paid service, journaled on
+/// its reservation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServicePrice {
+    pub micro_usd_per_unit: i64,
+    /// A service on this Mac: it costs nothing whatever its price.
+    pub local: bool,
+}
+
+/// Prices `units` of a service at `price`, in USD and in `rate`'s currency:
+/// USD = units × price, exact, and company = ⌈units × price × rate / 10⁶⌉.
+/// Refused as [`cost`] refuses.
+pub fn service_cost(price: &ServicePrice, rate: &Rate, units: u64) -> Result<Money, MoneyError> {
+    if price.local {
+        return Ok(Money {
+            usd_micro: 0,
+            company_micro: 0,
+        });
+    }
+    let invalid = |term| Err(MoneyError::InvalidTerms { term });
+    if price.micro_usd_per_unit < 0 {
+        return invalid("price is below 0");
+    }
+    let per_usd = rate.company_micro_per_usd.ok_or(MoneyError::NoRate)?;
+    if per_usd <= 0 {
+        return invalid("rate is 0 or below");
+    }
+    // Below 2^127: a u64 times an i64.
+    let exact = i128::from(units) * i128::from(price.micro_usd_per_unit);
+    let company = exact
+        .checked_mul(i128::from(per_usd))
+        .ok_or(MoneyError::Overflow)?;
+    Ok(Money {
+        usd_micro: ceil_div(exact, 1)?,
+        company_micro: ceil_div(company, MILLION)?,
+    })
+}
+
+/// The units a service says a call used, from its own words, which are
+/// untrusted: digits, with a decimal part at most, a part of a unit counted
+/// whole. Anything else, or more than an i64 holds, is no report.
+pub fn reported_units(said: &str) -> Option<u64> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let said = said.trim();
+    let (whole, part) = match said.split_once('.') {
+        Some((whole, part)) if digits(part) => (whole, part),
+        Some(_) => return None,
+        None => (said, ""),
+    };
+    if !digits(whole) {
+        return None;
+    }
+    let up = u64::from(part.bytes().any(|b| b != b'0'));
+    let units = whole.parse::<u64>().ok()?.checked_add(up)?;
+    i64::try_from(units).is_ok().then_some(units)
+}
+
 /// ⌈n / d⌉ for n ≥ 0 and d > 0, as an i64.
 fn ceil_div(n: i128, d: i128) -> Result<i64, MoneyError> {
     let q = n / d + i128::from(n % d != 0);

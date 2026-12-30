@@ -43,6 +43,7 @@ pub mod run;
 pub mod schedule_words;
 pub mod scheduler;
 pub mod schema;
+mod service_spend;
 pub mod source_inputs;
 pub mod sources;
 pub mod stop;

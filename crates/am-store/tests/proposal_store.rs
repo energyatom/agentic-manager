@@ -327,9 +327,9 @@ impl Rig {
 
 #[test]
 fn the_schema_is_version_49() {
-    assert_eq!(SCHEMA_VERSION, 57);
+    assert_eq!(SCHEMA_VERSION, 58);
     let r = rig();
-    assert_eq!(r.reader().schema_version().unwrap(), 57);
+    assert_eq!(r.reader().schema_version().unwrap(), 58);
 }
 
 /// Matrix row "Clean propose" (store half): one ordinary Proposal with the

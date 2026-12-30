@@ -19,6 +19,7 @@ const est = (low: number, high: number, over: Partial<EstimateDto> = {}): Estima
   highMicro: Math.round(high * M),
   currency: "INR",
   basedOnRuns: 0,
+  modelCallsOnly: false,
   ...over,
 });
 const LOCALE = "en-IN";
@@ -37,6 +38,11 @@ describe("the range", () => {
     expect(estimateWords(est(80, 120), LOCALE)).toEqual({ range: "About ₹80–120", basis: "rough, no history" });
     expect(estimateWords(est(80, 120, { basedOnRuns: 3 }), LOCALE).basis).toBe("based on your last 3 runs");
     expect(estimateWords(est(0, 0, { basedOnRuns: 3 }), LOCALE)).toEqual({ range: "About ₹0", basis: "no model spend" });
+  });
+  it("says it leaves a paid tool's cost out (story 12.25)", () => {
+    const only = { modelCallsOnly: true };
+    expect(estimateWords(est(80, 120, only), LOCALE).basis).toBe("rough, no history; model calls only");
+    expect(estimateWords(est(0, 0, only), LOCALE).basis).toBe("no model spend; paid tools are not counted");
   });
 });
 

@@ -10,13 +10,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use am_api::{LastLoadDto, LoadRowsDto, SourceDto, SourceTestDto, SourceTestPageDto};
-use am_config::{ConfigSnapshot, Source, SourceOutput};
+use am_config::{ConfigSnapshot, Severity, Source, SourceOutput};
 use am_connectors::mapping::Mapping;
 use am_connectors::{Hosts, HttpFetcher, HttpReader, HttpSource};
+use am_domain::capability::AccountKind;
+use am_domain::money::ServicePrice;
 use am_domain::rows::{ColumnKind, ColumnSpec};
 use am_domain::{BoxFuture, HostPattern, PageConnector, SourceSpec};
 use am_engine::sources::StopMark;
-use am_engine::web_load::{self, PageCounts, TableTarget, Tested};
+use am_engine::web_load::{self, PageCounts, PaidService, TableTarget, Tested};
 use am_server::SourceRefusal;
 use am_store::{LoadPageRow, Reader, Store, Writer};
 use tokio::task::JoinSet;
@@ -38,6 +40,94 @@ pub(crate) struct WebPlan {
     pub(crate) spec: SourceSpec,
     pub(crate) target: TableTarget,
     source: HttpSource,
+}
+
+/// What a load of `source` pays with (story 12.25; AD-9): `None` when it
+/// reads through no Account. The price is the `services` entry with the
+/// Account's id in the project's price file; a service on this Mac costs
+/// nothing and needs none. `Err`: it cannot be reserved, so nothing may be
+/// asked for.
+pub fn paid_service(
+    places: &Places,
+    snapshot: &ConfigSnapshot,
+    source: &Source,
+) -> Result<Option<PaidService>, String> {
+    let Some(account) = &source.account else {
+        return Ok(None);
+    };
+    let id = &source.id;
+    let (loaded, _) = crate::prices::this_macs_accounts(places);
+    if let Some(first) = loaded
+        .findings
+        .iter()
+        .find(|f| f.severity == Severity::Error)
+    {
+        return Err(format!(
+            "Source {id} reads through the Account `{account}`, and this Mac's Accounts file has an error ({}:{}: {}), so whether its pages cost money cannot be decided (AD-9); fix the file (`agentic accounts list` shows its problems)",
+            first.file, first.line, first.message
+        ));
+    }
+    let listed = loaded.accounts.get(account).ok_or_else(|| {
+        format!(
+            "Source {id} reads through the Account `{account}`, which is not one of this Mac's Accounts, so what its pages cost cannot be known (AD-9); add the Account on the Account card in Models & Costs, or change `account` in sources/{id}.yaml"
+        )
+    })?;
+    if listed.kind != AccountKind::CrawlService {
+        return Err(format!(
+            "Source {id} reads through the Account `{account}`, which is no crawl service; change `account` in sources/{id}.yaml"
+        ));
+    }
+    let local = listed
+        .base_url
+        .as_deref()
+        .is_some_and(am_config::service_is_on_this_mac);
+    let priced = snapshot.prices().services.iter().find(|s| &s.id == account);
+    let (unit, micro_usd_per_unit) = match priced {
+        Some(p) => (p.unit.clone(), if local { 0 } else { p.micros_per_unit }),
+        None if local => ("unit".to_string(), 0),
+        None => {
+            return Err(format!(
+                "Source {id} reads through the paid service `{account}`, and models/prices.yaml has no `services` entry for it, so its pages cannot be reserved (AD-9); add one (`id: {account}`, `unit` and `usd_per_unit`, from the service's price page)"
+            ));
+        }
+    };
+    let money = crate::prices::run_money(snapshot, None, "Nothing was asked for")?;
+    let currency = &money.rate.currency;
+    if !local && money.rate.company_micro_per_usd.is_none() {
+        return Err(format!(
+            "the company's currency is {currency}, and models/prices.yaml has no `rates` entry for it, so what Source {id} costs through `{account}` cannot be reserved in {currency} (AD-9); add `rates:` with `- currency: {currency}` and `per_usd:` (how many {currency} one USD buys)"
+        ));
+    }
+    let seat = snapshot.seats().get(&source.owner_seat).ok_or_else(|| {
+        format!(
+            "Source {id} names the owner seat `{}`, which the project does not have",
+            source.owner_seat
+        )
+    })?;
+    Ok(Some(PaidService {
+        service_id: account.clone(),
+        unit,
+        price: ServicePrice {
+            micro_usd_per_unit,
+            local,
+        },
+        seat: seat.id.clone(),
+        team: seat.team.clone(),
+        money,
+    }))
+}
+
+/// Refuses a test of a Source whose pages cost money, or may (AD-39).
+pub(crate) fn test_is_free(
+    places: &Places,
+    snapshot: &ConfigSnapshot,
+    source: &Source,
+) -> Result<(), String> {
+    match paid_service(places, snapshot, source) {
+        Ok(None) => Ok(()),
+        Ok(Some(paid)) if paid.price.local => Ok(()),
+        _ => Err(web_load::no_paid_test(&source.id)),
+    }
 }
 
 /// What `source` asks for, or why this version cannot do it. A field that
@@ -344,6 +434,14 @@ pub struct ProjectSources {
 struct Ready {
     plan: WebPlan,
     connector: Arc<dyn PageConnector>,
+    paid: Option<PaidService>,
+}
+
+/// What a Source is made ready for.
+#[derive(Clone, Copy, PartialEq)]
+enum For {
+    Load,
+    Test,
 }
 
 impl ProjectSources {
@@ -386,7 +484,11 @@ impl ProjectSources {
 
     /// Checks everything a load needs before a request is made, in a
     /// load's own order. `None`: no such Source.
-    async fn ready(&self, id: &str, not_done: &str) -> Result<Option<Ready>, SourceRefusal> {
+    async fn ready(&self, id: &str, what: For) -> Result<Option<Ready>, SourceRefusal> {
+        let not_done = match what {
+            For::Load => "Nothing was loaded",
+            For::Test => "Nothing was read",
+        };
         let refused = SourceRefusal::Refused;
         // Its self-test takes a while: the files are read after it, so that
         // the plan is made from what was checked. (The seat's allowed hosts
@@ -422,6 +524,10 @@ impl ProjectSources {
             )));
         }
         let say = |e: String| refused(format!("{e}. {not_done}"));
+        if what == For::Test {
+            test_is_free(&self.places, &snapshot, source).map_err(say)?;
+        }
+        let paid = paid_service(&self.places, &snapshot, source).map_err(say)?;
         let plan = plan(&snapshot, source).map_err(say)?;
         let connector = connector(
             &plan,
@@ -435,7 +541,11 @@ impl ProjectSources {
             },
         )
         .map_err(say)?;
-        Ok(Some(Ready { plan, connector }))
+        Ok(Some(Ready {
+            plan,
+            connector,
+            paid,
+        }))
     }
 
     /// When a person asked, before the checks: they take a while, and Stop
@@ -446,7 +556,12 @@ impl ProjectSources {
 
     async fn start(self, id: String) -> Result<Option<String>, SourceRefusal> {
         let mark = self.mark()?;
-        let Some(Ready { plan, connector }) = self.ready(&id, "Nothing was loaded").await? else {
+        let Some(Ready {
+            plan,
+            connector,
+            paid,
+        }) = self.ready(&id, For::Load).await?
+        else {
             return Ok(None);
         };
         let mut loads = self.loads.lock().unwrap_or_else(PoisonError::into_inner);
@@ -462,9 +577,9 @@ impl ProjectSources {
         let run_id = begun.run_id.clone();
         let store = self.store.clone();
         loads.spawn(async move {
-            if let Err(e) =
-                web_load::finish_load(&store, begun, &plan.spec, connector, &plan.target).await
-            {
+            let (spec, target) = (&plan.spec, &plan.target);
+            let load = web_load::finish_load(&store, begun, spec, connector, target, paid.as_ref());
+            if let Err(e) = load.await {
                 tracing::warn!("a load of Source {}: {e}", plan.spec.id);
             }
         });
@@ -483,7 +598,10 @@ impl am_server::SourceDesk for ProjectSources {
         let this = self.clone();
         Box::pin(async move {
             let mark = this.mark()?;
-            let Some(Ready { plan, connector }) = this.ready(&id, "Nothing was read").await? else {
+            let Some(Ready {
+                plan, connector, ..
+            }) = this.ready(&id, For::Test).await?
+            else {
                 return Ok(None);
             };
             // A request of the app's own is held meanwhile, and a closing

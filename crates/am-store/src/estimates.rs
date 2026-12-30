@@ -180,6 +180,9 @@ impl Reader {
         let estimate = self.run_estimate(&run_id)?;
         let mut st = self.conn.prepare(
             "SELECT currency, settled_micro_company FROM ledger
+             WHERE run_id = ?1 AND state = 'settled'
+             UNION ALL
+             SELECT currency, settled_micro_company + excess_micro_company FROM service_spend
              WHERE run_id = ?1 AND state = 'settled'",
         )?;
         let rows = st

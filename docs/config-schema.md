@@ -118,9 +118,9 @@ rates:
 
 | Field | Required | Meaning |
 |---|---|---|
-| `updated` | no, but a warning without it once the file prices a model | the date the prices and rates were checked, `YYYY-MM-DD`; `agentic status` names it, or says "prices date not given" |
+| `updated` | no, but a warning without it once the file prices a model or a service | the date the prices and rates were checked, `YYYY-MM-DD`; `agentic status` names it, or says "prices date not given" |
 | `models` | no | one price per (provider, model): USD per million input and output tokens, from 0 up |
-| `services` | no | a paid service's USD per unit |
+| `services` | no | a paid service's USD per unit (story 12.25): `id` is the Account's id, `unit` what the service counts in (`credit`, `page`), `usd_per_unit` from 0 up (0, or at least 0.000001). One entry per service: a repeat is an error. A Source whose `account` has no entry here is refused before any request; a service on this Mac costs nothing and needs none |
 | `rates` | no | the company currency's rate: `currency` (three capitals, as in `company.yaml`) and `per_usd`, how many units of it one USD buys, above 0. One entry per currency; never `USD` (prices are USD already) |
 
 Each bad `rates` entry is an error at its line, with its fix, and is not
@@ -418,7 +418,7 @@ terms_checked: 2026-11-01
 | `limits.max_items_per_load` | no | 1 to 10,000 |
 | `limits.max_bytes_per_load` | no | 1 byte to 1 GB (1,000,000,000 bytes) |
 | `limits.max_loads_per_day` | no | 1 to 96 |
-| `limits.max_spend_per_load` | no | from 0, in the company currency |
+| `limits.max_spend_per_load` | no | the most one load may spend on a paid service, from 0, in the company currency (story 12.25). A page that would pass it is not asked for: the load ends with a Budget ask and this Source's schedule is paused. It is raised only here, never once from the ask |
 | `limits.rate_per_host` | no | seconds between requests to one host, at least 1 |
 | `output` | yes | exactly one of `table` (with `key` and `mapping: { <column>: <source field> }`, every column in that table), `records: true`, or `knowledge: seat` / `team` |
 | `render` | no | `true` only on http-reader and crawler |

@@ -211,8 +211,9 @@ pub(crate) async fn load(
                 "Source {id} reads web pages and holds no file. {NOT_LOADED}"
             ));
         }
-        let (plan, connector) = web_source(&snapshot, source, &root, &opened, &ctx)
-            .map_err(|e| format!("{e}. {NOT_LOADED}"))?;
+        let say = |e: String| format!("{e}. {NOT_LOADED}");
+        let paid = crate::web_sources::paid_service(&ctx.places, &snapshot, source).map_err(say)?;
+        let (plan, connector) = web_source(&snapshot, source, &root, &opened, &ctx).map_err(say)?;
         let begun = am_engine::web_load::begin_load(
             &opened.store,
             crate::runtime::owner(),
@@ -225,6 +226,7 @@ pub(crate) async fn load(
             &plan.spec,
             connector,
             &plan.target,
+            paid.as_ref(),
         )
         .await?;
         for line in crate::web_sources::report_lines(&outcome.pages) {
@@ -244,7 +246,11 @@ pub(crate) async fn load(
             ),
             run_id: outcome.run_id,
             status: outcome.status,
-            failed: "the load could not read every page; its Failure item names each and why",
+            failed: if outcome.ask.is_some() {
+                "the load stopped at a cap on spend; its Budget ask in the Inbox says which"
+            } else {
+                "the load could not read every page; its Failure item names each and why"
+            },
         });
     }
     let spec = spec_of(source);
@@ -314,7 +320,8 @@ pub(crate) async fn test(
             source.source_type
         ));
     }
-    let (plan, connector) = web_source(&snapshot, source, &root, &opened, &ctx)
+    let (plan, connector) = crate::web_sources::test_is_free(&ctx.places, &snapshot, source)
+        .and_then(|()| web_source(&snapshot, source, &root, &opened, &ctx))
         .map_err(|e| format!("{e}. {NOT_READ}"))?;
     let tested = am_engine::web_load::test_page(&opened.store, &plan.spec, &connector, mark)
         .await

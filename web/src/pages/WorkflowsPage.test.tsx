@@ -21,7 +21,7 @@ const flow = (id: string, over: Partial<WorkflowDto> = {}): WorkflowDto => ({
   id,
   name: id.toUpperCase(),
   team: "t1",
-  estimate: { lowMicro: 80 * M, highMicro: 120 * M, currency: "INR", basedOnRuns: 0 },
+  estimate: { lowMicro: 80 * M, highMicro: 120 * M, currency: "INR", basedOnRuns: 0, modelCallsOnly: false },
   problem: null,
   capWarning: null,
   lastRun: null,
@@ -101,7 +101,7 @@ describe("the Workflows list", () => {
             id: "r0",
             status: "succeeded",
             finishedAt: "2026-12-28T08:01:00.000Z",
-            estimate: { lowMicro: 80 * M, highMicro: 120 * M, currency: "INR", basedOnRuns: 0 },
+            estimate: { lowMicro: 80 * M, highMicro: 120 * M, currency: "INR", basedOnRuns: 0, modelCallsOnly: false },
             actualMicro: 96 * M,
             currency: "INR",
           },
@@ -130,7 +130,7 @@ describe("the Workflows list", () => {
   it("reads again at once when the config moves", async () => {
     const { world, revise } = rig();
     await row("A");
-    world.workflows = yes([flow("a", { estimate: { lowMicro: 0, highMicro: 0, currency: "INR", basedOnRuns: 0 } })]);
+    world.workflows = yes([flow("a", { estimate: { lowMicro: 0, highMicro: 0, currency: "INR", basedOnRuns: 0, modelCallsOnly: false } })]);
     revise(1);
     await waitFor(async () => expect((await row("A")).textContent).toContain("About ₹0 · no model spend"));
   });

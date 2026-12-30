@@ -92,6 +92,7 @@ fn write_commands() -> Vec<String> {
 /// at its own cap, raises no Budget ask and no cap).
 const KNOWN: &[&str] = &[
     "Load",
+    "Service",
     "CreateRun",
     "StartStep",
     "StartAttempt",

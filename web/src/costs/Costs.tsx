@@ -9,6 +9,7 @@ import type { Api } from "../api/client";
 import type { BudgetLineDto } from "../api/generated/BudgetLineDto";
 import type { BudgetsDto } from "../api/generated/BudgetsDto";
 import type { CostsDto } from "../api/generated/CostsDto";
+import type { SourceSpendDto } from "../api/generated/SourceSpendDto";
 import type { SpendDto } from "../api/generated/SpendDto";
 import type { SpendLineDto } from "../api/generated/SpendLineDto";
 import { exactMoney } from "./meter";
@@ -71,6 +72,58 @@ function amountWords(spend: SpendDto, { usd, currency, locale }: Look): string {
 }
 
 const tokensWords = (tokens: number, locale?: string) => `${tokens.toLocaleString(locale)} tokens`;
+
+/** A dash when every call was a paid service's, which has no tokens. */
+const usedTokens = (spend: SpendDto, locale?: string) =>
+  spend.calls > 0 && spend.calls === spend.serviceCalls
+    ? DASH
+    : tokensWords(spend.inputTokens + spend.outputTokens, locale);
+
+/** "₹30 above what was reserved"; nothing when a service kept to it. */
+function excessWords(line: SourceSpendDto, { usd, locale }: Look): string | null {
+  if (line.excessMicroUsd === 0 && line.excess.length === 0) return null;
+  const parts =
+    usd || line.excess.length === 0
+      ? [exactMoney(line.excessMicroUsd, USD, locale)]
+      : line.excess.map((e) => exactMoney(e.micro, e.currency, locale));
+  return `${parts.join(" + ")} above what was reserved`;
+}
+
+/** Story 12.25: what paid services cost, by the Source that used them. */
+function SourcesTable({ caption, sources, look }: { caption: string; sources: SourceSpendDto[]; look: Look }) {
+  return (
+    <div className="costs-scroll">
+      <table className="costs-table">
+        <caption>{caption}</caption>
+        <thead>
+          <tr>
+            {["Source", "Service", "Used", "Spent"].map((title) => (
+              <th key={title} scope="col">
+                {title}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {sources.map((line) => {
+            const excess = excessWords(line, look);
+            return (
+              <tr key={`${line.source} ${line.service} ${line.unit}`}>
+                <th scope="row">{line.source}</th>
+                <td>{line.service}</td>
+                <td>{`${line.units.toLocaleString(look.locale)} ${line.unit}`}</td>
+                <td>
+                  {amountWords(line.spend, look)}
+                  {excess !== null && <span className="costs-here"> {excess}</span>}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 
 interface Row {
   key: string;
@@ -144,7 +197,7 @@ function CostsTable({
               <th scope="row">{row.name}</th>
               {row.facts}
               <td>{amountWords(row.spend, look)}</td>
-              <td>{tokensWords(row.spend.inputTokens + row.spend.outputTokens, look.locale)}</td>
+              <td>{usedTokens(row.spend, look.locale)}</td>
               <td>
                 {timeWords(row.spend.millis)}
                 {row.spend.local && <span className="costs-here"> on this Mac</span>}
@@ -375,6 +428,7 @@ function Period({
       {extra > 0 && <p className="costs-note">{inLook(extra)} more went on checking models and on the Assistant.</p>}
       {reserved > 0 && <p className="costs-note">{inLook(reserved)} more is held for calls that are not finished.</p>}
       <CostsTable caption={`By team, ${when}`} head={["Team"]} rows={rowsOf(period.teams, names.teams)} look={look} />
+      {period.sources.length > 0 && <SourcesTable caption={`By Source, ${when}`} sources={period.sources} look={look} />}
       {workflowCaps.length > 0 && (
         <div className="costs-scroll">
           <table className="costs-table">
