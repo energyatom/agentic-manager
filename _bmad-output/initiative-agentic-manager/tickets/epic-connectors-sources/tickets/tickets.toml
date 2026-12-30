@@ -84,7 +84,7 @@ notes = [
   "Decisions 7 to 12: (7) `max_spend_per_load` is the load's run cap; the owner seat's run, week and month caps and the company's week cap apply, and in a step the workflow and chain caps too. (8) When a cap would be passed, the load ends as failed and the Budget ask is made, in one transaction. (9) Raise works once on an ended load: it lifts the cap and starts nothing. For `max_spend_per_load` it is refused, with words that point to the Source file. (10) A breach pauses the Source's schedule, the seat's paid Sources, or all of them for the company cap. (11) Stops and crashes are handled as for model calls: not sent means released at zero, sent means settled; an ended load keeps no open reservation. (12) The spend counts everywhere, with a new 'By Source' list.",
   "Decisions 13 to 17: (13) four audit entries, `service_call.reserved`, `.sent`, `.settled` and `.released`, with ids and amounts only. (14) Estimates leave service spend out and say 'model calls only' until story 6. (15) A test of a paid Source is refused in plain words until story 12 builds the cost preview with the person's confirmation. That keeps AD-39's rule that a test shows its cost before it runs; Winston adds the sentence in PR 361 (owner, 2026-12-30). (16) A free load writes no row. (17) The writer accepts reservations for steps now; story 6 connects the paid search tool.",
   "The changed sentences in AD-9, AD-11, AD-18, AD-35 and AD-39 are approved by the owner and merged (PR 361, commit 78b21c3, 2026-12-30). This story builds to that wording.",
-  "Merged on 2026-12-30 (PR 366, commit 0086196). The 17 decisions are built, with one exception to decision 10: Sources on a free service pause too, which is now the owner's question (DR-554). What is left is DR-553 to DR-558. Whether a use that costs nothing may go through once spend is over a cap is the owner's question (DR-559).",
+  "Merged on 2026-12-30 (PR 366, commit 0086196). The 17 decisions are built, with one exception to decision 10: Sources on a free service pause too, which story 28 corrects (DR-554). What is left is DR-553 to DR-558. Whether a use that costs nothing may go through once spend is over a cap is the owner's question (DR-559).",
 ]
 
 [[entry]]
@@ -99,7 +99,7 @@ hitl = false
 risk = "medium"
 notes = [
   "Merged on 2026-12-30 (PR 368, commit 3b7062d). DR-529 is closed. What is left is DR-564 to DR-569; DR-564 is story 27, and DR-565 is in story 13.",
-  "Not built, and the owner's question (DR-554): when a seat's cap is passed, its Sources that read through an Account are all paused, also those on a free service. The owner's decision 10 says the paid ones. The reviewer recommends leaving it as built.",
+  "Not built here (DR-554): when a seat's cap is passed, its Sources that read through an Account are all paused, also those on a free service. The owner confirmed decision 10 on 2026-12-30: only the paid ones. Story 28 builds it.",
 ]
 
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
@@ -115,6 +115,21 @@ hitl = false
 risk = "high"
 notes = [
   "It changes what a confirmation shows, so its commits get a verify-only review pass (the owner's standing rule).",
+]
+
+# 2026-12-30 (owner, DR-554): a small fix, must close; it can build beside 27.
+[[entry]]
+id = 28
+type = "story"
+title = "A seat's cap pauses only its paid Sources"
+description = "(Owner, 2026-12-30, relayed by the manager; decision 10 of story 25; register DR-554, must close.) When a seat's cap is passed, the app pauses the schedules of all the seat's Sources that read through an Account, also those on a free service. The cause: `budgets` in `crates/am-app/src/prices.rs:276` picks every Source with `account.is_some()`. **This story** picks only the seat's paid Sources: those whose service costs money by the price list. A service on this Mac costs 0 and is free. A Source whose price cannot be decided counts as paid, so a doubt never lets one run on. The seat's workflows pause as before, and so does everything under the company cap. The Budget ask no longer says 'free ones too' (`crates/am-engine/src/service_spend.rs:160`). No cap, reservation or ledger rule changes."
+verify = "Written first, failing: a seat with one paid Source and one on a free service, both with active schedules, passes its cap; the paid one's schedule is paused with the reason shown, and the free one's stays active. Also: a Source whose price cannot be decided is paused; a paid Source still counts in all the seat's caps; the company cap still pauses all paid Sources; the Budget ask names what was paused and nothing else."
+covers = ["R14"]
+after = [26]
+hitl = false
+risk = "high"
+notes = [
+  "Money: Opus, and the commit gets a verify-only review pass (owner, 2026-12-30). Not part of it: whether a use that costs nothing may go through once spend is over a cap (DR-559), which still waits for the owner. So a free Source's schedule stays active here, but its load can still be refused until that is answered.",
 ]
 
 [[entry]]
@@ -245,6 +260,9 @@ covers = ["R10", "R12", "R16"]
 after = [5, "5.17", "2.9"]
 hitl = false
 risk = "high"
+notes = [
+  "**Must (DR-573; owner, 2026-12-30, relayed by the manager): no reference file goes to a cloud model without the two-step confirmation.** This story is the first that lets `read_file` read a seat's reference files. Today adding one to a seat on a cloud model takes one step, and the classifier looks at linked folders only (`cloud_moves` in `crates/am-config/src/widening.rs`). The classifier must count both as widening: adding a reference file to a seat whose model or a fallback is off this Mac, and moving a seat that has reference files to such a model. It covers a team's files for each seat that can read them. The confirmation names the file and the host it goes to. Written first, failing: without the confirm token neither change is written; a file added before this story is refused with zero bytes sent until it is confirmed; a seat on a local model needs no confirmation. The commit gets a verify-only review pass.",
+]
 
 [[entry]]
 id = 22

@@ -26,4 +26,5 @@
 - One story = one squash commit. Planning documents are never edited to fit the code.
 - Any commit that touches an xtask check, a security panel or a confirmation flow gets a verify-only review pass, however small the commit (owner, 2026-12-29).
 - Until v0.2 ships, only security, data-loss, money and blocking review findings become stories. Every other review finding is registered as a low in `docs/deferred-register.md` (Target `unassigned` or the epic's batch row), for one batch review after v0.2. Rows registered before this rule stay as they are (owner, 2026-12-30).
+- Every morning report shows the count of these postponed lows, from the tally in `docs/deferred-register.md`, which Sofia keeps. When it passes 40, it goes to the owner early (owner, 2026-12-30).
 - Owner-level deviations are asked, never decided silently. Exceptions so far: 1.1, 1.13.

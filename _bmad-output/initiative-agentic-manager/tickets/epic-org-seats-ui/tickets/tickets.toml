@@ -425,6 +425,22 @@ notes = [
   "Merged on 2026-12-29 (PR 356, commit 69d8fa3). DR-536 is closed; DR-537 and DR-521 stay open, because their causes were not found. Two points of the verify line are not met and wait for the owner (DR-543): the trial change of the engine does not make the new test fail, and the 20 runs under load ran beside a made-up load, not beside the test suite.",
 ]
 
+# 2026-12-30 (owner: go, ahead of any new story): 46 is the front of the queue. Like 39 it belongs to no requirement of this epic and sits here for its place in the build order.
+[[entry]]
+id = 46
+type = "story"
+title = "The supply-chain check runs in a Linux job of its own"
+description = "(Owner, 2026-12-30, relayed by the manager; register DR-572.) The job 'macOS arm64 (just check)' has a limit of 60 minutes. On PR 368 its tests passed, and then the download in `just supply-chain` ran over the limit. **This story** moves that one step out of the macOS job into a Linux job of its own, named exactly **`Linux supply chain (licences, bans, advisories)`**, with a cache of the advisory database that is renewed daily. First the builder confirms that `just check` does not already run `just supply-chain` (by the `justfile` it does not). The recipe already checks both targets, macOS and Linux, and `fuzz/`, so the same command covers the same graphs from Linux; the plan shows this with both outputs side by side. The job runs on every pull request and on main, documents-only ones too. A failed download is retried, then fails the job; it never passes without an advisory check, and never uses a copy older than a day without saying so. **Limits.** This change of `.github/workflows/ci.yml` is the owner's approved change; nothing else in the workflow changes, no time limit is raised, and the `justfile`'s recipes stay as they are. No new third-party action beyond those already pinned in the workflow; if one is needed, the story stops and asks."
+verify = "Written first, failing: a test beside `xtask/tests/ci_docs_only.rs` that reads `ci.yml` and asks that exactly one job runs `just supply-chain`, that it is the Linux job of that exact name, that no condition skips it, and that the macOS job no longer runs it. Every other test that reads `ci.yml` passes unchanged. On the pull request the new job is green, its log shows the licence, bans, sources and advisory checks for both targets and for `fuzz/` and xtask's cargo-deny tests, and the macOS job is green without the step. On trial, a forbidden licence makes the new job red; the trial is not merged. The pull request shows both jobs' times, and a second run that uses the cached database. DR-572 closes with the numbers."
+covers = []
+after = [39]
+hitl = false
+risk = "medium"
+notes = [
+  "The owner adds the new job to the required checks. The pull request says so first, with the job's exact name. Until that is done, a red supply-chain job does not block a merge by itself, so the manager reads its result before every merge.",
+  "It changes a check, so the commit gets a verify-only review pass.",
+]
+
 [[entry]]
 id = 17
 type = "story"
@@ -437,6 +453,22 @@ hitl = false
 risk = "medium"
 notes = [
   "From story 9's review (2026-12-29; DR-541), because this story sends more changes through the same dialog. (1) The sentence above a list of changes in `web/src/sheet/AccessSection.tsx` becomes 'Taken together, these changes give this seat more than it has now. They apply together, or not at all.' Today it says that they 'widen what this seat can touch', which is wrong for a list of budget changes only. (2) Two web tests in `AccessSection.test.tsx`, written first: the words above a single change, and a list in which one line says 'This gives nothing more.' The commit touches a confirmation flow, so it gets a verify-only pass.",
+  "Its review's low findings (PR 369): DR-573 is in epic 12 story 11, DR-574 is story 47, and DR-575 and DR-576 wait for the batch review after v0.2. If the words 'this file may be sent to a cloud model' are a one-line change, they go into PR 369 (owner, 2026-12-30).",
+]
+
+# 2026-12-30 (owner, DR-574): a small security fix, must close.
+[[entry]]
+id = 47
+type = "story"
+title = "A kept reference file never lacks its audit entry"
+description = "(Owner, 2026-12-30, relayed by the manager; from story 17's review; register DR-574, must close.) When a person adds a reference file, the app saves the copy and then writes the audit entry. If the entry cannot be written, the app says so. But when the person adds the file again, the app finds the same file and answers OK (`keep` in `crates/am-app/src/seat_files.rs`), so the entry stays missing and nobody is told. **This story** answers OK only when the audit entry for that seat, name and content exists; if it is missing, the retry writes it, or says again that it cannot. The plan also reads the second write of that file, the list of pasted links, and fixes the same gap there if it has it. No file is written over or deleted, and the audit entry holds none of the file's text."
+verify = "Written first, failing: with an audit write that fails once, the first try is refused in words and the copy is there; the second try answers OK and exactly one `knowledge.file-kept` entry exists, with the file's hash; while the audit write goes on failing, each try is refused; adding a file that has its entry adds no second one; the same cases for pasted links, or the plan shows why they cannot happen there. The audit chain verifies after each case."
+covers = ["R21"]
+after = [17]
+hitl = false
+risk = "high"
+notes = [
+  "Security: Opus, tests first, and the commit gets a verify-only review pass (owner, 2026-12-30).",
 ]
 
 [[entry]]
@@ -547,7 +579,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, the web lint and unit tests and Playwright on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45]
+after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47]
 hitl = false
 risk = "low"
 
