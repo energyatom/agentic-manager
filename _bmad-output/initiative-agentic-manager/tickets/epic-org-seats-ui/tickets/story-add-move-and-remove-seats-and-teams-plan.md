@@ -13,7 +13,7 @@ review_loop_iteration: 0
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
-source_seal: 1d4d3621fdeae4b8b8ed4faa003b132cbc7af94735f898d37a3b05f820c38706
+source_seal: db2d1c7f7f20911fd5d147e13a505ec74986eba87add4ba0249f4119ffc1f37d
 ---
 
 # Plan: story 5.10, add, move and remove seats and teams
@@ -184,6 +184,26 @@ The test-only hook `before_removal` was added to the writer before this run, so 
      Summary [   1.226s] 16 tests run: 15 passed, 1 failed, 0 skipped
 ```
 
+### Red run of the copy's removal (fourth commit)
+
+`cargo nextest run -p am-config --test seat_removal`, with only the tests changed and the report's field `left_aside` added, always empty:
+
+```
+        FAIL [   0.808s] ( 4/16) am-config::seat_removal a_file_left_aside_by_a_crash_is_put_back
+    thread 'a_file_left_aside_by_a_crash_is_put_back' (61339388) panicked at crates/am-config/tests/seat_removal.rs:219:5:
+    assertion `left == right` failed: []
+      left: 0
+     right: 1
+        FAIL [   0.894s] ( 6/16) am-config::seat_removal a_put_back_without_hard_links_writes_nothing_and_names_the_file_aside
+    thread 'a_put_back_without_hard_links_writes_nothing_and_names_the_file_aside' (61339403) panicked at crates/am-config/tests/seat_removal.rs:187:9:
+    assertion `left == right` failed: refused: seats/spare.md changed on disk outside the app; Reload (or undo that change) first, then try again
+      left: Some("---\nschema_version: 2\nname: Spare\n[...]---\nMy own words.\n")
+     right: None
+     Summary [   1.391s] 16 tests run: 14 passed, 2 failed, 0 skipped
+```
+
+The put-back test expects another outcome than in the third commit when nothing was saved in between: the file stays aside instead of going back, as decided. The check in `serve_project.rs` was written after the fix and has no red.
+
 ## Plan Change Log
 
 - 2026-12-30: the UI's files are `web/src/org/{OrgDialogs,useOrgEditor}.tsx` and `org/moves.ts`, not the four the Code Map names.
@@ -223,6 +243,8 @@ Verify-only review of abf4a09 (the coordinator's; no high, no medium, five low):
 
 Verify-only review of f26c2c2 (the coordinator's; three low). On a volume without hard links, putting a file back could replace one saved in between: fixed, the file is copied into one made new (`create_new`), and stays aside when the name is taken. One gap is left there: a program that writes into the new file in place during the copy itself. To the register: a crash between the hard link and the removal of the name aside; the crash tests' fail point.
 
+Verify-only review of 48cb05b (the coordinator's; one medium, lows). The copy could leave a truncated file under the seat's name: the copy is gone, a file goes back by a hard link alone, or stays aside whole and is named, with what to do (decided by the coordinator). A put-back that fails is no longer dropped in silence: the refusal says it, or the lines printed when the project is opened. To the register: the folder is not synced after a put-back.
+
 ## Verification
 
 - `cargo nextest run -p am-config -p am-store -p am-app -p am-server`, `cargo xtask check-deps`, `cargo xtask gen-types` (no diff)
@@ -234,3 +256,4 @@ Verify-only review of f26c2c2 (the coordinator's; three low). On a volume withou
 - finished 2026-12-29T23:27:29Z, source 0daf1d38477e
 - finished 2026-12-29T23:59:13Z, source 12e9e76e8901
 - finished 2026-12-30T03:06:44Z, source 1d4d3621fdea
+- finished 2026-12-30T03:34:32Z, source db2d1c7f7f20

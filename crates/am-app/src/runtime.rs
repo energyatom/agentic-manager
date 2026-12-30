@@ -1531,6 +1531,7 @@ impl Writes<'_> {
         for dropped in &reconciled.dropped {
             lines.push(format!("dropped the unwritten config change {dropped}"));
         }
+        lines.extend(reconciled.left_aside);
         lines.extend(pre_open::finish_first_step(&store)?);
         let audit =
             |actor: Actor, action: &str, outcome: String, args: BTreeMap<String, String>| {
@@ -1910,6 +1911,7 @@ pub fn open_project_unchanged(
     for dropped in &reconciled.dropped {
         lines.push(format!("dropped the unwritten config change {dropped}"));
     }
+    lines.extend(reconciled.left_aside);
     lines.extend(pre_open::finish_first_step(&store)?);
     // Tests only: stop this writer's writes as a crash would.
     #[cfg(feature = "test-support")]

@@ -160,11 +160,11 @@ fn a_save_after_the_last_check_is_put_back() {
     assert!(!path.exists() && !p.path().join(ASIDE).exists());
 }
 
-/// On a volume without hard links the file goes back too, and never over
-/// one saved under its name in between: that one stays as it is, and what
-/// was aside stays aside and is named.
+/// On a volume without hard links nothing is ever written under the file's
+/// name: it stays aside whole and the refusal names it. A file saved under
+/// the name in between stays as it is.
 #[test]
-fn a_put_back_without_hard_links_never_replaces_a_file() {
+fn a_put_back_without_hard_links_writes_nothing_and_names_the_file_aside() {
     let theirs = SPARE_TEXT.replace("Wait for work.", "My own words.");
     let newer = SPARE_TEXT.replace("Wait for work.", "Newer words.");
     for saved_again in [false, true] {
@@ -182,16 +182,13 @@ fn a_put_back_without_hard_links_never_replaces_a_file() {
         let err = w
             .remove_seat(owner(), SPARE, &sha(p.path(), SPARE), None)
             .unwrap_err();
-        let now = std::fs::read_to_string(&path).unwrap();
+        let now = std::fs::read_to_string(&path).ok();
         let aside = std::fs::read_to_string(p.path().join(ASIDE)).ok();
-        if saved_again {
-            assert_eq!(now, newer, "the newer save stands");
-            assert_eq!(aside.as_ref(), Some(&theirs));
-            assert!(err.to_string().contains(".spare.md.am-removing"), "{err}");
-        } else {
-            assert_eq!((now, aside), (theirs.clone(), None));
-            assert!(matches!(err, WriteError::ChangedOnDisk { .. }), "{err}");
-        }
+        assert_eq!(now.as_ref(), saved_again.then_some(&newer), "{err}");
+        assert_eq!(aside.as_ref(), Some(&theirs));
+        let words = err.to_string();
+        assert!(words.contains(".spare.md.am-removing"), "{words}");
+        assert!(words.contains("move it back to seats/spare.md"), "{words}");
         assert!(h.entries(None).unwrap().is_empty());
         assert!(h.pending_intents().unwrap().is_empty());
     }
@@ -217,6 +214,11 @@ fn a_file_left_aside_by_a_crash_is_put_back() {
         (text(SPARE), text(ASIDE)),
         (SPARE_TEXT.into(), "Older.".into())
     );
+    // The start says where it is, and what to do.
+    let said = w.reconcile(owner()).unwrap().left_aside;
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains(".spare.md.am-removing"), "{said:?}");
+    assert!(said[0].contains("move it back to seats/spare.md"));
     // Nor is what is still aside replaced by the next removal.
     assert!(
         w.remove_seat(owner(), SPARE, &sha(p.path(), SPARE), None)

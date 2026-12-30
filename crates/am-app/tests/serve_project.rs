@@ -848,9 +848,21 @@ fn serve_reconciles_interrupted_config_writes_at_start() {
             .unwrap();
         (done, dropped)
     };
+    // Story 5.10: a file a stopped removal left aside, its name taken.
+    let aside = root.join(".company.yaml.am-removing");
+    std::fs::write(&aside, "Older.").unwrap();
 
     let mut serve = e.serve(&root, &[]);
     serve.wait_serving();
+    assert!(
+        serve
+            .seen
+            .iter()
+            .any(|l| l.contains(".company.yaml.am-removing") && l.contains("move it back")),
+        "{:?}",
+        serve.seen
+    );
+    assert_eq!(std::fs::read_to_string(&aside).unwrap(), "Older.");
     assert!(
         serve.seen.iter().any(
             |l| l.contains("completed the interrupted write of company.yaml") && l.contains(&done)

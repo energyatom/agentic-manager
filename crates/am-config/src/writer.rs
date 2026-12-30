@@ -395,6 +395,9 @@ pub struct ReconcileReport {
     pub completed: Vec<HistoryEntry>,
     /// Ids of intents whose file was never written.
     pub dropped: Vec<String>,
+    /// Files a stopped removal left aside that could not be put back when
+    /// the writer was opened: where each is and what to do, in words.
+    pub left_aside: Vec<String>,
 }
 
 /// Widenings, one sentence per line.
@@ -480,13 +483,16 @@ fn take_away(
         && std::fs::read(&aside).is_ok_and(|now| now == before);
     if same {
         return std::fs::remove_file(&aside).map_err(|e| {
-            let _ = bring_back(&aside, path, gap);
-            io(format!("cannot remove {file}"))(e)
+            let context = match bring_back(&aside, path, gap) {
+                Ok(()) => format!("cannot remove {file}"),
+                Err(_) => format!("cannot remove {file}; {}", kept_aside(&aside, file)),
+            };
+            io(context)(e)
         });
     }
     bring_back(&aside, path, gap).map_err(io(format!(
-        "{file} changed while it was removed; what was saved is kept in {}",
-        aside.display()
+        "{file} changed while it was removed, so it was not deleted; {}",
+        kept_aside(&aside, file)
     )))?;
     Err(WriteError::ChangedOnDisk {
         files: vec![file.to_string()],
@@ -494,33 +500,25 @@ fn take_away(
 }
 
 /// Gives the file at `aside` its name `path` back, never replacing a file:
-/// by a hard link, or on a volume without them by a copy into a file that
-/// is only ever made new. When the name is taken, or the copy fails, the
-/// file stays aside. `gap` is set by tests only: it refuses the link, as
-/// such a volume does, and runs before the copy.
+/// by a hard link alone. When the name is taken, or the volume has no hard
+/// links, nothing is written and the file stays aside; the caller says so
+/// ([`kept_aside`]). `gap` is set by tests only: it runs in place of the
+/// link, which then fails as on such a volume.
 fn bring_back(aside: &Path, path: &Path, gap: Option<&PutBackHook>) -> std::io::Result<()> {
-    let linked = match gap {
-        None => std::fs::hard_link(aside, path),
-        Some(_) => Err(std::io::ErrorKind::Unsupported.into()),
-    };
-    if let Err(e) = linked {
-        let held = std::fs::symlink_metadata(aside)?;
-        if e.kind() == std::io::ErrorKind::AlreadyExists || !held.is_file() {
-            return Err(e);
-        }
-        let bytes = std::fs::read(aside)?;
-        if let Some(gap) = gap {
-            gap();
-        }
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        f.write_all(&bytes)?;
-        f.set_permissions(held.permissions())?;
-        f.sync_all()?;
+    if let Some(gap) = gap {
+        gap();
+        return Err(std::io::ErrorKind::Unsupported.into());
     }
+    std::fs::hard_link(aside, path)?;
     std::fs::remove_file(aside)
+}
+
+/// Where a file that did not go back to `file` is, and what to do with it.
+fn kept_aside(aside: &Path, file: &str) -> String {
+    format!(
+        "it is kept as {}: move it back to {file} unless a newer file stands there, or delete it",
+        aside.display()
+    )
 }
 
 /// The test-only hook of [`bring_back`].
@@ -545,6 +543,8 @@ pub struct ConfigWriter {
     /// The writer of the user Accounts file: `root` is the app data dir and
     /// `accounts.yaml` the one file it writes (AD-17).
     user: bool,
+    /// What [`ConfigWriter::open`] could not put back, in words.
+    left_aside: Vec<String>,
     history: Arc<dyn ConfigHistory>,
     /// Runs each intent, write and commit sequence alone.
     serial: Mutex<()>,
@@ -593,6 +593,7 @@ impl ConfigWriter {
                 reason: "there is no project folder here".into(),
             });
         }
+        let mut left_aside = Vec::new();
         for dir in config_dirs(root) {
             let Ok(read) = std::fs::read_dir(&dir) else {
                 continue;
@@ -606,19 +607,28 @@ impl ConfigWriter {
                         .map_err(io(format!("cannot remove {}", e.path().display())))?;
                 }
                 // A removal stopped while it held the file: the file goes
-                // back, or stays aside when its name is taken by now.
+                // back, or stays aside and is named by the next reconcile.
                 if let Some(file) = name
                     .strip_prefix('.')
                     .and_then(|n| n.strip_suffix(ASIDE_SUFFIX))
                     .filter(|_| removable)
                 {
-                    let _ = bring_back(&e.path(), &dir.join(file), None);
+                    let path = dir.join(file);
+                    if let Err(why) = bring_back(&e.path(), &path, None) {
+                        let file = path.strip_prefix(root).unwrap_or(&path);
+                        let file = file.display().to_string();
+                        left_aside.push(format!(
+                            "a stopped removal of {file} could not put the file back ({why}); {}",
+                            kept_aside(&e.path(), &file)
+                        ));
+                    }
                 }
             }
         }
         Ok(ConfigWriter {
             root: root.to_path_buf(),
             user: false,
+            left_aside,
             history,
             serial: Mutex::new(()),
             own: Mutex::new(VecDeque::new()),
@@ -660,6 +670,7 @@ impl ConfigWriter {
         Ok(ConfigWriter {
             root: app_data.to_path_buf(),
             user: true,
+            left_aside: Vec::new(),
             history,
             serial: Mutex::new(()),
             own: Mutex::new(VecDeque::new()),
@@ -756,9 +767,8 @@ impl ConfigWriter {
         }
     }
 
-    /// Refuses the hard link that puts a changed file back, as a volume
-    /// without them does, and runs `hook` before the other way is taken
-    /// (tests only; story 5.10).
+    /// Runs `hook` where a changed file would be put back, and refuses the
+    /// hard link as a volume without them does (tests only; story 5.10).
     #[cfg(feature = "test-support")]
     pub fn before_put_back(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         if let Ok(mut h) = self.before_put_back.lock() {
@@ -2416,6 +2426,7 @@ impl ConfigWriter {
         let mut report = ReconcileReport {
             completed: Vec::new(),
             dropped: Vec::new(),
+            left_aside: self.left_aside.clone(),
         };
         for p in self.history.pending_intents()? {
             let id = p.id.clone();
