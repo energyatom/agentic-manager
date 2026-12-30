@@ -1094,15 +1094,21 @@ pub(crate) fn prices(rep: &mut Report, root: &Node) -> Prices {
                 "add `usd_per_unit:` in USD",
             );
         }
-        // Story 12.25: rounded to 0, a paid service would be reserved as free.
-        if price == Some(0)
+        // Story 12.25: a price is never changed silently. Rounded down, a
+        // paid service would be reserved too low, or as free. A whole number
+        // of micro-USD divides back to the very number that was read.
+        if let Some(micros) = price
             && let Some(node) = s.get("usd_per_unit")
-            && matches!(node.kind, Kind::Float(f) if f > 0.0)
+            && matches!(node.kind, Kind::Float(f) if micros as f64 / 1_000_000.0 != f)
         {
             rep.error(
                 node.line,
-                "'usd_per_unit' is below 0.000001 USD, the smallest price that can be counted",
-                "round the price up to 0.000001",
+                if micros == 0 {
+                    "'usd_per_unit' is below 0.000001 USD, the smallest price that can be counted"
+                } else {
+                    "'usd_per_unit' is not a whole number of 0.000001 USD, so it cannot be counted exactly"
+                },
+                "give the price with at most six decimal places, rounded up",
             );
             continue;
         }

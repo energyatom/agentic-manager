@@ -154,6 +154,8 @@ pub(crate) fn stop_run(
             Some(Value::Object(args)),
         ));
     }
+    // Story 12.25: so are its open uses of a paid service.
+    entries.extend(crate::service_spend::close_run(tx, actor, run_id, now)?);
     // Story 4.8, review round 1 (M1): an approved or running
     // external-effect call goes back to the person, with its Failure item.
     entries.extend(crate::approval::return_on_stop(tx, run_id, now)?);

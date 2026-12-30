@@ -120,7 +120,7 @@ rates:
 |---|---|---|
 | `updated` | no, but a warning without it once the file prices a model or a service | the date the prices and rates were checked, `YYYY-MM-DD`; `agentic status` names it, or says "prices date not given" |
 | `models` | no | one price per (provider, model): USD per million input and output tokens, from 0 up |
-| `services` | no | a paid service's USD per unit (story 12.25): `id` is the Account's id, `unit` what the service counts in (`credit`, `page`), `usd_per_unit` from 0 up (0, or at least 0.000001). One entry per service: a repeat is an error. A Source whose `account` has no entry here is refused before any request; a service on this Mac costs nothing and needs none |
+| `services` | no | a paid service's USD per unit (story 12.25): `id` is the Account's id, `unit` what the service counts in (`credit`, `page`), `usd_per_unit` from 0 up, with at most six decimal places (a finer price is an error, never rounded). One entry per service: a repeat is an error. A Source whose `account` has no entry here is refused before any request; a service on this Mac costs nothing and needs none |
 | `rates` | no | the company currency's rate: `currency` (three capitals, as in `company.yaml`) and `per_usd`, how many units of it one USD buys, above 0. One entry per currency; never `USD` (prices are USD already) |
 
 Each bad `rates` entry is an error at its line, with its fix, and is not

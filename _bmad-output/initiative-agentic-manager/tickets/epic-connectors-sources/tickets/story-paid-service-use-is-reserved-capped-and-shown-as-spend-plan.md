@@ -18,7 +18,7 @@ context:
   - '{project-root}/docs/owner-standing-rules.md'
 warnings: [oversized]
 deferred: []
-source_seal: 4c78af6b159a26b7323b0e25c1649e5f95f7ae430645b3b90dae8563b925be32
+source_seal: 7daf862299d01361d875ab96d06c72387e092e843a701d5b686c3239ab76d13e
 ---
 
 <intent-contract>
@@ -175,6 +175,24 @@ src/costs/Costs.test.tsx(26,3): error TS2353: Object literal may only specify kn
 src/pages/WorkflowsPage.test.tsx(24,86): error TS2353: Object literal may only specify known properties, and 'modelCallsOnly' does not exist in type 'EstimateDto'.
 ```
 
+Second commit (the verify-only review of #366), before its source changes. `cargo nextest run -p am-e2e -p am-config --no-fail-fast -E …`:
+
+```
+        FAIL [   0.060s] (1/3) am-config::prices a_service_price_finer_than_a_micro_usd_is_an_error
+    thread 'a_service_price_finer_than_a_micro_usd_is_an_error' (60414039) panicked at crates/am-config/tests/prices.rs:223:9:
+    assertion `left == right` failed: 0.0000014: []
+      left: 0
+     right: 1
+        FAIL [   0.368s] (2/3) am-e2e::rule_11_service_spend no_reservation_outlives_a_run_that_is_finished_stopped_or_cancelled
+    thread 'no_reservation_outlives_a_run_that_is_finished_stopped_or_cancelled' (60414038) panicked at crates/am-e2e/tests/trust/rule_11_service_spend.rs:366:9:
+    assertion `left == right` failed: finish
+      left: Row { state: "reserved", sent: "no", ended_as: None, settled: None, excess: 0, reported: None }
+     right: Row { state: "settled", sent: "no", ended_as: Some("released"), settled: Some(0), excess: 0, reported: None }
+        FAIL [   0.687s] (3/3) am-e2e::connectors_caps_spend a_reservation_past_the_seats_week_calls_nothing_and_asks
+    thread 'a_reservation_past_the_seats_week_calls_nothing_and_asks' (60414040) panicked at crates/am-e2e/tests/trust/connectors_caps_spend.rs:328:9:
+     Summary [   0.688s] 3 tests run: 0 passed, 3 failed, 2404 skipped
+```
+
 ## Plan Change Log
 
 - The matrix's last column names where three tests ended up (file or full name); no expectation changed.
@@ -208,6 +226,16 @@ Round 2 (the same way, a second fresh reader; the last round).
 | 7 | Stopping a workflow run closes no service reservation (round 1, 9) | low | defer to 12.6 |
 | 8 | The ask's words about failed pages have no test | low | defer |
 
+The manager's verify-only review of #366 (its second commit).
+
+| # | Finding | Severity | Route |
+|---|---|---|---|
+| 1 | A service price finer than a micro-USD was rounded to the nearest, so 0.0000014 was reserved about 29% too low | medium | patch: refused in plain words (the manager's decision), seen failing first |
+| 2 | Finishing, stopping or cancelling a run through the writer left its open service uses reserved | low | patch, seen failing first. The commands that end a run by failing one of its steps still do not close them: they belong to workflow steps, which reserve nothing until 12.6 |
+| 3 | The ask said a cap of 0 allows free pages, untrue once spend is over the cap | low | patch: words |
+| 4 | The ask said only paid Sources pause | low | patch: words |
+| 5 | `Service` stood in the known commands with no note | low | patch: the note |
+
 ## Design Notes
 
 - A load's step holds no seat, so the caller passes the owner seat; a workflow step's seat comes from the journal, never from the caller.
@@ -222,6 +250,7 @@ Built 2026-12-30. The 17 decisions are built as approved; decision 10 pauses one
 - The whole Rust suite before the review: 5,728 run, 2 failed, both of them this story's new tests with a wrong expectation (a month, an error's words); put right and passed.
 - After the last patch: am-config and the RULE-11 and connector trust files, 959 passed; clippy clean. Web: 668 passed, typecheck clean; nothing under `web/` changed since.
 - The commit's gate runs the whole suite again.
+- Second commit: the five findings of the verify-only review above, and nothing else.
 
 ## Verification
 
@@ -233,3 +262,4 @@ Built 2026-12-30. The 17 decisions are built as approved; decision 10 pauses one
 ## Finishes
 
 - finished 2026-12-30T01:22:17Z, source 4c78af6b159a
+- finished 2026-12-30T01:47:51Z, source 7daf862299d0

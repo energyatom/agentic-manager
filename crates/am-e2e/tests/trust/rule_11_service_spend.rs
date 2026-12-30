@@ -10,8 +10,8 @@ mod budget;
 use am_domain::money::{Rate, ServicePrice};
 use am_domain::{Actor, HumanActor};
 use am_store::{
-    CallCaps, CapScope, LoadCommand, NewServiceCall, ServiceCommand, StoreError, WriteCommand,
-    new_id,
+    CallCaps, CapScope, LoadCommand, NewServiceCall, ServiceCommand, StopBy, StoreError,
+    WriteCommand, new_id,
 };
 use budget::*;
 use rusqlite::Connection;
@@ -325,6 +325,60 @@ fn an_interrupted_load_closes_what_it_left_open() {
         row(&r, &under_way),
         ended("reservation", "yes", 20, 0, None)
     );
+}
+
+/// So does every other command that ends a run whole: finished, stopped or
+/// cancelled as interrupted, each with its audit entries.
+#[test]
+fn no_reservation_outlives_a_run_that_is_finished_stopped_or_cancelled() {
+    let owner = || Actor::from(HumanActor::new("owner", "Owner"));
+    for way in ["finish", "stop", "cancel"] {
+        let r = rig();
+        let (run, step) = load(&r);
+        let unsent = reserve(&r, call(&step, Some(SEAT), 10, no_caps())).unwrap();
+        let under_way = reserve(&r, call(&step, Some(SEAT), 20, no_caps())).unwrap();
+        sent(&r, &under_way).unwrap();
+        let (by, cmd) = match way {
+            "finish" => (
+                engine(),
+                WriteCommand::FinishRun {
+                    run_id: run.clone(),
+                    status: "failed".into(),
+                },
+            ),
+            "stop" => (
+                owner(),
+                WriteCommand::StopRun {
+                    run_id: run.clone(),
+                    calls: vec![],
+                    by: StopBy::Direct,
+                    nonce: None,
+                },
+            ),
+            _ => (
+                owner(),
+                WriteCommand::CancelInterruptedRun {
+                    run_id: run.clone(),
+                },
+            ),
+        };
+        r.store.writer().exec(by, cmd).unwrap();
+        assert_eq!(
+            row(&r, &unsent),
+            ended("released", "no", 0, 0, None),
+            "{way}"
+        );
+        assert_eq!(
+            row(&r, &under_way),
+            ended("reservation", "yes", 20, 0, None),
+            "{way}"
+        );
+        let audit = r.audit();
+        let said = |action: &str| audit.iter().filter(|e| e["action"] == action).count();
+        assert_eq!(said("service_call.released"), 1, "{way}");
+        assert_eq!(said("service_call.settled"), 1, "{way}");
+        assert_eq!(said("run.finished") + said("run.cancelled"), 1, "{way}");
+    }
 }
 
 /// A database trigger holds what the writer promises.

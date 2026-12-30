@@ -322,6 +322,8 @@ async fn a_reservation_past_the_seats_week_calls_nothing_and_asks() {
         "EUR 0.02 is already settled or reserved",
         "EUR 0.01 more",
         "Nothing was called.",
+        "a free one is refused only once spend is over the cap",
+        "Sources that read through an Account, free ones too, are paused",
     ] {
         assert!(body.contains(words), "{words}: {body}");
     }

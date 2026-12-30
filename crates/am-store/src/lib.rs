@@ -3822,7 +3822,13 @@ pub(crate) fn execute(
                         "refused: run {run_id} finished `{was}` already, not `{status}`; nothing was written"
                     )));
                 }
-                Some((_, None)) => finish_run(tx, run_id, status, &now)?,
+                Some((_, None)) => {
+                    // Story 12.25: no service reservation outlives its run.
+                    let mut entries = service_spend::close_run(tx, actor, run_id, &now)?;
+                    finish_run(tx, run_id, status, &now)?;
+                    entries.extend(cmd.audit_entry());
+                    built = Some(entries);
+                }
             }
         }
         WriteCommand::RecordResume { run_id, lost } => {

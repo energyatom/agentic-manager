@@ -151,13 +151,13 @@ fn ask_words(source: &str, breach: &CapBreach, failed: (usize, usize)) -> String
             units(breach.spend_micro.saturating_sub(breach.cap_micro))
         ));
     }
-    body.push_str(" Nothing was called. A cap of 0 refuses paid calls and allows free ones.");
+    body.push_str(" Nothing was called. A cap of 0 refuses a paid page; a free one is refused only once spend is over the cap.");
     body.push_str(match breach.scope {
         CapScope::CompanyWeek => {
             " Every active schedule is paused (budget) until you resume it."
         }
         CapScope::SeatRun | CapScope::SeatWeek | CapScope::SeatMonth => {
-            " The active schedules of the seat's workflows and paid Sources are paused (budget) until you resume them."
+            " The active schedules of the seat's workflows, and of its Sources that read through an Account, free ones too, are paused (budget) until you resume them."
         }
         _ => " This Source's active schedule is paused (budget) until you resume it.",
     });

@@ -90,6 +90,9 @@ fn write_commands() -> Vec<String> {
 /// notice, never resumes a schedule or raises a cap).
 /// Story 5.9 adds `StopAtBudget` (System; ends an attempt whose seat stops
 /// at its own cap, raises no Budget ask and no cap).
+/// Story 12.25 adds `Service` (a paid service's use: System only; ends a
+/// load at a cap with a Budget ask, never raises a cap or resumes a
+/// schedule).
 const KNOWN: &[&str] = &[
     "Load",
     "Service",
