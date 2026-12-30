@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use am_domain::{
@@ -655,6 +656,23 @@ pub struct StopWatch {
     pub owner: Actor,
 }
 
+/// Story 12.30 (DR-579, AD-20): whether a [`ScheduleLoop`] took a Stop
+/// everything whose flag could not be written. The store says nothing of it,
+/// so whatever else starts work by itself in this process asks here too. It
+/// holds as long as the loop does: until the server restarts.
+#[derive(Debug, Clone, Default)]
+pub struct UnsavedStop(Arc<AtomicBool>);
+
+impl UnsavedStop {
+    pub fn holds(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn hold(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// What the loop is built from.
 pub struct LoopParts {
     pub clock: Arc<dyn Clock>,
@@ -1054,7 +1072,7 @@ pub struct ScheduleLoop {
     held: bool,
     /// A stop request was taken and its flag could not be persisted: the
     /// loop holds until it restarts (4.1's hold, kept as the fallback).
-    unpersisted: bool,
+    unpersisted: UnsavedStop,
     /// Story 5.6: the runs a taken stop found driven and that are not let
     /// go yet; one that then waits for a person is cancelled.
     stopping: Vec<String>,
@@ -1083,7 +1101,7 @@ impl ScheduleLoop {
         ScheduleLoop {
             parts,
             held: false,
-            unpersisted: false,
+            unpersisted: UnsavedStop::default(),
             stopping: Vec::new(),
             waiting_owed: false,
             looked: false,
@@ -1098,6 +1116,11 @@ impl ScheduleLoop {
     /// the last tick): the loop starts nothing on its own.
     pub fn held(&self) -> bool {
         self.held
+    }
+
+    /// This loop's own hold after a stop that could not be saved, shared.
+    pub fn unsaved_stop(&self) -> UnsavedStop {
+        self.unpersisted.clone()
     }
 
     /// Story 4.4: the persisted flag, read now; an unreadable store holds
@@ -1122,7 +1145,7 @@ impl ScheduleLoop {
                 true
             }
         };
-        self.held = persisted || self.unpersisted;
+        self.held = persisted || self.unpersisted.holds();
     }
 
     fn exec(&self, cmd: WriteCommand) -> Result<(), StoreError> {
@@ -1221,7 +1244,9 @@ impl ScheduleLoop {
             tracing::error!(
                 "agentic stop: the stop flag could not be written ({e}); this server starts nothing until it restarts"
             );
-            self.unpersisted = true;
+            // Before the loads are told below: one asked for after that sees
+            // this.
+            self.unpersisted.hold();
         }
         tracing::warn!(
             "agentic stop: every run this server drives is stopped at its next safe point, and nothing starts on its own until `agentic stop --release`"
@@ -1523,7 +1548,7 @@ impl ScheduleLoop {
             }
             // A load reads the flag, which could not be written; it starts
             // nothing before it answers. (A workflow's start was told.)
-            if load && self.unpersisted {
+            if load && self.unpersisted.holds() {
                 return Err(RunDriverError::stopped());
             }
         }

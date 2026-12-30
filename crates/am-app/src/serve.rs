@@ -415,6 +415,7 @@ impl Host {
             root.clone(),
             opened.layout.clone(),
             opened.store.handle(),
+            engines.schedules.unsaved_stop(),
             Arc::new(move |line: &str| {
                 let _ = writeln!(stdout(), "{line}");
             }),

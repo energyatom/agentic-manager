@@ -931,6 +931,101 @@ fn a_serve_start_ends_a_load_left_running() {
     serve.stop(&root);
 }
 
+/// Story 12.30 (DR-579, AD-20): the server took a Stop everything and could
+/// not write it down. Its drop folders hold too, for as long as its scheduler
+/// does: until it is started again. The person is told that it was not saved.
+#[test]
+fn a_stop_that_could_not_be_saved_holds_the_drop_folders_until_a_restart() {
+    use am_store::{GrantApproval, GrantReason, Reader};
+    const SOURCE: &str = "kept";
+    let e = Env::new();
+    let root = e.dir.path().join("projects/p");
+    am_testkit::copy_tree(&am_testkit::fixture("projects/drop-folder"), &root);
+    let root = root.canonicalize().unwrap();
+    let layout = e.base().project(&e.open_once(&root));
+    let (store, _) = am_store::open_runtime(&layout, "seed".into()).unwrap();
+    let confirmed = GrantApproval {
+        reason: GrantReason::FirstLoad,
+        files: am_config::grant_files(&root),
+        outside_edits: Vec::new(),
+        widened: Vec::new(),
+    };
+    let owner = am_domain::HumanActor::new("owner", "Owner");
+    store
+        .writer()
+        .approve_grant_set(owner.into(), confirmed)
+        .unwrap();
+    drop(store);
+
+    let put = |name: &str| {
+        let path = layout.drop(SOURCE).join(name);
+        // Not a kind that needs the parser.
+        std::fs::write(&path, format!("\u{89}PNG {name}")).unwrap();
+        // A start refuses a runtime folder with a file others can read.
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+    };
+    let reader = || Reader::open(&layout.state_db()).unwrap();
+    let loads = || reader().load_runs(SOURCE).unwrap().len();
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + WAIT;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    let mut serve = e.serve(&root, &[]);
+    serve.wait_serving();
+    until("the drop folder", &|| layout.drop(SOURCE).is_dir());
+    put("before.png");
+    until("the watch's first load", &|| loads() == 1);
+
+    let db = rusqlite::Connection::open(layout.state_db()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+    )
+    .unwrap();
+    if cfg!(target_os = "macos") {
+        let stop = ["stop", "--project", root.to_str().unwrap()];
+        let ran = e.cmd(&stop).stdin(Stdio::null()).output().unwrap();
+        let told = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.status.code(), Some(1), "{told}");
+        assert!(
+            told.contains("its stop flag is not written yet (it holds until it restarts)"),
+            "{told}"
+        );
+    } else {
+        // AD-47: `agentic stop` asks a server only on macOS so far.
+        let holder = am_store::lock_holder(&layout).unwrap();
+        let request = am_store::StopRequest {
+            pid: holder.pid,
+            started_at: holder.started_at,
+            runs: vec![],
+            nonce: "nonce-test-1".into(),
+        };
+        let path = am_store::write_stop_request(&layout, &request).unwrap();
+        until("the request to be taken", &|| !path.exists());
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    assert!(reader().global_stop().unwrap().is_none(), "it was saved");
+
+    put("after.png");
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(loads(), 1, "a load started by itself after the stop");
+    serve.stop(&root);
+
+    db.execute_batch("DROP TRIGGER no_stop").unwrap();
+    drop(db);
+    let mut serve = e.serve(&root, &[]);
+    serve.wait_serving();
+    until("the load after a restart", &|| loads() == 2);
+    serve.stop(&root);
+}
+
 // ------------------------------------------------------------ 3.2
 
 /// The 8-character RFC 4648 base32 words of `text` (pairing codes).
