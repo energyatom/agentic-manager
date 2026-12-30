@@ -186,6 +186,21 @@ describe("the edit session", () => {
     expect(store.getSnapshot().notice?.text).toContain("Undid Instructions.");
   });
 
+  it("5.49: a key that waits for the chart is lost, and told so, as soon as a confirmation is asked", async () => {
+    const { store } = widening();
+    const undo = store.undo();
+    const act = vi.fn(() => true);
+    const lost = vi.fn();
+    store.whenChartIsCurrent({ act, lost });
+    expect(lost).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(store.getSnapshot().review).not.toBeNull());
+    expect(lost).toHaveBeenCalledTimes(1);
+    await store.confirmReview();
+    await undo;
+    store.chartShows(store.chartMark());
+    expect(act).not.toHaveBeenCalled();
+  });
+
   it("keeping current access ends it with nothing sent or said", async () => {
     const { store, calls } = widening();
     const redo = store.redo();

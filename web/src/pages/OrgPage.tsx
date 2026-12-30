@@ -9,7 +9,7 @@
 //
 // Story 5.10: with `editor`, seats and teams are added, moved and removed here
 // (org/useOrgEditor.tsx): N, ⌥↑ and ⌥↓, a drag, a card's menu, + Add seat.
-import { type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { BudgetsDto } from "../api/generated/BudgetsDto";
 import type { OrgDto } from "../api/generated/OrgDto";
 import type { SeatDto } from "../api/generated/SeatDto";
@@ -267,14 +267,19 @@ export function OrgPage({ org, live, waiting, budgets, items = null, storage = p
     org,
     editing: editor,
     say: setNote,
+    // Two lost keys say it once.
+    sayToo: (words) => setNote((said) => (said === "" ? words : said.endsWith(words) ? said : `${said} ${words}`)),
+    siblingsOf: (id) => meta.get(id)?.siblings ?? [],
     focusCard: (id) => nodeElement(id)?.focus(),
     open,
   });
 
   // Story 5.10: the chart shows a change made here. Its card is selected and
   // has the focus, its team opened first; a card that is gone gives the focus
-  // to the selected one.
-  useEffect(() => {
+  // to the selected one. Story 5.49: a moved card is drawn anew, so the focus is
+  // given back in the same step (a layout effect): a key pressed right after
+  // the chart changed still reaches a card.
+  useLayoutEffect(() => {
     const made = edit.made.current;
     const seat = org.seats.find((s) => made?.id === `seat:${s.id}`);
     if (made !== null && (seat !== undefined || org.teams.some((t) => made.id === `team:${t.id}`))) {
@@ -287,7 +292,7 @@ export function OrgPage({ org, live, waiting, budgets, items = null, storage = p
       focusTo.current = selected.id;
     }
   }, [org]); // eslint-disable-line
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = focusTo.current === null ? undefined : nodeElement(focusTo.current);
     if (el === undefined) return;
     focusTo.current = null;
@@ -346,7 +351,7 @@ export function OrgPage({ org, live, waiting, budgets, items = null, storage = p
   const onKeyDown = (event: KeyboardEvent) => {
     const n = nodeOf(event.target);
     const here = n === null ? undefined : meta.get(n.id);
-    if (n !== null && edit.onKey(event, n, here?.siblings ?? [])) return event.preventDefault();
+    if (n !== null && edit.onKey(event, n)) return event.preventDefault();
     if (n === null || event.metaKey || event.ctrlKey || event.altKey) return;
     let to: ChartNode | undefined;
     switch (event.key) {

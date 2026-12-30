@@ -2,7 +2,7 @@
 // adds, moves and removes seats and teams on the org chart. Every change is one
 // POST; the server decides whether it needs the two-step confirmation, which
 // `EditsStore.run` waits for. The chart is drawn again from what was written.
-import { type KeyboardEvent, type ReactNode, useRef, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import type { Api } from "../api/client";
 import type { OrgChangeDto } from "../api/generated/OrgChangeDto";
 import type { OrgChangedDto } from "../api/generated/OrgChangedDto";
@@ -40,32 +40,49 @@ export interface OrgEditorArgs {
   editing: OrgEditing | undefined;
   /** Says a refusal, or clears the last one. */
   say(words: string): void;
+  /** Says `words` after what is said already. */
+  sayToo(words: string): void;
+  /** The cards beside the card `id`, itself included; none when it is not drawn. */
+  siblingsOf(id: string): ChartNode[];
   focusCard(id: string): void;
   open(node: ChartNode): void;
 }
 
-export function useOrgEditor({ org, editing, say, focusCard, open }: OrgEditorArgs) {
+export function useOrgEditor({ org, editing, say, sayToo, siblingsOf, focusCard, open }: OrgEditorArgs) {
   const [shown, setShown] = useState<Shown | null>(null);
   const made = useRef<Made | null>(null);
   const close = () => setShown(null);
 
-  const send = async (change: OrgChangeDto, confirmWords: string, said: string, select?: string): Promise<string | null> => {
+  const send = async (
+    change: OrgChangeDto,
+    confirmWords: string,
+    said: string,
+    select?: string,
+    onRefusal?: (words: string) => void,
+  ): Promise<string | null> => {
     if (editing === undefined) return null;
+    const { edits } = editing;
     say("");
-    const out = await editing.edits.run<OrgChangedDto>(CHANGE_PATH, { change }, confirmWords);
-    if (out.kind === "refused") return out.words;
-    if (out.kind === "kept") return null;
-    const id = select ?? out.data.node;
-    made.current = id === null ? null : { id, fresh: select === undefined };
-    close();
-    editing.edits.did(said);
-    return null;
+    let refusal: string | null = null;
+    await edits.command(async () => {
+      const out = await edits.run<OrgChangedDto>(CHANGE_PATH, { change }, confirmWords);
+      if (out.kind === "refused") {
+        refusal = out.words;
+        // Said before what waited for this change says that it is lost.
+        onRefusal?.(out.words);
+      }
+      if (out.kind !== "done") return false;
+      const id = select ?? out.data.node;
+      made.current = id === null ? null : { id, fresh: select === undefined };
+      close();
+      edits.did(said);
+      return true;
+    });
+    return refusal;
   };
   /** A change with no popover of its own: a refusal is said under the chart. */
-  const sendNow = async (...args: Parameters<typeof send>) => {
-    const refusal = await send(...args);
-    if (refusal !== null) say(refusal);
-  };
+  const sendNow = (change: OrgChangeDto, confirmWords: string, said: string, select?: string) =>
+    send(change, confirmWords, said, select, say);
 
   const move = (seat: SeatDto, to: { under: string; words: string } | { team: string; words: string }) => {
     const under = "under" in to ? to.under : null;
@@ -109,8 +126,43 @@ export function useOrgEditor({ org, editing, say, focusCard, open }: OrgEditorAr
     if (editing !== undefined) setShown({ kind: "menu", node, x, y });
   };
 
+  /** ⌥↑ or ⌥↓ on the seat `id`, by the chart as it is drawn now. */
+  const step = (id: string, up: boolean, name: string) => {
+    const seat = org.seats.find((s) => s.id === id);
+    if (seat === undefined) return say(`${name} is no longer on the chart.`);
+    const ids = [...new Set(siblingsOf(`seat:${id}`).flatMap((s) => (s.seat === null ? [] : [s.seat.id])))];
+    const to = up ? moveUp(org, seat) : moveDown(ids, id);
+    const under = org.seats.find((s) => s.id === to?.under);
+    if (under !== undefined) moveUnder(seat, under);
+    else say(up ? `${seat.name} is already at the top.` : `${seat.name} has no seat beside it to move under.`);
+  };
+  // Story 5.49 (DR-571): a key may wait for a later chart, and is then judged by that one.
+  const latest = useRef(step);
+  const here = useRef(true);
+  useLayoutEffect(() => {
+    latest.current = step;
+  });
+  useLayoutEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
+  const stepOnceCurrent = (edits: EditsStore, seat: SeatDto, up: boolean) => {
+    const words = `${seat.name} was not moved by that key, because the chart did not yet show the change before it. Press it again if you still want it.`;
+    const lost = () => (here.current ? sayToo(words) : edits.warnToo(words));
+    edits.whenChartIsCurrent({
+      act: () => {
+        if (here.current) latest.current(seat.id, up, seat.name);
+        else lost();
+        return here.current;
+      },
+      lost,
+    });
+  };
+
   /** N, ⌥↑, ⌥↓ and the menu key on the card `n`; whether it took the key. */
-  const onKey = (event: KeyboardEvent, n: ChartNode, siblings: ChartNode[]): boolean => {
+  const onKey = (event: KeyboardEvent, n: ChartNode): boolean => {
     if (editing === undefined || event.metaKey || event.ctrlKey) return false;
     if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) {
       const box = (event.target as HTMLElement).getBoundingClientRect();
@@ -125,11 +177,7 @@ export function useOrgEditor({ org, editing, say, focusCard, open }: OrgEditorAr
     if (n.seat === null || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return false;
     // A held key would move the seat again before the chart shows the first move.
     if (event.repeat) return true;
-    const ids = [...new Set(siblings.flatMap((s) => (s.seat === null ? [] : [s.seat.id])))];
-    const to = event.key === "ArrowUp" ? moveUp(org, n.seat) : moveDown(ids, n.seat.id);
-    const under = org.seats.find((s) => s.id === to?.under);
-    if (under !== undefined) moveUnder(n.seat, under);
-    else say(event.key === "ArrowUp" ? `${n.seat.name} is already at the top.` : `${n.seat.name} has no seat beside it to move under.`);
+    stepOnceCurrent(editing.edits, n.seat, event.key === "ArrowUp");
     return true;
   };
 

@@ -9,6 +9,10 @@
 // Story 5.10 (AD-15; owner, 2026-12-30): an undo, a redo or a change of the org
 // chart that the server asks a confirmation for waits as `review`, which the
 // page shows; its single-use token stays in the `TokenWaiter`.
+//
+// Story 5.49 (DR-571): the org chart is drawn from a read that comes after the
+// undo or change it shows. What must be judged by the chart as it is now, a key
+// that moves a seat, waits here until that read is drawn.
 import type { Api } from "../api/client";
 import type { ConfirmIssuedDto } from "../api/generated/ConfirmIssuedDto";
 import type { UndoneDto } from "../api/generated/UndoneDto";
@@ -82,6 +86,14 @@ export interface EditReview {
 /** How a command that may be confirmed ended. */
 export type Outcome<T> = { kind: "done"; data: T } | { kind: "kept" } | { kind: "refused"; words: string };
 
+/** Story 5.49: something that is judged by the chart, and so waits until the chart shows the last change. */
+export interface ChartWait {
+  /** Does it; false when it was dropped after all, and what waits behind it with it. */
+  act(): boolean;
+  /** It will not be done: what it waited for did not come about, or the chart could not be read. */
+  lost(): void;
+}
+
 export interface EditsSnapshot {
   /** Set while a command waits for the person's confirmation. */
   review: EditReview | null;
@@ -105,6 +117,13 @@ export class EditsStore {
   #listeners = new Set<() => void>();
   #toastTimer: ReturnType<typeof setTimeout> | null = null;
   #noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Story 5.49: the commands that may still change the chart. */
+  #out = 0;
+  /** The `chartMark` the drawn chart was asked for at. */
+  #shown = 0;
+  /** The last read of the chart failed. */
+  #unread = false;
+  #waiting: ChartWait[] = [];
 
   constructor(api: Api, waiter: TokenWaiter = new TokenWaiter()) {
     this.#api = api;
@@ -216,7 +235,69 @@ export class EditsStore {
         },
       };
       this.#set({ review });
+      // A key pressed before the question was seen is not an answer to it.
+      this.#lose();
     });
+  }
+
+  /**
+   * Story 5.49: runs `work`, a command that may change the chart. Until it ends
+   * the chart is not current. `work` gives whether the change was made.
+   */
+  async command(work: () => Promise<boolean>): Promise<void> {
+    this.#out += 1;
+    let made = false;
+    try {
+      made = await work();
+    } finally {
+      this.#out -= 1;
+      if (!made) this.#lose();
+      this.#settle();
+    }
+  }
+
+  /** Which state of the config a read of the chart that starts now will show. */
+  chartMark(): number {
+    return this.#snap.revision + this.#snap.saves;
+  }
+
+  /** The chart asked for at `mark` is drawn. */
+  chartShows(mark: number): void {
+    this.#shown = Math.max(this.#shown, mark);
+    if (this.#shown === this.chartMark()) this.#unread = false;
+    this.#settle();
+  }
+
+  /** The chart could not be read. */
+  chartUnread(): void {
+    if (this.#shown === this.chartMark()) return;
+    this.#unread = true;
+    // A command that is out is followed by a read of its own, or ends what waits.
+    if (this.#out === 0) this.#lose();
+  }
+
+  /** Does `wait` now if the chart shows the last change, else in turn once it does. */
+  whenChartIsCurrent(wait: ChartWait): void {
+    this.#waiting.push(wait);
+    if (this.#unread && this.#out === 0) {
+      // No read is on its way: ask for one.
+      this.#unread = false;
+      this.bump();
+    }
+    this.#settle();
+  }
+
+  #settle(): void {
+    // One that sends a command makes the rest wait for it.
+    while (this.#out === 0 && this.#shown === this.chartMark()) {
+      const next = this.#waiting.shift();
+      if (next === undefined) return;
+      if (!next.act()) this.#lose();
+    }
+  }
+
+  #lose(): void {
+    for (const wait of this.#waiting.splice(0)) wait.lost();
   }
 
   /** The person confirms `review`. */
@@ -235,19 +316,48 @@ export class EditsStore {
   }
 
   /** Undoes the last edit this session made (the server holds the stack). */
-  async undo(): Promise<void> {
-    const out = await this.run<UndoneDto>(UNDO_PATH, {}, "Undo it");
-    if (out.kind === "refused") this.#say({ kind: "refused", text: out.words });
-    if (out.kind !== "done") return;
-    this.#say(
-      { kind: "ok", text: `Undid ${out.data.label}. Shift+Cmd+Z puts it back.` },
-      { revision: this.#snap.revision + 1 },
+  undo(): Promise<void> {
+    return this.#inTurn("Undo", () =>
+      this.#unOrRedo(UNDO_PATH, "Undo it", (label) => `Undid ${label}. Shift+Cmd+Z puts it back.`),
     );
+  }
+
+  /** An undo or a redo never overtakes a key that waits: it would take back an older edit. */
+  #inTurn(name: string, send: () => Promise<void>): Promise<void> {
+    if (this.#waiting.length === 0) return send();
+    return new Promise((done, failed) =>
+      this.whenChartIsCurrent({
+        act: () => {
+          send().then(done, failed);
+          return true;
+        },
+        lost: () => {
+          this.warnToo(`${name} was not done, because what was pressed before it was not done. Press it again if you still want it.`);
+          done();
+        },
+      }),
+    );
+  }
+
+  #unOrRedo(path: string, confirmWords: string, said: (label: string) => string): Promise<void> {
+    return this.command(async () => {
+      const out = await this.run<UndoneDto>(path, {}, confirmWords);
+      if (out.kind === "refused") this.#say({ kind: "refused", text: out.words });
+      if (out.kind !== "done") return false;
+      this.#say({ kind: "ok", text: said(out.data.label) }, { revision: this.#snap.revision + 1 });
+      return true;
+    });
   }
 
   /** Says in the notice line that something was refused (a sheet that closed with an unsaved edit). */
   warn(text: string): void {
     this.#say({ kind: "refused", text });
+  }
+
+  /** Story 5.49: as `warn`, after a refusal that is still shown; the same words are said once. */
+  warnToo(text: string): void {
+    const now = this.#snap.notice?.kind === "refused" ? this.#snap.notice.text : "";
+    this.warn(now === "" ? text : now.includes(text) ? now : `${now} ${text}`);
   }
 
   /** Story 5.33: says what was done elsewhere, with no Undo. */
@@ -256,11 +366,8 @@ export class EditsStore {
   }
 
   /** Puts back what the last undo took away. */
-  async redo(): Promise<void> {
-    const out = await this.run<UndoneDto>(REDO_PATH, {}, "Put it back");
-    if (out.kind === "refused") this.#say({ kind: "refused", text: out.words });
-    if (out.kind !== "done") return;
-    this.#say({ kind: "ok", text: `Put back ${out.data.label}.` }, { revision: this.#snap.revision + 1 });
+  redo(): Promise<void> {
+    return this.#inTurn("Redo", () => this.#unOrRedo(REDO_PATH, "Put it back", (label) => `Put back ${label}.`));
   }
 
   /** Screens read the config again (a Reload, or a write made elsewhere). */
