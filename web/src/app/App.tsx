@@ -60,7 +60,8 @@ type State =
   | { kind: "loading-org" }
   | { kind: "first-run"; api: Api; status: ProjectStatusDto }
   | { kind: "org-failed"; refusal: Refusal }
-  | { kind: "ready"; org: OrgDto; api: Api; edits: EditsStore; outside: OutsideDto | null };
+  /** `orgMark`: the `EditsStore.chartMark` that `org` was asked for at (5.49). */
+  | { kind: "ready"; org: OrgDto; orgMark: number; api: Api; edits: EditsStore; outside: OutsideDto | null };
 
 /** How often the page asks whether a config file changed outside the app. */
 export const OUTSIDE_POLL_MS = 4000;
@@ -109,8 +110,9 @@ interface Review {
 
 interface ReadyProps {
   org: OrgDto;
+  orgMark: number;
   /** Reads the org again and shows it; the same function at every render. */
-  readOrgOf(api: Api): Promise<void>;
+  readOrgOf(api: Api, edits: EditsStore): Promise<void>;
   api: Api;
   edits: EditsStore;
   initialOutside: OutsideDto | null;
@@ -135,6 +137,7 @@ interface ReadyProps {
 
 function Ready({
   org,
+  orgMark,
   readOrgOf,
   api,
   edits,
@@ -184,7 +187,10 @@ function Ready({
     setOutside(answer.ok ? answer.data : null);
   }, [api]);
 
-  const readOrg = useCallback(() => readOrgOf(api), [readOrgOf, api]);
+  const readOrg = useCallback(() => readOrgOf(api, edits), [readOrgOf, api, edits]);
+
+  // Story 5.49: the chart is drawn (a child's effects run first), so a key that waited for it can act.
+  useEffect(() => edits.chartShows(orgMark), [edits, org, orgMark]);
 
   // The page asks again every few seconds and when the window is looked at,
   // and then reads the org too: a goal or note may have ended meanwhile (5.8).
@@ -472,14 +478,16 @@ export function App({ env }: { env: SignInEnv }) {
 
   /** Counts the reads of the org: an older answer never replaces a newer one. */
   const orgReads = useRef({ asked: 0, shown: 0 });
-  const readOrgOf = useCallback(async (api: Api) => {
+  const readOrgOf = useCallback(async (api: Api, edits: EditsStore) => {
     const reads = orgReads.current;
     reads.asked += 1;
     const mine = reads.asked;
+    const orgMark = edits.chartMark();
     const answer = await getOrg(api);
+    if (!answer.ok && mine === reads.asked) edits.chartUnread();
     if (!answer.ok || mine < reads.shown) return;
     reads.shown = mine;
-    setState((now) => (now.kind === "ready" ? { ...now, org: answer.data } : now));
+    setState((now) => (now.kind === "ready" ? { ...now, org: answer.data, orgMark } : now));
   }, []);
 
   const here = useRef(env.pathname);
@@ -569,6 +577,7 @@ export function App({ env }: { env: SignInEnv }) {
     setState({
       kind: "ready",
       org: answer.data,
+      orgMark: 0,
       api,
       edits: new EditsStore(api, waiter.current),
       outside: outside.ok ? outside.data : null,
@@ -657,7 +666,7 @@ export function App({ env }: { env: SignInEnv }) {
         // `onRead` bumps reads the org; a second read here would repeat it.
         if (written) return;
         if (!(waited && read.update === null && read.unread !== true)) return;
-        void readOrgOf(state.api);
+        void readOrgOf(state.api, state.edits);
       };
       const refreshHold = async (then?: string) => {
         const read = await readHeld(state.api, held.update);
@@ -681,6 +690,7 @@ export function App({ env }: { env: SignInEnv }) {
       return (
         <Ready
           org={state.org}
+          orgMark={state.orgMark}
           readOrgOf={readOrgOf}
           api={state.api}
           edits={state.edits}
