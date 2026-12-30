@@ -44,9 +44,30 @@ function rig(start: Boss) {
   const held = new Map<string, Array<() => void>>();
   /** What a path answers in place of its own answer. */
   const instead = new Map<string, () => Response>();
+  /** Story 5.52: the paths that ask for a confirmation; each question is in the log. */
+  const asks = new Set<string>();
+  let questions = 0;
+  let hear: (raw: string) => void = () => {};
+  const tokenOf = (n: number) => String(n).padStart(64, "0");
   const answerOf = (path: string, init: RequestInit | undefined): Response => {
     const other = instead.get(path);
     if (other !== undefined) return other();
+    if (asks.has(path)) {
+      const { change, confirmToken } = JSON.parse(String(init?.body)) as {
+        change?: { seat: string; under: Boss };
+        confirmToken?: string;
+      };
+      if (confirmToken === undefined) {
+        questions += 1;
+        const what = change === undefined ? path.replace("/api/v1/config/", "") : `${change.seat} under ${change.under}`;
+        log.push(`asks: ${what}`);
+        const requestId = `q${questions}`;
+        hear(JSON.stringify({ kind: "confirm.token", seq: questions, data: { requestId, token: tokenOf(questions) } }));
+        const widenings = [{ untrusted: true, text: `This does: ${what}.` }];
+        return json(202, { requestId, expiresAt: "2026-12-31T10:00:00.000Z", words: "Sure?", preview: { diff: "", words: "", widenings } });
+      }
+      if (confirmToken !== tokenOf(questions)) return json(409, { code: "refused", message: "Not that token." });
+    }
     switch (path) {
       case "/api/v1/session":
         return json(200, { csrf: "csrf-value" });
@@ -80,6 +101,13 @@ function rig(start: Boss) {
     pathname: "/",
     replaceUrl: () => {},
     pushUrl: () => {},
+    openSocket: () => ({
+      addEventListener: (type, listener) => {
+        if (type === "message") hear = (raw) => listener({ data: raw });
+      },
+      close: () => {},
+    }),
+    eventsUrl: "ws://example.invalid/events",
     fetch: async (input, init) => {
       const path = String(input);
       const answer = answerOf(path, init);
@@ -94,6 +122,7 @@ function rig(start: Boss) {
     log,
     undone,
     instead,
+    asks,
     hold: (path: string) => void held.set(path, []),
     /** Gives every held answer of `path`, and holds no more. */
     release: async (path: string) => {
@@ -346,5 +375,86 @@ describe("⌘Z and ⇧⌘Z never overtake a move key that waits (5.49, review)",
     await waitFor(() => expect(alerts()).toContain("Undo was not done"));
     expect(alerts()).toContain(NOT_MOVED);
     expect(r.log).toEqual(["undo"]);
+  });
+});
+
+// Story 5.52 (DR-582): a confirmation opens while a move key waits for the
+// chart and ⌘Z or ⇧⌘Z waits behind it. What waits was pressed before the
+// question was seen, so it is dropped and said, whatever the answer is.
+describe("⌘Z and ⇧⌘Z that wait when a confirmation opens are dropped (5.52)", () => {
+  const review = () => screen.findByRole("dialog", { name: "Review 1 change" });
+  const click = (name: string) => act(async () => void fireEvent.click(screen.getByRole("button", { name })));
+  const openers = [
+    {
+      by: "an undo",
+      path: UNDO,
+      start: "reader" as Boss,
+      older: ["reader", "lead"] as Boss[],
+      first: undo,
+      waits: "ArrowDown",
+      asks: "asks: undo",
+      yes: "Undo it",
+      done: "undo",
+      after: { yes: /^Lead,/, no: /^Reader,/ },
+    },
+    {
+      by: "a move",
+      path: CHANGE,
+      start: "lead" as Boss,
+      older: ["lead", "reader"] as Boss[],
+      first: () => press("ArrowDown"),
+      waits: "ArrowUp",
+      asks: "asks: scout under reader",
+      yes: "Move Scout",
+      done: "scout under reader",
+      after: { yes: /^Reader,/, no: /^Lead,/ },
+    },
+  ];
+  const cases = openers.flatMap((o) =>
+    (["Undo", "Redo"] as const).flatMap((queued) => (["yes", "no"] as const).map((answer) => ({ ...o, queued, answer }))),
+  );
+
+  it.each(cases)("$queued behind a move key, a confirmation opened by $by, answered $answer", async (c) => {
+    const r = rig(c.start);
+    r.undone.push(...c.older);
+    await open(r.env);
+    r.asks.add(c.path);
+
+    // What is asked when nothing waits.
+    await c.first();
+    const asked = (await review()).textContent;
+    await click("Keep current access");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(r.log).toEqual([c.asks]);
+
+    r.hold(c.path);
+    await c.first();
+    await press(c.waits);
+    await (c.queued === "Undo" ? undo() : redo());
+    const before = [c.asks, c.asks];
+    expect(r.log).toEqual(before);
+    await r.release(c.path);
+    expect((await review()).textContent).toBe(asked);
+    // Read now, judged last: what is sent matters more than what is said.
+    const said = `${alerts()} ${hint()}`;
+    expect(r.log).toEqual(before);
+
+    await click(c.answer === "yes" ? c.yes : "Keep current access");
+    // On a failure the log shows what was sent.
+    const sent = () => `the server got: ${r.log.join(", ")}`;
+    await waitFor(() => expect(screen.queryByRole("dialog"), sent()).toBeNull());
+    await waitFor(() => expect(boss(), sent()).toMatch(c.after[c.answer]));
+    const then = c.answer === "yes" ? [...before, c.done] : before;
+    expect(r.log).toEqual(then);
+
+    // A new ⌘Z is the next thing the server gets, and is done.
+    r.asks.clear();
+    await undo();
+    // Each case is set up so that this undo takes Scout to the other manager.
+    await waitFor(() => expect(boss(), sent()).toMatch(c.after[c.answer === "yes" ? "no" : "yes"]));
+    expect(r.log).toEqual([...then, "undo"]);
+
+    expect(said).toContain(`${c.queued} was not done`);
+    expect(said).toContain(NOT_MOVED);
   });
 });

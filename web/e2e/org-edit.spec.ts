@@ -257,6 +257,94 @@ test("removing asks first, names each use of a used seat, and ⌘Z brings a remo
   expect(text(served, "seats/reader.md")).toBe(before);
 });
 
+// Story 5.52 (DR-582): ⌘Z asks for a confirmation, and its answer is held back
+// until ⌥↓ and then ⌘Z or ⇧⌘Z were pressed, so both wait when it opens.
+for (const queued of ["Undo", "Redo"] as const) {
+  for (const answer of ["yes", "no"] as const) {
+    test(`${queued} that waits behind ⌥↓ when a confirmation opens is dropped, and stays so after ${answer}`, async ({ page, served }) => {
+      await openChart(page, served);
+      const scout = text(served, "seats/scout.md");
+      const reader = text(served, "seats/reader.md");
+      // An older edit, for the ⌘Z after a yes.
+      await page.getByRole("button", { name: "Add team" }).click();
+      await page.getByRole("dialog", { name: "Add a team" }).getByRole("textbox", { name: "Name" }).fill("The annex");
+      await page.keyboard.press("Enter");
+      await expect(card(page, "The annex")).toBeFocused();
+      // Reader may read web pages, so putting it back gives that again.
+      await menu(page, "Reader", "Remove…");
+      await page.getByRole("dialog", { name: "Remove Reader?" }).getByRole("button", { name: "Remove Reader" }).click();
+      await expect(card(page, "Reader")).toHaveCount(0);
+      await expect(page.getByRole("status").filter({ hasText: "Removed Reader" })).toBeVisible();
+
+      // What the confirmation asks when nothing waits.
+      const review = page.getByRole("dialog", { name: /^Review \d+ changes?$/ });
+      await page.keyboard.press(`${MOD}+z`);
+      await expect(review).toBeVisible();
+      const asked = await review.innerText();
+      await review.getByRole("button", { name: "Keep current access" }).click();
+      await expect(review).toBeHidden();
+
+      const sent: string[] = [];
+      page.on("request", (request) => {
+        const path = new URL(request.url()).pathname;
+        if (request.method() !== "POST" || !/\/(config\/undo|config\/redo|org\/change)$/.test(path)) return;
+        const confirmed = (request.postDataJSON() as { confirmToken?: string }).confirmToken !== undefined;
+        sent.push(path.replace("/api/v1/", "") + (confirmed ? " confirmed" : ""));
+      });
+      let letGo = () => {};
+      const held = new Promise<void>((done) => (letGo = done));
+      await page.route("**/api/v1/config/undo", async (route) => {
+        await held;
+        await route.continue();
+      });
+      await card(page, "Scout").focus();
+      await page.keyboard.press(`${MOD}+z`);
+      await expect.poll(() => sent).toEqual(["config/undo"]);
+      await page.keyboard.press("Alt+ArrowDown");
+      await page.keyboard.press(queued === "Undo" ? `${MOD}+z` : `${MOD}+Shift+z`);
+      expect(sent).toEqual(["config/undo"]);
+      letGo();
+
+      await expect(review).toBeVisible();
+      expect(await review.innerText()).toBe(asked);
+      // Behind the modal question, so read by its words and not by its role.
+      // Soft: what is sent is judged too when nothing is said.
+      await expect.soft(page.getByText(`${queued} was not done`)).toBeVisible();
+      await expect.soft(page.getByText("Scout was not moved by that key")).toBeVisible();
+      expect(sent).toEqual(["config/undo"]);
+
+      const first = answer === "yes" ? ["config/undo", "config/undo confirmed"] : ["config/undo"];
+      if (answer === "yes") {
+        await review.getByRole("button", { name: "Undo it" }).click();
+        await expect(card(page, "Reader")).toBeVisible();
+        expect(text(served, "seats/reader.md")).toBe(reader);
+      } else {
+        await page.keyboard.press("Enter");
+        await expect(review).toBeHidden();
+        expect(has(served, "seats/reader.md")).toBe(false);
+      }
+      // One more read of the chart: what the answer set off was sent before it.
+      const read = page.waitForResponse("**/api/v1/org");
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await read;
+      expect(sent).toEqual(first);
+      await expect(review).toHaveCount(0);
+
+      // A new ⌘Z works as usual, and is the next thing the server gets.
+      await page.keyboard.press(`${MOD}+z`);
+      if (answer === "yes") {
+        await expect(card(page, "The annex")).toHaveCount(0);
+      } else {
+        await review.getByRole("button", { name: "Undo it" }).click();
+        await expect(card(page, "Reader")).toBeVisible();
+        expect(text(served, "seats/reader.md")).toBe(reader);
+      }
+      expect(sent).toEqual([...first, "config/undo", ...(answer === "yes" ? [] : ["config/undo confirmed"])]);
+      expect(text(served, "seats/scout.md"), "⌥↓ moved nothing").toBe(scout);
+    });
+  }
+}
+
 test("a team is added, takes its first seat by + Add seat, and is refused removal until it is empty", async ({ page, served }) => {
   await openChart(page, served);
   const before = text(served, "company.yaml");
