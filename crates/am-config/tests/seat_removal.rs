@@ -231,6 +231,94 @@ fn a_file_left_aside_by_a_crash_is_put_back() {
     assert!(h.pending_intents().unwrap().is_empty());
 }
 
+/// What a person saved while the removal ran (story 5.51): a CRLF and no last
+/// newline, so a file written anew instead of put back would show.
+const SAVED: &str = "---\nschema_version: 2\nname: Spare\nrole: Analyst\nteam: core\n---\nMy own words.\r\nNo last line end";
+
+/// Story 5.51 (DR-580): a project as a power cut leaves it while the changed
+/// file was put back, made by hand. [`SAVED`] stands under each of `names`,
+/// and the removal's intent is still pending.
+fn cut_while_put_back(names: &[&str]) -> (tempfile::TempDir, Arc<InMemoryConfigHistory>) {
+    let p = with_spare();
+    let (w, h) = open(p.path());
+    w.fail_at(Some(FailPoint::BeforeRename));
+    let err = w
+        .remove_seat(owner(), SPARE, &sha(p.path(), SPARE), None)
+        .unwrap_err();
+    assert!(matches!(err, WriteError::Interrupted(_)), "{err}");
+    assert_eq!(h.pending_intents().unwrap().len(), 1);
+    let saved = p.path().join("saved");
+    std::fs::rename(p.path().join(SPARE), &saved).unwrap();
+    std::fs::write(&saved, SAVED).unwrap();
+    for name in names {
+        std::fs::hard_link(&saved, p.path().join(name)).unwrap();
+    }
+    std::fs::remove_file(saved).unwrap();
+    (p, h)
+}
+
+/// The next start leaves `own` under the seat's name and `aside` under the
+/// temporary one, byte for byte. The stopped removal is dropped, never
+/// finished, and History has no entry of it. Returns what the start says.
+fn start_again(
+    root: &Path,
+    h: &Arc<InMemoryConfigHistory>,
+    own: &str,
+    aside: Option<&str>,
+) -> Vec<String> {
+    let w = ConfigWriter::open(root, h.clone()).unwrap();
+    let report = w
+        .reconcile(Actor::System {
+            component: "startup".into(),
+        })
+        .unwrap();
+    let text = |file: &str| std::fs::read_to_string(root.join(file)).ok();
+    assert_eq!(text(SPARE).as_deref(), Some(own), "own name");
+    assert_eq!(text(ASIDE).as_deref(), aside, "temporary name");
+    assert!(report.completed.is_empty());
+    assert!(h.entries(None).unwrap().is_empty());
+    assert!(h.pending_intents().unwrap().is_empty());
+    report.left_aside
+}
+
+#[test]
+fn a_power_cut_with_the_file_under_its_temporary_name_alone_loses_nothing() {
+    let (p, h) = cut_while_put_back(&[ASIDE]);
+    assert!(!p.path().join(SPARE).exists());
+    let said = start_again(p.path(), &h, SAVED, None);
+    assert!(said.is_empty(), "{said:?}");
+}
+
+#[test]
+fn a_power_cut_with_the_file_under_both_names_loses_nothing_and_the_start_says_so() {
+    let (p, h) = cut_while_put_back(&[SPARE, ASIDE]);
+    // Each start until the person clears it finds and says the same.
+    for _ in 0..2 {
+        let said = start_again(p.path(), &h, SAVED, Some(SAVED));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(".spare.md.am-removing"), "{said:?}");
+        assert!(said[0].contains("move it back to seats/spare.md"));
+    }
+}
+
+#[test]
+fn a_power_cut_with_the_file_under_its_own_name_alone_loses_nothing() {
+    let (p, h) = cut_while_put_back(&[SPARE]);
+    let said = start_again(p.path(), &h, SAVED, None);
+    assert!(said.is_empty(), "{said:?}");
+}
+
+/// Saved again under the name before the cut: the start writes over neither.
+#[test]
+fn a_power_cut_never_puts_the_file_back_over_a_newer_one() {
+    let newer = SAVED.replace("My own words.", "Newer words.");
+    let (p, h) = cut_while_put_back(&[ASIDE]);
+    write(p.path(), SPARE, &newer);
+    let said = start_again(p.path(), &h, &newer, Some(SAVED));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains(".spare.md.am-removing"), "{said:?}");
+}
+
 #[test]
 fn nothing_but_a_seat_file_is_ever_removed() {
     let p = with_spare();
