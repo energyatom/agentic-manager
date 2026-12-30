@@ -8,7 +8,9 @@
 //!   read by others (not 0600); a symbolic link anywhere inside refuses it
 //!   too, and so does a folder that cannot be looked at (only a missing one
 //!   passes). It is 2.12's check ([`crate::user::owner_only`]) extended to
-//!   the whole tree and to the runtime folder (review P1).
+//!   the whole tree and to the runtime folder (review P1). A person's own
+//!   file directly in a Source's drop folder (story 12.33; a copy is
+//!   usually 0644) is made owner-only first and then checked like the rest.
 //! - [`write_cli_token`]: the token's 64 hex digits in
 //!   `AppDataLayout::cli_token(pid)` = `<app data dir>/serving/<pid>.token`,
 //!   0600 in the 0700 `serving` folder (both created owner-only), beside
@@ -129,15 +131,16 @@ impl am_server::PinCheck for ProjectPin {
 }
 
 /// Refuses the start when a folder the server keeps state in, or anything
-/// inside it at any depth, is not owner-only.
+/// inside it at any depth, is not owner-only. The person's own files in the
+/// project's drop folders are made owner-only on the way (story 12.33).
 pub fn owner_only_at_start(
     places: &Places,
     runtime: Option<&RuntimeLayout>,
 ) -> Result<(), Refusal> {
     crate::user::owner_only(&places.user).map_err(Refusal)?;
-    owner_only_tree(&places.app_data, "this Mac's app data folder")?;
+    owner_only_tree(&places.app_data, "this Mac's app data folder", None)?;
     if let Some(rt) = runtime {
-        owner_only_tree(rt.dir(), "the project's runtime folder")?;
+        owner_only_tree(rt.dir(), "the project's runtime folder", Some(rt.drops()))?;
     }
     Ok(())
 }
@@ -154,11 +157,19 @@ fn refused(words: String) -> Refusal {
 /// depth, and no symbolic link anywhere (the top included). A missing `top`
 /// passes (it is created owner-only); any other error looking at it
 /// refuses. An entry that vanishes during the walk (a temporary file
-/// renamed meanwhile) is skipped.
+/// renamed meanwhile) is skipped. `drops` is the folder that holds the
+/// Sources' drop folders, whose files are made owner-only first.
 #[cfg(unix)]
-fn owner_only_tree(top: &Path, what: &str) -> Result<(), Refusal> {
+fn owner_only_tree(top: &Path, what: &str, drops: Option<PathBuf>) -> Result<(), Refusal> {
+    use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(top) {
-        Ok(m) => owner_only_entry(top, &m, what),
+        Ok(m) => {
+            let drops = drops.map(|dir| Drops {
+                dir,
+                owner: m.uid(),
+            });
+            owner_only_entry(top, &m, what, drops.as_ref())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(refused(format!(
             "{what} {} cannot be checked ({e}); make sure you own it and it is reachable, run `chmod 700 {}`",
@@ -168,8 +179,50 @@ fn owner_only_tree(top: &Path, what: &str) -> Result<(), Refusal> {
     }
 }
 
+/// The Sources' drop folders (story 12.33, DR-587): `dir` holds one folder
+/// for each Source, and `owner` owns the runtime folder.
 #[cfg(unix)]
-fn owner_only_entry(path: &Path, m: &std::fs::Metadata, what: &str) -> Result<(), Refusal> {
+struct Drops {
+    dir: PathBuf,
+    owner: u32,
+}
+
+#[cfg(unix)]
+impl Drops {
+    /// Whether the entry `m` at `path` is the person's own file, put
+    /// directly in a Source's drop folder. A file with another name (a hard
+    /// link) is not: its mode is that name's too, wherever it lies.
+    fn holds(&self, path: &Path, m: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        path.parent().and_then(Path::parent) == Some(self.dir.as_path())
+            && m.file_type().is_file()
+            && m.nlink() == 1
+            && m.uid() == self.owner
+    }
+
+    /// Takes every other user's rights from the file [`Drops::holds`] said
+    /// yes to. The mode is changed through the open file, which must be the
+    /// one `m` describes, so no other file's mode changes when a link is put
+    /// in its place meanwhile.
+    fn make_owner_only(&self, path: &Path, m: &std::fs::Metadata) -> std::io::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let file = std::fs::File::open(path)?;
+        let now = file.metadata()?;
+        if (now.dev(), now.ino()) != (m.dev(), m.ino()) || !self.holds(path, &now) {
+            return Err(std::io::Error::other("it was replaced meanwhile"));
+        }
+        let private = now.permissions().mode() & 0o700;
+        file.set_permissions(std::fs::Permissions::from_mode(private))
+    }
+}
+
+#[cfg(unix)]
+fn owner_only_entry(
+    path: &Path,
+    m: &std::fs::Metadata,
+    what: &str,
+    drops: Option<&Drops>,
+) -> Result<(), Refusal> {
     use std::os::unix::fs::PermissionsExt;
     let mode = m.permissions().mode() & 0o777;
     let ft = m.file_type();
@@ -182,8 +235,20 @@ fn owner_only_entry(path: &Path, m: &std::fs::Metadata, what: &str) -> Result<()
     }
     if !ft.is_dir() {
         if mode & 0o077 != 0 {
+            let mut why = String::new();
+            if let Some(drops) = drops.filter(|d| d.holds(path, m)) {
+                match drops
+                    .make_owner_only(path, m)
+                    .and_then(|()| std::fs::symlink_metadata(path))
+                {
+                    // Looked at again, by the same check as any other entry.
+                    Ok(now) => return owner_only_entry(path, &now, what, None),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => why = format!(", and the app could not change that ({e})"),
+                }
+            }
             return Err(refused(format!(
-                "{} can be read by other users (mode {mode:o}); run `chmod 600 {}`",
+                "{} can be read by other users (mode {mode:o}){why}; run `chmod 600 {}`",
                 path.display(),
                 path.display()
             )));
@@ -208,7 +273,7 @@ fn owner_only_entry(path: &Path, m: &std::fs::Metadata, what: &str) -> Result<()
         let entry = entry.map_err(cannot_read)?;
         let child = entry.path();
         match std::fs::symlink_metadata(&child) {
-            Ok(m) => owner_only_entry(&child, &m, what)?,
+            Ok(m) => owner_only_entry(&child, &m, what, drops)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(refused(format!(
@@ -224,7 +289,7 @@ fn owner_only_entry(path: &Path, m: &std::fs::Metadata, what: &str) -> Result<()
 }
 
 #[cfg(not(unix))]
-fn owner_only_tree(_top: &Path, _what: &str) -> Result<(), Refusal> {
+fn owner_only_tree(_top: &Path, _what: &str, _drops: Option<PathBuf>) -> Result<(), Refusal> {
     Ok(())
 }
 
@@ -484,6 +549,46 @@ mod tests {
     use std::time::Duration;
 
     use super::ForegroundInput;
+
+    /// Story 12.33: in a drop folder, a loose file of another owner and one
+    /// that was replaced after it was looked at are refused, and no mode
+    /// changes. (A test cannot make a file of another owner, so the runtime
+    /// folder's owner is another one here.)
+    #[cfg(unix)]
+    #[test]
+    fn a_loose_file_of_another_owner_or_a_replaced_one_is_refused() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("source-1");
+        std::fs::create_dir(&folder).unwrap();
+        let loose = |name: &str| {
+            let path = folder.join(name);
+            std::fs::write(&path, "x").unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
+            let m = std::fs::symlink_metadata(&path).unwrap();
+            (path, m)
+        };
+        let (path, m) = loose("a.txt");
+        let (other, _) = loose("b.txt");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().mode() & 0o777;
+        let drops = |owner| super::Drops {
+            dir: dir.path().to_path_buf(),
+            owner,
+        };
+
+        let theirs = drops(m.uid() + 1);
+        let err = super::owner_only_entry(&path, &m, "the folder", Some(&theirs)).unwrap_err();
+        assert!(err.to_string().contains("chmod 600"), "{err}");
+        assert_eq!(mode(&path), 0o644);
+
+        // `a.txt` is now a link to `b.txt`, looked at while it was a file.
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        let mine = drops(m.uid());
+        let err = super::owner_only_entry(&path, &m, "the folder", Some(&mine)).unwrap_err();
+        assert!(err.to_string().contains("replaced"), "{err}");
+        assert_eq!(mode(&other), 0o644);
+    }
 
     /// A terminal stand-in that counts the reads it was asked for.
     struct Counted {
