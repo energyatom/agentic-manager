@@ -171,9 +171,8 @@ fn the_macos_job_installs_no_cargo_deny_or_cargo_audit() {
             "the macOS job installs {gone}: {tools}"
         );
     }
-    for kept in ["just", "cargo-nextest@0.9.152"] {
-        assert!(tools.contains(kept), "{tools}");
-    }
+    // DR-583: just is pinned to the supply job's version, not left floating.
+    assert_eq!(*tools, "tool: just@1.59.0,cargo-nextest@0.9.152");
     let supply = job("supply");
     let tools = supply
         .iter()
