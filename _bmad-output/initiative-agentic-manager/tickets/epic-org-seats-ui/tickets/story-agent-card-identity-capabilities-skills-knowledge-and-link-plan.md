@@ -13,7 +13,7 @@ review_loop_iteration: 0
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
-source_seal: f534c79e79e44d695858e7830e8ed7d07545fbb625a9b625696651eca4eb7bae
+source_seal: f7413ed6c48c884d4e43b174fdbc6191482f9349d62ea1ecdb88e2e9abc7c601
 ---
 
 # Plan: story 5.17, the Agent card
@@ -180,7 +180,21 @@ The unit test of the layout's fix, before it:
 TestingLibraryElementError: Unable to find an accessible element with the role "group" and name "3 warnings"
 ```
 
+### Red run of the second CI fixes
+
+CI run 52706145252 on 2f0bd5f, Web UI: 6 failed, 806 passed. In Chromium the tint picked right after an Undo was not saved. The unit test for it, before the fix:
+
+```
+× makes a save asked for while the seat is read again on the file as it is now 16ms
+AssertionError: expected { seat: 'alpha', field: 'tint', …(2) } to deeply equal { seat: 'alpha', field: 'tint', …(2) }
+-   "beforeSha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
++   "beforeSha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+Tests  1 failed | 43 passed (44)
+```
+
 ## Plan Change Log
+
+- After the second CI run: a save waits for a read of the seat that is under way, so an edit right after an Undo is made on the new hash. `seat-access.spec.ts` runs axe from the top of the sheet: adding a tool left the second line of chips half under the header that stays, which axe counts as small targets. `org-edit.spec.ts` waits for the words "Moved Scout" before ⌘Z: it undid as soon as the file changed, which may be before the page has its answer (inferred from one WebKit failure, not proven).
 
 - After the first CI run: the header is one line, the tints stand on Identity's heading line (its note is shorter), "Also receives" is one line that scrolls, and two or more model warnings share a short list that scrolls, with their number beside "Brain". The sample shows three on a Mac without its Account and with no model server. The spec's avatar locator was wrong: cards are drawn beside the tree's items.
 
@@ -204,7 +218,7 @@ Round 2 (the fixes alone), no way past the confirmation:
 
 ## Verification
 
-- `npm run typecheck` clean; `npm test`: 696 passed.
+- `npm run typecheck` clean; `npm test`: 698 passed.
 - `cargo nextest run` of am-api, am-config, am-tools, am-app, am-server and am-e2e before the review's fixes: 4034 passed, 6 skipped. am-tools, am-app and am-server run again after them; the commit's own `just check` runs everything.
 - `just denylist fixed-hosts runtime-paths seam-guard gen-types-check` and `cargo xtask check-deps`: clean.
 - Not verified in a real browser on this Mac: `just web-e2e` could not start, because the browsers installed are revision 1254 and Playwright here needs 1255 (no downloads). CI runs the specs.
@@ -217,3 +231,4 @@ Built. Three owner decisions are named in the PR; each is built the cautious way
 
 - finished 2026-12-30T06:38:56Z, source 20718fef8fc1
 - finished 2026-12-30T07:31:44Z, source f534c79e79e4
+- finished 2026-12-30T08:47:19Z, source f7413ed6c48c

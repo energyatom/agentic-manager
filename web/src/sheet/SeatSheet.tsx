@@ -118,7 +118,7 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
   // undo, a redo or a Reload (the revision moves).
   useEffect(() => {
     let live = true;
-    void api.get<SeatSheetDto>(`/api/v1/seats/${encodeURIComponent(seatId)}`).then((answer) => {
+    const read = api.get<SeatSheetDto>(`/api/v1/seats/${encodeURIComponent(seatId)}`).then((answer) => {
       if (!live) return;
       if (!answer.ok) {
         const { message, fix } = answer.error;
@@ -151,6 +151,8 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
       setLoad({ kind: "ready", sheet });
       for (const source of sheet.dropSources) void countDrop(source.id);
     });
+    // A save asked for meanwhile waits for the hash this brings.
+    queue.current = Promise.allSettled([queue.current, read]);
     return () => {
       live = false;
     };

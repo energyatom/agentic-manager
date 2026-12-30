@@ -125,6 +125,8 @@ test("a drag and ⌥↓ write the same change, and ⌘Z undoes each", async ({ p
   await card(page, "Scout").dragTo(card(page, "Reader"));
   await expect.poll(() => text(served, "seats/scout.md")).toContain("reports_to: reader");
   const dragged = text(served, "seats/scout.md");
+  // The file changes before the page has its answer: undo once it says so.
+  await expect(page.getByRole("status").filter({ hasText: "Moved Scout" })).toBeVisible();
   await undo(page);
   expect(text(served, "seats/scout.md")).toBe(before);
 

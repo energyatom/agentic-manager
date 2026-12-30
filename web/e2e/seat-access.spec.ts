@@ -301,6 +301,9 @@ test("the sections have no axe violation in light and dark, and stand still unde
     await page.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
     for (const open of [false, true]) {
       if (open) await tools(sheet).getByRole("button", { name: "Add tool" }).click();
+      // From the top: axe counts a button scrolled half under a header that
+      // stays (5.17) as a small one.
+      await sheet.evaluate((el) => el.scrollTo(0, 0));
       const axe = await axeFor(page);
       const seen = await axe.withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
       expect(

@@ -134,6 +134,17 @@ describe("the seat sheet's contents", () => {
     expect(identity.textContent).toContain("Reaches every prompt");
   });
 
+  // Else it is made on the hash from before the Undo: a false conflict.
+  it("makes a save asked for while the seat is read again on the file as it is now", async () => {
+    const { posts, edits, setSheet } = rig();
+    const plum = await screen.findByRole("radio", { name: "Plum" });
+    setSheet({ ok: true, status: 200, data: { ...SHEET, sha256: SHA2 } });
+    act(() => edits.bump());
+    fireEvent.click(plum);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]?.body).toEqual({ seat: "alpha", field: "tint", value: "plum", beforeSha256: SHA2 });
+  });
+
   it("saves a tint when it is picked", async () => {
     const { posts, edits } = rig();
     const sheet = await screen.findByRole("dialog", { name: "Alpha seat sheet" });
