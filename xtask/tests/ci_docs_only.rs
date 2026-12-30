@@ -179,10 +179,18 @@ fn the_changes_job_feeds_the_macos_job_which_runs_unless_explicitly_false() {
         macos.contains("needs.changes.outputs.macos != 'false'"),
         "{macos}"
     );
+    // DR-572: `just supply-chain` moved out of the macOS job and keeps the
+    // rule it had there, so the supply-chain job is gated the same way.
+    let supply = job(&text, "supply");
+    assert!(supply.contains("needs: changes"), "{supply}");
+    assert!(
+        supply.contains("needs.changes.outputs.macos != 'false'"),
+        "{supply}"
+    );
     assert_eq!(
         text.matches("needs.changes").count(),
-        1,
-        "only macOS is gated"
+        2,
+        "only macOS and the supply-chain job are gated"
     );
 }
 
