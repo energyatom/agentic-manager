@@ -534,6 +534,7 @@ hitl = false
 risk = "low"
 notes = [
   "The tests make the states by hand and cut no real power; the plan says so. DR-561 (1), a later removal refused while both names exist, stays with the batch review after v0.2.",
+  "Merged on 2026-12-31 (PR 376, commit e504d39). DR-580 is closed; the case on a volume without hard links is DR-584.",
 ]
 
 # 2026-12-30 (owner, DR-582): tests only, must close.
