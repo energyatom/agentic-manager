@@ -87,7 +87,14 @@ test("the card's sections stand in order, with the chips in the first 600 px and
   ]);
   await expect(region(sheet, "Brain")).toBeInViewport();
   const row = await region(sheet, "Capabilities").getByRole("list", { name: "Capabilities" }).boundingBox();
-  expect(row!.y).toBeLessThan(600);
+  // A failure says where each line above them stands.
+  const above = await sheet.evaluate((el) =>
+    [...el.querySelectorAll("header, nav, .card-body > section:nth-of-type(-n + 3) > *, .card-fields > *")].map((part) => {
+      const { y, height } = part.getBoundingClientRect();
+      return `${Math.round(y)}+${Math.round(height)} ${part.className} ${part.textContent?.slice(0, 60)}`;
+    }),
+  );
+  expect(row!.y, above.join("\n")).toBeLessThan(600);
   // The UX asks for two lines, of nine chips: ten do not fit in two at this
   // width with their arrows, so four are the most (see story 5.17's PR).
   expect(row!.height).toBeLessThan(120);
@@ -251,7 +258,8 @@ test("goal, backstory and tint are edits of the seat's file, each with Undo", as
     await expect(page.getByRole("status").filter({ hasText: `Undid ${name}.` })).toBeVisible();
     expect(text(served, "d1-e1")).toBe(original);
   }
-  const avatar = page.getByRole("treeitem", { name: /^D1-E1,/ }).locator(".avatar").first();
+  // The cards are drawn beside the tree's items, not in them.
+  const avatar = page.locator('[data-card-id="seat:d1-e1"] .avatar');
   await expect(avatar).toHaveAttribute("style", /--avatar-steel/);
   await sheet.getByRole("radio", { name: "Plum" }).check();
   await expect(avatar).toHaveAttribute("style", /--avatar-plum/);

@@ -15,9 +15,21 @@
   padding-block: var(--space-2);
 }
 
+/* The name and what follows it on one line, while they fit. */
+.seat-sheet:has(.card-jump) .sheet-head > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: var(--space-2);
+}
+
 .card-body {
-  gap: var(--space-3);
+  gap: var(--space-2);
   padding-top: 0;
+}
+
+.card-body > .sheet-section:not(.card-tight) {
+  margin-bottom: var(--space-2);
 }
 
 .card-jump {
@@ -54,7 +66,7 @@
   top: var(--card-jump-height, 0);
   z-index: 1;
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
   background: var(--surface);
@@ -102,7 +114,14 @@
 }
 
 .card-area {
+  padding-block: var(--space-1);
   resize: vertical;
+}
+
+/* Cut in the middle of a line, so it shows that there is more. */
+.brain-warnings {
+  max-height: calc(var(--callout-line) * 2.5);
+  overflow-y: auto;
 }
 
 .card-tints {
@@ -129,11 +148,11 @@
   outline: var(--focus-ring-width) solid var(--accent);
 }
 
-/* The goal, the backstory and what else reaches the prompt, in two lines
-   that scroll. */
+/* The goal, the backstory and what else reaches the prompt, in a line and a
+   half that scroll. */
 .card-received {
   gap: 0;
-  max-height: calc(var(--hit-target-min) * 2);
+  max-height: calc(var(--body-line) * 1.8);
   overflow-y: auto;
 }
 

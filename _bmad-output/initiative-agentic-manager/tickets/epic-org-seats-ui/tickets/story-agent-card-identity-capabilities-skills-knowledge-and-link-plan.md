@@ -13,7 +13,7 @@ review_loop_iteration: 0
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
-source_seal: 20718fef8fc1a9d12da0475d667c68f1edbfd4f36d027de5c4b64e5c216796be
+source_seal: f534c79e79e44d695858e7830e8ed7d07545fbb625a9b625696651eca4eb7bae
 ---
 
 # Plan: story 5.17, the Agent card
@@ -161,7 +161,28 @@ error[E0609]: no field `can_allow` on type `&SeatLinkDto`
     --> crates/am-app/tests/access_desk.rs:1301:46
 ```
 
+### Red run in CI
+
+The first browser run, on d916674 (804 passed, 8 failed: two tests in each of four browsers):
+
+```
+  1) [chromium] › e2e/agent-card.spec.ts:70:1 › the card's sections stand in order, with the chips in the first 600 px
+    Expected: < 600
+    Received:   741
+  2) [chromium] › e2e/agent-card.spec.ts:235:1 › goal, backstory and tint are edits of the seat's file, each with Undo
+    waiting for getByRole('treeitem', { name: /^D1-E1,/ }).locator('.avatar').first()
+```
+
+The unit test of the layout's fix, before it:
+
+```
+     × lists several warnings in one short list the keyboard reaches, and counts them
+TestingLibraryElementError: Unable to find an accessible element with the role "group" and name "3 warnings"
+```
+
 ## Plan Change Log
+
+- After the first CI run: the header is one line, the tints stand on Identity's heading line (its note is shorter), "Also receives" is one line that scrolls, and two or more model warnings share a short list that scrolls, with their number beside "Brain". The sample shows three on a Mac without its Account and with no model server. The spec's avatar locator was wrong: cards are drawn beside the tree's items.
 
 - Two desk tests asked for Read & write on a folder inside the project. AD-30 makes such a folder read-only, so the tests were corrected: writing is tried on a folder outside the project, and refused in words inside it.
 - Model and Fallback stand side by side in Brain, and Name and Role on one line, to bring the chips within the first 600 px.
@@ -195,3 +216,4 @@ Built. Three owner decisions are named in the PR; each is built the cautious way
 ## Finishes
 
 - finished 2026-12-30T06:38:56Z, source 20718fef8fc1
+- finished 2026-12-30T07:31:44Z, source f534c79e79e4

@@ -99,8 +99,8 @@ export function ModelSection({
   }, [refresh, revision]);
 
   // One frame for every answer, so a field in `children` keeps its focus and text.
-  const frame = (name: string, body: ReactNode) => (
-    <Section name={name} group="brain" className="card-tight" aria-busy={saving}>
+  const frame = (name: string, body: ReactNode, note?: string) => (
+    <Section name={name} group="brain" className="card-tight" note={note} aria-busy={saving}>
       {body}
       {children}
     </Section>
@@ -221,6 +221,12 @@ export function ModelSection({
   );
 
   const warnings = [...new Set([...picker.warnings, ...(current?.warnings ?? [])])];
+  const warned = warnings.map((words) => (
+    <p key={words} className="model-warning">
+      {words}
+    </p>
+  ));
+  const counted = warnings.length > 1 ? `${warnings.length} warnings` : undefined;
   const last = tested !== null && same(tested.of, current) ? tested : null;
   return frame(
     "Brain",
@@ -242,11 +248,15 @@ export function ModelSection({
           <span className="model-cost">{current.cost}</span>
         </div>
       )}
-      {warnings.map((words) => (
-        <p key={words} className="model-warning">
-          {words}
-        </p>
-      ))}
+      {/* Several share a few lines that scroll, or they push the capabilities
+          off the first screen. Their number is beside the section's name. */}
+      {counted === undefined ? (
+        warned
+      ) : (
+        <div className="brain-warnings" role="group" aria-label={counted} tabIndex={0}>
+          {warned}
+        </div>
+      )}
       {picker.review !== null && (
         <div className="model-review">
           <p className="model-warning">{picker.review}</p>
@@ -359,5 +369,6 @@ export function ModelSection({
         )}
       </div>
     </>,
+    counted,
   );
 }

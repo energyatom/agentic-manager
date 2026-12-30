@@ -30,13 +30,16 @@ export interface SectionProps extends React.HTMLAttributes<HTMLElement> {
   group: Group;
   /** A few words beside the name. */
   note?: string | undefined;
+  /** A small control at the end of the name's line. */
+  aside?: React.ReactNode;
   /** The one line it is drawn as while closed; null: never closed. */
   summary?: string | null;
   /** Something else needs it open. */
   open?: boolean;
 }
 
-export function Section({ name, group, note, summary = null, open = false, className, children, ...rest }: SectionProps) {
+export function Section(props: SectionProps) {
+  const { name, group, note, aside, summary = null, open = false, className, children, ...rest } = props;
   const [opened, setOpened] = useState(summary === null);
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
@@ -50,6 +53,7 @@ export function Section({ name, group, note, summary = null, open = false, class
           {name}
         </h3>
         {note !== undefined && !shut && <span className="sheet-hint">{note}</span>}
+        {!shut && aside}
       </div>
       {shut ? (
         <button

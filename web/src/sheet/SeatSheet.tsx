@@ -430,8 +430,33 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
     </label>
   );
 
+  const tints = (
+    <div className="card-tints" role="radiogroup" aria-label="Initials on a tint">
+      {TINTS.map((tint) => {
+        const id = tint.toLowerCase();
+        return (
+          <input
+            key={id}
+            type="radio"
+            className="card-tint"
+            name={`tint-${seatId}`}
+            aria-label={tint}
+            title={tint}
+            style={{ backgroundColor: `var(--avatar-${id})` }}
+            // A seat with no tint of its own is drawn on the first.
+            checked={(drafts.tint || "slate") === id}
+            onChange={() => {
+              setDrafts((d) => ({ ...d, tint: id }));
+              void commit("tint", id);
+            }}
+          />
+        );
+      })}
+    </div>
+  );
+
   const identity = (seat: SeatSheetDto) => (
-    <Section name="Identity" group="identity" className="card-tight" note="Reaches every prompt after the role instructions">
+    <Section name="Identity" group="identity" className="card-tight" note="Reaches every prompt" aside={tints}>
       <div className="card-fields">
         <div className="card-pair">
           {textInput("name", "Name")}
@@ -442,33 +467,6 @@ export function SeatSheet({ api: given, seatId, edits, onClose, brain }: SeatShe
           placeholder: `Who is ${seat.name}? Experience, judgement, voice.`,
           maxLength: 2000,
         })}
-        <div className="sheet-field">
-          <span className="sheet-field-label" aria-hidden="true">
-            Tint
-          </span>
-          <div className="card-tints" role="radiogroup" aria-label="Initials on a tint">
-            {TINTS.map((tint) => {
-              const id = tint.toLowerCase();
-              return (
-                <input
-                  key={id}
-                  type="radio"
-                  className="card-tint"
-                  name={`tint-${seatId}`}
-                  aria-label={tint}
-                  title={tint}
-                  style={{ backgroundColor: `var(--avatar-${id})` }}
-                  // A seat with no tint of its own is drawn on the first.
-                  checked={(drafts.tint || "slate") === id}
-                  onChange={() => {
-                    setDrafts((d) => ({ ...d, tint: id }));
-                    void commit("tint", id);
-                  }}
-                />
-              );
-            })}
-          </div>
-        </div>
       </div>
     </Section>
   );

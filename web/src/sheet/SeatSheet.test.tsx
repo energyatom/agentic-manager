@@ -131,7 +131,7 @@ describe("the seat sheet's contents", () => {
     expect(within(identity).getByPlaceholderText("What should Alpha achieve?").getAttribute("maxlength")).toBe("500");
     const backstory = within(identity).getByPlaceholderText("Who is Alpha? Experience, judgement, voice.");
     expect(backstory.getAttribute("maxlength")).toBe("2000");
-    expect(identity.textContent).toContain("Reaches every prompt after the role instructions");
+    expect(identity.textContent).toContain("Reaches every prompt");
   });
 
   it("saves a tint when it is picked", async () => {
