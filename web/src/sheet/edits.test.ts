@@ -189,7 +189,7 @@ describe("the edit session", () => {
   it("5.49: a key that waits for the chart is lost, and told so, as soon as a confirmation is asked", async () => {
     const { store } = widening();
     const undo = store.undo();
-    const act = vi.fn();
+    const act = vi.fn(() => true);
     const lost = vi.fn();
     store.whenChartIsCurrent({ act, lost });
     expect(lost).not.toHaveBeenCalled();

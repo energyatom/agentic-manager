@@ -88,7 +88,8 @@ export type Outcome<T> = { kind: "done"; data: T } | { kind: "kept" } | { kind: 
 
 /** Story 5.49: something that is judged by the chart, and so waits until the chart shows the last change. */
 export interface ChartWait {
-  act(): void;
+  /** Does it; false when it was dropped after all, and what waits behind it with it. */
+  act(): boolean;
   /** It will not be done: what it waited for did not come about, or the chart could not be read. */
   lost(): void;
 }
@@ -269,10 +270,10 @@ export class EditsStore {
 
   /** The chart could not be read. */
   chartUnread(): void {
-    // A command that is out is followed by a read of its own.
-    if (this.#out > 0 || this.#shown === this.chartMark()) return;
+    if (this.#shown === this.chartMark()) return;
     this.#unread = true;
-    this.#lose();
+    // A command that is out is followed by a read of its own, or ends what waits.
+    if (this.#out === 0) this.#lose();
   }
 
   /** Does `wait` now if the chart shows the last change, else in turn once it does. */
@@ -291,7 +292,7 @@ export class EditsStore {
     while (this.#out === 0 && this.#shown === this.chartMark()) {
       const next = this.#waiting.shift();
       if (next === undefined) return;
-      next.act();
+      if (!next.act()) this.#lose();
     }
   }
 
@@ -316,7 +317,26 @@ export class EditsStore {
 
   /** Undoes the last edit this session made (the server holds the stack). */
   undo(): Promise<void> {
-    return this.#unOrRedo(UNDO_PATH, "Undo it", (label) => `Undid ${label}. Shift+Cmd+Z puts it back.`);
+    return this.#inTurn("Undo", () =>
+      this.#unOrRedo(UNDO_PATH, "Undo it", (label) => `Undid ${label}. Shift+Cmd+Z puts it back.`),
+    );
+  }
+
+  /** An undo or a redo never overtakes a key that waits: it would take back an older edit. */
+  #inTurn(name: string, send: () => Promise<void>): Promise<void> {
+    if (this.#waiting.length === 0) return send();
+    return new Promise((done, failed) =>
+      this.whenChartIsCurrent({
+        act: () => {
+          send().then(done, failed);
+          return true;
+        },
+        lost: () => {
+          this.warnToo(`${name} was not done, because what was pressed before it was not done. Press it again if you still want it.`);
+          done();
+        },
+      }),
+    );
   }
 
   #unOrRedo(path: string, confirmWords: string, said: (label: string) => string): Promise<void> {
@@ -334,6 +354,12 @@ export class EditsStore {
     this.#say({ kind: "refused", text });
   }
 
+  /** Story 5.49: as `warn`, after a refusal that is still shown; the same words are said once. */
+  warnToo(text: string): void {
+    const now = this.#snap.notice?.kind === "refused" ? this.#snap.notice.text : "";
+    this.warn(now === "" ? text : now.includes(text) ? now : `${now} ${text}`);
+  }
+
   /** Story 5.33: says what was done elsewhere, with no Undo. */
   tell(text: string): void {
     this.#say({ kind: "ok", text });
@@ -341,7 +367,7 @@ export class EditsStore {
 
   /** Puts back what the last undo took away. */
   redo(): Promise<void> {
-    return this.#unOrRedo(REDO_PATH, "Put it back", (label) => `Put back ${label}.`);
+    return this.#inTurn("Redo", () => this.#unOrRedo(REDO_PATH, "Put it back", (label) => `Put back ${label}.`));
   }
 
   /** Screens read the config again (a Reload, or a write made elsewhere). */

@@ -167,8 +167,13 @@ test("⌥↓ and ⌥↑ pressed before the chart shows the last change act on th
 
   await page.unroute("**/api/v1/org");
   await expect(page.getByRole("status").filter({ hasText: "Moved Scout" })).toBeVisible();
+  // The chart shows the move, then the undo of it: that undo's own read was
+  // answered, so what is held next is only the read after ⌥↓.
+  const underReader = card(page, "Reader").getByRole("treeitem", { name: /^Scout,/ });
+  await expect(underReader).toHaveCount(1);
   await undo(page);
-  await expect.poll(() => text(served, "seats/scout.md")).toBe(before);
+  await expect(underReader).toHaveCount(0);
+  expect(text(served, "seats/scout.md")).toBe(before);
   await holdChart();
   await card(page, "Scout").focus();
   await page.keyboard.press("Alt+ArrowDown");

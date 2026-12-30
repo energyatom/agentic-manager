@@ -150,9 +150,13 @@ export function useOrgEditor({ org, editing, say, sayToo, siblingsOf, focusCard,
   }, []);
   const stepOnceCurrent = (edits: EditsStore, seat: SeatDto, up: boolean) => {
     const words = `${seat.name} was not moved by that key, because the chart did not yet show the change before it. Press it again if you still want it.`;
-    const lost = () => (here.current ? sayToo(words) : edits.warn(words));
+    const lost = () => (here.current ? sayToo(words) : edits.warnToo(words));
     edits.whenChartIsCurrent({
-      act: () => (here.current ? latest.current(seat.id, up, seat.name) : lost()),
+      act: () => {
+        if (here.current) latest.current(seat.id, up, seat.name);
+        else lost();
+        return here.current;
+      },
       lost,
     });
   };

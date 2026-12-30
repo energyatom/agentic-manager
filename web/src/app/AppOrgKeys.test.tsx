@@ -39,6 +39,8 @@ function rig(start: Boss) {
   let under = start;
   const undone: Boss[] = [];
   const moves: string[] = [];
+  /** The moves, undos and redos, in the order the server had them. */
+  const log: string[] = [];
   const held = new Map<string, Array<() => void>>();
   /** What a path answers in place of its own answer. */
   const instead = new Map<string, () => Response>();
@@ -55,11 +57,16 @@ function rig(start: Boss) {
       case "/api/v1/config/outside":
         return json(200, { state: "clean", files: [], words: "", diff: null, problems: [] });
       case UNDO:
+        log.push("undo");
         under = undone.pop() ?? under;
         return json(200, { entry: { id: "u" }, label: "Scout" });
+      case "/api/v1/config/redo":
+        log.push("redo");
+        return json(409, { code: "refused", message: "Nothing to put back." });
       case CHANGE: {
         const { change } = JSON.parse(String(init?.body)) as { change: { seat: string; under: Boss } };
         moves.push(`${change.seat} under ${change.under}`);
+        log.push(`${change.seat} under ${change.under}`);
         undone.push(under);
         under = change.under;
         return json(200, { edited: {}, node: null });
@@ -84,6 +91,7 @@ function rig(start: Boss) {
   return {
     env,
     moves,
+    log,
     undone,
     instead,
     hold: (path: string) => void held.set(path, []),
@@ -99,6 +107,9 @@ function rig(start: Boss) {
 const card = (name: string) => screen.getByRole("treeitem", { name: new RegExp(`^${name},`) });
 const press = (key: string) => act(async () => void fireEvent.keyDown(card("Scout"), { key, altKey: true }));
 const undo = () => act(async () => void fireEvent.keyDown(document.body, { key: "z", metaKey: true }));
+const redo = () => act(async () => void fireEvent.keyDown(document.body, { key: "Z", metaKey: true, shiftKey: true }));
+/** What every alert on the page says. */
+const alerts = () => screen.queryAllByRole("alert").map((el) => el.textContent).join(" ");
 /** The line under the chart. */
 const hint = () => document.querySelector(".org-hint")?.textContent ?? "";
 const boss = () => card("Scout").parentElement?.closest("[role='treeitem']")?.getAttribute("aria-label") ?? "";
@@ -230,10 +241,110 @@ describe("⌥↓ and ⌥↑ before the chart shows the last change (5.49)", () =
     expect(r.moves).toEqual([]);
   });
 
+  it("after a chart that could not be read while a refused undo was out, the next key asks for the chart", async () => {
+    const r = await moved();
+    r.instead.set(ORG, () => json(500, { code: "internal", message: "no" }));
+    r.hold(ORG);
+    await undo();
+    r.instead.set(UNDO, () => json(409, { code: "refused", message: "Nothing to undo." }));
+    r.hold(UNDO);
+    await undo();
+    // The read of the chart fails while the second undo is out, which is then refused.
+    await r.release(ORG);
+    await r.release(UNDO);
+    r.instead.clear();
+    await press("ArrowDown");
+    await waitFor(() => expect(r.moves).toEqual(["scout under reader"]));
+  });
+
   it("a key on a chart that shows everything acts at once", async () => {
     const r = rig("lead");
     await open(r.env);
     await press("ArrowDown");
     expect(r.moves).toEqual(["scout under reader"]);
+  });
+});
+
+describe("⌘Z and ⇧⌘Z never overtake a move key that waits (5.49, review)", () => {
+  it("⌘Z, ⌥↓, ⌘Z: the second undo takes back that move, not an older edit", async () => {
+    const r = rig("reader");
+    r.undone.push("reader", "lead");
+    await open(r.env);
+    r.hold(ORG);
+    await undo();
+    await press("ArrowDown");
+    await undo();
+    expect(r.log).toEqual(["undo"]);
+    await r.release(ORG);
+    await waitFor(() => expect(r.log).toEqual(["undo", "scout under reader", "undo"]));
+    expect(r.undone, "the older edit is still there to undo").toEqual(["reader"]);
+    await waitFor(() => expect(boss()).toMatch(/^Lead,/));
+  });
+
+  it("⌥↓, ⌥↑, ⌘Z: the undo takes back ⌥↑", async () => {
+    const r = rig("lead");
+    await open(r.env);
+    r.hold(CHANGE);
+    await press("ArrowDown");
+    await press("ArrowUp");
+    await undo();
+    expect(r.log).toEqual(["scout under reader"]);
+    await r.release(CHANGE);
+    await waitFor(() => expect(r.log).toEqual(["scout under reader", "scout under lead", "undo"]));
+    await waitFor(() => expect(boss()).toMatch(/^Reader,/));
+  });
+
+  it("⌥↓, ⌥↑, ⌘Z, ⌥↑: a key after the undo stays after it", async () => {
+    const r = rig("lead");
+    await open(r.env);
+    r.hold(CHANGE);
+    await press("ArrowDown");
+    await press("ArrowUp");
+    await undo();
+    await press("ArrowUp");
+    await r.release(CHANGE);
+    await waitFor(() => expect(r.log).toEqual(["scout under reader", "scout under lead", "undo", "scout under lead"]));
+  });
+
+  it("⇧⌘Z waits its turn too", async () => {
+    const r = await moved();
+    r.hold(ORG);
+    await undo();
+    await press("ArrowDown");
+    await redo();
+    expect(r.log).toEqual(["undo"]);
+    await r.release(ORG);
+    await waitFor(() => expect(r.log).toEqual(["undo", "scout under reader", "redo"]));
+  });
+
+  it("when the first move is refused, the undo that waited is not sent, and says so", async () => {
+    const r = rig("lead");
+    r.undone.push("lead");
+    await open(r.env);
+    r.hold(CHANGE);
+    r.instead.set(CHANGE, () => json(409, { code: "refused", message: "That file changed." }));
+    await press("ArrowDown");
+    await press("ArrowUp");
+    await undo();
+    r.instead.delete(CHANGE);
+    await r.release(CHANGE);
+    await waitFor(() => expect(alerts()).toContain("Undo was not done"));
+    expect(hint()).toContain("That file changed.");
+    expect(hint()).toContain(NOT_MOVED);
+    expect(r.log).toEqual([]);
+  });
+
+  it("when the chart is left, neither the key that waits nor the undo after it is done, and both are said", async () => {
+    const r = await moved();
+    r.undone.unshift("reader");
+    r.hold(ORG);
+    await undo();
+    await press("ArrowDown");
+    await undo();
+    fireEvent.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: /Settings/ }));
+    await r.release(ORG);
+    await waitFor(() => expect(alerts()).toContain("Undo was not done"));
+    expect(alerts()).toContain(NOT_MOVED);
+    expect(r.log).toEqual(["undo"]);
   });
 });

@@ -9,7 +9,7 @@ route: oneshot
 risk: medium
 context:
   - '{project-root}/AGENTS.md'
-source_seal: eb53299caa8e23d90ecd6bab9490bfc73926fbae3c02a41677bc081ea15fff00
+source_seal: a9dafd171d8fc4b65d2c20910c1ae786a74d59e737cc7696e5f0ba27e3d0178d
 ---
 
 ## Intent
@@ -63,6 +63,8 @@ AssertionError: expected 'Scout has no seat beside it to move u…' not to conta
 
 The one that passed guards what must stay: a key on a chart that shows everything acts at once.
 
+The test in `web/src/sheet/edits.test.ts` ("a key that waits for the chart is lost, and told so, as soon as a confirmation is asked") was written together with the code, so it has no red run (review, L5).
+
 ### Red run 2, the focus
 
 A second, much shorter gap, looked for after the first fix and before this one. A moved card is drawn anew under its new manager, so the focused element goes; `OrgPage` gave the focus back in a passive effect, a moment later. A key in between reaches no card and is lost without a word. A browser test notes the focus right after React changes the page (at first a temporary `web/e2e/focus-probe.spec.ts`, now in `org-edit.spec.ts`):
@@ -76,6 +78,49 @@ A second, much shorter gap, looked for after the first fix and before this one. 
 ```
 
 Whether a CI run ever met this gap is not known; the four that were read fit the first cause.
+
+### Red run 3, the review of PR 373
+
+Before any change of the code for the review. `npm test -- src/app/AppOrgKeys.test.tsx`; the first is L1, the others M1 (⌘Z or ⇧⌘Z overtakes a key that waits):
+
+```
+ FAIL  src/app/AppOrgKeys.test.tsx > after a chart that could not be read while a refused undo was out, the next key asks for the chart
+AssertionError: expected [] to deeply equal [ 'scout under reader' ]
+ FAIL  src/app/AppOrgKeys.test.tsx > ⌘Z, ⌥↓, ⌘Z: the second undo takes back that move, not an older edit
+AssertionError: expected [ 'undo', 'undo' ] to deeply equal [ 'undo' ]
+ FAIL  src/app/AppOrgKeys.test.tsx > ⌥↓, ⌥↑, ⌘Z: the undo takes back ⌥↑
+AssertionError: expected [ 'scout under reader', 'undo' ] to deeply equal [ 'scout under reader' ]
+ FAIL  src/app/AppOrgKeys.test.tsx > ⌥↓, ⌥↑, ⌘Z, ⌥↑: a key after the undo stays after it
+AssertionError: expected [ 'scout under reader', 'undo' ] to deeply equal [ 'scout under reader', …(3) ]
+ FAIL  src/app/AppOrgKeys.test.tsx > ⇧⌘Z waits its turn too
+AssertionError: expected [ 'undo', 'redo' ] to deeply equal [ 'undo' ]
+ FAIL  src/app/AppOrgKeys.test.tsx > when the first move is refused, the undo that waited is not sent, and says so
+AssertionError: expected '' to contain 'Undo was not done'
+ FAIL  src/app/AppOrgKeys.test.tsx > when the chart is left, neither the key that waits nor the undo after it is done, and both are said
+AssertionError: expected 'no such route Scout was not moved by …' to contain 'Undo was not done'
+      Tests  7 failed | 9 passed (16)
+```
+
+L4, a race in the forced browser test itself: its second hold could catch the read of the undo before it. Forced by holding just before that undo, it failed:
+
+```
+  ✘  1 [local-chrome] › e2e/org-edit.spec.ts:144:1 › ⌥↓ and ⌥↑ pressed before the chart shows the last change act on the chart that shows it (6.6s)
+    - Timeout 5000ms exceeded while waiting on the predicate
+    > 175 |   await expect.poll(() => text(served, "seats/scout.md")).toBe(dragged);
+  1 failed
+```
+
+## Fixes of the review
+
+- **M1.** While something waits, an undo or redo joins the same queue, so everything is sent in the order it was pressed. With nothing waiting it goes at once, as before. When what came before it is refused, not confirmed or dropped, it is dropped too and says so: it would otherwise take back an older edit.
+- **L1.** A failed read of the chart is remembered also while a command is out, so the next key asks for the chart again.
+- **L4.** The test holds the chart only once the undo's own read is answered and drawn.
+- **L5.** See the note under the first red run.
+- **Not fixed, for Sofia to register. L2:** a late move can disturb what the person opened meanwhile. When the move finishes, `close()` (`useOrgEditor.tsx`) shuts any open popover, such as a half-typed Add seat, and the focus goes to the card (`OrgPage.tsx`), even from an open seat sheet. A move in flight did this before; the wait makes the window longer.
+- **L3:** when the team is collapsed while a key waits, the line says "has no seat beside it", which are the wrong words. Nothing is moved wrongly.
+- Known: when a confirmation opens and an undo that waited is dropped, "Undo was not done" is replaced by the notice of what was confirmed.
+
+After these fixes: `npm test` 715 of 715; the three key tests 30 times each on Chrome, 90 of 90; the six related specs 61 of 61.
 
 ## Result
 
@@ -106,6 +151,9 @@ Edit and Write only, but for: `npm ci --ignore-scripts` (`node_modules`, git-ign
 - Write of `web/src/app/AppOrgKeys.test.tsx`, before this plan existed: `PreToolUse:Write hook error: [command hook 3]: Blocked: story 5.49 has no open plan in tickets/epic-org-seats-ui/tickets; write and approve the plan, then log the red run, before any src/ edit.` Not worked around: this plan was written, and the browser test (outside `src/`) gave the first failing output.
 - A read of git's hooks path, put beside a `git add`: `PreToolUse:Bash hook error: [command hook 1]: Blocked: this command sets git config core.hooksPath, which makes git run a program or read other config, so the hook cannot tell whether it commits. Command refused.` The read was dropped, not done another way; the `git add` was then run without it.
 
+- The first seven edits of `web/src/app/AppOrgKeys.test.tsx` for the review's fixes, made while this plan was still finished: `PreToolUse:Edit hook error: [command hook 3]: Blocked: story 5.49 has no open plan in tickets/epic-org-seats-ui/tickets; write and approve the plan, then log the red run, before any src/ edit.` (each time). The plan was then reopened (`status: in-progress`), as AGENTS.md says, and the edits made again.
+
 ## Finishes
 
 - finished 2026-12-30T14:34:59Z, source eb53299caa8e
+- finished 2026-12-30T15:03:16Z, source a9dafd171d8f
