@@ -13,9 +13,10 @@
 //!   at again once it settles.
 //! - A load starts only when a file is waiting (its content neither loaded
 //!   nor failed for good, and not held). It is the app's load (`System`,
-//!   origin `trigger`), so Stop everything holds it and the Source's daily
-//!   limit counts it, through 4.7's load and its confinement unchanged:
-//!   no link is followed, nothing outside the drop folder is read.
+//!   origin `trigger`), so Stop everything holds it (also one that could not
+//!   be saved, for as long as the scheduler holds: story 12.30) and the
+//!   Source's daily limit counts it, through 4.7's load and its confinement
+//!   unchanged: no link is followed, nothing outside the drop folder is read.
 //! - Review round 1: a file over the Source's bytes a load is not waiting
 //!   (the status counts it as too large). After a load that left nothing
 //!   for a later one, no load starts until a new file waits; a file that
@@ -29,6 +30,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use am_engine::scheduler::UnsavedStop;
 use notify::Watcher;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -58,6 +60,9 @@ pub struct WatchParts {
     /// The first wait before a file that failed for a cause outside it is
     /// tried again (it doubles up to an hour); `agentic serve` gives 60 s.
     pub retry: Duration,
+    /// The scheduler's hold after a Stop everything that could not be saved
+    /// (story 12.30): while it holds, the watch starts nothing either.
+    pub unsaved_stop: UnsavedStop,
     /// Where the watch's lines go: `agentic serve` gives stdout through the
     /// redaction layer (AD-17).
     pub say: Say,
@@ -359,12 +364,14 @@ async fn look(
         }
     };
     // Stop everything holds the app's loads (the store refuses them too):
-    // nothing is started, and nothing is printed each time it looks.
-    if parts
-        .store
-        .reader()
-        .and_then(|r| r.global_stop())
-        .is_ok_and(|s| s.is_some())
+    // nothing is started, and nothing is printed each time it looks. Story
+    // 12.30: a stop that could not be saved is known only to the scheduler.
+    if parts.unsaved_stop.holds()
+        || parts
+            .store
+            .reader()
+            .and_then(|r| r.global_stop())
+            .is_ok_and(|s| s.is_some())
     {
         return settling;
     }
@@ -459,6 +466,7 @@ pub async fn serve_watch(
     root: PathBuf,
     layout: am_domain::RuntimeLayout,
     store: am_store::Store,
+    unsaved_stop: UnsavedStop,
     say: Say,
     stop: CancellationToken,
 ) {
@@ -475,6 +483,7 @@ pub async fn serve_watch(
         rescan: RESCAN,
         debounce: DEBOUNCE,
         retry: RETRY_FIRST,
+        unsaved_stop,
         say,
     });
     stop.cancelled().await;

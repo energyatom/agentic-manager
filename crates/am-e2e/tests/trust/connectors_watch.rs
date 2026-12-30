@@ -33,7 +33,13 @@ use std::time::{Duration, Instant};
 
 use am_app::drop_watch::{DropWatch, WatchParts};
 use am_app::runtime::Opened;
-use am_domain::Clock;
+use am_app::schedule_driver::ScheduleDriver;
+use am_app::web_sources::ProjectSources;
+use am_domain::{
+    Actor, BoxFuture, CleanupPolicy, Clock, LoadLimits, RunDriver, RunDriverError, RunStartRequest,
+    RunStarted, SourceSpec,
+};
+use am_engine::scheduler::{LoopParts, ScheduleLoop, StopWatch, UnsavedStop};
 use am_server::{AppState, FixtureRoute, bind, router_with_fixture, serve_router};
 use am_testkit::FakeClock;
 use drop_rig::{Env, isolated, sha256};
@@ -62,6 +68,19 @@ fn watch_retrying(
     extract: Result<am_app::extract::IsolatedCommand, String>,
     retry: Duration,
 ) -> DropWatch {
+    let unsaved_stop = UnsavedStop::default();
+    watch_holding(env, opened, rescan, extract, retry, unsaved_stop)
+}
+
+/// [`watch_retrying`], held by `unsaved_stop` (story 12.30).
+fn watch_holding(
+    env: &Env,
+    opened: &Opened,
+    rescan: Duration,
+    extract: Result<am_app::extract::IsolatedCommand, String>,
+    retry: Duration,
+    unsaved_stop: UnsavedStop,
+) -> DropWatch {
     am_app::drop_watch::spawn(WatchParts {
         places: env.places.clone(),
         root: env.root.clone(),
@@ -71,6 +90,7 @@ fn watch_retrying(
         rescan,
         debounce: Duration::from_millis(200),
         retry,
+        unsaved_stop,
         say: Arc::new(|_: &str| {}),
     })
 }
@@ -347,4 +367,242 @@ async fn what_no_load_takes_does_not_start_a_load_at_every_rescan() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     w.stop().await;
     assert_eq!(loads_and_failures(&env, "kept"), (1, 1));
+}
+
+// ------------------------------------------------------------ 12.30
+
+/// How often the watch looks in the tests below, and a time of many looks.
+const LOOK: Duration = Duration::from_millis(100);
+const LOOKS: Duration = Duration::from_millis(1_500);
+
+const LOCK_STARTED: &str = "2026-12-14T11:00:00.000Z";
+
+fn owner() -> Actor {
+    Actor::Human {
+        person: "owner".into(),
+        hat: "Owner".into(),
+    }
+}
+
+/// The driver of a project with no workflow to start.
+struct NoRuns;
+
+impl RunDriver for NoRuns {
+    fn start(&self, request: RunStartRequest) -> BoxFuture<Result<RunStarted, RunDriverError>> {
+        panic!("a run was started: {request:?}")
+    }
+    fn start_queued(&self, workflow: String) -> BoxFuture<Result<Option<String>, RunDriverError>> {
+        panic!("a run of {workflow} was queued")
+    }
+    fn driving(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn cancel_all(&self) {}
+}
+
+/// The scheduler loop of a server on `opened`, which takes `agentic stop`.
+fn scheduler(env: &Env, opened: &Opened) -> ScheduleLoop {
+    let store = Arc::new(opened.store.handle());
+    let sources = ProjectSources::new(
+        env.places.clone(),
+        env.root.clone(),
+        store.clone(),
+        drop_rig::no_network(),
+    );
+    ScheduleLoop::new(LoopParts {
+        clock: FakeClock::at(T0),
+        store,
+        driver: Arc::new(ScheduleDriver::new(Arc::new(NoRuns), sources)),
+        config: am_app::schedules::config_source(env.root.clone()),
+        stop: Some(StopWatch {
+            layout: opened.layout.clone(),
+            pid: std::process::id(),
+            started_at: LOCK_STARTED.into(),
+            owner: owner(),
+        }),
+        project: env.root.clone(),
+    })
+}
+
+/// The drop folders' watch of the server whose loop is `ticks`.
+fn watch_beside(env: &Env, opened: &Opened, ticks: &ScheduleLoop) -> DropWatch {
+    watch_holding(
+        env,
+        opened,
+        LOOK,
+        Ok(isolated(&env.helper)),
+        LOOK,
+        ticks.unsaved_stop(),
+    )
+}
+
+/// `agentic stop`, taken by the loop.
+async fn stop_everything(opened: &Opened, ticks: &mut ScheduleLoop) {
+    let request = am_store::StopRequest {
+        pid: std::process::id(),
+        started_at: LOCK_STARTED.into(),
+        runs: vec![],
+        nonce: "nonce-test-1".into(),
+    };
+    am_store::write_stop_request(&opened.layout, &request).unwrap();
+    ticks.tick().await.unwrap();
+    assert!(ticks.held(), "the stop was not taken");
+}
+
+/// From here on the flag of a Stop everything cannot be written.
+fn break_the_flag(env: &Env) {
+    sql(
+        env,
+        "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+    );
+}
+
+fn sql(env: &Env, text: &str) {
+    let db = rusqlite::Connection::open(env.layout.state_db()).unwrap();
+    db.execute_batch(text).unwrap();
+}
+
+fn is_saved(env: &Env) -> bool {
+    env.reader().global_stop().unwrap().is_some()
+}
+
+fn load_count(env: &Env) -> usize {
+    env.reader().load_runs("kept").unwrap().len()
+}
+
+/// Story 12.30 (DR-579, AD-20): a Stop everything that could not be saved
+/// holds the watch as it holds the scheduler, for the files that wait and
+/// for one dropped later. A person's own load runs.
+#[tokio::test]
+async fn a_stop_that_could_not_be_saved_holds_the_watch_too() {
+    let env = Env::confirmed();
+    env.put("kept", "a.txt", b"waits\n");
+    env.put("kept", "b.txt", b"waits too\n");
+    let opened = env.open();
+    let mut ticks = scheduler(&env, &opened);
+    break_the_flag(&env);
+    stop_everything(&opened, &mut ticks).await;
+    assert!(!is_saved(&env));
+
+    let w = watch_beside(&env, &opened, &ticks);
+    tokio::time::sleep(LOOKS).await;
+    assert_eq!(load_count(&env), 0, "the waiting files were loaded");
+    env.put("kept", "c.txt", b"dropped after the stop\n");
+    tokio::time::sleep(LOOKS).await;
+    assert_eq!(load_count(&env), 0, "the new file was loaded");
+    ticks.tick().await.unwrap();
+    assert!(ticks.held());
+
+    let spec = SourceSpec {
+        id: "kept".into(),
+        connector: "local-repository".into(),
+        owner_seat: "keeper".into(),
+        cleanup: CleanupPolicy::Keep,
+        table_output: false,
+        limits: LoadLimits::default(),
+    };
+    let deps = am_engine::sources::LoadDeps {
+        connector: Arc::new(am_connectors::LocalRepository::new(&opened.layout, "kept")),
+        extract: am_app::extract::file_extract(&isolated(&env.helper), &env.drop_dir("kept")),
+    };
+    let mark = am_engine::sources::StopMark::now(&opened.store).unwrap();
+    let by_a_person = am_engine::sources::run_load(&opened.store, owner(), &spec, &deps, mark)
+        .await
+        .unwrap();
+    assert_eq!(by_a_person.loaded, 3, "{by_a_person:?}");
+    // It lets nothing else go.
+    env.put("kept", "d.txt", b"dropped after the person's load\n");
+    tokio::time::sleep(LOOKS).await;
+    assert_eq!(load_count(&env), 1);
+    w.stop().await;
+}
+
+/// The same stop while the watch's own load runs: it ends the load, and the
+/// files the load did not reach start no other.
+#[tokio::test]
+async fn a_load_ended_by_a_stop_that_could_not_be_saved_is_not_started_again() {
+    const FILES: usize = 80;
+    let env = Env::confirmed();
+    for n in 0..FILES {
+        env.put("kept", &format!("{n}.png"), &drop_rig::png(&n.to_string()));
+    }
+    let opened = env.open();
+    let mut ticks = scheduler(&env, &opened);
+    break_the_flag(&env);
+    let w = watch_beside(&env, &opened, &ticks);
+    until("the load to get going", || !env.records("kept").is_empty()).await;
+    stop_everything(&opened, &mut ticks).await;
+    assert!(!is_saved(&env));
+    until("the load to end", || {
+        env.reader().running_loads().unwrap() == 0
+    })
+    .await;
+    let reached = env.records("kept").len();
+    assert!(reached < FILES, "the load was over before the stop");
+    // Each look reads every file.
+    tokio::time::sleep(LOOKS * 3).await;
+    assert_eq!(load_count(&env), 1, "the rest started a load at once");
+    assert_eq!(env.records("kept").len(), reached);
+    w.stop().await;
+}
+
+/// The scheduler and the watch let go together: a later stop that is saved,
+/// and its release, let neither go; a restart lets both go.
+#[tokio::test]
+async fn the_scheduler_and_the_watch_let_go_together() {
+    let env = Env::confirmed();
+    let opened = env.open();
+    let mut ticks = scheduler(&env, &opened);
+    let w = watch_beside(&env, &opened, &ticks);
+    break_the_flag(&env);
+    stop_everything(&opened, &mut ticks).await;
+    env.put("kept", "a.txt", b"waits\n");
+
+    sql(&env, "DROP TRIGGER no_stop");
+    stop_everything(&opened, &mut ticks).await;
+    assert!(is_saved(&env));
+    let now = am_store::now();
+    am_engine::scheduler::release_stop(&opened.store, owner(), now).unwrap();
+    ticks.tick().await.unwrap();
+    assert!(!is_saved(&env));
+    assert!(ticks.held(), "the scheduler let go alone");
+    tokio::time::sleep(LOOKS).await;
+    assert_eq!(load_count(&env), 0, "the watch let go alone");
+    w.stop().await;
+
+    let mut ticks = scheduler(&env, &opened);
+    let w = watch_beside(&env, &opened, &ticks);
+    ticks.tick().await.unwrap();
+    assert!(!ticks.held());
+    until("the load after a restart", || {
+        env.records("kept").len() == 1
+    })
+    .await;
+    w.stop().await;
+}
+
+/// A stop that was saved holds both until its release, as before.
+#[tokio::test]
+async fn a_saved_stop_holds_the_watch_until_its_release() {
+    let env = Env::confirmed();
+    let opened = env.open();
+    let mut ticks = scheduler(&env, &opened);
+    let w = watch_beside(&env, &opened, &ticks);
+    stop_everything(&opened, &mut ticks).await;
+    assert!(is_saved(&env));
+    assert!(!ticks.unsaved_stop().holds());
+    env.put("kept", "a.txt", b"waits\n");
+    tokio::time::sleep(LOOKS).await;
+    assert_eq!(load_count(&env), 0);
+
+    let now = am_store::now();
+    am_engine::scheduler::release_stop(&opened.store, owner(), now).unwrap();
+    ticks.tick().await.unwrap();
+    assert!(!ticks.held());
+    until("the load after the release", || {
+        env.records("kept").len() == 1
+    })
+    .await;
+    w.stop().await;
 }

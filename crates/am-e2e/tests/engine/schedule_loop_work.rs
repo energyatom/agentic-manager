@@ -617,6 +617,67 @@ async fn a_stop_that_cannot_be_written_ends_a_sources_start() {
     assert_eq!(entry(&s.db, SLOW, 0).last_fired, None, "it started");
 }
 
+/// Story 12.30 (DR-579): what else the loop starts by itself sees a stop
+/// that could not be written: a due fire is skipped, and a queued run and a
+/// pending hand-off stay where they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_that_cannot_be_written_holds_all_the_loop_starts() {
+    let s = shared();
+    let layout = runtime(s.dir.path());
+    let plan = sending_to_workflow(
+        step(SENDER, texts(&["sent"])),
+        Some(step("after", hangs())),
+        HandOffPayload::Output,
+    );
+    kill_on(&s.db, &plan, |r| !r.pending_hand_offs().unwrap().is_empty()).await;
+    let clock = FakeClock::at(MONDAY);
+    let config = Config::valid(vec![spec(WF, 0, TUESDAY_8)]);
+    let driver = FakeDriver::new(&s.db).with(one_step(texts(&["done"])));
+    let watch = StopWatch {
+        layout: layout.clone(),
+        pid: std::process::id(),
+        started_at: STARTED.into(),
+        owner: owner(),
+    };
+    let mut l = watched_loop(&s.store, &clock, driver.clone(), &config, watch);
+    rusqlite::Connection::open(&s.db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+             BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+        )
+        .unwrap();
+    let request = StopRequest {
+        pid: std::process::id(),
+        started_at: STARTED.into(),
+        runs: vec![],
+        nonce: "nonce-test-4".into(),
+    };
+    am_store::write_stop_request(&layout, &request).unwrap();
+    tick(&mut l).await;
+    assert!(l.unsaved_stop().holds());
+    resume_trigger(&s.store, &entry(&s.db, WF, 0).id, MONDAY);
+    // Of a workflow with no other run, so that only the hold keeps it queued.
+    let queued = am_store::new_id();
+    let queue = WriteCommand::QueueRun {
+        run_id: queued.clone(),
+        workflow: "idle".into(),
+        origin: "manual".into(),
+    };
+    s.store.writer().exec(owner(), queue).unwrap();
+
+    clock.set("2026-12-15T08:00:00Z");
+    tick(&mut l).await;
+    clock.set("2026-12-15T08:00:01Z");
+    tick(&mut l).await;
+    driver.settle();
+    assert_eq!(driver.calls(), ["cancel_all"]);
+    assert_eq!(skips(&s.db).len(), 1, "the due fire is skipped");
+    let r = Reader::open(&s.db).unwrap();
+    assert_eq!(r.run(&queued).unwrap().unwrap().status, "queued");
+    assert_eq!(r.pending_hand_offs().unwrap().len(), 1);
+}
+
 /// Paused and resumed meanwhile: the paused time is not caught up.
 #[tokio::test]
 async fn a_schedule_resumed_while_an_earlier_start_gets_ready_does_not_fire() {
