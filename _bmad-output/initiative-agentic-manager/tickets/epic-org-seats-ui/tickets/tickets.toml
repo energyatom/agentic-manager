@@ -430,8 +430,8 @@ notes = [
 id = 46
 type = "story"
 title = "The supply-chain check runs in a Linux job of its own"
-description = "(Owner, 2026-12-30, relayed by the manager; register DR-572.) The job 'macOS arm64 (just check)' has a limit of 60 minutes. On PR 368 its tests passed, and then the download in `just supply-chain` ran over the limit. **This story** moves that one step out of the macOS job into a Linux job of its own, named exactly **`Supply chain (just supply-chain)`**, with a cache of the advisory database that is renewed daily. First the builder confirms that `just check` does not already run `just supply-chain` (by the `justfile` it does not). The recipe already checks both targets, macOS and Linux, and `fuzz/`, so the same command covers the same graphs from Linux; the plan shows this with both outputs side by side. The job runs on every pull request and on main, documents-only ones too. A failed download is retried, then fails the job; it never passes without an advisory check, and never uses a copy older than a day without saying so. **Limits.** This change of `.github/workflows/ci.yml` is the owner's approved change; nothing else in the workflow changes, no time limit is raised, and the `justfile`'s recipes stay as they are. No new third-party action beyond those already pinned in the workflow; if one is needed, the story stops and asks."
-verify = "Written first, failing: a test beside `xtask/tests/ci_docs_only.rs` that reads `ci.yml` and asks that exactly one job runs `just supply-chain`, that it is the Linux job of that exact name, that no condition skips it, and that the macOS job no longer runs it. Every other test that reads `ci.yml` passes unchanged. On the pull request the new job is green, its log shows the licence, bans, sources and advisory checks for both targets and for `fuzz/` and xtask's cargo-deny tests, and the macOS job is green without the step. On trial, a forbidden licence makes the new job red; the trial is not merged. The pull request shows both jobs' times, and a second run that uses the cached database. DR-572 closes with the numbers."
+description = "(Owner, 2026-12-30, relayed by the manager; register DR-572.) The job 'macOS arm64 (just check)' has a limit of 60 minutes. On PR 368 its tests passed, and then the download in `just supply-chain` ran over the limit. **This story** moves that one step out of the macOS job into a Linux job of its own, named exactly **`Supply chain (just supply-chain)`**, with a cache of the advisory database that is renewed daily. First the builder confirms that `just check` does not already run `just supply-chain` (by the `justfile` it does not). The recipe already checks both targets, macOS and Linux, and `fuzz/`, so the same command covers the same graphs from Linux; the plan shows this with both outputs side by side. The job runs on main and on every pull request except a documents-only one, which skips it by the same rule as the macOS job (owner, 2026-12-30). A failed download is retried, then fails the job; it never passes without an advisory check, and never uses a copy older than a day without saying so. **Limits.** This change of `.github/workflows/ci.yml` is the owner's approved change; nothing else in the workflow changes, no time limit is raised, and the `justfile`'s recipes stay as they are. One new third-party action is accepted: `actions/cache`, pinned by its commit SHA (owner, 2026-12-30). If any other is needed, the story stops and asks."
+verify = "Written first, failing: a test beside `xtask/tests/ci_docs_only.rs` that reads `ci.yml` and asks that exactly one job runs `just supply-chain`, that it is the Linux job of that exact name, that only the macOS job's documents-only rule can skip it, and that the macOS job no longer runs it. Every other test that reads `ci.yml` passes unchanged. On the pull request the new job is green, its log shows the licence, bans, sources and advisory checks for both targets and for `fuzz/` and xtask's cargo-deny tests, and the macOS job is green without the step. On trial, a forbidden licence makes the new job red; the trial is not merged. The pull request shows both jobs' times, and a second run that uses the cached database. DR-572 closes with the numbers."
 covers = []
 after = [39]
 hitl = false
@@ -439,6 +439,36 @@ risk = "medium"
 notes = [
   "The owner adds the new job to the required checks. The pull request says so first, with the job's exact name. Until that is done, a red supply-chain job does not block a merge by itself, so the manager reads its result before every merge.",
   "It changes a check and the CI workflow, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
+]
+
+# 2026-12-30 (owner): 49 and 50 come next, ahead of the epic's other stories.
+[[entry]]
+id = 49
+type = "story"
+title = "The org chart's drag and ⌥↓ test stops failing by chance"
+description = "(Owner, 2026-12-30, relayed by the manager; register DR-571.) The browser test 'a drag and ⌥↓ write the same change, and ⌘Z undoes each' (`web/e2e/org-edit.spec.ts`) fails by chance on different browsers and turns main and unrelated pull requests red. **This story** finds the cause and fixes it where it is, in the test or in the app. **What the logs show (Sofia, 2026-12-30).** In the four failed runs that were read, the drag itself worked. Three runs stop at the first ⌥↓ after ⌘Z: run 52709396643 (Edge), run 52723367017 (WebKit and Edge) and run 52729335845 (WebKit). Run 52727210592 (WebKit) stops one step later, at ⌥↑. Each time the seat file did not change within 5 s. **A likely cause, not proven.** The notice 'Undid …' and the signal to read the chart again are set together (`undo` in `web/src/sheet/edits.ts`), so the notice shows before the new chart has arrived. A key pressed in that gap is judged by the old chart (`onKey` in `web/src/org/useOrgEditor.tsx`): Scout still hangs alone under Reader, so ⌥↓ finds no seat beside it and writes nothing. A person who presses quickly would then lose the key too, and the fault would be in the app. **Limits.** No quarantine, no skip, no retry and no added wait of a fixed time. If the app is at fault, the app is fixed and the test is not made to wait around the fault. The confirmation of a move is not touched."
+verify = "Written first, failing: a test that forces the cause, for example by holding back the chart's next read after ⌘Z and pressing ⌥↓ meanwhile; its failure is the one of the CI runs, and it is pasted in the plan. If no forced run gives that failure, the plan says what was tried, and the story stops and reports instead of guessing. After the fix the forced case passes, a key is never lost without a word, and no key moves a seat by an old chart. The test passes 30 times in a row on each of the four browsers, or the plan says which browser could not be run here and CI's runs stand for it. The diff holds no skip, no retry and no fixed wait. DR-571 closes with the cause."
+covers = ["R3"]
+after = []
+hitl = false
+risk = "medium"
+notes = [
+  "Builder: Opus, because the cause may lie in the app's own order of events.",
+  "DR-542 (Firefox) and DR-552 (WebKit) are about another test, a tool dragged onto a seat in `web/e2e/seat-access.spec.ts`. They close with this story only if the plan shows the same cause.",
+]
+
+[[entry]]
+id = 50
+type = "story"
+title = "The macOS job no longer installs cargo-deny and cargo-audit"
+description = "(Owner, 2026-12-30, relayed by the manager; a tightening.) Story 46 moves `just supply-chain` out of the macOS job, and nothing else there uses cargo-deny or cargo-audit: `just check` leaves out the two xtask tests that need cargo-deny. **This story** takes `cargo-deny` and `cargo-audit` out of the macOS job's `tool:` line in `.github/workflows/ci.yml`, so that the line reads `just,cargo-nextest@0.9.152`. First the builder checks again that no other step of the job uses them. **Limits.** Nothing else in the workflow changes, and the supply-chain job keeps both tools at their pinned versions. **Blocked** until PR 371 is on main."
+verify = "Written first, failing: an assertion in `xtask/tests/ci_supply_chain_job.rs` that the macOS job's tool line names neither cargo-deny nor cargo-audit and still names just and cargo-nextest. The tests that read `ci.yml` pass, and none is loosened. On the pull request the macOS job and `Supply chain (just supply-chain)` are both green."
+covers = []
+after = [46]
+hitl = false
+risk = "low"
+notes = [
+  "It changes the CI workflow, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
 ]
 
 [[entry]]
@@ -596,7 +626,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, the web lint and unit tests and Playwright on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48]
+after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50]
 hitl = false
 risk = "low"
 
