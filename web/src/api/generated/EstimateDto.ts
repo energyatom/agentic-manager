@@ -8,4 +8,9 @@ export type EstimateDto = { lowMicro: number, highMicro: number, currency: strin
 /**
  * How many past runs it is drawn from; 0: from the plan alone.
  */
-basedOnRuns: number, };
+basedOnRuns: number, 
+/**
+ * Story 12.25: the run may also use a paid tool, whose cost it leaves
+ * out.
+ */
+modelCallsOnly: boolean, };

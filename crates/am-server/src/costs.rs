@@ -5,16 +5,17 @@
 //!   sums the writer checks reservations with; story 5.6: the company's
 //!   week with or without a cap, and the Budget ask that stops it.
 //! - `GET /api/v1/costs` (story 5.6): settled spend by seat, team, week and
-//!   run, from the sums `agentic status` prints (`am_store::SpendSum`).
+//!   run, from the sums `agentic status` prints (`am_store::SpendSum`);
+//!   story 12.25: paid services' calls in them, and by Source.
 //!
 //! Without a budget source, or with a config that does not load, refused
 //! in words.
 
 use am_api::{
     AmountDto, BudgetAlertDto, BudgetLineDto, BudgetsDto, CompanyAskDto, CompanyWeekDto, CostsDto,
-    PeriodCostsDto, RunCostDto, SpendDto, SpendLineDto,
+    PeriodCostsDto, RunCostDto, SourceSpendDto, SpendDto, SpendLineDto,
 };
-use am_store::{Budgets, CapScope, SpendRow, SpendSum, StoreError, spend_by};
+use am_store::{Budgets, CapScope, SpendRow, SpendSum, StoreError, spend_by, spend_by_source};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -110,28 +111,33 @@ pub(crate) async fn budgets(State(state): State<AppState>) -> Response {
     }
 }
 
-/// A sum as the API gives it; one that does not fit is refused, never cut.
-fn spend(sum: &SpendSum) -> Result<SpendDto, StoreError> {
-    let fit = |n: i128| {
-        i64::try_from(n).map_err(|_| StoreError::Invalid("a sum of spend does not fit".into()))
-    };
-    Ok(SpendDto {
-        company: sum
-            .company
-            .iter()
-            .map(|(currency, micro)| {
-                Ok(AmountDto {
-                    currency: currency.clone(),
-                    micro: fit(*micro)?,
-                })
+/// One that does not fit is refused, never cut.
+fn fit(n: i128) -> Result<i64, StoreError> {
+    i64::try_from(n).map_err(|_| StoreError::Invalid("a sum of spend does not fit".into()))
+}
+
+fn amounts(sums: &std::collections::BTreeMap<String, i128>) -> Result<Vec<AmountDto>, StoreError> {
+    sums.iter()
+        .map(|(currency, micro)| {
+            Ok(AmountDto {
+                currency: currency.clone(),
+                micro: fit(*micro)?,
             })
-            .collect::<Result<_, StoreError>>()?,
+        })
+        .collect()
+}
+
+/// A sum as the API gives it.
+fn spend(sum: &SpendSum) -> Result<SpendDto, StoreError> {
+    Ok(SpendDto {
+        company: amounts(&sum.company)?,
         unknown: sum.unknown,
         usd_micro: fit(sum.usd)?,
         input_tokens: fit(sum.input)?,
         output_tokens: fit(sum.output)?,
         millis: sum.millis.map(fit).transpose()?,
         calls: u32::try_from(sum.calls).unwrap_or(u32::MAX),
+        service_calls: u32::try_from(sum.service_calls).unwrap_or(u32::MAX),
         local: sum.local(),
     })
 }
@@ -152,6 +158,20 @@ fn period(rows: &[&SpendRow]) -> Result<PeriodCostsDto, StoreError> {
         total: spend(&SpendSum::settled(rows.iter().copied()))?,
         seats: lines(spend_by(rows.iter().copied(), |r| r.seat.clone()))?,
         teams: lines(spend_by(rows.iter().copied(), |r| r.team.clone()))?,
+        sources: spend_by_source(rows.iter().copied())
+            .into_iter()
+            .map(|s| {
+                Ok(SourceSpendDto {
+                    units: fit(s.units)?,
+                    spend: spend(&s.spend)?,
+                    excess: amounts(&s.excess_company)?,
+                    excess_micro_usd: fit(s.excess_usd)?,
+                    source: s.source,
+                    service: s.service,
+                    unit: s.unit,
+                })
+            })
+            .collect::<Result<_, StoreError>>()?,
     })
 }
 

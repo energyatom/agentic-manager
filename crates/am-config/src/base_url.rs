@@ -22,6 +22,14 @@ pub const COMPATIBLE_BASE_URL_FORMS: &str = "`https://<host>[/path]` (a DNS name
 /// How a server on this Mac is named.
 const ON_THIS_MAC: &str = "a server on this Mac is named only as `http://127.0.0.1:<port>`";
 
+/// Whether the service at `base_url`, as the Accounts file takes one that is
+/// no model's (https, or plain http to this Mac alone), runs on this Mac.
+pub fn service_is_on_this_mac(base_url: &str) -> bool {
+    url::Url::parse(base_url).is_ok_and(|u| {
+        u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
+    })
+}
+
 /// What an accepted compatible `base_url` pins (AD-48): scheme, host, port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompatibleBaseUrl {

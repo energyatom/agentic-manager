@@ -105,6 +105,9 @@ pub struct EstimateDto {
     pub currency: String,
     /// How many past runs it is drawn from; 0: from the plan alone.
     pub based_on_runs: u32,
+    /// Story 12.25: the run may also use a paid tool, whose cost it leaves
+    /// out.
+    pub model_calls_only: bool,
 }
 
 /// Story 7: the cap the top of an estimate passes. It only warns.
@@ -335,6 +338,26 @@ pub struct PeriodCostsDto {
     pub total: SpendDto,
     pub seats: Vec<SpendLineDto>,
     pub teams: Vec<SpendLineDto>,
+    pub sources: Vec<SourceSpendDto>,
+}
+
+/// Story 12.25: what one Source used of one paid service.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SourceSpendDto {
+    pub source: String,
+    /// The Account's id.
+    pub service: String,
+    pub unit: String,
+    #[ts(type = "number")]
+    pub units: i64,
+    /// What it cost, the excess included.
+    pub spend: SpendDto,
+    /// The part of it above what was reserved, per currency.
+    pub excess: Vec<AmountDto>,
+    #[ts(type = "number")]
+    pub excess_micro_usd: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -374,6 +397,8 @@ pub struct SpendDto {
     #[ts(type = "number | null")]
     pub millis: Option<i64>,
     pub calls: u32,
+    /// Those of `calls` that were a paid service's, which have no tokens.
+    pub service_calls: u32,
     pub local: bool,
 }
 

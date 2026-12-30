@@ -23,6 +23,7 @@ fn breach(scope: &str, key: &str, period: &str) -> BudgetBreachRow {
         currency: "EUR".into(),
         created_at: "2026-11-25T10:00:00.000Z".into(),
         unit: CapUnit::Money,
+        load_source: None,
     }
 }
 

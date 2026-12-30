@@ -10,15 +10,21 @@
 //! Story 12.2: a load that ends at one of the Source's budgets says which
 //! one, and is no failure; the next load asks first for the pages that were
 //! never asked for, then for those asked for longest ago (DR-530).
+//!
+//! Story 12.25: a page a paid service reads is reserved before it is asked
+//! for ([`PaidService`]), and a load whose next page would pass a cap ends
+//! `failed` with a Budget ask.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use am_domain::{Actor, FetchRefused, LoadLimits, PageConnector, PageRows, SourceSpec};
+use am_domain::{Actor, FetchRefused, LoadLimits, PageConnector, PageRead, SourceSpec};
 use am_store::{LoadCommand, LoadFailure, LoadPageRow, NewLoadPage, Store, WriteCommand};
 use serde_json::json;
 
+use crate::service_spend::{Load, Reserved};
+pub use crate::service_spend::{PaidService, no_paid_test};
 use crate::sources::{Begun, StopMark, begin, system};
 
 /// Where a Source's rows go.
@@ -43,6 +49,8 @@ pub struct PageOutcome {
     pub left: u32,
     /// The budget that left them, in words; `None` when none were left.
     pub stopped: Option<String>,
+    /// The Budget ask it ended at, when that was a cap on spend.
+    pub ask: Option<String>,
 }
 
 /// What a report's pages add up to.
@@ -138,16 +146,20 @@ impl Pages {
         self
     }
 
-    /// The next page; `None` at the end or at a limit.
-    async fn next(&mut self) -> Option<(String, Result<PageRows, FetchRefused>)> {
+    /// The next page to read; `None` at the end or at a limit.
+    fn next(&mut self) -> Option<String> {
         if self.items == 0 || self.bytes == 0 {
             return None;
         }
         let url = self.urls.next()?;
         self.items -= 1;
-        let page = self.connector.read(url.clone(), self.bytes).await;
+        Some(url)
+    }
+
+    async fn read(&mut self, url: &str) -> PageRead {
+        let page = self.connector.read(url.to_string(), self.bytes).await;
         self.bytes = self.bytes.saturating_sub(page.bytes);
-        Some((url, page.rows))
+        page
     }
 
     fn left(&self) -> u32 {
@@ -199,7 +211,8 @@ pub struct Tested {
 
 /// Reads the Source's first page as a load does, and stores nothing (AD-39:
 /// a test is one item). `None`: the Source names no page. `Err`: Stop
-/// everything was pressed since `mark` (`store` says so).
+/// everything was pressed since `mark` (`store` says so), or the Source
+/// reads through a paid service, whose test must first show its cost.
 pub async fn test_page(
     store: &Store,
     spec: &SourceSpec,
@@ -208,15 +221,18 @@ pub async fn test_page(
 ) -> Result<Option<Tested>, String> {
     let mut pages = Pages::of(connector, &spec.limits);
     let named = pages.urls.len();
-    let next = tokio::select! {
-        biased;
-        why = stopped(store, mark) => return Err(why),
-        next = pages.next() => next,
-    };
-    let Some((url, read)) = next else {
+    let Some(url) = pages.next() else {
         return Ok(None);
     };
-    let page = match read {
+    if connector.most_units(&url).is_some() {
+        return Err(no_paid_test(&spec.id));
+    }
+    let read = tokio::select! {
+        biased;
+        why = stopped(store, mark) => return Err(why),
+        read = pages.read(&url) => read,
+    };
+    let page = match read.rows {
         Ok(page) => TestedPage {
             url,
             outcome: "read".into(),
@@ -291,12 +307,15 @@ impl Drop for EndBroken<'_> {
 }
 
 /// Reads and stores the pages of a load that has started, and ends it.
+/// `paid`: what its paid pages are reserved with; without it, one ends the
+/// load before it is asked for.
 pub async fn finish_load(
     store: &Store,
     begun: Begun,
     spec: &SourceSpec,
     connector: Arc<dyn PageConnector>,
     target: &TableTarget,
+    paid: Option<&PaidService>,
 ) -> Result<PageOutcome, String> {
     let Begun {
         run_id,
@@ -316,7 +335,7 @@ pub async fn finish_load(
     let outcome = tokio::select! {
         biased;
         why = stopped(store, mark) => Err(why),
-        outcome = load_pages(store, run_id, step_run_id, spec, connector, target) => outcome,
+        outcome = load_pages(store, (run_id, step_run_id, mark), spec, connector, target, paid) => outcome,
     };
     end.broken = outcome.as_ref().err().cloned();
     outcome
@@ -338,12 +357,18 @@ async fn stopped(store: &Store, mark: StopMark) -> String {
 
 async fn load_pages(
     store: &Store,
-    run_id: String,
-    step_run_id: String,
+    (run_id, step_run_id, mark): (String, String, StopMark),
     spec: &SourceSpec,
     connector: Arc<dyn PageConnector>,
     target: &TableTarget,
+    paid: Option<&PaidService>,
 ) -> Result<PageOutcome, String> {
+    let load = Load {
+        store,
+        run_id: &run_id,
+        step_run_id: &step_run_id,
+        source: &spec.id,
+    };
     let w = store.writer();
     let exec = |by: Actor, cmd: LoadCommand| w.exec(by, WriteCommand::Load(cmd));
     let report = || {
@@ -359,8 +384,48 @@ async fn load_pages(
         .and_then(|r| r.pages_last_asked(&spec.id))
         .map_err(|e| format!("the earlier loads' reports cannot be read: {e}"))?;
     let mut pages = Pages::of(&connector, &spec.limits).in_turn(&asked);
-    while let Some((url, read)) = pages.next().await {
-        let (skipped, why) = match read {
+    while let Some(url) = pages.next() {
+        // Whatever ends the load below closes the reservation with it.
+        let call = match connector.most_units(&url) {
+            None if paid.is_some_and(|p| !p.price.local) => {
+                return Err("the most a page of a paid service can cost is not known".into());
+            }
+            None => None,
+            Some(most) => {
+                let paid = paid.ok_or("a page costs money, and the load has no price for it")?;
+                match load.reserve(paid, most)? {
+                    Reserved::Call(id) => Some(id),
+                    Reserved::OverCap(breach) => {
+                        let report = report()?;
+                        let left = pages.left().saturating_add(1);
+                        let stopped = format!("Stopped at the {}", breach.cap_words());
+                        let counts = PageCounts::of(&report);
+                        let failed = (counts.failed as usize, unreported.len());
+                        let output = counts.json(Some(left), Some(&stopped)).to_string();
+                        let ask = load.end(breach, failed, output)?;
+                        return Ok(PageOutcome {
+                            run_id: run_id.clone(),
+                            status: "failed".into(),
+                            pages: report,
+                            left,
+                            stopped: Some(stopped),
+                            ask: Some(ask),
+                        });
+                    }
+                }
+            }
+        };
+        if let Some(id) = &call {
+            if let Some(why) = mark.stopped(store) {
+                return Err(why);
+            }
+            load.sent(id)?;
+        }
+        let read = pages.read(&url).await;
+        if let Some(id) = &call {
+            load.settle(id, read.used.as_deref())?;
+        }
+        let (skipped, why) = match read.rows {
             Ok(page) => {
                 let stored = exec(
                     Actor::Import {
@@ -436,7 +501,7 @@ async fn load_pages(
         system(),
         LoadCommand::Finish {
             run_id: run_id.clone(),
-            step_run_id,
+            step_run_id: step_run_id.clone(),
             output: PageCounts::of(&report)
                 .json(Some(left), stopped.as_deref())
                 .to_string(),
@@ -445,10 +510,11 @@ async fn load_pages(
     )
     .map_err(|e| format!("the load could not be finished: {e}"))?;
     Ok(PageOutcome {
-        run_id,
+        run_id: run_id.clone(),
         status: status.into(),
         pages: report,
         left,
         stopped,
+        ask: None,
     })
 }

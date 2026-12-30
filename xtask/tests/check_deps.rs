@@ -4366,6 +4366,42 @@ fn a_loaded_pages_write_is_named_only_by_the_store_and_the_load_run() {
     }
 }
 
+/// Story 12.25 (AD-9, AD-39): what a paid service's call reserves, sends
+/// and settles is decided by the engine alone. The commands and the
+/// reservation they carry are named in shipped code only in am-store and
+/// am-engine.
+#[test]
+fn a_paid_calls_commands_are_named_only_by_the_store_and_the_engine() {
+    let call = "fn pay(new: Box<am_store::NewServiceCall>) -> am_store::WriteCommand {\n    am_store::WriteCommand::Service(am_store::ServiceCommand::Reserve(new))\n}\n";
+    let at = |file: &str| {
+        let tmp = import_tree(&[(file, call)]);
+        let out = deps_at(tmp.path());
+        (out.status.success(), stderr(&out))
+    };
+    for allowed in [
+        "crates/am-store/src/service_spend.rs",
+        "crates/am-engine/src/service_spend.rs",
+        "crates/am-app/tests/a_test.rs",
+    ] {
+        let (passes, err) = at(allowed);
+        assert!(passes, "{allowed}: {err}");
+    }
+    for refused in [
+        "crates/am-app/src/web_sources.rs",
+        "crates/am-server/src/routes.rs",
+        "crates/am-connectors/src/http_reader.rs",
+    ] {
+        let (passes, err) = at(refused);
+        assert!(!passes, "{refused} must fail");
+        for finding in [
+            format!("{refused}:1: names NewServiceCall"),
+            format!("{refused}:2: names ServiceCommand"),
+        ] {
+            assert!(err.contains(&finding), "{finding}: {err}");
+        }
+    }
+}
+
 /// Matrix row 12 on the shipped tree: am-store defines `apply_row_import`,
 /// golden-local's `golden_local.rs` calls it, and no other shipped file
 /// outside `crates/am-store/src/` names it.

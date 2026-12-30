@@ -406,6 +406,10 @@ impl std::fmt::Debug for MappedRow {
 pub struct PageRead {
     pub bytes: u64,
     pub rows: Result<PageRows, FetchRefused>,
+    /// Story 12.25: the units a paid service says it used, in its own
+    /// words, which are untrusted ([`crate::money::reported_units`] reads
+    /// them). `None` when it says nothing or the page is free.
+    pub used: Option<String>,
 }
 
 /// What a page gave: its final address, its content's hash and its rows.
@@ -424,6 +428,11 @@ pub trait PageConnector: Send + Sync {
     fn kind(&self) -> &'static str;
     /// The addresses of one load, in order, each once.
     fn pages(&self) -> Vec<String>;
+    /// Story 12.25: the most units of a paid service that reading `url` can
+    /// use, reserved before it is asked for; `None` for a free page.
+    fn most_units(&self, _url: &str) -> Option<u64> {
+        None
+    }
     fn read(&self, url: String, max_bytes: u64) -> BoxFuture<PageRead>;
 }
 

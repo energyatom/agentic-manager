@@ -323,6 +323,8 @@ pub(crate) fn cancel_interrupted(
             Some(serde_json::Value::Object(args)),
         ));
     }
+    // Story 12.25: so are its open uses of a paid service.
+    entries.extend(crate::service_spend::close_run(tx, actor, run_id, now)?);
     let tools = tx.execute(
         "UPDATE tool_calls SET status = 'failed', finished_at = ?2, result_kind = 'untrusted', result_label = 'tool:' || tool
          WHERE status = 'issued' AND step_run_id IN (SELECT id FROM step_runs WHERE run_id = ?1)",

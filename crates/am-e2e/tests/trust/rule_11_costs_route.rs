@@ -320,6 +320,120 @@ async fn a_local_call_is_zero_with_its_tokens_and_time() {
     assert!(s.millis.is_some());
 }
 
+/// Story 12.25: a paid service's calls are in every meter, listed by
+/// Source, their excess apart, and never shown with tokens: the same
+/// numbers in the budgets, the costs and `agentic status`.
+#[tokio::test]
+async fn service_spend_is_in_every_meter_and_listed_by_source() {
+    use am_store::{LoadCommand, NewServiceCall, ServiceCommand};
+    let cli = cli();
+    let (root, r) = project(&cli);
+    let (week, month) = now_periods();
+    let model = r.run("relay", "manual", &["draft"]);
+    let step = r.begin(&model, "draft", "first");
+    let call = r
+        .reserve(&step, 1_500_000, &week, CallCaps::none(month.clone()))
+        .unwrap();
+    r.settle(&call, None);
+
+    let (run, load) = (new_id(), new_id());
+    r.exec(WriteCommand::Load(LoadCommand::Begin {
+        run_id: run.clone(),
+        step_run_id: load.clone(),
+        source_id: "a-source".into(),
+        origin: "trigger".into(),
+    }))
+    .unwrap();
+    let reserve = |units: u64| {
+        let id = new_id();
+        r.exec(WriteCommand::Service(ServiceCommand::Reserve(Box::new(
+            NewServiceCall {
+                id: id.clone(),
+                step_run_id: load.clone(),
+                load_seat: Some("second".into()),
+                service_id: "crawly".into(),
+                unit: "credit".into(),
+                units,
+                price: am_domain::money::ServicePrice {
+                    micro_usd_per_unit: 10_000,
+                    local: false,
+                },
+                rate: eur(),
+                team: "core".into(),
+                week: week.clone(),
+                caps: CallCaps::none(month.clone()),
+            },
+        ))))
+        .unwrap();
+        id
+    };
+    let used = reserve(2);
+    r.exec(WriteCommand::Service(ServiceCommand::Sent {
+        id: used.clone(),
+    }))
+    .unwrap();
+    r.exec(WriteCommand::Service(ServiceCommand::Settle {
+        id: used,
+        units: Some(5),
+    }))
+    .unwrap();
+    reserve(4);
+    // Never sent: it is in no list.
+    let unsent = reserve(9);
+    r.exec(WriteCommand::Service(ServiceCommand::Release {
+        id: unsent,
+    }))
+    .unwrap();
+
+    let meter = budgets(&r.db, Some(CAP)).await;
+    let c = &meter.company_week;
+    assert_eq!((c.settled_micro, c.reserved_micro), (1_550_000, 40_000));
+    let got = costs(&r.db).await;
+    drop(r.store);
+    let status = cli.status(&root).out;
+    for period in [&got.this_week, &got.this_month] {
+        assert_eq!(period.total.usd_micro, 1_550_000);
+        assert_eq!((period.total.calls, period.total.service_calls), (2, 1));
+        let second = period.seats.iter().find(|l| l.key == "second").unwrap();
+        assert_eq!(second.spend.usd_micro, 50_000);
+        assert_eq!(period.teams[0].spend.usd_micro, 1_550_000);
+        assert_eq!(period.sources.len(), 1);
+        let line = &period.sources[0];
+        assert_eq!(
+            (
+                line.source.as_str(),
+                line.service.as_str(),
+                line.unit.as_str()
+            ),
+            ("a-source", "crawly", "credit")
+        );
+        assert_eq!((line.units, line.spend.usd_micro), (5, 50_000));
+        assert_eq!(line.excess_micro_usd, 30_000);
+        assert_eq!(line.excess[0].micro, 30_000);
+    }
+    assert_eq!(got.reserved.usd_micro, 40_000);
+    let listed = got.runs.iter().find(|x| x.id == run).unwrap();
+    assert_eq!(listed.spend.usd_micro, 50_000);
+
+    let line_of = |head: &str| {
+        status
+            .lines()
+            .find(|l| l.trim_start().starts_with(head))
+            .unwrap_or_else(|| panic!("{head} in:\n{status}"))
+    };
+    let source = line_of("source a-source");
+    for words in ["EUR 0.05", "5 credit", "`crawly`", "EUR 0.03 above"] {
+        assert!(source.contains(words), "{words}: {source}");
+    }
+    for head in ["source a-source", "seat second", &run] {
+        let line = line_of(head);
+        assert!(!line.contains("tokens"), "{line}");
+        assert!(line.contains("EUR 0.05"), "{line}");
+    }
+    assert!(line_of("team core").contains("1 service call"));
+    assert!(line_of("reserved, not settled").contains("EUR 0.04"));
+}
+
 #[tokio::test]
 async fn the_costs_route_only_reads() {
     let cli = cli();

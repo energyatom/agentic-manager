@@ -53,13 +53,11 @@ export function rangeWords(estimate: EstimateDto, locale?: string): string {
 
 export function estimateWords(estimate: EstimateDto, locale?: string): { range: string; basis: string } {
   const runs = estimate.basedOnRuns;
-  const basis =
-    estimate.highMicro === 0
-      ? "no model spend"
-      : runs === 0
-        ? "rough, no history"
-        : `based on your last ${runs} runs`;
-  return { range: `About ${rangeWords(estimate, locale)}`, basis };
+  const nothing = estimate.highMicro === 0;
+  const from = nothing ? "no model spend" : runs === 0 ? "rough, no history" : `based on your last ${runs} runs`;
+  // Story 12.25: a paid tool the run may use is not in the range.
+  const only = !estimate.modelCallsOnly ? "" : nothing ? "; paid tools are not counted" : "; model calls only";
+  return { range: `About ${rangeWords(estimate, locale)}`, basis: from + only };
 }
 
 const PERIODS: Record<string, string> = { week: "weekly", month: "monthly" };

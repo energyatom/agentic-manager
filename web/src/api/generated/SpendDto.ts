@@ -6,4 +6,8 @@ import type { AmountDto } from "./AmountDto";
  * currency the calls were recorded in (never converted); `unknown` says a
  * call has no company amount. `local`: every call ran on this Mac.
  */
-export type SpendDto = { company: Array<AmountDto>, unknown: boolean, usdMicro: number, inputTokens: number, outputTokens: number, millis: number | null, calls: number, local: boolean, };
+export type SpendDto = { company: Array<AmountDto>, unknown: boolean, usdMicro: number, inputTokens: number, outputTokens: number, millis: number | null, calls: number, 
+/**
+ * Those of `calls` that were a paid service's, which have no tokens.
+ */
+serviceCalls: number, local: boolean, };

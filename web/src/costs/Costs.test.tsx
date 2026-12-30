@@ -23,6 +23,7 @@ const spend = (inr: number, over: Partial<SpendDto> = {}): SpendDto => ({
   outputTokens: 300,
   millis: 61_000,
   calls: 2,
+  serviceCalls: 0,
   local: false,
   ...over,
 });
@@ -37,8 +38,14 @@ const COSTS: CostsDto = {
     total: spend(120_000),
     seats: [{ key: "scout", spend: spend(120_000) }, { key: "clerk", spend: local }],
     teams: team(120_000),
+    sources: [],
   },
-  thisMonth: { total: spend(150_000), seats: [{ key: "scout", spend: spend(150_000) }], teams: team(150_000) },
+  thisMonth: {
+    total: spend(150_000),
+    seats: [{ key: "scout", spend: spend(150_000) }],
+    teams: team(150_000),
+    sources: [],
+  },
   weeks: [{ key: "2026-12-21", spend: spend(30_000) }, { key: WEEK, spend: spend(120_000) }],
   runs: [{ id: "r1", workflow: "hello", status: "succeeded", createdAt: "2026-12-28T10:00:00.000Z", spend: spend(120_000) }],
   runsTotal: 1,
@@ -97,6 +104,41 @@ describe("the Costs view", () => {
     expect(within(row("Scout")).getByText("₹2,40,000")).toBeTruthy();
     expect(within(row("Scout")).getByText("50%")).toBeTruthy();
     expect(within(screen.getByRole("table", { name: "By team, this week" })).getByText("The desk")).toBeTruthy();
+  });
+
+  it("lists what paid services cost by Source, in units, with no tokens (story 12.25)", async () => {
+    await show();
+    expect(screen.queryByRole("table", { name: "By Source, this week" })).toBeNull();
+    cleanup();
+    const service = { calls: 2, serviceCalls: 2, inputTokens: 0, outputTokens: 0 };
+    const sources = [
+      {
+        source: "prices",
+        service: "crawly",
+        unit: "credit",
+        units: 1_250,
+        spend: spend(50, service),
+        excess: [{ currency: "INR", micro: 30 * M }],
+        excessMicroUsd: 3 * M,
+      },
+      { source: "news", service: "crawly", unit: "credit", units: 1, spend: spend(1, service), excess: [], excessMicroUsd: 0 },
+    ];
+    const seats = [{ key: "scout", spend: spend(50, service) }];
+    const mixed = [{ key: "desk", spend: spend(90, { calls: 3, serviceCalls: 1 }) }];
+    await show({ ...COSTS, thisWeek: { ...COSTS.thisWeek, seats, teams: mixed, sources } });
+    const table = screen.getByRole("table", { name: "By Source, this week" });
+    const prices = within(table).getByRole("row", { name: /^prices/ }).textContent ?? "";
+    for (const words of ["crawly", "1,250 credit", "₹50", "₹30 above what was reserved"]) expect(prices).toContain(words);
+    const news = within(table).getByRole("row", { name: /^news/ }).textContent ?? "";
+    expect(news).not.toContain("above");
+    expect(table.textContent).not.toContain("tokens");
+    // A seat whose every call was a service's has no tokens to show.
+    expect(row("Scout").textContent).not.toContain("tokens");
+    expect(row("The desk").textContent).toContain("1,500 tokens");
+    fireEvent.click(screen.getByRole("button", { name: "$ USD" }));
+    expect(table.textContent).toContain("$3 above what was reserved");
+    fireEvent.click(screen.getByRole("button", { name: "This month" }));
+    expect(screen.queryByRole("table", { name: /^By Source/ })).toBeNull();
   });
 
   it("shows how much of each workflow's cap is used, and no such table without one", async () => {

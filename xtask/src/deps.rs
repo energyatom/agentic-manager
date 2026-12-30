@@ -60,7 +60,9 @@
 //!   seeding ([`IMPORT_SITE`], AD-21's named Import call site), and its
 //!   type `RowImport` is never renamed;
 //! - since story 12.1, the write of a loaded page's rows ([`PAGE_WRITE`])
-//!   stands in shipped code only there and in [`PAGE_WRITE_SITE`].
+//!   stands in shipped code only there and in [`PAGE_WRITE_SITE`];
+//! - since story 12.25, the writes of a paid service's use
+//!   ([`SERVICE_PAY`]) stand only in am-store and am-engine.
 //!
 //! Story 3.6, the ToolGate slice (AD-10 and AD-21 as amended 2026-11-24;
 //! owner conditions Q1, Q4 and b; matrix rows 33, 37 and 43), over whole
@@ -329,6 +331,12 @@ const IMPORT_TYPES: [&str; 1] = ["RowImport"];
 /// shipped file outside [`ROW_HOME`] that names them (the load run).
 const PAGE_WRITE: [&str; 2] = ["CommitPage", "NewLoadPage"];
 const PAGE_WRITE_SITE: &str = "crates/am-engine/src/web_load.rs";
+
+/// Story 12.25 (AD-9): the store's writes of a paid service's use and the
+/// reservation they carry, and where shipped code may name them.
+const SERVICE_PAY: [&str; 2] = ["ServiceCommand", "NewServiceCall"];
+const SERVICE_PAY_HOMES: [&str; 2] = ["crates/am-store/", "crates/am-engine/src/"];
+
 /// Story 4.21 (review round 2): golden-local's public seeding function,
 /// named in shipped code only where it is defined ([`IMPORT_SITE`]) and
 /// re-exported for tests ([`SEED_EXPORT`]), so no other command can seed a
@@ -959,6 +967,7 @@ fn call_site_findings(root: &Path) -> Vec<String> {
         findings.extend(row_findings(&source.name, &code));
         findings.extend(import_findings(&source.name, &code));
         findings.extend(page_write_findings(&source.name, &code));
+        findings.extend(service_pay_findings(&source.name, &code));
         findings.extend(alias_findings(&source.name, &code, &ALIASED_TYPES));
         findings.extend(port_findings(&source.name, &code));
         findings.extend(document_findings(&source.name, &code));
@@ -2186,6 +2195,32 @@ fn page_write_findings(name: &str, code: &str) -> Vec<String> {
         .map(|(line, token)| {
             format!(
                 "{name}:{line}: names {token}, the store's write of a loaded page's rows; it stands in shipped code only in {ROW_HOME} and in {PAGE_WRITE_SITE}, the load run, AD-21's one named call site for it (story 12.1)"
+            )
+        })
+        .collect()
+}
+
+/// Story 12.25 (AD-9): a [`SERVICE_PAY`] token stands in shipped code only
+/// in [`SERVICE_PAY_HOMES`].
+fn service_pay_findings(name: &str, code: &str) -> Vec<String> {
+    if SERVICE_PAY_HOMES.iter().any(|home| name.starts_with(home)) {
+        return Vec::new();
+    }
+    let named: BTreeSet<(usize, &str)> = SERVICE_PAY
+        .into_iter()
+        .flat_map(|token| {
+            token_offsets(code, token)
+                .into_iter()
+                .map(move |at| (at, token))
+        })
+        .map(|(at, token)| (line_at(code, at), token))
+        .collect();
+    named
+        .into_iter()
+        .map(|(line, token)| {
+            format!(
+                "{name}:{line}: names {token}, the store's writes of a paid service's use; only the engine reserves and settles one, so it stands in shipped code only in {} (story 12.25)",
+                SERVICE_PAY_HOMES.join(" and ")
             )
         })
         .collect()

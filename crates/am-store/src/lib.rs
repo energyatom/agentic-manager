@@ -133,6 +133,7 @@ mod resume;
 mod review;
 mod rows;
 mod schedule;
+mod service_spend;
 mod sources;
 mod stop;
 mod stop_flag;
@@ -152,7 +153,7 @@ pub use budget::{
 };
 pub use chains::{ChainRow, EventTriggerRow, ORIGIN_TRIGGERED};
 pub use config_history::StoreConfigHistory;
-pub use costs::{SpendSum, spend_by};
+pub use costs::{SourceSpend, SpendSum, spend_by, spend_by_source};
 pub use documents::{
     DOCUMENT_MAX_BYTES, DocumentVersionRecord, DocumentWriteReceipt, draft_words, markdown_refusal,
 };
@@ -197,6 +198,7 @@ pub use schedule::{
     ORIGIN_SCHEDULED, PAUSED_INVALID, PAUSED_OWNER, ScheduleRow, is_scheduler_origin,
     valid_start_key,
 };
+pub use service_spend::{NewServiceCall, ServiceCommand, ServiceUse};
 pub use sources::{
     ABOUT_PREFIX, HeldFileRow, LOAD_STEP, LoadCommand, LoadFailure, NOTICE_LOAD_CLEANUP_FAILED,
     NOTICE_LOAD_DUPLICATE_LEFT, NOTICE_LOAD_PARSER_NOT_STARTED, NewSourceRecord, ProcessedFileRow,
@@ -405,6 +407,10 @@ pub enum WriteCommand {
     /// Story 4.7 (AD-39, AD-30): a Local Repository load's writes; see
     /// [`LoadCommand`]. Each is audited with its own entries.
     Load(LoadCommand),
+    /// Story 12.25 (AD-9, AD-39): what a paid service's use reserves and
+    /// settles; see [`ServiceCommand`]. Each is audited with its own
+    /// entries.
+    Service(ServiceCommand),
     /// A run (`running`) with its steps queued. `config_hash` is the hash
     /// of the `ConfigSnapshot` the run was built from (AD-16: sha256 hex),
     /// pinned here and audited as an argument; `None` only for a run with
@@ -1588,7 +1594,8 @@ impl WriteCommand {
             | WriteCommand::DismissNotice { .. }
             | WriteCommand::CloseHeldNotice
             | WriteCommand::StartEstimated { .. }
-            | WriteCommand::Load(_) => return None,
+            | WriteCommand::Load(_)
+            | WriteCommand::Service(_) => return None,
             WriteCommand::RecordOfferedTools { step_run_id, tools } => {
                 let mut names = tools.clone();
                 names.sort();
@@ -3004,7 +3011,8 @@ pub(crate) fn execute(
                 u64::from(*max_output_tokens),
             ) {
                 Ok(money) => {
-                    budget::check_call(tx, step_run_id, caps, week, rate, money.company_micro)?
+                    let reservation = money.company_micro;
+                    budget::check_call(tx, step_run_id, None, caps, week, rate, reservation)?
                 }
                 Err(_) => Vec::new(),
             };
@@ -3814,7 +3822,13 @@ pub(crate) fn execute(
                         "refused: run {run_id} finished `{was}` already, not `{status}`; nothing was written"
                     )));
                 }
-                Some((_, None)) => finish_run(tx, run_id, status, &now)?,
+                Some((_, None)) => {
+                    // Story 12.25: no service reservation outlives its run.
+                    let mut entries = service_spend::close_run(tx, actor, run_id, &now)?;
+                    finish_run(tx, run_id, status, &now)?;
+                    entries.extend(cmd.audit_entry());
+                    built = Some(entries);
+                }
             }
         }
         WriteCommand::RecordResume { run_id, lost } => {
@@ -4141,6 +4155,9 @@ pub(crate) fn execute(
         }
         WriteCommand::Load(load) => {
             built = Some(sources::apply(tx, actor, load, &now)?);
+        }
+        WriteCommand::Service(service) => {
+            built = Some(service_spend::apply(tx, actor, service, &now)?);
         }
         WriteCommand::PauseWithNotice {
             trigger_ids,
@@ -6714,9 +6731,12 @@ pub struct LedgerRow {
 }
 
 /// One model call's spend (story 3.7, [`Reader::spend`]): where it ran, its
-/// ledger entry and its tokens and times.
+/// ledger entry and its tokens and times. Story 12.25: or one use of a paid
+/// service, which has `service` and no tokens; what it settled at counts
+/// what it used above its reservation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpendRow {
+    /// The model call's id, or the service use's.
     pub model_call_id: String,
     pub run_id: String,
     pub workflow: String,
@@ -6745,6 +6765,8 @@ pub struct SpendRow {
     pub output_tokens: Option<i64>,
     pub created_at: String,
     pub settled_at: Option<String>,
+    /// `None` for a model call.
+    pub service: Option<ServiceUse>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7307,14 +7329,17 @@ impl Reader {
 
     /// Story 3.7 (owner Q12): one row per model call of every run, oldest
     /// run first, then step order, attempt and call: the spend `agentic
-    /// status` rolls up by step, run, seat, team and week.
+    /// status` rolls up by step, run, seat, team and week. Story 12.25: and
+    /// one per use of a paid service, after its attempt's model calls; one
+    /// released, never sent, is none.
     pub fn spend(&self) -> Result<Vec<SpendRow>, StoreError> {
         let mut st = self.conn.prepare(
             "SELECT c.id, s.run_id, r.workflow, s.id, s.step_key, s.attempt, s.seat,
                     l.team, l.week, l.local, l.state, l.currency, l.reserved_micro_usd,
                     l.settled_micro_usd, l.reserved_micro_company, l.settled_micro_company,
                     l.rate_snapshot, l.prices_updated, l.company_micro_per_usd,
-                    c.input_tokens, c.output_tokens, c.created_at, c.settled_at, l.month
+                    c.input_tokens, c.output_tokens, c.created_at, c.settled_at, l.month,
+                    r.created_at, r.rowid, s.seq
              FROM model_calls c
              JOIN step_runs s ON s.id = c.step_run_id
              JOIN runs r ON r.id = s.run_id
@@ -7322,7 +7347,8 @@ impl Reader {
              ORDER BY r.created_at, r.rowid, s.seq, s.attempt, c.call_seq",
         )?;
         let rows = st.query_map([], |r| {
-            Ok(SpendRow {
+            let place: service_spend::SpendPlace = (r.get(24)?, r.get(25)?, r.get(26)?, r.get(5)?);
+            let row = SpendRow {
                 model_call_id: r.get(0)?,
                 run_id: r.get(1)?,
                 workflow: r.get(2)?,
@@ -7347,9 +7373,14 @@ impl Reader {
                 output_tokens: r.get(20)?,
                 created_at: r.get(21)?,
                 settled_at: r.get(22)?,
-            })
+                service: None,
+            };
+            Ok((place, row))
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut rows = rows.collect::<Result<Vec<_>, _>>()?;
+        rows.extend(service_spend::spend_rows(&self.conn)?);
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(rows.into_iter().map(|(_, row)| row).collect())
     }
 
     pub fn trigger(&self, id: &str) -> Result<Option<TriggerRow>, StoreError> {

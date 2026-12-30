@@ -246,20 +246,26 @@ pub(crate) fn run_money(
     })
 }
 
+/// The seats a step runs: its `seat`, a fan-out's `seats`, a hand-off
+/// review's `seat`.
+pub(crate) fn step_seats(step: &am_config::Step) -> impl Iterator<Item = &String> {
+    step.seat.iter().chain(step.seats.iter()).chain(
+        step.handoff
+            .iter()
+            .filter_map(|h| h.review.as_ref().map(|r| &r.seat)),
+    )
+}
+
 /// Story 4.2 (AD-9, RULE-11): every cap the snapshot declares: the company
 /// week, each workflow's `caps:` and each seat's `budget:` with the
-/// workflows that use the seat (a step's `seat`, a fan-out's `seats`, a
-/// hand-off review's `seat`).
+/// workflows that use the seat ([`step_seats`]). Story 12.25: a Source is
+/// the workflow `source:<id>`, whose run cap is its `max_spend_per_load`;
+/// one that reads through an Account is among its owner seat's.
 pub(crate) fn budgets(snapshot: &ConfigSnapshot) -> am_store::Budgets {
     let mut uses: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
     for (id, wf) in snapshot.workflows() {
         for step in &wf.steps {
-            let seats = step.seat.iter().chain(step.seats.iter()).chain(
-                step.handoff
-                    .iter()
-                    .filter_map(|h| h.review.as_ref().map(|r| &r.seat)),
-            );
-            for seat in seats {
+            for seat in step_seats(step) {
                 let list = uses.entry(seat.as_str()).or_default();
                 if !list.contains(id) {
                     list.push(id.clone());
@@ -267,6 +273,20 @@ pub(crate) fn budgets(snapshot: &ConfigSnapshot) -> am_store::Budgets {
             }
         }
     }
+    for s in snapshot.sources().values().filter(|s| s.account.is_some()) {
+        uses.entry(s.owner_seat.as_str())
+            .or_default()
+            .push(format!("source:{}", s.id));
+    }
+    let loads = snapshot.sources().values().map(|s| {
+        (
+            format!("source:{}", s.id),
+            am_store::WorkflowCaps {
+                per_run: s.limits.max_spend_per_load,
+                ..Default::default()
+            },
+        )
+    });
     am_store::Budgets {
         company_week: snapshot.company().budget.as_ref().and_then(|b| b.per_week),
         // Story 4.31 (DR-324): every workflow, with or without `caps:`,
@@ -288,6 +308,7 @@ pub(crate) fn budgets(snapshot: &ConfigSnapshot) -> am_store::Budgets {
                     },
                 )
             })
+            .chain(loads)
             .collect(),
         seats: snapshot
             .seats()
@@ -410,12 +431,7 @@ pub(crate) fn chain_cap_warning(
             continue;
         };
         for step in &wf.steps {
-            let seats = step.seat.iter().chain(step.seats.iter()).chain(
-                step.handoff
-                    .iter()
-                    .filter_map(|h| h.review.as_ref().map(|r| &r.seat)),
-            );
-            for seat_id in seats {
+            for seat_id in step_seats(step) {
                 let Some(seat) = snapshot.seats().get(seat_id) else {
                     continue;
                 };

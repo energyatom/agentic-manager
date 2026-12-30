@@ -194,6 +194,53 @@ fn a_bad_rate_is_an_error_with_line_and_fix() {
     );
 }
 
+/// Story 12.25: so is a service priced twice; money is reserved from it.
+#[test]
+fn a_service_priced_twice_is_an_error_at_the_second_entry() {
+    let text = "schema_version: 2\nupdated: 2026-11-01\nservices:\n  - id: crawly\n    unit: credit\n    usd_per_unit: 0.001\n  - id: other\n    unit: credit\n    usd_per_unit: 0.02\n  - id: crawly # again\n    unit: credit\n    usd_per_unit: 0.01\n";
+    let (prices, found) = parsed(text);
+    let errs = errors(&found);
+    assert_eq!(errs.len(), 1, "{found:#?}");
+    assert_eq!(errs[0].line, line_of(text, "id: crawly # again"));
+    assert!(errs[0].message.contains("`crawly`"), "{:#?}", errs[0]);
+    let kept: Vec<_> = prices.services.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(kept, ["crawly", "other"]);
+}
+
+/// Story 12.25: a price that is no whole number of micro-USD is refused,
+/// never rounded: down, a paid service would be reserved too low, or free.
+#[test]
+fn a_service_price_finer_than_a_micro_usd_is_an_error() {
+    let text = |price: &str| {
+        format!(
+            "schema_version: 2\nupdated: 2026-11-01\nservices:\n  - id: crawly\n    unit: token\n    usd_per_unit: {price}\n"
+        )
+    };
+    for price in ["0.0000002", "0.0000014", "0.0000015", "1.0000004"] {
+        let fine = text(price);
+        let (prices, found) = parsed(&fine);
+        let errs = errors(&found);
+        assert_eq!(errs.len(), 1, "{price}: {found:#?}");
+        assert_eq!(errs[0].line, line_of(&fine, "usd_per_unit"));
+        assert!(errs[0].message.contains("0.000001"), "{:#?}", errs[0]);
+        assert!(prices.services.is_empty(), "{price}");
+    }
+    for (price, micros) in [
+        ("0", 0),
+        ("2", 2_000_000),
+        ("0.000001", 1),
+        ("0.000003", 3),
+        ("0.0033", 3_300),
+        ("0.00083", 830),
+        ("1.10", 1_100_000),
+        ("1234.567891", 1_234_567_891),
+    ] {
+        let (prices, found) = parsed(&text(price));
+        assert!(found.is_empty(), "{found:#?}");
+        assert_eq!(prices.services[0].micros_per_unit, micros);
+    }
+}
+
 /// Review round 1, M4 (AD-9, AD-16): a (provider, model) priced twice is an
 /// Error at the second entry (its `- provider:` or `model:` line), with a
 /// fix; the first price is the one loaded, and in a project the error stops
@@ -274,11 +321,17 @@ fn a_price_file_without_a_date_warns() {
     let (_, found) = parsed(&format!("updated: 2026-11-01\n{undated}"));
     assert!(found.is_empty(), "{found:#?}");
 
-    // No model priced (a service only, or nothing): no warning.
-    let (_, found) = parsed(
-        "schema_version: 2\nservices:\n  - id: crawl-credits\n    unit: credit\n    usd_per_unit: 0.001\n",
-    );
+    // A service's price goes out of date as a model's does (story 12.25).
+    let service = "schema_version: 2\nservices:\n  - id: crawl-credits\n    unit: credit\n    usd_per_unit: 0.001\n";
+    let (_, found) = parsed(service);
+    assert!(errors(&found).is_empty(), "{found:#?}");
+    let warned = warnings(&found);
+    assert_eq!(warned.len(), 1, "{found:#?}");
+    assert!(warned[0].message.contains("updated"), "{:#?}", warned[0]);
+    let (_, found) = parsed(&format!("updated: 2026-11-01\n{service}"));
     assert!(found.is_empty(), "{found:#?}");
+
+    // Nothing priced: no warning.
     let (_, found) = parsed("schema_version: 2\nmodels: []\n");
     assert!(found.is_empty(), "{found:#?}");
 

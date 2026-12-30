@@ -14,8 +14,12 @@
 //! shows `-` for its company amount, with a footnote; amounts in two
 //! company currencies are summed per currency (`EUR … + INR …`), never
 //! converted; USD sums every row. Calls on this Mac are marked `local`.
+//!
+//! Story 12.25: a paid service's calls are in every sum, counted apart and
+//! with no tokens, and are listed by the Source that made them, with what
+//! went above the reservations.
 
-use am_store::{SpendRow, SpendSum, spend_by};
+use am_store::{SourceSpend, SpendRow, SpendSum, spend_by, spend_by_source};
 
 /// The base currency of every amount.
 const USD: &str = "USD";
@@ -41,9 +45,33 @@ fn money(sum: &SpendSum) -> String {
     format!("{} · {usd}", parts.join(" + "))
 }
 
-/// `2,100/160 tokens`.
-fn tokens(sum: &SpendSum) -> String {
-    format!("{}/{} tokens", grouped(sum.input), grouped(sum.output))
+/// `2,100/160 tokens`, `1 service call`, or both.
+fn used(sum: &SpendSum) -> String {
+    let mut parts = Vec::new();
+    if sum.calls > sum.service_calls || sum.calls == 0 {
+        parts.push(format!(
+            "{}/{} tokens",
+            grouped(sum.input),
+            grouped(sum.output)
+        ));
+    }
+    if sum.service_calls > 0 {
+        parts.push(calls(sum.service_calls, "service call"));
+    }
+    parts.join(" · ")
+}
+
+/// `EUR 0.03`, or USD when no row had a company amount.
+fn excess(source: &SourceSpend) -> String {
+    if source.excess_company.is_empty() {
+        return format!("{USD} {}", amount(source.excess_usd));
+    }
+    let parts: Vec<String> = source
+        .excess_company
+        .iter()
+        .map(|(currency, micro)| format!("{currency} {}", amount(*micro)))
+        .collect();
+    parts.join(" + ")
 }
 
 /// An amount of micro-units in units: up to six decimals, trailing zeros
@@ -77,12 +105,9 @@ fn seconds(millis: i128) -> String {
     format!("{}.{:03}s", millis / 1000, millis % 1000)
 }
 
-fn calls(n: usize) -> String {
-    if n == 1 {
-        "1 call".into()
-    } else {
-        format!("{n} calls")
-    }
+/// `1 call`, `2 calls`.
+fn calls(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 /// The settled spend of `rows` (a run's), after its run line: `  EUR … ·
@@ -92,7 +117,7 @@ pub(crate) fn run_suffix<'a>(rows: impl Iterator<Item = &'a SpendRow>) -> String
     if sum.calls == 0 {
         return String::new();
     }
-    format!("  {} · {}", money(&sum), tokens(&sum))
+    format!("  {} · {}", money(&sum), used(&sum))
 }
 
 /// Story 3.9 (EXPERIENCE.md's "Run resumed after crash"; currency-neutral,
@@ -134,15 +159,11 @@ pub(crate) fn attempt_suffix<'a>(rows: impl Iterator<Item = &'a SpendRow>) -> St
     let sum = SpendSum::settled(rows.iter().copied());
     let open = rows.len() - sum.calls;
     let all_local = rows.iter().all(|r| r.local == Some(true));
+    let all = calls(rows.len(), "call");
     let mut out = if sum.calls > 0 {
-        format!(
-            "  {} · {} · {}",
-            money(&sum),
-            tokens(&sum),
-            calls(rows.len())
-        )
+        format!("  {} · {} · {all}", money(&sum), used(&sum))
     } else {
-        format!("  {}", calls(rows.len()))
+        format!("  {all}")
     };
     if open > 0 {
         out.push_str(&format!(" · {open} reserved, not settled"));
@@ -165,7 +186,7 @@ pub(crate) fn section(rows: &[SpendRow]) -> Vec<String> {
         format!(
             "  {label}  {} · {} · {}{}",
             money(sum),
-            tokens(sum),
+            used(sum),
             sum.millis.map_or_else(|| "-".into(), seconds),
             if sum.local() { " · local" } else { "" }
         )
@@ -179,12 +200,26 @@ pub(crate) fn section(rows: &[SpendRow]) -> Vec<String> {
     for (seat, sum) in &spend_by(rows, |r| r.seat.clone()) {
         out.push(line(format!("seat {seat}"), sum));
     }
+    for s in &spend_by_source(rows) {
+        let mut words = format!(
+            "  source {}  {} · {} {} of `{}`",
+            s.source,
+            money(&s.spend),
+            grouped(s.units),
+            crate::accounts::one_line(&s.unit),
+            s.service
+        );
+        if s.excess_usd > 0 || !s.excess_company.is_empty() {
+            words.push_str(&format!(" · {} above what was reserved", excess(s)));
+        }
+        out.push(words);
+    }
     let open = SpendSum::reserved(rows);
     if open.calls > 0 {
         out.push(format!(
             "  reserved, not settled: {} ({})",
             money(&open),
-            calls(open.calls)
+            calls(open.calls, "call")
         ));
     }
     if rows.iter().any(|r| r.currency.is_none()) {

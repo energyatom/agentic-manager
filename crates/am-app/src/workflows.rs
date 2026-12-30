@@ -13,8 +13,9 @@ use std::sync::Arc;
 
 use am_api::{ActiveRunDto, CapWarningDto, EstimateDto, LastRunDto, WorkflowDto};
 use am_config::{ConfigSnapshot, ModelRef, Workflow};
+use am_domain::capability::BUILTIN_PROVIDER;
 use am_domain::{BoxFuture, Clock, LlmProvider};
-use am_engine::estimate::{Estimate, cap_warning, estimate};
+use am_engine::estimate::{cap_warning, estimate};
 use am_engine::limits::ExecLimits;
 use am_store::{BudgetLine, Budgets, Reader, RunEstimate, Store};
 
@@ -77,7 +78,8 @@ impl ProjectWorkflows {
         for workflow in snapshot.workflows().values() {
             let planned = self.planned(&snapshot, &accounts, &workflow.id).await;
             let reader = self.store.reader().map_err(|e| e.to_string())?;
-            rows.push(row(workflow, planned, &caps, &reader).map_err(|e| e.to_string())?);
+            let only = uses_a_paid_tool(&snapshot, workflow);
+            rows.push(row(workflow, planned, &caps, &reader, only).map_err(|e| e.to_string())?);
         }
         Ok(rows)
     }
@@ -110,11 +112,25 @@ impl am_server::WorkflowSource for ProjectWorkflows {
     }
 }
 
+/// Whether a seat of `workflow` has a tool on that an Account provides
+/// (story 12.25), whose cost no estimate counts until story 12.6.
+pub fn uses_a_paid_tool(snapshot: &ConfigSnapshot, workflow: &Workflow) -> bool {
+    workflow
+        .steps
+        .iter()
+        .flat_map(crate::prices::step_seats)
+        .filter_map(|seat| snapshot.seats().get(seat))
+        .flat_map(|seat| seat.capabilities.values())
+        .any(|c| c.on && c.provider != BUILTIN_PROVIDER)
+}
+
+/// `only`: its estimates count model calls alone.
 fn row(
     workflow: &Workflow,
     planned: Result<Planned, String>,
     caps: &Caps,
     reader: &Reader,
+    only: bool,
 ) -> Result<WorkflowDto, am_store::StoreError> {
     let id = workflow.id.as_str();
     let (found, problem) = match planned {
@@ -140,7 +156,7 @@ fn row(
         id: workflow.id.clone(),
         name: workflow.name.clone(),
         team: workflow.team.clone(),
-        estimate: found.map(from_plan),
+        estimate: found.map(|e| estimate_dto(e.into(), only)),
         problem,
         cap_warning: warning.map(|w| CapWarningDto {
             scope: w.scope.as_str().to_string(),
@@ -152,7 +168,7 @@ fn row(
             id: l.run_id,
             status: l.status,
             finished_at: l.finished_at,
-            estimate: l.estimate.map(estimate_dto),
+            estimate: l.estimate.map(|e| estimate_dto(e, only)),
             // Nothing spent is nothing in the company's currency.
             currency: l
                 .currency
@@ -166,15 +182,12 @@ fn row(
     })
 }
 
-fn from_plan(e: Estimate) -> EstimateDto {
-    estimate_dto(e.into())
-}
-
-fn estimate_dto(e: RunEstimate) -> EstimateDto {
+fn estimate_dto(e: RunEstimate, model_calls_only: bool) -> EstimateDto {
     EstimateDto {
         low_micro: e.low_micro,
         high_micro: e.high_micro,
         currency: e.currency,
         based_on_runs: e.based_on_runs,
+        model_calls_only,
     }
 }

@@ -420,6 +420,13 @@ pub fn raise_once_reach(b: &BudgetBreachRow) -> String {
             count_key(scope)
         );
     }
+    let own = b
+        .load_source
+        .as_deref()
+        .and_then(|source| load_cap_words(scope, &b.scope_key, source));
+    if let Some(words) = own {
+        return format!("Raise once is not offered: {words}.");
+    }
     let whom = match scope {
         CapScope::Call => return "A call cap cannot be raised once.".to_string(),
         CapScope::Run | CapScope::SeatRun | CapScope::Step => {
@@ -450,7 +457,7 @@ pub fn raise_once_reach(b: &BudgetBreachRow) -> String {
             .and_then(|start| start.checked_add(jiff::Span::new().days(6)).ok())
             .map(|d| d.to_string()),
     };
-    match last {
+    let mut reach = match last {
         Some(last) => format!(
             "Raise once lifts the {} cap for {whom} until the end of {last} (company time), not for this run alone.",
             scope.words()
@@ -460,7 +467,13 @@ pub fn raise_once_reach(b: &BudgetBreachRow) -> String {
             scope.words(),
             b.period
         ),
+    };
+    if let Some(source) = &b.load_source {
+        reach.push_str(&format!(
+            " The load has ended, so the raise starts nothing: load the Source `{source}` again, and resume its schedule if it has one."
+        ));
     }
+    reach
 }
 
 /// One `budget_breaches` record.
@@ -480,6 +493,22 @@ pub struct BudgetBreachRow {
     pub created_at: String,
     /// Story 4.31 (0040): how the numbers read.
     pub unit: CapUnit,
+    /// Story 12.25: the Source whose load it ended; `None` for a step.
+    pub load_source: Option<String>,
+}
+
+/// Why a load's own cap is not raised once: the load has ended, so nothing
+/// would be lifted. `None` for the caps that outlive it.
+fn load_cap_words(scope: CapScope, key: &str, source: &str) -> Option<String> {
+    let place = match scope {
+        CapScope::Run => format!("`limits.max_spend_per_load` in sources/{source}.yaml"),
+        CapScope::SeatRun => format!("the seat's cap for one run in seats/{key}.md"),
+        _ => return None,
+    };
+    Some(format!(
+        "the {} cap was that of one load, which has ended, so it cannot be raised once: raise {place} for the loads after it, or leave it stopped",
+        scope.words()
+    ))
 }
 
 /// The ledger rows (and, for the company week, the Assistant's) one scope
@@ -630,6 +659,16 @@ fn sums(conn: &Connection, filter: &Filter, currency: &str) -> Result<Sums, Stor
             unchecked: r.get(2)?,
         })
     })?;
+    let add = |x: i64, y: i64| {
+        x.checked_add(y)
+            .ok_or_else(|| StoreError::Invalid("a scope's spend does not fit".into()))
+    };
+    let services = service_sums(conn, filter, currency)?;
+    out = Sums {
+        settled: add(out.settled, services.settled)?,
+        reserved: add(out.reserved, services.reserved)?,
+        unchecked: add(out.unchecked, services.unchecked)?,
+    };
     if let Filter::CompanyWeek(week) = filter {
         // The Assistant's spend (story 4.2) and a probe's (story 4.18d)
         // have no run, and count toward the company week.
@@ -651,10 +690,6 @@ fn sums(conn: &Connection, filter: &Filter, currency: &str) -> Result<Sums, Stor
                     })
                 },
             )?;
-            let add = |x: i64, y: i64| {
-                x.checked_add(y)
-                    .ok_or_else(|| StoreError::Invalid("a scope's spend does not fit".into()))
-            };
             out = Sums {
                 settled: add(out.settled, a.settled)?,
                 reserved: add(out.reserved, a.reserved)?,
@@ -663,6 +698,48 @@ fn sums(conn: &Connection, filter: &Filter, currency: &str) -> Result<Sums, Stor
         }
     }
     Ok(out)
+}
+
+/// Story 12.25: what paid services hold of one scope: settled with what
+/// they reported above their reservations, and reserved.
+fn service_sums(conn: &Connection, filter: &Filter, currency: &str) -> Result<Sums, StoreError> {
+    let (wher, args): (&str, Vec<&str>) = match filter {
+        Filter::Step { run, key, branch } => (
+            "p.run_id = ?2 AND EXISTS (SELECT 1 FROM step_runs s WHERE s.id = p.step_run_id
+                 AND s.step_key = ?3 AND COALESCE(s.branch_key, '') = ?4)",
+            vec![run, key, branch],
+        ),
+        Filter::Run(run) => ("p.run_id = ?2", vec![run]),
+        Filter::SeatRun { seat, run } => ("p.run_id = ?2 AND p.seat = ?3", vec![run, seat]),
+        Filter::SeatWeek { seat, week } => ("p.seat = ?2 AND p.week = ?3", vec![seat, week]),
+        Filter::SeatMonth { seat, month } => ("p.seat = ?2 AND p.month = ?3", vec![seat, month]),
+        Filter::WorkflowWeek { workflow, week } => {
+            ("p.workflow = ?2 AND p.week = ?3", vec![workflow, week])
+        }
+        Filter::WorkflowMonth { workflow, month } => {
+            ("p.workflow = ?2 AND p.month = ?3", vec![workflow, month])
+        }
+        Filter::CompanyWeek(week) => ("p.week = ?2", vec![week]),
+        Filter::Chain(chain) => (
+            "p.run_id IN (SELECT run_id FROM trigger_chains WHERE chain_id = ?2)",
+            vec![chain],
+        ),
+    };
+    let sql = format!(
+        "SELECT
+            COALESCE(SUM(CASE WHEN p.currency = ?1 AND p.state = 'settled' THEN p.settled_micro_company + p.excess_micro_company ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN p.currency = ?1 AND p.state <> 'settled' THEN p.reserved_micro_company ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN p.currency IS NOT ?1 THEN 1 ELSE 0 END), 0)
+         FROM service_spend p WHERE {wher}"
+    );
+    let args = std::iter::once(currency).chain(args);
+    Ok(conn.query_row(&sql, params_from_iter(args), |r| {
+        Ok(Sums {
+            settled: r.get(0)?,
+            reserved: r.get(1)?,
+            unchecked: r.get(2)?,
+        })
+    })?)
 }
 
 /// One scope a call is checked against.
@@ -846,10 +923,12 @@ pub(crate) fn step_breach_before_start(
 
 /// Checks `reservation` (company micro-units) of a call of `step_run_id`
 /// against every capped scope, in order; the first breach refuses. On a
-/// pass, the capped scopes (for the 80% alerts).
+/// pass, the capped scopes (for the 80% alerts). `load_seat`: the seat a
+/// load spends for, whose step journals none (story 12.25).
 pub(crate) fn check_call(
     tx: &Transaction,
     step_run_id: &str,
+    load_seat: Option<&str>,
     caps: &CallCaps,
     week: &str,
     rate: &Rate,
@@ -859,7 +938,7 @@ pub(crate) fn check_call(
     let month = caps.month.as_str();
     month_span(month)?;
     let run = a.run_id.as_str();
-    let seat = a.seat.as_deref();
+    let seat = load_seat.or(a.seat.as_deref());
     let mut step_key = format!("{run}/{}", a.step_key);
     if !a.branch.is_empty() {
         step_key.push('/');
@@ -1170,7 +1249,7 @@ pub(crate) fn record_alerts(
     Ok(entries)
 }
 
-fn refused(why: String) -> StoreError {
+pub(crate) fn refused(why: String) -> StoreError {
     StoreError::Invalid(format!("refused: {why}; nothing was written"))
 }
 
@@ -1301,6 +1380,20 @@ pub(crate) fn pause(
     if let Some(entry) = started {
         entries.insert(0, entry);
     }
+    entries.push(record_breach(tx, &step, breach, &item_id, now)?);
+    entries.extend(pause_triggers(tx, breach, now)?);
+    Ok(entries)
+}
+
+/// The `budget_breaches` row of an attempt whose Budget ask is `item_id`,
+/// and its audit entry.
+fn record_breach(
+    tx: &Transaction,
+    step: &crate::StepState,
+    breach: &CapBreach,
+    item_id: &str,
+    now: &str,
+) -> Result<Entry, StoreError> {
     let breach_id = new_id();
     tx.execute(
         "INSERT INTO budget_breaches (id, run_id, step_run_id, item_id, scope, scope_key, period, spend_micro, reservation_micro, cap_micro, currency, created_at, unit)
@@ -1308,7 +1401,7 @@ pub(crate) fn pause(
         params![
             breach_id,
             step.run_id,
-            step_run_id,
+            step.id,
             item_id,
             breach.scope.as_str(),
             breach.scope_key,
@@ -1321,7 +1414,7 @@ pub(crate) fn pause(
             breach.unit.as_str()
         ],
     )?;
-    entries.push((
+    Ok((
         "budget.breached".into(),
         breach_id,
         Some(json!({
@@ -1333,10 +1426,71 @@ pub(crate) fn pause(
             "reservation_micro": breach.reservation_micro,
             "scope": breach.scope.as_str(),
             "spend_micro": breach.spend_micro,
-            "step_run_id": step_run_id,
+            "step_run_id": step.id,
             "unchecked": matches!(breach.kind, BreachKind::Unchecked(_)),
             "unit": breach.unit.as_str(),
         })),
+    ))
+}
+
+/// Story 12.25: ends the running load of `source` whose next paid use met
+/// `breach`: its Budget ask stands in for the Failure item. A cap another
+/// load met already, with its ask still open, is asked about once; of a cap
+/// that is one load's own, once a Source. The caller checked the actor and
+/// the run.
+pub(crate) fn end_load(
+    tx: &Transaction,
+    step: &crate::StepState,
+    source: &str,
+    breach: &CapBreach,
+    item: &NewInboxItem,
+    output: &str,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    if item.kind != InboxKind::BudgetAsk || item.payload.is_some() || item.max_returns.is_some() {
+        return Err(refused(
+            "a load that ends at its budget raises a Budget ask, with no payload".into(),
+        ));
+    }
+    if breach.unit != CapUnit::Money {
+        return Err(refused("a paid use meets no count cap".into()));
+    }
+    let open: Option<String> = tx
+        .query_row(
+            "SELECT b.item_id FROM budget_breaches b
+             JOIN inbox_items i ON i.id = b.item_id
+             JOIN runs r ON r.id = b.run_id
+             WHERE r.kind = 'load' AND b.scope = ?1 AND b.unit = 'money' AND b.currency = ?2 AND b.cap_micro = ?3
+               AND (CASE WHEN ?1 IN ('run', 'seat_run', 'step') THEN r.source_id = ?4
+                    ELSE b.scope_key = ?5 AND b.period = ?6 END)
+               AND i.status = 'open' AND i.closed IS NULL AND i.kind = 'budget_ask'
+             ORDER BY b.created_at, b.rowid LIMIT 1",
+            params![
+                breach.scope.as_str(),
+                breach.currency,
+                breach.cap_micro,
+                source,
+                breach.scope_key,
+                breach.period
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    crate::finish_step(tx, &step.id, "failed", &Some(output.to_string()), now)?;
+    let mut entries = Vec::new();
+    let item_id = match open {
+        Some(id) => id,
+        None => {
+            entries.push(create_item_with(tx, step, item, None, now)?);
+            item.id.clone()
+        }
+    };
+    entries.push(record_breach(tx, step, breach, &item_id, now)?);
+    crate::finish_run(tx, &step.run_id, "failed", now)?;
+    entries.push((
+        "load.finished".into(),
+        step.run_id.clone(),
+        Some(json!({"status": "failed", "output_sha256": crate::audit::sha256_hex(output)})),
     ));
     entries.extend(pause_triggers(tx, breach, now)?);
     Ok(entries)
@@ -1925,7 +2079,8 @@ impl Reader {
             }
             let seats: Vec<String> = {
                 let mut st = conn.prepare(
-                    "SELECT DISTINCT seat FROM step_runs WHERE run_id = ?1 AND seat IS NOT NULL ORDER BY seat",
+                    "SELECT seat FROM step_runs WHERE run_id = ?1 AND seat IS NOT NULL
+                     UNION SELECT seat FROM service_spend WHERE run_id = ?1 ORDER BY 1",
                 )?;
                 st.query_map(params![run], |r| r.get(0))?
                     .collect::<Result<_, _>>()?
@@ -1955,7 +2110,9 @@ impl Reader {
                    UNION ALL
                    SELECT state, settled_micro_usd, reserved_micro_usd FROM assistant_spend WHERE week = ?1
                    UNION ALL
-                   SELECT state, settled_micro_usd, reserved_micro_usd FROM probe_spend WHERE week = ?1)",
+                   SELECT state, settled_micro_usd, reserved_micro_usd FROM probe_spend WHERE week = ?1
+                   UNION ALL
+                   SELECT state, settled_micro_usd + excess_micro_usd, reserved_micro_usd FROM service_spend WHERE week = ?1)",
             params![week],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -2109,7 +2266,9 @@ fn breach_of_attempt(
 
 const BREACH_SELECT: &str =
     "SELECT id, run_id, step_run_id, item_id, scope, scope_key, period, spend_micro,
-        reservation_micro, cap_micro, currency, created_at, unit FROM budget_breaches";
+        reservation_micro, cap_micro, currency, created_at, unit,
+        (SELECT r.source_id FROM runs r WHERE r.id = budget_breaches.run_id AND r.kind = 'load')
+     FROM budget_breaches";
 
 fn breach_row(r: &rusqlite::Row) -> rusqlite::Result<BudgetBreachRow> {
     Ok(BudgetBreachRow {
@@ -2135,6 +2294,7 @@ fn breach_row(r: &rusqlite::Row) -> rusqlite::Result<BudgetBreachRow> {
                 )
             })?
         },
+        load_source: r.get(13)?,
     })
 }
 
@@ -2292,6 +2452,13 @@ fn raise_checks(
                 .into(),
         ));
     }
+    let own = first
+        .load_source
+        .as_deref()
+        .and_then(|source| load_cap_words(scope, &first.scope_key, source));
+    if let Some(words) = own {
+        return Err(refused(words));
+    }
     for b in &breaches {
         if unchecked(tx, &b.id)? {
             return Err(refused(format!(
@@ -2333,8 +2500,15 @@ fn raise_checks(
     let mut waiting = 0i64;
     let mut reserved = 0i64;
     let mut spend = 0i64;
+    let load = first.load_source.is_some();
     for b in &breaches {
         spend = spend.max(b.spend_micro);
+        if load {
+            // Story 12.25: an ended load waits for nothing, and the next one
+            // makes one call at a time.
+            reserved = reserved.max(b.reservation_micro);
+            continue;
+        }
         let w = tx.query_row(
             "SELECT count(*) FROM step_runs WHERE id = ?1 AND status = 'waiting_human'",
             params![b.step_run_id],
@@ -2350,6 +2524,13 @@ fn raise_checks(
     let needed = spend
         .checked_add(reserved)
         .ok_or_else(|| refused("the stopped calls' sum does not fit".into()))?;
+    if load && raise_to_micro < needed {
+        return Err(refused(format!(
+            "a raise to {cur} {} does not admit the call that was stopped: {cur} {} is needed (what is settled or reserved there plus that call)",
+            units(raise_to_micro),
+            units(needed)
+        )));
+    }
     if raise_to_micro < needed {
         return Err(refused(format!(
             "a raise to {cur} {} does not admit the stopped call of every waiting attempt: {cur} {needed_u} is needed (what is settled or reserved there plus each waiting attempt's stopped call)",
@@ -2357,7 +2538,7 @@ fn raise_checks(
             needed_u = units(needed)
         )));
     }
-    if waiting == 0 {
+    if waiting == 0 && !load {
         return Err(refused(format!(
             "no attempt waits on Inbox item {item_id}, so a raise has nothing to let go on"
         )));
@@ -2390,7 +2571,7 @@ pub(crate) fn raise(
             moved.push(b.step_run_id.clone());
         }
     }
-    if moved.is_empty() {
+    if moved.is_empty() && first.load_source.is_none() {
         return Err(refused(format!(
             "no attempt waits on Inbox item {item_id}, so a raise has nothing to let go on"
         )));

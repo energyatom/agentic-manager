@@ -187,6 +187,32 @@ async fn the_estimate_reads_no_history_then_counts_three_runs() {
     assert!(row.active.is_none());
 }
 
+/// Story 12.25: until estimates count service spend, one for a workflow
+/// with a paid tool says that it counts model calls only.
+#[test]
+fn a_workflow_with_a_paid_tool_is_estimated_by_its_model_calls_only() {
+    let cli = cli();
+    let root = cli.copy_of("costs");
+    let only = || {
+        let loaded = am_config::load(&root).unwrap();
+        let snapshot = loaded.snapshot.expect("it loads");
+        am_app::workflows::uses_a_paid_tool(&snapshot, &snapshot.workflows()["pair"])
+    };
+    assert!(!only());
+    let seat = root.join("seats/checker.md");
+    let search = |on: bool, provider: &str| {
+        format!(
+            "team: side\ncapabilities:\n  web_search:\n    on: {on}\n    provider: {provider}\n"
+        )
+    };
+    edit(&seat, "team: side\n", &search(true, "builtin"));
+    assert!(!only(), "the built-in provider is free");
+    edit(&seat, "provider: builtin", "provider: finder");
+    assert!(only());
+    edit(&seat, "on: true", "on: false");
+    assert!(!only(), "a tool that is off costs nothing");
+}
+
 /// The recalculation the line needs in 300 ms, over the wire, with history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_seats_model_change_moves_the_estimate_within_300_ms() {
