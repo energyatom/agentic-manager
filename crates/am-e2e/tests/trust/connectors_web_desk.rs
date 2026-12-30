@@ -292,6 +292,14 @@ async fn a_parser_that_is_not_isolated_means_no_request() {
     // macOS and Linux say in different words.
     desk.parser = None;
     let why = words(desk.load("listing".into()).await.unwrap_err());
+    if cfg!(target_os = "macos") {
+        // The sandbox self-test cannot pass: the Doctor's sentence.
+        assert!(why.starts_with(am_app::extract::PAUSED), "{why}");
+    } else {
+        // No sandbox to test: the helper beside the binary is not there.
+        assert!(why.starts_with("the text extractor "), "{why}");
+        assert!(why.contains(" is missing; "), "{why}");
+    }
     assert!(why.ends_with("Nothing was loaded"), "{why}");
     assert!(w.requested().is_empty());
     assert!(w.env.reader().load_runs("listing").unwrap().is_empty());
