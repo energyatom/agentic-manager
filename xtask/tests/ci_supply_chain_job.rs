@@ -156,6 +156,33 @@ fn the_macos_job_no_longer_runs_supply_chain() {
     assert!(job.iter().any(|l| l == "run: just check"));
 }
 
+/// Story 5.50: `just check` runs no cargo-deny or cargo-audit (their tests are
+/// ignored there), so the macOS job does not install them; the supply job does.
+#[test]
+fn the_macos_job_installs_no_cargo_deny_or_cargo_audit() {
+    let macos = job("macos");
+    let tools = macos
+        .iter()
+        .find(|l| l.starts_with("tool:"))
+        .expect("an install-action tool line");
+    for gone in ["cargo-deny", "cargo-audit"] {
+        assert!(
+            !tools.contains(gone),
+            "the macOS job installs {gone}: {tools}"
+        );
+    }
+    // DR-583: just is pinned to the supply job's version, not left floating.
+    assert_eq!(*tools, "tool: just@1.59.0,cargo-nextest@0.9.152");
+    let supply = job("supply");
+    let tools = supply
+        .iter()
+        .find(|l| l.starts_with("tool:"))
+        .expect("an install-action tool line");
+    for tool in ["cargo-deny@0.21.0", "cargo-audit@0.23.0"] {
+        assert!(tools.contains(tool), "{tools}");
+    }
+}
+
 /// Nothing else moved: the other jobs and their timeouts are as they were.
 #[test]
 fn no_timeout_was_raised() {
