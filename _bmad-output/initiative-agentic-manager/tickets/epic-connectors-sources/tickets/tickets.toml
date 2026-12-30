@@ -84,7 +84,7 @@ notes = [
   "Decisions 7 to 12: (7) `max_spend_per_load` is the load's run cap; the owner seat's run, week and month caps and the company's week cap apply, and in a step the workflow and chain caps too. (8) When a cap would be passed, the load ends as failed and the Budget ask is made, in one transaction. (9) Raise works once on an ended load: it lifts the cap and starts nothing. For `max_spend_per_load` it is refused, with words that point to the Source file. (10) A breach pauses the Source's schedule, the seat's paid Sources, or all of them for the company cap. (11) Stops and crashes are handled as for model calls: not sent means released at zero, sent means settled; an ended load keeps no open reservation. (12) The spend counts everywhere, with a new 'By Source' list.",
   "Decisions 13 to 17: (13) four audit entries, `service_call.reserved`, `.sent`, `.settled` and `.released`, with ids and amounts only. (14) Estimates leave service spend out and say 'model calls only' until story 6. (15) A test of a paid Source is refused in plain words until story 12 builds the cost preview with the person's confirmation. That keeps AD-39's rule that a test shows its cost before it runs; Winston adds the sentence in PR 361 (owner, 2026-12-30). (16) A free load writes no row. (17) The writer accepts reservations for steps now; story 6 connects the paid search tool.",
   "The changed sentences in AD-9, AD-11, AD-18, AD-35 and AD-39 are approved by the owner and merged (PR 361, commit 78b21c3, 2026-12-30). This story builds to that wording.",
-  "Merged on 2026-12-30 (PR 366, commit 0086196). The 17 decisions are built, with one exception to decision 10: Sources on a free service pause too, which story 26 corrects (DR-554). What is left is DR-553 to DR-558. Whether a use that costs nothing may go through once spend is over a cap is the owner's question (DR-559).",
+  "Merged on 2026-12-30 (PR 366, commit 0086196). The 17 decisions are built, with one exception to decision 10: Sources on a free service pause too, which is now the owner's question (DR-554). What is left is DR-553 to DR-558. Whether a use that costs nothing may go through once spend is over a cap is the owner's question (DR-559).",
 ]
 
 [[entry]]
@@ -98,7 +98,23 @@ after = [2, 25]
 hitl = false
 risk = "medium"
 notes = [
-  "From story 25 (DR-554): when a seat's cap is passed, only the schedules of its paid Sources pause, as the owner's decision 10 says. Today `crates/am-app/src/prices.rs:276` takes every Source that reads through an Account, also one on a free service. Written first, failing: after such a breach the schedule of a Source on a free service still runs, and that of a paid one is paused. The Budget ask's words about 'free ones too' change with it.",
+  "Merged on 2026-12-30 (PR 368, commit 3b7062d). DR-529 is closed. What is left is DR-564 to DR-569; DR-564 is story 27, and DR-565 is in story 13.",
+  "Not built, and the owner's question (DR-554): when a seat's cap is passed, its Sources that read through an Account are all paused, also those on a free service. The owner's decision 10 says the paid ones. The reviewer recommends leaving it as built.",
+]
+
+# 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
+[[entry]]
+id = 27
+type = "story"
+title = "An import pauses the schedule of every Source it changes"
+description = "(From story 26's review; register DR-564, must close.) An import pauses the schedules of the workflows and Sources it brings, and of outside workflows that run what it brings. It misses outside Sources: when an import replaces the owner seat or the table of a Source it does not bring, that Source's schedule stays active and the import does not name it. **This story** adds those Sources to the import's list of what it pauses outside itself (`outside_paused`). The person sees each one, with the reason, before confirming, and only a person resumes it. It tightens the import and loosens nothing (arch AD-15, AD-18, AD-39)."
+verify = "Written first, failing: an import that replaces the owner seat of an outside Source with an active schedule names that Source before the confirmation, and after it the schedule is paused and no load starts until a person resumes it; the same for an import that replaces the Source's table; an import that touches neither leaves the schedule active and names nothing; a Source that gains such a schedule between the plan and the apply makes the apply ask again, as for a workflow."
+covers = ["R1", "R13"]
+after = [26]
+hitl = false
+risk = "high"
+notes = [
+  "It changes what a confirmation shows, so its commits get a verify-only review pass (the owner's standing rule).",
 ]
 
 [[entry]]
@@ -156,7 +172,7 @@ title = "Optional keyed search providers, public SearXNG instances and Settings 
 description = "Restated 2026-11-18 (Open by default, RULE-20; arch AD-45, AD-46): Brave, Tavily, Exa and Serper adapters, and `searxng-remote` (a public or self-hosted instance URL the owner types), behind SearchProvider as optional Accounts, keys stored only in the keychain; a service with a no-key allowance or a free key is added the same way and labelled so; none is ever pre-selected; Settings › Search (spine-only) shows Local search as the default with its status, engine list (editable), delay between queries to one engine, the disclosure sentence and Restart and Remove Local search, and offers the Accounts as optional upgrades, story 4's Recommended one named; a seat picks a provider through its Web search capability's provider picker (story 19), which adds the provider's egress host through the privilege-widening confirmation in the Voice and Tone wording; the scheduled-run fallback to an opt-in public instance follows story 4's decision; the Doctor 'Restart Local search' and 'Choose a search provider' fix targets exist. Keyed queries are service spend priced per call from the services price section (story 25). Moved from epic 9 story 4 on 2026-11-18. Engine-list edits are privilege-widening (they add proxy hosts) and go through the two-step confirmation; there is no 'Update Local search…' (updates arrive only in app releases); the disclosure sentence reads arch AD-45's 2026-11-19 wording (final review 2 security M3)."
 verify = "Written first, failing: a fresh project's search settings name Local search and no Account (nothing pre-selected); with recorded fixtures for each provider: adding a Tavily key shows 'D1-E1 may send search queries to api.tavily.com.' and keeps current access on Return; after the widening button, D1-E1's search goes to Tavily and the key appears only in the keychain (canary leak scan clean); a public SearXNG URL works as an opt-in provider and one with JSON disabled (403) is refused in words; Settings names Local search as default and the Recommended upgrade as optional; a scheduled run with the keyed provider failing follows the recorded fallback rule. A keyed query reserves and settles its per-call price as service spend. Adding an engine in Settings › Search opens the confirmation and Return changes nothing; Settings shows no Update Local search control."
 covers = ["R5", "R3", "R14", "R18", "R20"]
-after = [4, 5, 2, 25, 26, 18, "5.9", "5.12", "5.13"]
+after = [4, 5, 2, 25, 26, 27, 18, "5.9", "5.12", "5.13"]
 hitl = false
 risk = "medium"
 notes = [
@@ -193,7 +209,7 @@ title = "API and Feed Sources with field mapping"
 description = "The api connector reads a REST/JSON endpoint with its Account's credentials (a header or query key from the keychain, never in the Source file), follows cursor, page-number or Link-header pagination until the item budget, and maps response fields by dotted paths with [*] to table fields with a key and simple types (text, number, date, url), a row failing a type being rejected with its reason; the feed connector reads RSS, Atom and JSON Feed (feed-rs 3.0.0) and sitemaps (quick-xml 0.42.0), loading only new or changed entries by id and hash, and a sitemap may seed a Crawler Source's frontier within its scope; both use `Fetcher`, story 2's limits and story 1's ingest report (arch AD-39)."
 verify = "Written first, failing, on recorded fixtures: a paged JSON API (cursor, page and Link-header variants) loads exactly up to its 50-item budget and maps fields to the table, a row with 'n/a' in a date field is rejected with that reason in the report; the API key appears only in the request header and the keychain (canary leak scan of journal, audit, logs and config clean); a second load with 3 new items writes exactly 3; an Atom feed loads 22 entries, then only the 3 new ones; a sitemap seeds a Crawler Source and pages outside its globs are skipped; a poisoned API field and a poisoned feed entry yield zero outbound calls and zero approvable proposals when a FakeLlm step reads them."
 covers = ["R8", "R15", "R16"]
-after = [7]
+after = [7, 27]
 hitl = false
 risk = "high"
 
@@ -292,7 +308,7 @@ title = "Firecrawl-compatible crawl endpoint, self-hosted by default"
 description = "The CrawlService port and its one adapter, a Firecrawl-compatible API endpoint (arch AD-39 as amended 2026-11-18; API v2): a crawl-service Account (models/accounts.yaml kind crawl-service, protocol firecrawl-v2, base_url) defaults to a service the owner self-hosts on loopback (http://localhost:3002, no key unless the owner enables its authentication; the AD-12 loopback exception for owner-typed ports that epic 2 story 3 builds for OpenAI-compatible Accounts) or names Firecrawl cloud (https://api.firecrawl.dev, key in the keychain); either is added through the privilege-widening confirmation and its declared network use is shown, as the service fetches pages itself; Add Account explains how to self-host and that the app links no service code; a Crawler Source with a crawl service (the crawler's mode choice that story 17 extends: built-in static, built-in rendered or crawl service) submits `POST /v2/crawl` with url, includePaths and excludePaths from its globs, maxDiscoveryDepth, limit (its page budget), allowExternalLinks false, allowSubdomains false, ignoreQueryParameters true and scrapeOptions { formats: [markdown], onlyMainContent: true }, never ignoreRobotsTxt; it first reserves limit × credits per page × the services price per credit (0 for a self-hosted endpoint, while limit still bounds the pages), then polls `GET /v2/crawl/<job-id>` until completed, failed or cancelled, follows `next` to read every result page at once (results are kept 24 h), checks each returned page's URL against robots.txt through `Fetcher` and drops a disallowed page as skipped, stores each page as an untrusted record through the same dedupe and report, and settles from creditsUsed; a failed or cancelled job raises a Failure item and a retry loads nothing twice; the Account's health (reachable, key present when needed) feeds Doctor. Was 'Firecrawl crawl adapter through an Account' until the 2026-11-18 owner decision."
 verify = "Written first, failing, against a recorded Firecrawl-compatible fixture server: with the default self-hosted Account (loopback base URL, no key) the submit goes to 127.0.0.1:<port> only after the privilege-widening confirmation, reserves ₹0 and still sends limit equal to the page budget, and a returned page whose URL robots.txt disallows is dropped and counted as skipped; the submit body contains only the Source's scope fields, no ignoreRobotsTxt key and no canary value seeded in a table and a document (crates/am-e2e/tests/trust/connectors_crawl_service.rs); with a cloud Account the ledger shows a reservation of limit × price before the submit and a settlement equal to the fixture's creditsUsed after; with D1-E1's weekly cap nearly spent the submit is never sent and a Budget ask appears; the key appears only in the Authorization header and the keychain (leak scan clean); a two-page `next` chain loads all records once; a status 'failed' raises a Failure item, and a retry of the same scope writes no duplicate records; a poisoned crawled page yields zero outbound calls and zero approvable proposals when a FakeLlm step reads it."
 covers = ["R7", "R14", "R16"]
-after = [7, 17, 2, 25, "2.3", "2.5"]
+after = [7, 17, 2, 25, 27, "2.3", "2.5"]
 hitl = false
 risk = "high"
 notes = [
@@ -312,6 +328,10 @@ after = [9, 12, 17, 25, 26, "5.9", "5.13"]
 hitl = false
 risk = "medium"
 references = ["ux-agentic-manager/mockups/key-connectors.html §1–3", "ux-agentic-manager/EXPERIENCE.md Connectors surface, Add Source, Test connector"]
+notes = [
+  "**Must (DR-565): a person resumes a Source's schedule in the app.** Since story 26 a new schedule arrives paused, and only `agentic schedules resume` turns it on, while `agentic serve` is stopped. The Source detail's Resume works with the app running, for a new schedule and after a pause by the owner, by a budget breach or by Stop everything, and only a person can press it. Written first, failing: a new Source's schedule is paused, Resume in the app makes it active, and its next fire starts a load; while Stop everything holds, no load starts.",
+  "From story 26 (DR-565): after Stop everything is released, the message names the place where each paused schedule is resumed: Workflows for a workflow, Connectors for a Source.",
+]
 
 [[entry]]
 id = 14
