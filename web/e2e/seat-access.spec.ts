@@ -47,6 +47,9 @@ async function openSheet(page: Page, served: Served) {
   await page.keyboard.press("Enter");
   const sheet = page.getByRole("dialog", { name: "Scout seat sheet" });
   await expect(tools(sheet)).toBeVisible();
+  // It comes with an answer of its own, above the tools, and moves them down:
+  // a press aimed at a tool before that lands beside it.
+  await expect(sheet.getByRole("region", { name: "Brain" })).toBeVisible();
   return sheet;
 }
 
@@ -252,6 +255,16 @@ test("a tool is dragged from the library, and a host is removed at once", async 
     }
     return seen;
   });
+  // Where the press landed, for the message if no drag starts.
+  const press = await page.evaluateHandle(() => {
+    const at: string[] = [];
+    window.addEventListener(
+      "pointerdown",
+      ({ target }) => at.push(target instanceof Element ? `${target.tagName} "${target.textContent}"` : "?"),
+      true,
+    );
+    return at;
+  });
   const row = option(page, /^Tables/);
   await expect(row).toHaveAttribute("draggable", "true");
   const target = tools(sheet).getByRole("heading", { name: "Tools & connectors" });
@@ -268,7 +281,9 @@ test("a tool is dragged from the library, and a host is removed at once", async 
     await row.dragTo(target, { steps: 10 });
   }
   // WebKit sends more dragenters between the last dragover and the drop.
-  expect((await drag.jsonValue()).join(", ")).toMatch(/^dragstart\b.*\bdragover \S+ taken\b.*\bdrop \S+ taken/);
+  expect((await drag.jsonValue()).join(", "), `pressed on: ${(await press.jsonValue()).join(", ")}`).toMatch(
+    /^dragstart\b.*\bdragover \S+ taken\b.*\bdrop \S+ taken/,
+  );
   await expect(reviewButton(sheet, 1)).toBeVisible();
   await tools(sheet).getByRole("button", { name: "Remove site-b.example" }).click();
   await expect.poll(() => text(served)).not.toContain("site-b.example");

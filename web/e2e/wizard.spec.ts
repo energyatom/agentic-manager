@@ -106,6 +106,35 @@ async function plainWords(page: Page) {
   }
 }
 
+/**
+ * Has a model loaded, then presses the button called `name`. The page also
+ * looks by itself, when step 2 opens and every few seconds after, and a look
+ * that finds the model first takes the button away. Each of those looks starts
+ * only after the one before is answered, so once one is held here none is
+ * under way; it is let go after the press.
+ */
+async function pressOnceLoaded(page: Page, served: Served, name: string) {
+  const button = page.getByRole("button", { name });
+  await expect(button).toBeVisible();
+  let letGo = () => {};
+  const pressed = new Promise<void>((done) => {
+    letGo = done;
+  });
+  let looked = () => {};
+  const held = new Promise<void>((done) => {
+    looked = done;
+  });
+  await page.route("**/api/v1/accounts", async (route) => {
+    looked();
+    await pressed;
+    await route.continue();
+  });
+  await held;
+  served.answer(loaded);
+  await button.click();
+  letGo();
+}
+
 async function axeClean(page: Page, what: string) {
   for (const scheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
@@ -344,8 +373,7 @@ test.describe("no model server and no Account", () => {
   test("Detect again moves on by itself when a model is there", async ({ page, served }) => {
     await toModels(page, served);
     await expect(next(page)).toBeDisabled();
-    served.answer(loaded);
-    await page.getByRole("button", { name: "Detect again" }).click();
+    await pressOnceLoaded(page, served, "Detect again");
     await expect(orgView(page)).toHaveText("Example Co");
   });
 
@@ -371,8 +399,7 @@ test.describe("a server with no model", () => {
     await expect(next(page)).toBeDisabled();
     await plainWords(page);
     await axeClean(page, "step 2, no model");
-    served.answer(loaded);
-    await page.getByRole("button", { name: "Check again" }).click();
+    await pressOnceLoaded(page, served, "Check again");
     // Whether it goes on by itself here is Detect again's alone to promise.
     await expect(next(page).and(page.locator(":enabled")).or(orgView(page))).toBeVisible();
     await expect(page.locator("body")).not.toContainText(NO_MODEL);
