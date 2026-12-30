@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use am_domain::{Actor, Taint, Usage};
+use am_store::audit::TARGET_HASH;
 use am_store::{
     OpenReport, Reader, SCHEMA_VERSION, Store, StoreError, TriggerRow, WriteCommand, verify_jsonl,
 };
@@ -829,6 +830,47 @@ fn an_audit_entrys_named_args_are_stored_and_exported() {
     );
     verify_jsonl(text.as_bytes()).unwrap();
     assert_eq!(reader.verify_audit_chain().unwrap(), None);
+}
+
+/// Story 5.47 (DR-574): whether a file has its entry. The action, the hash
+/// and the whole target count; a target the log redacts is told from another
+/// by its hash, and an entry with no such hash counts by its plain target.
+#[test]
+fn an_entry_is_found_by_its_action_target_and_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = open_project(dir.path()).unwrap();
+    let key = |n: &str| ["s1/sk-ant-", "api03-c25unit", n, "-0123456789.md"].concat();
+    let write = |target: &str, named: bool| {
+        let args = named.then(|| (TARGET_HASH.to_string(), sha256_hex(target)));
+        let entry = WriteCommand::Audit {
+            action: "file.kept".into(),
+            target: target.into(),
+            outcome: "ok".into(),
+            hash: Some(sha256_hex("bytes")),
+            args: args.into_iter().collect(),
+        };
+        store.writer().exec(sys(), entry).unwrap();
+    };
+    write("s1/a.md", true);
+    write("s1/old.md", false);
+    write(&key("A"), true);
+    write(&key("C"), false);
+
+    let reader = store.reader().unwrap();
+    let has = |action: &str, target: &str, text: &str| {
+        reader
+            .has_audit_entry(action, target, &sha256_hex(text))
+            .unwrap()
+    };
+    for target in ["s1/a.md", "s1/old.md", &key("A")] {
+        assert!(has("file.kept", target, "bytes"), "{target}");
+        assert!(!has("file.kept", target, "other"), "{target}");
+        assert!(!has("file.gone", target, "bytes"), "{target}");
+    }
+    // The last was written with no hash of its target: not known, so not said.
+    for target in ["s1/b.md", "s2/a.md", &key("B"), &key("C")] {
+        assert!(!has("file.kept", target, "bytes"), "{target}");
+    }
 }
 
 // ------------------------------------- ToolGate slice, review round 1 (3.23)
