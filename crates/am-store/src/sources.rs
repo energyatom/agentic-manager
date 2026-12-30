@@ -30,6 +30,10 @@ pub enum LoadCommand {
     /// project lock guarantees none other runs): its step and the run
     /// `failed`, its claims left `claimed` for the next load to retry.
     EndInterrupted,
+    /// Ends the load run `run_id` the same way, if it is `running`: one that
+    /// no part of the running app carries on (story 12.2, DR-531). Only the
+    /// load runner knows that.
+    EndLeft { run_id: String },
     /// A load run of `source_id` (`running`, its step `running`); refused
     /// while another load of the Source runs, and while Stop everything
     /// holds for anyone but a person.
@@ -269,6 +273,38 @@ pub(crate) fn running_load(
     }
 }
 
+/// Ends the running load `only`, or every one, as failed.
+fn end_running(
+    tx: &Transaction,
+    actor: &Actor,
+    only: Option<&str>,
+    why: &str,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    system_only(actor, "ends an interrupted load")?;
+    let ids: Vec<(String, String)> = {
+        let mut st = tx.prepare(
+            "SELECT r.id, s.id FROM runs r JOIN step_runs s ON s.run_id = r.id WHERE r.kind = 'load' AND r.status = 'running' AND (?1 IS NULL OR r.id = ?1)",
+        )?;
+        st.query_map(params![only], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?
+    };
+    let mut entries = Vec::new();
+    for (run, step) in ids {
+        tx.execute(
+            "UPDATE step_runs SET status = 'failed', output = ?2, finished_at = ?3, updated_at = ?3 WHERE id = ?1 AND status = 'running'",
+            params![step, why, now],
+        )?;
+        crate::finish_run(tx, &run, "failed", now)?;
+        entries.push((
+            "load.interrupted".into(),
+            run,
+            Some(json!({"status": "failed"})),
+        ));
+    }
+    Ok(entries)
+}
+
 /// Applies one load command in the writer's transaction.
 pub(crate) fn apply(
     tx: &Transaction,
@@ -278,28 +314,12 @@ pub(crate) fn apply(
 ) -> Result<Vec<Entry>, StoreError> {
     match cmd {
         LoadCommand::EndInterrupted => {
-            system_only(actor, "ends an interrupted load")?;
-            let ids: Vec<(String, String)> = {
-                let mut st = tx.prepare(
-                    "SELECT r.id, s.id FROM runs r JOIN step_runs s ON s.run_id = r.id WHERE r.kind = 'load' AND r.status = 'running'",
-                )?;
-                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<Result<_, _>>()?
-            };
-            let mut entries = Vec::new();
-            for (run, step) in ids {
-                tx.execute(
-                    "UPDATE step_runs SET status = 'failed', output = ?2, finished_at = ?3, updated_at = ?3 WHERE id = ?1 AND status = 'running'",
-                    params![step, "interrupted: the process ended before the load finished", now],
-                )?;
-                crate::finish_run(tx, &run, "failed", now)?;
-                entries.push((
-                    "load.interrupted".into(),
-                    run,
-                    Some(json!({"status": "failed"})),
-                ));
-            }
-            Ok(entries)
+            let why = "interrupted: the process ended before the load finished";
+            end_running(tx, actor, None, why, now)
+        }
+        LoadCommand::EndLeft { run_id } => {
+            let why = "interrupted: the load broke off and its end was not written";
+            end_running(tx, actor, Some(run_id), why, now)
         }
         LoadCommand::Begin {
             run_id,
@@ -1124,6 +1144,18 @@ impl Reader {
             [],
             |r| r.get(0),
         )?)
+    }
+
+    /// The load run of `source` that is `running`, if there is one.
+    pub fn running_load_of(&self, source: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM runs WHERE kind = 'load' AND source_id = ?1 AND status = 'running'",
+                params![source],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// How many loads of `source` started at or after `since` (UTC RFC

@@ -4,9 +4,9 @@
 //! had none, are widening (`price_added`, `rate_added`), refused by the
 //! writer without a consent and audited with one; a step reading a drop
 //! folder moved to a seat already on a cloud model is `folder_to_cloud`; a
-//! Source sharing a workflow's id does not mask its new cross-team trigger;
-//! and a renamed step that drops a person's hand-off review is
-//! `gate_weakened`. Written before the classifier changes.
+//! Source's event trigger does not load (story 12.2); and a renamed step
+//! that drops a person's hand-off review is `gate_weakened`. Written before
+//! the classifier changes.
 #![forbid(unsafe_code)]
 
 mod common;
@@ -352,8 +352,12 @@ const FOLLOW: &str = "schema_version: 2\nname: Follow\nteam: support\ndescriptio
 
 const FOLLOW_SOURCE: &str = "schema_version: 2\nname: Follow drops\ntype: local-repository\nowner_seat: beta\noutput:\n  records: true\ntrigger:\n  event:\n    on: workflow_completed:origin\n";
 
+/// Story 12.2 (owner, 2026-12-30): no Source starts on an event any more,
+/// so the case this test covered (a Source's trigger into another team
+/// hidden behind a workflow of the same id) cannot be written: the file does
+/// not load, and a write that does not load is never judged harmless.
 #[test]
-fn a_sources_new_cross_team_trigger_is_not_masked_by_a_workflow_of_the_same_id() {
+fn a_sources_event_trigger_does_not_load() {
     let p = copy_of("valid");
     let r = p.path();
     write(r, "workflows/origin.yaml", ORIGIN);
@@ -363,22 +367,17 @@ fn a_sources_new_cross_team_trigger_is_not_masked_by_a_workflow_of_the_same_id()
     let found = w
         .classify_create(&create("sources/follow.yaml", FOLLOW_SOURCE))
         .unwrap();
+    find(&found, "unclassified", "sources/follow.yaml");
+    write(r, "sources/follow.yaml", FOLLOW_SOURCE);
+    let loaded = am_config::load(r).unwrap();
     assert!(
-        found.iter().all(|x| x.kind.as_str() != "unclassified"),
-        "the created Source loads: {:?}",
-        keys(&found)
+        loaded
+            .findings
+            .iter()
+            .any(|f| f.message == "a Source takes no event trigger"),
+        "{:?}",
+        loaded.findings
     );
-    let x = found
-        .iter()
-        .find(|x| x.kind.as_str() == "trigger_into_team" && x.file == "sources/follow.yaml")
-        .unwrap_or_else(|| {
-            panic!(
-                "trigger_into_team in sources/follow.yaml: {:?}",
-                keys(&found)
-            )
-        });
-    assert_eq!(x.subject, "follow");
-    assert_eq!(x.value, "workflow_completed:origin");
 }
 
 // ----------------------------------------------------------------- DR-380

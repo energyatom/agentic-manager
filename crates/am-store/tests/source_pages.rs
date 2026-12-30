@@ -245,6 +245,52 @@ fn a_key_met_twice_in_one_load_is_written_once() {
     assert_eq!((report[1].changed, report[1].duplicate), (0, 1));
 }
 
+/// Story 12.2: each page's newest line, of this Source alone.
+#[test]
+fn the_pages_last_asked_for_are_known_in_order() {
+    let r = rig();
+    let more = "https://docs.example.org/more";
+    let asked = || r.store.reader().unwrap().pages_last_asked(SOURCE).unwrap();
+    assert!(asked().is_empty());
+    for pages in [&[PAGE, more][..], &[PAGE]] {
+        let run = r.begin();
+        for url in pages {
+            r.commit(import(SOURCE), page(&run, url, vec![])).unwrap();
+        }
+    }
+    let last = asked();
+    assert_eq!(last.len(), 2);
+    assert!(last[more] < last[PAGE], "{last:?}");
+    let other = r.store.reader().unwrap().pages_last_asked("other").unwrap();
+    assert!(other.is_empty());
+}
+
+/// Story 12.2 (DR-531): one load is ended by its id; an id of no running
+/// load is refused, and only the app's own runner may.
+#[test]
+fn one_left_load_is_ended_by_its_id() {
+    let r = rig();
+    let run = r.begin();
+    let end = |by: Actor, run_id: &str| {
+        let run_id = run_id.to_string();
+        r.exec(by, LoadCommand::EndLeft { run_id })
+    };
+    let engine = || Actor::System {
+        component: "engine".into(),
+    };
+    let running = || r.store.reader().unwrap().running_load_of(SOURCE).unwrap();
+    assert!(end(engine(), "another").is_err());
+    assert_eq!(running().as_ref(), Some(&run));
+    assert!(end(person(), &run).is_err());
+    end(engine(), &run).unwrap();
+    assert_eq!(running(), None);
+    let ended = || r.store.reader().unwrap().load_runs(SOURCE).unwrap();
+    assert_eq!(ended()[0].status, "failed");
+    let before = ended()[0].finished_at.clone();
+    assert!(end(engine(), &run).is_err());
+    assert_eq!(ended()[0].finished_at, before);
+}
+
 #[test]
 fn provenance_and_the_report_never_change() {
     let r = rig();

@@ -115,6 +115,7 @@ pub(crate) const SEAT_KEYS: &[&str] = &[
     "capabilities",
     "skills",
     "tools",
+    "tool_limits",
     "budget",
     "knowledge",
     "links",
@@ -1320,31 +1321,7 @@ pub(crate) fn tools(rep: &mut Report, refs: &mut Refs, root: &Node) -> ToolsConf
             search_provider = Some(p.value);
         }
     }
-    let mut builtin = Vec::new();
-    let mut builtin_ids = Vec::new();
-    for item in f.list(rep, "builtin") {
-        let Some(b) = fields(rep, item, "built-in tool setting") else {
-            continue;
-        };
-        b.allow(rep, &["id", "max_uses_per_step"]);
-        let Some(id) = b.req_text(rep, "id", "web_search") else {
-            continue;
-        };
-        builtin_ids.push(id.clone());
-        if builtin_tool(&id.value).is_none() {
-            rep.error(
-                id.line,
-                format!("unknown tool '{}'", id.value),
-                format!("use a built-in tool id: {}", builtin_tool_ids().join(", ")),
-            );
-            continue;
-        }
-        builtin.push(BuiltinToolSetting {
-            id: id.value,
-            max_uses_per_step: b.int(rep, "max_uses_per_step", 0, 10_000).map(|v| v as u32),
-        });
-    }
-    unique(rep, "built-in tool setting", &builtin_ids);
+    let builtin = builtin_settings(rep, &f, "builtin", "built-in tool setting", false);
     let mut mcp_servers = Vec::new();
     let mut server_ids = Vec::new();
     for item in f.list(rep, "mcp_servers") {
@@ -1362,6 +1339,53 @@ pub(crate) fn tools(rep: &mut Report, refs: &mut Refs, root: &Node) -> ToolsConf
         builtin,
         mcp_servers,
     }
+}
+
+/// The list `key` of built-in tools and their uses per step: `builtin` in
+/// `tools.yaml`, and a seat's `tool_limits` (story 12.2), where the number
+/// must be there (`required`): without one the entry would say nothing.
+fn builtin_settings(
+    rep: &mut Report,
+    f: &Fields,
+    key: &str,
+    what: &'static str,
+    required: bool,
+) -> Vec<BuiltinToolSetting> {
+    const LIMIT: &str = "max_uses_per_step";
+    let mut settings = Vec::new();
+    let mut ids = Vec::new();
+    for item in f.list(rep, key) {
+        let Some(b) = fields(rep, item, what) else {
+            continue;
+        };
+        b.allow(rep, &["id", LIMIT]);
+        let Some(id) = b.req_text(rep, "id", "web_search") else {
+            continue;
+        };
+        ids.push(id.clone());
+        if builtin_tool(&id.value).is_none() {
+            rep.error(
+                id.line,
+                format!("unknown tool '{}'", id.value),
+                format!("use a built-in tool id: {}", builtin_tool_ids().join(", ")),
+            );
+            continue;
+        }
+        if required && b.absent(LIMIT) {
+            rep.error(
+                id.line,
+                format!("{what} '{}' is missing '{LIMIT}'", id.value),
+                format!("add `{LIMIT}:` with a whole number from 0 to 10000"),
+            );
+            continue;
+        }
+        settings.push(BuiltinToolSetting {
+            id: id.value,
+            max_uses_per_step: b.int(rep, LIMIT, 0, 10_000).map(|v| v as u32),
+        });
+    }
+    unique(rep, what, &ids);
+    settings
 }
 
 fn mcp_server(rep: &mut Report, item: &Node) -> Option<McpServer> {
@@ -2592,6 +2616,7 @@ pub(crate) fn seat(
         }
     }
     unique(rep, "tool", &tools);
+    let tool_limits = builtin_settings(rep, &f, "tool_limits", "tool limit", true);
     let budget = f.get("budget").and_then(|n| {
         let b = fields(rep, n, "budget")?;
         b.allow(
@@ -2626,6 +2651,7 @@ pub(crate) fn seat(
         model,
         fallback,
         tools: tools.into_iter().map(|t| t.value).collect(),
+        tool_limits,
         budget,
         goal: value(goal),
         backstory: value(backstory),
@@ -4461,6 +4487,24 @@ fn source_output(rep: &mut Report, refs: &mut Refs, f: &Fields) -> Option<Source
     })
 }
 
+/// A Source's trigger: a schedule. Story 12.2 (owner, 2026-12-30): an event
+/// is refused, since a load is no link of a chain and AD-44's limits on
+/// loops could not hold for one.
+fn source_trigger(rep: &mut Report, refs: &mut Refs, node: &Node) -> Option<Trigger> {
+    let event = node
+        .as_map()
+        .and_then(|m| m.iter().find(|(k, _)| k.name == "event"));
+    if let Some((key, _)) = event {
+        rep.error(
+            key.line,
+            "a Source takes no event trigger",
+            "write `schedule: { cron: \"0 9 * * 1-5\" }` under `trigger:`, or remove `trigger:`",
+        );
+        return None;
+    }
+    trigger(rep, refs, node)
+}
+
 /// `sources/<id>.yaml` (AD-39).
 pub(crate) fn source(
     rep: &mut Report,
@@ -4533,7 +4577,7 @@ pub(crate) fn source(
     let trigger = f
         .get("trigger")
         .filter(|n| n.kind != Kind::Null)
-        .and_then(|n| trigger(rep, refs, n));
+        .and_then(|n| source_trigger(rep, refs, n));
     let limits = f
         .get("limits")
         .filter(|n| n.kind != Kind::Null)

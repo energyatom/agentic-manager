@@ -15,6 +15,7 @@ use am_connectors::mapping::Mapping;
 use am_connectors::{Hosts, HttpFetcher, HttpReader, HttpSource};
 use am_domain::rows::{ColumnKind, ColumnSpec};
 use am_domain::{BoxFuture, HostPattern, PageConnector, SourceSpec};
+use am_engine::sources::StopMark;
 use am_engine::web_load::{self, PageCounts, TableTarget, Tested};
 use am_server::SourceRefusal;
 use am_store::{LoadPageRow, Reader, Store, Writer};
@@ -126,6 +127,13 @@ pub(crate) fn plan(snapshot: &ConfigSnapshot, source: &Source) -> Result<WebPlan
             mapping,
         },
     })
+}
+
+/// The hosts a process asks, one second apart with every other process of
+/// this Mac's app (AD-39).
+pub(crate) fn hosts(places: &Places) -> Arc<Hosts> {
+    let files = crate::host_pace::HostFiles::new(&places.app_data);
+    Arc::new(Hosts::paced(Arc::new(files)))
 }
 
 /// What the requests of a load go through.
@@ -261,7 +269,7 @@ pub(crate) fn last_load(reader: &Reader, id: &str) -> Result<Option<LastLoadDto>
         Some(counts) => counts,
         None => match reader.load_pages(&run.id).map_err(|e| e.to_string())? {
             pages if pages.is_empty() => serde_json::Value::Null,
-            pages => PageCounts::of(&pages).json(None),
+            pages => PageCounts::of(&pages).json(None, None),
         },
     };
     let n = |k: &str| {
@@ -278,6 +286,7 @@ pub(crate) fn last_load(reader: &Reader, id: &str) -> Result<Option<LastLoadDto>
         skipped: n("skipped"),
         failed: n("failed"),
         left: counts["left"].is_u64().then(|| n("left")),
+        stopped: counts["stopped"].as_str().map(String::from),
         rows: counts.get("new").is_some().then(|| LoadRowsDto {
             new: n("new"),
             changed: n("changed"),
@@ -340,11 +349,11 @@ struct Ready {
 impl ProjectSources {
     pub fn new(places: Places, root: PathBuf, store: Arc<Store>, egress: RunEgress) -> Self {
         ProjectSources {
+            hosts: hosts(&places),
             places,
             root,
             store,
             egress,
-            hosts: Arc::new(Hosts::default()),
             loads: Arc::new(Mutex::new(Some(JoinSet::new()))),
             #[cfg(feature = "test-support")]
             parser: None,
@@ -429,7 +438,14 @@ impl ProjectSources {
         Ok(Some(Ready { plan, connector }))
     }
 
+    /// When a person asked, before the checks: they take a while, and Stop
+    /// everything pressed meanwhile ends what was asked for (DR-538).
+    fn mark(&self) -> Result<StopMark, SourceRefusal> {
+        StopMark::now(&self.store).map_err(SourceRefusal::Refused)
+    }
+
     async fn start(self, id: String) -> Result<Option<String>, SourceRefusal> {
+        let mark = self.mark()?;
         let Some(Ready { plan, connector }) = self.ready(&id, "Nothing was loaded").await? else {
             return Ok(None);
         };
@@ -441,7 +457,7 @@ impl ProjectSources {
         };
         // Forget the loads that have ended.
         while loads.try_join_next().is_some() {}
-        let begun = web_load::begin_load(&self.store, crate::runtime::owner(), &plan.spec)
+        let begun = web_load::begin_load(&self.store, crate::runtime::owner(), &plan.spec, mark)
             .map_err(SourceRefusal::Refused)?;
         let run_id = begun.run_id.clone();
         let store = self.store.clone();
@@ -466,12 +482,13 @@ impl am_server::SourceDesk for ProjectSources {
     fn test(&self, id: String) -> BoxFuture<Result<Option<SourceTestDto>, SourceRefusal>> {
         let this = self.clone();
         Box::pin(async move {
+            let mark = this.mark()?;
             let Some(Ready { plan, connector }) = this.ready(&id, "Nothing was read").await? else {
                 return Ok(None);
             };
             // A request of the app's own is held meanwhile, and a closing
             // server waits for it.
-            let test = web_load::test_page(&this.store, &plan.spec, &connector);
+            let test = web_load::test_page(&this.store, &plan.spec, &connector, mark);
             match tokio::time::timeout(TEST_MAX, test).await {
                 Ok(Ok(Some(tested))) => Ok(Some(test_dto(tested))),
                 Ok(Err(e)) => Err(SourceRefusal::Refused(format!("{e}. Nothing was stored"))),

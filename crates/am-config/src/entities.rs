@@ -282,6 +282,9 @@ pub struct Seat {
     pub fallback: Vec<ModelRef>,
     /// Built-in tool ids and `<server-id>/<tool-name>` MCP tools, as listed.
     pub tools: Vec<String>,
+    /// This seat's own uses per step of built-in tools, over the project's
+    /// in `tools.yaml` (story 12.2); each has a number.
+    pub tool_limits: Vec<BuiltinToolSetting>,
     pub budget: Option<Budget>,
     /// At most 500 characters (AD-38).
     pub goal: Option<String>,

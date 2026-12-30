@@ -21,6 +21,11 @@ pub const DOCS_ROBOTS: &str = "https://docs.example.org/robots.txt";
 pub const CDN_LIST: &str = "https://cdn.example.org/list";
 pub const CDN_ROBOTS: &str = "https://cdn.example.org/robots.txt";
 
+/// Page `n` of a Source made by [`Web::add_source`].
+pub fn numbered(n: usize) -> String {
+    format!("https://docs.example.org/p/{n}")
+}
+
 /// `fixtures/http/web-pages/<name>`.
 pub fn page(name: &str) -> String {
     let path = am_testkit::fixture(&format!("http/web-pages/{name}"));
@@ -93,6 +98,38 @@ impl Web {
 
     pub async fn load(&self, source: &str) -> Ran {
         self.sources(&["load", source]).await
+    }
+
+    /// Adds an http-reader Source of `pages` pages (`/p/1`, `/p/2`, …), one
+    /// row a page, with `limits` (YAML lines), and confirms the files
+    /// (story 12.2). Every page answers.
+    pub fn add_source(&self, id: &str, pages: usize, limits: &str) {
+        let mut text = format!(
+            "schema_version: 2\nname: {id}\ntype: http-reader\nowner_seat: keeper\nscope:\n  seeds:\n"
+        );
+        for n in 1..=pages {
+            text.push_str(&format!("    - {}\n", numbered(n)));
+            self.transport.on(
+                &numbered(n),
+                html(&format!("<title>Page {n}</title><p>Words")),
+            );
+        }
+        text.push_str(
+            "output:\n  table: pages\n  key: address\n  mapping:\n    address: url\n    title: title\n",
+        );
+        if !limits.is_empty() {
+            text.push_str(&format!("limits:\n{limits}"));
+        }
+        text.push_str("terms_checked: 2026-12-01\n");
+        std::fs::write(self.env.root.join(format!("sources/{id}.yaml")), text).unwrap();
+        self.env.owner_confirms_files();
+    }
+
+    /// The pages requested so far, without the robots.txt files.
+    pub fn pages_requested(&self) -> Vec<String> {
+        let mut urls = self.requested();
+        urls.retain(|u| !u.ends_with("/robots.txt"));
+        urls
     }
 
     /// The URLs requested so far, in order.

@@ -231,7 +231,20 @@ Find new items and add them to the list.
 | `links` | no | `{ title, url, group? }`: `url` is http or https; a link the seat's `allowed_hosts` does not admit is a warning |
 | `allowed_hosts` | no | host patterns this seat's tools, readers, link lists and Sources may reach, below |
 | `tools` | no | built-in tools of no capability (`draft_message`, `propose_change`) and MCP tools as `<server-id>/<tool-name>`; `read_skill_file` comes with an attached skill and is an error when listed without one |
+| `tool_limits` | no | `{ id, max_uses_per_step }`: how often one step of this seat may call a built-in tool, 0 to 10,000, below |
 | `budget` | no | `{ per_run, scheduled_per_run, per_week, per_month }` in the company currency, and `on_breach`: `ask` (default) or `stop` |
+
+`tool_limits` wins over the project's `builtin:` list in `tools.yaml` (the
+same two keys), which wins over the tool's own default. The call past the
+limit is refused, the model is told, and the audit log has it. An edit that
+raises the limit in force for a seat, also by taking a lower one out, needs
+the two-step confirmation. MCP tools are not set here.
+
+```yaml
+tool_limits:
+  - id: web_search
+    max_uses_per_step: 3
+```
 
 ### Capabilities
 
@@ -401,7 +414,7 @@ terms_checked: 2026-11-01
 | `scope.include`, `scope.exclude` | no | URL-path globs that must compile, matched keeping case |
 | `scope.allowed_hosts` | no | host patterns (as a seat's `allowed_hosts`) |
 | `scope.max_depth` | no | 0 to 10 |
-| `trigger` | no | one trigger in the workflow shape: `schedule: { cron, timezone?, catch_up? }` or `event: { on, only_if? }` |
+| `trigger` | no | `schedule: { cron, timezone?, catch_up? }`; an `event:` is an error on a Source |
 | `limits.max_items_per_load` | no | 1 to 10,000 |
 | `limits.max_bytes_per_load` | no | 1 byte to 1 GB (1,000,000,000 bytes) |
 | `limits.max_loads_per_day` | no | 1 to 96 |
@@ -442,12 +455,19 @@ does and stores nothing.
   one keeps the columns the Source does not map. A row the page no longer
   has stays in the table.
 - `limits.max_items_per_load` counts pages. `limits.max_bytes_per_load`
-  counts every byte of them that came, of a page that failed too. Every load
-  starts at the first page, so a page past a limit is not loaded until the
-  limit is raised.
+  counts every byte of them that came, of a page that failed too. A load that
+  ends at one of them has succeeded, unless a page failed, and says which one
+  ("Stopped at the 5-page budget"). The next load asks first for the pages
+  never asked for, then for those asked for longest ago.
+- `limits.max_loads_per_day` counts the loads started in the last 24 hours,
+  a person's included.
+- At least one second passes between two requests to a host, also when two
+  processes of the app make them (`host-pace/` in the app's data folder). When
+  that cannot be kept, the page is not asked for.
 - In a `json` column, of two keys with one name in an object the last stays.
 - Stop everything ends a load that runs, within about a second; what it
-  stored stays.
+  stored stays. Pressed in the app while a load or a test still gets ready,
+  it means no request is made.
 - Not loaded yet, and refused in words before any request: `render: true`,
   `account`, `scope.include` and `scope.exclude`, and an output of `records`
   or `knowledge`. A `trigger` does not start a load yet.

@@ -1256,6 +1256,7 @@ pub(crate) async fn plan_of(
             },
             reviews,
             call_limits: accounts.loaded.accounts.call_limits(),
+            tool_limits: snapshot.tool_limits(),
         },
         notes,
         file_notes: refused_call_limits(&accounts.loaded),

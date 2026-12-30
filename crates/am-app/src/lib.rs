@@ -48,6 +48,7 @@ pub mod gate;
 pub mod golden_local;
 pub mod golden_record;
 pub mod grant_hold;
+mod host_pace;
 pub mod identity;
 pub mod import_apply;
 pub mod key_use;

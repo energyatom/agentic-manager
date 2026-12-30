@@ -871,6 +871,7 @@ impl Cx<'_> {
             fallback,
             // The listed tools are judged through `grants` below.
             tools: _,
+            tool_limits,
             budget,
             goal: _,
             backstory: _,
@@ -926,6 +927,27 @@ impl Cx<'_> {
                     &m.account,
                     format!("Lets seat {id} call the Account {}.", m.account),
                 );
+            }
+        }
+        // Story 12.2: the uses per step in force for this seat, of each tool
+        // whose own limit the seat's file sets, changes or takes out. The
+        // project's limit alone is judged in `tools`.
+        let none = Vec::new();
+        let old_limits = b.map_or(&none, |s| &s.tool_limits);
+        let ids: BTreeSet<&str> = old_limits
+            .iter()
+            .chain(tool_limits)
+            .map(|t| t.id.as_str())
+            .collect();
+        for tool in ids {
+            if own_limit(old_limits, tool) == own_limit(tool_limits, tool) {
+                continue;
+            }
+            let was = own_limit(old_limits, tool).or(tool_cap(&self.b.tools.builtin, tool));
+            let now = own_limit(tool_limits, tool).or(tool_cap(&self.a.tools.builtin, tool));
+            if let (Some(was), Some(now)) = (was, now) {
+                let what = format!("{tool} uses per step");
+                self.count(&f, id, &what, u64::from(was), u64::from(now));
             }
         }
         // Budget.
@@ -2259,13 +2281,18 @@ fn event_team(snap: &ConfigSnapshot, on: &str) -> Option<String> {
     }
 }
 
-/// A built-in tool's `max_uses_per_step` under `settings`: its override,
-/// or its manifest's default (`None`: not a built-in tool).
-fn tool_cap(settings: &[BuiltinToolSetting], id: &str) -> Option<u32> {
+/// The uses per step `settings` themselves set for tool `id`.
+fn own_limit(settings: &[BuiltinToolSetting], id: &str) -> Option<u32> {
     settings
         .iter()
         .find(|o| o.id == id)
         .and_then(|o| o.max_uses_per_step)
+}
+
+/// A built-in tool's `max_uses_per_step` under `settings`: its override,
+/// or its manifest's default (`None`: not a built-in tool).
+fn tool_cap(settings: &[BuiltinToolSetting], id: &str) -> Option<u32> {
+    own_limit(settings, id)
         .or_else(|| am_domain::tool_manifest::builtin_tool(id).map(|m| m.max_uses_per_step))
 }
 

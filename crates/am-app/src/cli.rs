@@ -927,6 +927,19 @@ pub async fn sources(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    let mark = crate::sources::stop_mark(args, &ctx.places, ctx.terminal.as_ref());
+    sources_since(args, ctx, mark, out, err).await
+}
+
+/// [`sources`], asked for at `mark` ([`crate::sources::stop_mark`]): Stop
+/// everything pressed since then ends a load or a test (story 12.2).
+pub async fn sources_since(
+    args: &[String],
+    ctx: crate::sources::SourcesContext,
+    mark: crate::sources::Asked,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let mut out = crate::logging::Redacting::new(out);
     let mut err = crate::logging::Redacting::new(err);
     let verb = args.first().map_or("", String::as_str);
@@ -981,7 +994,7 @@ pub async fn sources(
     };
     match verb {
         "test" => {
-            let tested = crate::sources::test(&id, &project, ctx, &mut out).await;
+            let tested = crate::sources::test(&id, &project, ctx, mark, &mut out).await;
             return ended(tested, &mut err);
         }
         "status" => {
@@ -990,7 +1003,7 @@ pub async fn sources(
         }
         _ => {}
     }
-    match crate::sources::load(&id, &project, retry_held, ctx, &mut out).await {
+    match crate::sources::load(&id, &project, retry_held, ctx, mark, &mut out).await {
         Ok(outcome) => {
             let _ = writeln!(
                 out,

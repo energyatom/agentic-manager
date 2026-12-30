@@ -321,6 +321,20 @@ impl Reader {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Story 12.2 (DR-530): each page a load of `source` has reported, with
+    /// the place of its newest line in the reports: the lower, the longer
+    /// ago it was asked for.
+    pub fn pages_last_asked(
+        &self,
+        source: &str,
+    ) -> Result<std::collections::HashMap<String, i64>, StoreError> {
+        let mut st = self
+            .conn
+            .prepare("SELECT url, MAX(seq) FROM load_pages WHERE source_id = ?1 GROUP BY url")?;
+        let rows = st.query_map(params![source], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Where the after-image `seq` came from; `None` when no load wrote it.
     pub fn row_provenance(&self, seq: i64) -> Result<Option<RowProvenance>, StoreError> {
         Ok(self

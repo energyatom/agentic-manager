@@ -22,12 +22,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use am_domain::{LoadLimits, PageConnector, ProjectIdentity, SourceSpec, Terminal};
+use am_engine::sources::StopMark;
 
 use crate::extract::IsolatedCommand;
 use crate::runtime::{OpenRequest, Places};
 
 /// The command's entry (its redacting writers live in `cli.rs`).
-pub use crate::cli::sources;
+pub use crate::cli::{sources, sources_since};
 
 pub const SOURCES_USAGE: &str = "usage: agentic sources load <source-id> [--retry-held] [--project <folder>] | agentic sources test <source-id> | agentic sources list | agentic sources status <source-id>";
 
@@ -49,6 +50,50 @@ pub struct SourcesContext {
     pub extract: Result<IsolatedCommand, String>,
     /// Makes the egress client of a Source that reads the web.
     pub egress: crate::cli::RunEgress,
+}
+
+/// The moment `agentic sources <args>` was asked for (story 12.2, DR-538),
+/// read from the project's database with no lock: `main` takes it before the
+/// parser's self-test, which comes before the project is opened. Nothing is
+/// read, and there is none, for a command that is no load or test, and away
+/// from an interactive terminal (which refuses both).
+pub fn stop_mark(args: &[String], places: &Places, terminal: &dyn Terminal) -> Asked {
+    let asks = matches!(args.first().map(String::as_str), Some("load" | "test"));
+    if !asks || !terminal.interactive() {
+        return Ok(None);
+    }
+    let words: Vec<String> = args[1..]
+        .iter()
+        .filter(|a| *a != RETRY_HELD)
+        .cloned()
+        .collect();
+    let Ok((_, project)) = crate::run::parse(&words) else {
+        return Ok(None);
+    };
+    let db = match crate::runtime::find_runtime(places, &project) {
+        Ok(layout) => layout.state_db(),
+        Err(_) => return Ok(None),
+    };
+    if !db.is_file() {
+        return Ok(None);
+    }
+    let reader = am_store::Reader::open(&db).map_err(|e| e.to_string())?;
+    StopMark::read(&reader).map(Some)
+}
+
+/// What [`stop_mark`] found. `None`: the project was never opened on this
+/// Mac, so there was nothing to stop; the mark is then taken once it is
+/// open. An error (a database that is there and cannot be read) refuses the
+/// load or the test: a stop pressed meanwhile could be missed.
+pub type Asked = Result<Option<StopMark>, String>;
+
+/// The mark asked for, or now.
+fn mark_or_now(asked: Asked, store: &am_store::Store, not_done: &str) -> Result<StopMark, String> {
+    asked
+        .and_then(|mark| mark.map_or_else(|| StopMark::now(store), Ok))
+        .map_err(|e| {
+            format!("whether Stop everything is pressed meanwhile cannot be told: {e}. {not_done}")
+        })
 }
 
 /// How a load ended, as the command says it.
@@ -143,6 +188,7 @@ pub(crate) async fn load(
     project: &Path,
     retry_held: bool,
     ctx: SourcesContext,
+    mark: Asked,
     out: &mut dyn Write,
 ) -> Result<Ended, String> {
     let released = if retry_held {
@@ -155,6 +201,7 @@ pub(crate) async fn load(
         root,
         snapshot,
     } = open_by_owner("load", project, released, NOT_LOADED, &ctx, out)?;
+    let mark = mark_or_now(mark, &opened.store, NOT_LOADED)?;
     let source = source_of(&snapshot, id, NOT_LOADED)?;
     am_engine::sources::end_interrupted_loads(&opened.store)
         .map_err(|e| format!("{e}. {NOT_LOADED}"))?;
@@ -166,8 +213,12 @@ pub(crate) async fn load(
         }
         let (plan, connector) = web_source(&snapshot, source, &root, &opened, &ctx)
             .map_err(|e| format!("{e}. {NOT_LOADED}"))?;
-        let begun =
-            am_engine::web_load::begin_load(&opened.store, crate::runtime::owner(), &plan.spec)?;
+        let begun = am_engine::web_load::begin_load(
+            &opened.store,
+            crate::runtime::owner(),
+            &plan.spec,
+            mark,
+        )?;
         let outcome = am_engine::web_load::finish_load(
             &opened.store,
             begun,
@@ -183,10 +234,11 @@ pub(crate) async fn load(
             counts: format!(
                 "{}{}",
                 am_engine::web_load::PageCounts::of(&outcome.pages).words(),
-                match outcome.left {
-                    0 => String::new(),
-                    n => format!(
-                        "; {n} pages left, past the Source's limits: raise them to load these"
+                match &outcome.stopped {
+                    None => String::new(),
+                    Some(stopped) => format!(
+                        "; {} pages left. {stopped}; the next load goes on with them",
+                        outcome.left
                     ),
                 }
             ),
@@ -201,7 +253,8 @@ pub(crate) async fn load(
     }
     let deps = deps_of(&opened.layout, id, &ctx.extract)?;
     let outcome =
-        am_engine::sources::run_load(&opened.store, crate::runtime::owner(), &spec, &deps).await?;
+        am_engine::sources::run_load(&opened.store, crate::runtime::owner(), &spec, &deps, mark)
+            .await?;
     for line in &outcome.lines {
         let _ = writeln!(out, "agentic: {line}");
     }
@@ -231,7 +284,7 @@ fn web_source(
         crate::web_sources::Net {
             places: &ctx.places,
             egress: &ctx.egress,
-            hosts: Arc::default(),
+            hosts: crate::web_sources::hosts(&ctx.places),
             extract: &ctx.extract,
         },
     )?;
@@ -244,6 +297,7 @@ pub(crate) async fn test(
     id: &str,
     project: &Path,
     ctx: SourcesContext,
+    mark: Asked,
     out: &mut dyn Write,
 ) -> Result<bool, String> {
     const NOT_READ: &str = "Nothing was read";
@@ -252,6 +306,7 @@ pub(crate) async fn test(
         root,
         snapshot,
     } = open_by_owner("test", project, "", NOT_READ, &ctx, out)?;
+    let mark = mark_or_now(mark, &opened.store, NOT_READ)?;
     let source = source_of(&snapshot, id, NOT_READ)?;
     if source.source_type != am_connectors::HttpReader::KIND {
         return Err(format!(
@@ -261,7 +316,7 @@ pub(crate) async fn test(
     }
     let (plan, connector) = web_source(&snapshot, source, &root, &opened, &ctx)
         .map_err(|e| format!("{e}. {NOT_READ}"))?;
-    let tested = am_engine::web_load::test_page(&opened.store, &plan.spec, &connector)
+    let tested = am_engine::web_load::test_page(&opened.store, &plan.spec, &connector, mark)
         .await
         .map_err(|e| format!("{e}. Nothing was stored"))?
         .ok_or_else(|| format!("Source {id} names no page. {NOT_READ}"))?;
@@ -356,6 +411,9 @@ fn loaded_words(last: Option<&am_api::LastLoadDto>) -> String {
         l.failed,
         l.left.map_or("an unknown number".into(), |n| n.to_string())
     );
+    if let Some(stopped) = &l.stopped {
+        words.push_str(&format!(". {stopped}"));
+    }
     if let Some(r) = &l.rows {
         words.push_str(&format!(
             "; rows: {} new, {} changed, {} unchanged, {} duplicate, {} rejected",

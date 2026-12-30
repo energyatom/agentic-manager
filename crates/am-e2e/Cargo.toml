@@ -1198,6 +1198,29 @@ path = "tests/trust/connectors_web_load.rs"
 name = "connectors_web_desk"
 path = "tests/trust/connectors_web_desk.rs"
 
+# Story 12.2 (AD-39, AD-20, AD-11): the page and byte budgets and going on
+# after them, a stop while a load gets ready, the wait at a host across
+# processes, and a tool's uses per step.
+[[test]]
+name = "connectors_caps_pages"
+path = "tests/trust/connectors_caps_pages.rs"
+
+[[test]]
+name = "connectors_caps_stop"
+path = "tests/trust/connectors_caps_stop.rs"
+
+[[test]]
+name = "connectors_caps_stop_terminal"
+path = "tests/trust/connectors_caps_stop_terminal.rs"
+
+[[test]]
+name = "connectors_caps_pace"
+path = "tests/trust/connectors_caps_pace.rs"
+
+[[test]]
+name = "connectors_caps_tools"
+path = "tests/trust/connectors_caps_tools.rs"
+
 [[test]]
 name = "connectors_robots_disallow"
 path = "tests/trust/connectors_robots_disallow.rs"

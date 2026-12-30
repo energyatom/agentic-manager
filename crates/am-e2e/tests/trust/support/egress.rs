@@ -332,6 +332,7 @@ impl SeenHop {
 pub struct ScriptedTransport {
     replies: Mutex<HashMap<String, Reply>>,
     hops: Mutex<Vec<SeenHop>>,
+    times: Mutex<Vec<std::time::Instant>>,
     held: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     arrivals: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
 }
@@ -369,6 +370,11 @@ impl ScriptedTransport {
     pub fn hops(&self) -> Vec<SeenHop> {
         self.hops.lock().unwrap().clone()
     }
+
+    /// When each hop was sent, in the order of [`Self::hops`] (story 12.2).
+    pub fn times(&self) -> Vec<std::time::Instant> {
+        self.times.lock().unwrap().clone()
+    }
 }
 
 impl Transport for ScriptedTransport {
@@ -394,7 +400,11 @@ impl Transport for ScriptedTransport {
             headers,
             body: hop.body.clone(),
         };
-        self.hops.lock().unwrap().push(seen);
+        {
+            let mut hops = self.hops.lock().unwrap();
+            hops.push(seen);
+            self.times.lock().unwrap().push(std::time::Instant::now());
+        }
         if let Some(arrived) = self.arrivals.lock().unwrap().remove(&hop.url) {
             arrived.notify_one();
         }

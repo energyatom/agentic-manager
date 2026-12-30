@@ -453,6 +453,10 @@ pub struct RunPlan {
     /// longest one model call on it may take, from the Accounts file the run
     /// pinned. An Account not named here has 180 s.
     pub call_limits: BTreeMap<String, Duration>,
+    /// Story 12.2 (AD-11; DR-546): the uses per step the pinned config sets,
+    /// by (seat, tool): the seat's own, else the project's. ToolGate holds a
+    /// pair not here to the tool's own default.
+    pub tool_limits: BTreeMap<(String, String), u32>,
 }
 
 /// Story 3.16 (AD-42, D3 to D7): a hand-off's review. `reviewer` is the AI
@@ -1215,7 +1219,10 @@ pub(crate) fn tooling_for(
     // command, only on a plan that hands in the document tool.
     // Story 4.10: `propose_change` raises its Proposal through the store,
     // pinned to the plan's config hash, on every run's gate.
-    let documents = |gate: ToolGate| {
+    let documents = |mut gate: ToolGate| {
+        for ((seat, tool), uses) in &plan.tool_limits {
+            gate.set_seat_override(seat.clone(), tool.clone(), *uses);
+        }
         let gate = gate.with_proposals(
             Arc::new(StoreProposalWriter::new(store)),
             plan.config_hash.clone(),
@@ -6796,6 +6803,7 @@ mod tests {
             receiving: Default::default(),
             reviews: vec![],
             call_limits: Default::default(),
+            tool_limits: Default::default(),
             stopped_by: Actor::Human {
                 person: "owner".into(),
                 hat: "Owner".into(),
@@ -6851,6 +6859,7 @@ mod tests {
             receiving: Default::default(),
             reviews: vec![],
             call_limits: Default::default(),
+            tool_limits: Default::default(),
             stopped_by: Actor::Human {
                 person: "owner".into(),
                 hat: "Owner".into(),

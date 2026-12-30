@@ -95,6 +95,14 @@ fn patch(g: &mut Gen) -> Vec<(Vec<&'static str>, Value)> {
             vec![json!("local-lmstudio"), json!("cloud")],
         ),
         (vec!["text_fallback"], vec![json!(true), json!(false)]),
+        // Story 12.2: a raised or lowered limit of the seat's own.
+        (
+            vec!["tool_limits"],
+            vec![
+                json!([{"id": "web_search", "max_uses_per_step": 40}]),
+                json!([{"id": "web_search", "max_uses_per_step": 1}]),
+            ],
+        ),
         (
             vec!["description"],
             vec![json!("Reads."), json!("Gathers.")],

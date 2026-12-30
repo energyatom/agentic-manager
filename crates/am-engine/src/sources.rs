@@ -19,14 +19,15 @@
 //! later", epic 12). The load calls no model and reads no table, document
 //! or prompt.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use am_domain::{
     Acquired, Actor, ClaimState, CleanupDone, CleanupPolicy, Connector, ExtractAs, FileExtract,
     KeptCopy, SourceSpec, SourceState,
 };
 use am_store::{
-    LoadCommand, LoadFailure, NewSourceRecord, START_FAILURES_MAX, Store, WriteCommand,
+    LoadCommand, LoadFailure, NewSourceRecord, Reader, START_FAILURES_MAX, Store, WriteCommand,
 };
 use serde_json::json;
 
@@ -279,17 +280,109 @@ async fn cleanup(
     }
 }
 
+/// The moment a load or a test was asked for (story 12.2, DR-538): Stop
+/// everything pressed after it ends the load or the test, also while its
+/// checks still run. One that held before does not: a person asked for the
+/// load since (AD-20). Take it before the first check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopMark(i64);
+
+impl StopMark {
+    pub fn now(store: &Store) -> Result<StopMark, String> {
+        let reader = store.reader().map_err(|e| e.to_string())?;
+        StopMark::read(&reader)
+    }
+
+    /// The same, for a caller that has not opened the project.
+    pub fn read(reader: &Reader) -> Result<StopMark, String> {
+        reader.audit_mark().map(StopMark).map_err(|e| e.to_string())
+    }
+
+    /// Why nothing may go on; `None` while it may.
+    pub(crate) fn stopped(self, store: &Store) -> Option<String> {
+        match store.reader().and_then(|r| r.stopped_since(self.0)) {
+            Ok(false) => None,
+            Ok(true) => Some("Stop everything was pressed".into()),
+            Err(e) => Some(format!(
+                "Whether Stop everything was pressed cannot be read: {e}"
+            )),
+        }
+    }
+}
+
+/// The load runs this process carries on now.
+static CARRIED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Keeps its run in [`CARRIED`] while it lives.
+pub(crate) struct Carried(String);
+
+impl Carried {
+    fn new(run_id: &str) -> Carried {
+        carried().insert(run_id.to_string());
+        Carried(run_id.to_string())
+    }
+}
+
+impl Drop for Carried {
+    fn drop(&mut self) {
+        carried().remove(&self.0);
+    }
+}
+
+fn carried() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
+    CARRIED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// A load run that has started.
 pub struct Begun {
     pub run_id: String,
     pub(crate) step_run_id: String,
-    /// The newest audit entry before it: a stop after this ends the load.
-    pub(crate) audit_mark: i64,
+    pub(crate) mark: StopMark,
+    /// Let go of only once the run's end is written, or could not be.
+    pub(crate) carried: Carried,
 }
 
-/// Starts a load run of `spec`, within its loads a day.
-pub(crate) fn begin(store: &Store, by: Actor, spec: &SourceSpec) -> Result<Begun, String> {
+/// Ends a load of Source `id` that nothing carries on (DR-531): its own end
+/// could not be written, and left `running` it would refuse every later
+/// load. This process holds the project, so no other process has one.
+fn end_left(store: &Store, id: &str) -> Result<(), String> {
+    let running = || {
+        store
+            .reader()
+            .and_then(|r| r.running_load_of(id))
+            .map_err(|e| e.to_string())
+    };
+    let Some(run_id) = running()?.filter(|run| !carried().contains(run)) else {
+        return Ok(());
+    };
+    // One that ended since the first look is let go of only after its end was
+    // written, so a second look tells it from one that was left.
+    if running()?.as_ref() != Some(&run_id) {
+        return Ok(());
+    }
+    tracing::warn!("load {run_id} of Source {id} broke off without an end; it is ended now");
+    store
+        .writer()
+        .exec(
+            system(),
+            WriteCommand::Load(LoadCommand::EndLeft { run_id }),
+        )
+        .map_err(|e| format!("an earlier load of Source {id} could not be ended: {e}"))
+}
+
+/// Starts a load run of `spec`, within its loads a day, unless Stop
+/// everything was pressed since `mark`.
+pub(crate) fn begin(
+    store: &Store,
+    by: Actor,
+    spec: &SourceSpec,
+    mark: StopMark,
+) -> Result<Begun, String> {
     let id = &spec.id;
+    if let Some(why) = mark.stopped(store) {
+        return Err(format!("{why}; nothing was loaded"));
+    }
+    end_left(store, id)?;
     if let Some(max) = spec.limits.max_loads_per_day {
         let since = am_store::ts(am_store::now() - jiff::SignedDuration::from_hours(24));
         let n = store
@@ -307,13 +400,14 @@ pub(crate) fn begin(store: &Store, by: Actor, spec: &SourceSpec) -> Result<Begun
     } else {
         "trigger"
     };
+    let run_id = am_store::new_id();
     let begun = Begun {
-        run_id: am_store::new_id(),
+        // Before the run is written, so that no other load takes it for one
+        // that was left.
+        carried: Carried::new(&run_id),
+        run_id,
         step_run_id: am_store::new_id(),
-        audit_mark: store
-            .reader()
-            .and_then(|r| r.audit_mark())
-            .map_err(|e| e.to_string())?,
+        mark,
     };
     store
         .writer()
@@ -331,12 +425,14 @@ pub(crate) fn begin(store: &Store, by: Actor, spec: &SourceSpec) -> Result<Begun
 }
 
 /// One load of `spec` by `by` (a person's `agentic sources load`, or the
-/// app for a trigger).
+/// app for a trigger). Stop everything pressed after `mark` leaves the files
+/// not started yet where they are.
 pub async fn run_load(
     store: &Store,
     by: Actor,
     spec: &SourceSpec,
     deps: &LoadDeps,
+    mark: StopMark,
 ) -> Result<LoadOutcome, String> {
     let id = &spec.id;
     if spec.table_output {
@@ -354,8 +450,9 @@ pub async fn run_load(
     let Begun {
         run_id,
         step_run_id,
+        carried: _carried,
         ..
-    } = begin(store, by, spec)?;
+    } = begin(store, by, spec, mark)?;
     let w = store.writer();
     let exec = |cmd: LoadCommand| w.exec(system(), WriteCommand::Load(cmd));
 
@@ -383,7 +480,29 @@ pub async fn run_load(
             .push(format!("{}: not loaded now: {}", p.name, p.why));
     }
     let (mut claimed, mut bytes) = (0u32, 0u64);
-    for item in &found.items {
+    let mut stopped = None;
+    for (n, item) in found.items.iter().enumerate() {
+        if let Some(why) = mark.stopped(store) {
+            // Files no later load would take are not what the stop left.
+            let rest = found.items[n..]
+                .iter()
+                .filter(|item| {
+                    !matches!(
+                        states.claim_of(id, &item.sha256),
+                        Ok(Some(
+                            ClaimState::Loaded { .. } | ClaimState::Failed { retry: false, .. }
+                        ))
+                    )
+                })
+                .count();
+            if rest > 0 {
+                out.left += u32::try_from(rest).unwrap_or(u32::MAX);
+                out.lines
+                    .push(format!("{why}: {rest} more in the drop folder left there"));
+                stopped = Some(why);
+            }
+            break;
+        }
         let name = &item.name;
         let state = states.claim_of(id, &item.sha256)?;
         let short = &item.sha256[..12];
@@ -599,7 +718,16 @@ pub async fn run_load(
             }
         }
     }
-    let failure = (!failures.is_empty()).then(|| {
+    let stopped = stopped.map(|why| {
+        format!("{why}. The files it had not reached stay in the drop folder for a later load.")
+    });
+    let only_stopped = failures.is_empty().then(|| stopped.clone()).flatten();
+    let failure = only_stopped.map(|body| LoadFailure {
+        item_id: am_store::new_id(),
+        title: format!("A load of Source `{id}` was stopped"),
+        body,
+    });
+    let failure = failure.or((!failures.is_empty()).then(|| {
         let n = failures.len();
         let files = if n == 1 { "file" } else { "files" };
         let mut body = failures
@@ -610,12 +738,15 @@ pub async fn run_load(
         body.push_str(&format!(
             "\n\nEach stays in the drop folder of Source `{id}` and is not loaded again as it is; fix or replace it, then load again."
         ));
+        if let Some(stopped) = &stopped {
+            body.push_str(&format!("\n\n{stopped}"));
+        }
         LoadFailure {
             item_id: am_store::new_id(),
             title: format!("A load of Source `{id}` left {n} {files} in its drop folder"),
             body,
         }
-    });
+    }));
     out.status = if failure.is_some() {
         "failed".into()
     } else {

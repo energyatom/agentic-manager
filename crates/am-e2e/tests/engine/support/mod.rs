@@ -213,6 +213,7 @@ pub fn plan(steps: Vec<StepPlan>) -> RunPlan {
         receiving: Default::default(),
         reviews: vec![],
         call_limits: Default::default(),
+        tool_limits: Default::default(),
     }
 }
 
