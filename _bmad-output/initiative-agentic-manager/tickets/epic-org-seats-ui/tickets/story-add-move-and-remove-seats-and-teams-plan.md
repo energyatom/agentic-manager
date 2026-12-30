@@ -13,7 +13,7 @@ review_loop_iteration: 0
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
-source_seal: 12e9e76e8901efee9fab753b304ad47f2a7ff30a754ce1464ed3ad3102095a25
+source_seal: 1d4d3621fdeae4b8b8ed4faa003b132cbc7af94735f898d37a3b05f820c38706
 ---
 
 # Plan: story 5.10, add, move and remove seats and teams
@@ -171,6 +171,19 @@ Three tests were wrong about their own fixtures, not about the behaviour; no exp
 
 The test-only hook `before_removal` was added to the writer before this run, so that the test can save in that gap. No red could be shown for L3 (`a_move_of_a_path_is_refused`): a path was already refused in the same words, only after the file was read. Nor for L4: the three axe checks passed at once.
 
+### Red run of the put-back fix (third commit)
+
+`cargo nextest run -p am-config --test seat_removal`, with only the test and its hook `before_put_back` added:
+
+```
+        FAIL [   1.052s] (14/16) am-config::seat_removal a_put_back_without_hard_links_never_replaces_a_file
+    thread 'a_put_back_without_hard_links_never_replaces_a_file' (60795172) panicked at crates/am-config/tests/seat_removal.rs:188:13:
+    assertion `left == right` failed: the newer save stands
+      left: "---\nschema_version: 2\nname: Spare\n[...]---\nMy own words.\n"
+     right: "---\nschema_version: 2\nname: Spare\n[...]---\nNewer words.\n"
+     Summary [   1.226s] 16 tests run: 15 passed, 1 failed, 0 skipped
+```
+
 ## Plan Change Log
 
 - 2026-12-30: the UI's files are `web/src/org/{OrgDialogs,useOrgEditor}.tsx` and `org/moves.ts`, not the four the Code Map names.
@@ -208,6 +221,8 @@ Verify-only review of abf4a09 (the coordinator's; no high, no medium, five low):
 | L4 | no axe check of the card's menu, Move to… and Remove | added |
 | L5 | a Coordinator is created without `learning.yaml` | to Sofia |
 
+Verify-only review of f26c2c2 (the coordinator's; three low). On a volume without hard links, putting a file back could replace one saved in between: fixed, the file is copied into one made new (`create_new`), and stays aside when the name is taken. One gap is left there: a program that writes into the new file in place during the copy itself. To the register: a crash between the hard link and the removal of the name aside; the crash tests' fail point.
+
 ## Verification
 
 - `cargo nextest run -p am-config -p am-store -p am-app -p am-server`, `cargo xtask check-deps`, `cargo xtask gen-types` (no diff)
@@ -218,3 +233,4 @@ Verify-only review of abf4a09 (the coordinator's; no high, no medium, five low):
 
 - finished 2026-12-29T23:27:29Z, source 0daf1d38477e
 - finished 2026-12-29T23:59:13Z, source 12e9e76e8901
+- finished 2026-12-30T03:06:44Z, source 1d4d3621fdea

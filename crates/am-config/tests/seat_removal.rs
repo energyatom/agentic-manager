@@ -160,6 +160,43 @@ fn a_save_after_the_last_check_is_put_back() {
     assert!(!path.exists() && !p.path().join(ASIDE).exists());
 }
 
+/// On a volume without hard links the file goes back too, and never over
+/// one saved under its name in between: that one stays as it is, and what
+/// was aside stays aside and is named.
+#[test]
+fn a_put_back_without_hard_links_never_replaces_a_file() {
+    let theirs = SPARE_TEXT.replace("Wait for work.", "My own words.");
+    let newer = SPARE_TEXT.replace("Wait for work.", "Newer words.");
+    for saved_again in [false, true] {
+        let p = with_spare();
+        let (w, h) = open(p.path());
+        let path = p.path().join(SPARE);
+        let (at, text) = (path.clone(), theirs.clone());
+        w.before_removal(Some(Arc::new(move || std::fs::write(&at, &text).unwrap())));
+        let (at, text) = (path.clone(), newer.clone());
+        w.before_put_back(Some(Arc::new(move || {
+            if saved_again {
+                std::fs::write(&at, &text).unwrap();
+            }
+        })));
+        let err = w
+            .remove_seat(owner(), SPARE, &sha(p.path(), SPARE), None)
+            .unwrap_err();
+        let now = std::fs::read_to_string(&path).unwrap();
+        let aside = std::fs::read_to_string(p.path().join(ASIDE)).ok();
+        if saved_again {
+            assert_eq!(now, newer, "the newer save stands");
+            assert_eq!(aside.as_ref(), Some(&theirs));
+            assert!(err.to_string().contains(".spare.md.am-removing"), "{err}");
+        } else {
+            assert_eq!((now, aside), (theirs.clone(), None));
+            assert!(matches!(err, WriteError::ChangedOnDisk { .. }), "{err}");
+        }
+        assert!(h.entries(None).unwrap().is_empty());
+        assert!(h.pending_intents().unwrap().is_empty());
+    }
+}
+
 /// A crash while the file was aside: the next start puts it back, and
 /// never over a file made since.
 #[test]

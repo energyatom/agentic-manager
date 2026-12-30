@@ -458,7 +458,12 @@ const ASIDE_SUFFIX: &str = ".am-removing";
 /// Deletes the file at `path` (`file` in the project) only while it holds
 /// `before`: it is taken from its name first, so nothing saved there since
 /// the last read is lost. Bytes that differ go back under the name.
-fn take_away(path: &Path, file: &str, before: &[u8]) -> Result<(), WriteError> {
+fn take_away(
+    path: &Path,
+    file: &str,
+    before: &[u8],
+    gap: Option<&PutBackHook>,
+) -> Result<(), WriteError> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let aside = path.with_file_name(format!(".{name}{ASIDE_SUFFIX}"));
     if std::fs::symlink_metadata(&aside).is_ok() {
@@ -475,11 +480,11 @@ fn take_away(path: &Path, file: &str, before: &[u8]) -> Result<(), WriteError> {
         && std::fs::read(&aside).is_ok_and(|now| now == before);
     if same {
         return std::fs::remove_file(&aside).map_err(|e| {
-            let _ = bring_back(&aside, path);
+            let _ = bring_back(&aside, path, gap);
             io(format!("cannot remove {file}"))(e)
         });
     }
-    bring_back(&aside, path).map_err(io(format!(
+    bring_back(&aside, path, gap).map_err(io(format!(
         "{file} changed while it was removed; what was saved is kept in {}",
         aside.display()
     )))?;
@@ -489,14 +494,37 @@ fn take_away(path: &Path, file: &str, before: &[u8]) -> Result<(), WriteError> {
 }
 
 /// Gives the file at `aside` its name `path` back, never replacing a file:
-/// by a hard link, or by a rename on a volume without them.
-fn bring_back(aside: &Path, path: &Path) -> std::io::Result<()> {
-    match std::fs::hard_link(aside, path) {
-        Ok(()) => std::fs::remove_file(aside),
-        Err(_) if std::fs::symlink_metadata(path).is_err() => std::fs::rename(aside, path),
-        Err(e) => Err(e),
+/// by a hard link, or on a volume without them by a copy into a file that
+/// is only ever made new. When the name is taken, or the copy fails, the
+/// file stays aside. `gap` is set by tests only: it refuses the link, as
+/// such a volume does, and runs before the copy.
+fn bring_back(aside: &Path, path: &Path, gap: Option<&PutBackHook>) -> std::io::Result<()> {
+    let linked = match gap {
+        None => std::fs::hard_link(aside, path),
+        Some(_) => Err(std::io::ErrorKind::Unsupported.into()),
+    };
+    if let Err(e) = linked {
+        let held = std::fs::symlink_metadata(aside)?;
+        if e.kind() == std::io::ErrorKind::AlreadyExists || !held.is_file() {
+            return Err(e);
+        }
+        let bytes = std::fs::read(aside)?;
+        if let Some(gap) = gap {
+            gap();
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        f.write_all(&bytes)?;
+        f.set_permissions(held.permissions())?;
+        f.sync_all()?;
     }
+    std::fs::remove_file(aside)
 }
+
+/// The test-only hook of [`bring_back`].
+type PutBackHook = dyn Fn() + Send + Sync;
 
 /// The argument of an [`AuditNote`] whose value says in words what the
 /// change did beyond the file (story 4.52: what became of a removed
@@ -534,6 +562,8 @@ pub struct ConfigWriter {
     after_classify: Mutex<Option<ClassifyHook>>,
     #[cfg(feature = "test-support")]
     before_removal: Mutex<Option<ClassifyHook>>,
+    #[cfg(feature = "test-support")]
+    before_put_back: Mutex<Option<ClassifyHook>>,
 }
 
 /// How a write's intent is opened.
@@ -582,7 +612,7 @@ impl ConfigWriter {
                     .and_then(|n| n.strip_suffix(ASIDE_SUFFIX))
                     .filter(|_| removable)
                 {
-                    let _ = bring_back(&e.path(), &dir.join(file));
+                    let _ = bring_back(&e.path(), &dir.join(file), None);
                 }
             }
         }
@@ -600,6 +630,8 @@ impl ConfigWriter {
             after_classify: Mutex::new(None),
             #[cfg(feature = "test-support")]
             before_removal: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            before_put_back: Mutex::new(None),
         })
     }
 
@@ -639,6 +671,8 @@ impl ConfigWriter {
             after_classify: Mutex::new(None),
             #[cfg(feature = "test-support")]
             before_removal: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            before_put_back: Mutex::new(None),
         })
     }
 
@@ -718,6 +752,16 @@ impl ConfigWriter {
     #[cfg(feature = "test-support")]
     pub fn before_removal(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         if let Ok(mut h) = self.before_removal.lock() {
+            *h = hook;
+        }
+    }
+
+    /// Refuses the hard link that puts a changed file back, as a volume
+    /// without them does, and runs `hook` before the other way is taken
+    /// (tests only; story 5.10).
+    #[cfg(feature = "test-support")]
+    pub fn before_put_back(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut h) = self.before_put_back.lock() {
             *h = hook;
         }
     }
@@ -2261,7 +2305,11 @@ impl ConfigWriter {
                 hook();
             }
         }
-        if let Err(e) = take_away(&path, file, &before) {
+        #[cfg(feature = "test-support")]
+        let gap = self.before_put_back.lock().ok().and_then(|h| h.clone());
+        #[cfg(not(feature = "test-support"))]
+        let gap: Option<Arc<PutBackHook>> = None;
+        if let Err(e) = take_away(&path, file, &before, gap.as_deref()) {
             let _ = self.history.drop_intent(actor, id);
             return Err(e);
         }
