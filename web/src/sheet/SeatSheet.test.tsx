@@ -23,6 +23,7 @@ const SHEET: SeatSheetDto = {
   description: "Gathers the new items.",
   goal: "Keep the list current.",
   backstory: null,
+  tint: "sage",
   instructions: "Read the items added since the last run.\n",
   file: "seats/alpha.md",
   sha256: SHA,
@@ -100,7 +101,7 @@ beforeEach(() => vi.useRealTimers());
 afterEach(cleanup);
 
 describe("the seat sheet's contents", () => {
-  it("opens as a side sheet with the header, Instructions, Also receives, Drop folder, Memory notes and More", async () => {
+  it("opens as a side sheet with the header, Instructions, Also receives, its sections and More", async () => {
     rig();
     await screen.findByRole("dialog", { name: "Alpha seat sheet" });
     const sheet = sheetEl();
@@ -112,10 +113,76 @@ describe("the seat sheet's contents", () => {
     const receives = within(sheet).getByRole("list", { name: "Also receives" });
     expect(within(receives).getByText("Keep the list current.")).toBeTruthy();
     expect(within(receives).getByText("Goal")).toBeTruthy();
-    for (const heading of ["Instructions", "Drop folder", "Memory notes", "More"]) {
-      expect(within(sheet).getByText(heading, { exact: true }), heading).toBeTruthy();
+    // Story 5.17: the Agent card's sections.
+    for (const heading of ["Identity", "Brain", "Knowledge & inbox", "Tasks", "Memory notes"]) {
+      expect(within(sheet).getByRole("heading", { name: heading }), heading).toBeTruthy();
     }
+    expect(within(sheet).getByText("More", { exact: true })).toBeTruthy();
     expect(within(sheet).getByText(/No memory notes yet/)).toBeTruthy();
+  });
+
+  it("shows the identity first, open, with the prompts of an empty goal and backstory", async () => {
+    rig({ sheet: { ok: true, status: 200, data: { ...SHEET, goal: null } } });
+    const sheet = await screen.findByRole("dialog", { name: "Alpha seat sheet" });
+    const identity = await within(sheet).findByRole("region", { name: "Identity" });
+    for (const name of ["Name", "Role", "Goal", "Backstory"]) {
+      expect(within(identity).getByRole("textbox", { name }), name).toBeTruthy();
+    }
+    expect(within(identity).getByPlaceholderText("What should Alpha achieve?").getAttribute("maxlength")).toBe("500");
+    const backstory = within(identity).getByPlaceholderText("Who is Alpha? Experience, judgement, voice.");
+    expect(backstory.getAttribute("maxlength")).toBe("2000");
+    expect(identity.textContent).toContain("Reaches every prompt");
+  });
+
+  // Else it is made on the hash from before the Undo: a false conflict.
+  it("makes a save asked for while the seat is read again on the file as it is now", async () => {
+    const { posts, edits, setSheet } = rig();
+    const plum = await screen.findByRole("radio", { name: "Plum" });
+    setSheet({ ok: true, status: 200, data: { ...SHEET, sha256: SHA2 } });
+    act(() => edits.bump());
+    fireEvent.click(plum);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]?.body).toEqual({ seat: "alpha", field: "tint", value: "plum", beforeSha256: SHA2 });
+  });
+
+  it("saves a tint when it is picked", async () => {
+    const { posts, edits } = rig();
+    const sheet = await screen.findByRole("dialog", { name: "Alpha seat sheet" });
+    const tints = await within(sheet).findByRole("radiogroup", { name: "Initials on a tint" });
+    expect(within(tints).getAllByRole("radio").map((r) => r.getAttribute("aria-label"))).toEqual([
+      "Slate",
+      "Steel",
+      "Sage",
+      "Stone",
+      "Plum",
+      "Clay",
+    ]);
+    expect((within(tints).getByRole("radio", { name: "Sage" }) as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(within(tints).getByRole("radio", { name: "Plum" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]?.body).toEqual({ seat: "alpha", field: "tint", value: "plum", beforeSha256: SHA });
+    await waitFor(() => expect(edits.getSnapshot().toast).toBe("Changed Tint."));
+  });
+
+  it("jumps to a group by its button and by Alt and its number, and focuses its label", async () => {
+    rig();
+    const sheet = await screen.findByRole("dialog", { name: "Alpha seat sheet" });
+    const jump = await within(sheet).findByRole("navigation", { name: "Jump to" });
+    expect(within(jump).getAllByRole("button").map((b) => b.textContent)).toEqual([
+      "Identity",
+      "Brain",
+      "Powers",
+      "Context",
+      "Limits",
+    ]);
+    fireEvent.click(within(jump).getByRole("button", { name: "Context" }));
+    expect(document.activeElement).toBe(within(sheet).getByRole("heading", { name: "Knowledge & inbox" }));
+    expect(within(jump).getByRole("button", { name: "Context" }).getAttribute("aria-current")).toBe("true");
+    // Alt changes `key` on a Mac, so the key's place is what counts.
+    fireEvent.keyDown(sheet, { key: "™", code: "Digit2", altKey: true });
+    expect(document.activeElement).toBe(within(sheet).getByRole("heading", { name: "Brain" }));
+    fireEvent.keyDown(sheet, { key: "1", code: "Digit1" });
+    expect(document.activeElement, "not without Alt").toBe(within(sheet).getByRole("heading", { name: "Brain" }));
   });
 
   it("shows each drop folder's files waiting and its policy in words", async () => {

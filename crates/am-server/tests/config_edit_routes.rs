@@ -84,6 +84,7 @@ impl ConfigEditor for Fake {
             description: None,
             goal: None,
             backstory: None,
+            tint: None,
             instructions: "Do the work.\n".into(),
             file: "seats/scout.md".into(),
             sha256: "ab".repeat(32),

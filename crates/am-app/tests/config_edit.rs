@@ -221,6 +221,49 @@ fn name_goal_backstory_and_description_are_the_other_editable_fields() {
     assert!(!read(&r.root, ALPHA).contains("goal:"));
 }
 
+/// Story 5.17: the role and the tint of the Agent card are one entry each,
+/// and Undo puts them back. A person's seat stays one, and no seat becomes
+/// one here: that would take its model away, or give it one.
+#[test]
+fn the_role_and_the_tint_are_edited_too() {
+    let r = rig("valid");
+    let before = read(&r.root, ALPHA);
+    let mut sha = am_config::sha256_hex(before.as_bytes());
+    for (field, value, line, label) in [
+        ("role", "Writer", "role: Writer", "Role"),
+        ("tint", "plum", "tint: plum", "Tint"),
+    ] {
+        let done = r.ed.edit(owner(), "alpha", field, value, &sha).unwrap();
+        assert_eq!(done.label, label);
+        assert!(read(&r.root, ALPHA).contains(line));
+        sha = done.sha256;
+    }
+    let sheet = r.ed.seat("alpha").unwrap().unwrap();
+    assert_eq!(
+        (sheet.role.as_str(), sheet.tint.as_deref()),
+        ("Writer", Some("plum"))
+    );
+    assert_eq!(r.ed.history().unwrap().entries.len(), r.base + 2);
+    let now = read(&r.root, ALPHA);
+    for (field, value) in [
+        ("role", ""),
+        ("role", "Human seat"),
+        ("role", " human seat "),
+        ("tint", "purple"),
+    ] {
+        let e = r.ed.edit(owner(), "alpha", field, value, &sha).unwrap_err();
+        assert_eq!(e.kind, EditRefusalKind::Invalid, "{field} {value:?}");
+        assert_eq!(read(&r.root, ALPHA), now);
+    }
+    // No tint: the key goes with it.
+    r.ed.edit(owner(), "alpha", "tint", "", &sha).unwrap();
+    assert!(!read(&r.root, ALPHA).contains("avatar"));
+    for _ in 0..3 {
+        r.ed.undo(owner(), None).unwrap();
+    }
+    assert_eq!(read(&r.root, ALPHA), before);
+}
+
 #[test]
 fn a_field_that_is_not_editable_here_is_refused_and_nothing_is_written() {
     let r = rig("valid");
@@ -231,7 +274,7 @@ fn a_field_that_is_not_editable_here_is_refused_and_nothing_is_written() {
         "model",
         "budget",
         "allowed_hosts",
-        "role",
+        "team",
         "../company",
     ] {
         let refusal =

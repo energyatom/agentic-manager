@@ -24,6 +24,7 @@ const SHEET: SeatSheetDto = {
   description: null,
   goal: null,
   backstory: null,
+  tint: null,
   instructions: "Read the items.\n",
   file: "seats/alpha.md",
   sha256: "a1",
@@ -64,6 +65,16 @@ const ACCESS: SeatAccessDto = {
     stopOnBreach: false,
   },
   touch: { reads: [], writes: [], sendsOut: [], leaves: [], never: [], note: null, summary: "" },
+  card: {
+    capabilities: [],
+    folders: [],
+    textFallback: false,
+    leavesTo: [],
+    skills: [],
+    references: [],
+    links: [],
+    budgetIsTemplate: false,
+  },
 };
 
 const ok = <T,>(data: unknown) => ({ ok: true, status: 200, data }) as Answer<T>;
@@ -102,7 +113,8 @@ async function open() {
   return { more: await screen.findByRole("button", { name: "More" }), arrive, edits, seat };
 }
 
-const brain = () => screen.queryByRole("region", { name: "Brain" });
+// Brain holds the instructions from the start (5.17); its models arrive later.
+const brain = () => screen.queryByRole("button", { name: /^Model: / });
 const received = () => screen.queryByRole("list", { name: "Also receives" });
 
 afterEach(async () => {

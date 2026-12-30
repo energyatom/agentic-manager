@@ -3,4 +3,4 @@
 /**
  * Story 5.9: one change of what a seat can touch or spend.
  */
-export type SeatChangeDto = { "kind": "capability", capability: string, on: boolean, provider?: string, } | { "kind": "tool", tool: string, on: boolean, } | { "kind": "host", host: string, on: boolean, } | { "kind": "cap", cap: string, micro: number | null, } | { "kind": "on-breach", stop: boolean, };
+export type SeatChangeDto = { "kind": "capability", capability: string, on: boolean, provider?: string, } | { "kind": "tool", tool: string, on: boolean, } | { "kind": "host", host: string, on: boolean, } | { "kind": "cap", cap: string, micro: number | null, } | { "kind": "on-breach", stop: boolean, } | { "kind": "link-folder", path: string, } | { "kind": "folder-access", folder: string, write: boolean, } | { "kind": "unlink-folder", folder: string, } | { "kind": "text-fallback", on: boolean, } | { "kind": "skill", skill: string, on: boolean, } | { "kind": "add-link", title: string, url: string, group?: string, } | { "kind": "remove-link", url: string, } | { "kind": "reference", file: string, on: boolean, };

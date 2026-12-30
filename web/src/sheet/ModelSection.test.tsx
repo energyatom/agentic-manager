@@ -120,6 +120,21 @@ describe("the Brain section", () => {
     expect(within(await brain()).getByRole("img", { name: "Known from the shipped model list" }).textContent).toBe("○");
   });
 
+  // Story 5.17: three of them pushed the capabilities off the first screen.
+  it("lists several warnings in one short list the keyboard reaches, and counts them", async () => {
+    rig({ read: () => ok(picker({ warnings: ["No Account.", "Not running."], current: row("a", "b", { warnings: ["May struggle."] }) })) });
+    const el = await brain();
+    const list = within(el).getByRole("group", { name: "3 warnings" });
+    expect([...list.querySelectorAll("p")].map((p) => p.textContent)).toEqual(["No Account.", "Not running.", "May struggle."]);
+    expect(list.tabIndex).toBe(0);
+    expect(within(el).getByText("3 warnings")).toBeTruthy();
+    cleanup();
+    rig({ read: () => ok(picker({ warnings: ["No Account."] })) });
+    const one = await brain();
+    expect(within(one).getByText("No Account.")).toBeTruthy();
+    expect(within(one).queryByRole("group")).toBeNull();
+  });
+
   it("sends the cost it showed with the test, and only once while it runs", async () => {
     let answer: (a: Answer<unknown>) => void = () => {};
     const { posts, reads } = rig({

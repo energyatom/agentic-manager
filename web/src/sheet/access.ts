@@ -91,6 +91,18 @@ export function changeKey(change: SeatChangeDto): string {
       return `host:${change.host.toLowerCase()}`;
     case "cap":
       return `cap:${change.cap}`;
+    case "link-folder":
+      return `folder-at:${change.path}`;
+    case "folder-access":
+    case "unlink-folder":
+      return `folder:${change.folder}`;
+    case "skill":
+      return `skill:${change.skill}`;
+    case "add-link":
+    case "remove-link":
+      return `link:${change.url}`;
+    case "reference":
+      return `reference:${change.file}`;
     default:
       return change.kind;
   }

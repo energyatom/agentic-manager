@@ -118,6 +118,11 @@ pub(crate) const TOOLS: &str = "Tools";
 pub(crate) const HOSTS: &str = "Allowed hosts";
 pub(crate) const BUDGET: &str = "Budget";
 pub(crate) const ACCESS: &str = "Tools and budget";
+/// And of the rest of its card (story 5.17).
+pub(crate) const FOLDERS: &str = "Folder access";
+pub(crate) const SKILLS: &str = "Skills";
+pub(crate) const LINKS: &str = "Links";
+pub(crate) const KNOWLEDGE: &str = "Reference files";
 
 /// One edit this run made, as an undo or a redo names it.
 #[derive(Debug, Clone)]
@@ -174,6 +179,8 @@ fn label_of(field: &str) -> &'static str {
         "goal" => "Goal",
         "backstory" => "Backstory",
         "description" => "Description",
+        "role" => "Role",
+        "tint" => "Tint",
         _ => "Name",
     }
 }
@@ -439,6 +446,27 @@ impl Editor {
             ));
         }
         Ok((self.writer_of(&file)?, file))
+    }
+
+    /// Story 5.17: a role is a word for the seat, but `Human seat` is what
+    /// makes a seat a person's: no text edit turns one into the other.
+    fn role_change(&self, file: &str, role: &str) -> Result<(), EditRefusal> {
+        if role.trim().is_empty() {
+            return Err(invalid("The role is empty."));
+        }
+        let person = |r: &str| r.trim().eq_ignore_ascii_case(crate::routing::HUMAN_ROLE);
+        let id = file.trim_start_matches("seats/").trim_end_matches(".md");
+        let snapshot = am_config::load(&self.root)
+            .ok()
+            .and_then(|l| l.snapshot)
+            .ok_or_else(|| self.does_not_load())?;
+        let is = snapshot.seats().get(id).is_some_and(|s| person(&s.role));
+        if is || person(role) {
+            return Err(invalid(
+                "A person's seat and an agent's seat are never turned into one another by their role. Add a new seat instead.",
+            ));
+        }
+        Ok(())
     }
 
     /// The writer, refused when `file` changed outside the app.
@@ -878,6 +906,7 @@ impl ConfigEditor for Editor {
             description: seat.description.clone(),
             goal: seat.goal.clone(),
             backstory: seat.backstory.clone(),
+            tint: seat.avatar.as_ref().map(|a| a.tint.clone()),
             instructions: seat.instructions.clone(),
             file,
             sha256: am_config::sha256_hex(&bytes),
@@ -896,16 +925,19 @@ impl ConfigEditor for Editor {
     ) -> Result<EditedDto, EditRefusal> {
         if !matches!(
             field,
-            "instructions" | "name" | "goal" | "backstory" | "description"
+            "instructions" | "name" | "role" | "goal" | "backstory" | "description" | "tint"
         ) {
             return Err(refuse(
                 EditRefusalKind::NotEditable,
                 format!(
-                    "The sheet does not edit {field}. It edits name, description, goal, backstory and instructions. Nothing was written."
+                    "The sheet does not edit {field}. It edits name, role, description, goal, backstory, tint and instructions. Nothing was written."
                 ),
             ));
         }
         let (writer, file) = self.editable(seat)?;
+        if field == "role" {
+            self.role_change(&file, value)?;
+        }
         let edit = if field == "instructions" {
             let mut body = value.trim_end_matches('\n').to_string();
             body.push('\n');
@@ -915,10 +947,14 @@ impl ConfigEditor for Editor {
                 body: Some(body),
             }
         } else {
-            let path = vec![field.to_string()];
+            let key = if field == "tint" { "avatar" } else { field };
+            let mut path = vec![key.to_string()];
             let op = if value.is_empty() && field != "name" {
                 EditOp::Remove { path }
             } else {
+                if field == "tint" {
+                    path.push(field.to_string());
+                }
                 EditOp::Set {
                     path,
                     value: serde_json::Value::String(value.to_string()),
