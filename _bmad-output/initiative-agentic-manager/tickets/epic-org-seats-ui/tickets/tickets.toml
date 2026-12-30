@@ -439,6 +439,7 @@ risk = "medium"
 notes = [
   "The owner adds the new job to the required checks. The pull request says so first, with the job's exact name. Until that is done, a red supply-chain job does not block a merge by itself, so the manager reads its result before every merge.",
   "It changes a check and the CI workflow, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
+  "Merged on 2026-12-30 (PR 371, commit 92c15e7). On its last run the new job took under 1 minute and the macOS job 29 minutes. DR-572 is closed.",
 ]
 
 # 2026-12-30 (owner): 49 and 50 come next, ahead of the epic's other stories.
@@ -461,7 +462,7 @@ notes = [
 id = 50
 type = "story"
 title = "The macOS job no longer installs cargo-deny and cargo-audit"
-description = "(Owner, 2026-12-30, relayed by the manager; a tightening.) Story 46 moves `just supply-chain` out of the macOS job, and nothing else there uses cargo-deny or cargo-audit: `just check` leaves out the two xtask tests that need cargo-deny. **This story** takes `cargo-deny` and `cargo-audit` out of the macOS job's `tool:` line in `.github/workflows/ci.yml`, so that the line reads `just,cargo-nextest@0.9.152`. First the builder checks again that no other step of the job uses them. **Limits.** Nothing else in the workflow changes, and the supply-chain job keeps both tools at their pinned versions. **Blocked** until PR 371 is on main."
+description = "(Owner, 2026-12-30, relayed by the manager; a tightening.) Story 46 moves `just supply-chain` out of the macOS job, and nothing else there uses cargo-deny or cargo-audit: `just check` leaves out the two xtask tests that need cargo-deny. **This story** takes `cargo-deny` and `cargo-audit` out of the macOS job's `tool:` line in `.github/workflows/ci.yml`, so that the line reads `just,cargo-nextest@0.9.152`. First the builder checks again that no other step of the job uses them. **Limits.** Nothing else in the workflow changes, and the supply-chain job keeps both tools at their pinned versions. PR 371 is on main (92c15e7), so it can start."
 verify = "Written first, failing: an assertion in `xtask/tests/ci_supply_chain_job.rs` that the macOS job's tool line names neither cargo-deny nor cargo-audit and still names just and cargo-nextest. The tests that read `ci.yml` pass, and none is loosened. On the pull request the macOS job and `Supply chain (just supply-chain)` are both green."
 covers = []
 after = [46]
@@ -515,7 +516,39 @@ hitl = false
 risk = "high"
 notes = [
   "It touches a confirmation flow: Opus, tests first, and a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
-  "The wording of AD-38 is Winston's, in PR 372. The story does not start before that PR is on main.",
+  "The wording of AD-38 is on main (PR 372, commit c6a4356), so the story can start.",
+  "This story's gated commit also fixes `START-HERE.md` line 16, which still says that skills never widen a seat (owner, 2026-12-30, relayed by the manager). New words: 'AD-38: skills are reviewed instructions; only attaching a seat's first skill widens it, because the seat then gets the tool that reads skill files, so it needs the two-step confirmation'.",
+]
+
+# 2026-12-30 (owner, DR-580): tests only.
+[[entry]]
+id = 51
+type = "story"
+title = "A seat file survives a power cut while it is put back"
+description = "(Owner, 2026-12-30, relayed by the manager; from story 10's review; register DR-580.) When a removal finds that a seat's file has changed, the app puts the file back under its name by a hard link and then removes the temporary name (`bring_back` in `crates/am-config/src/writer.rs`). The folder is not synced after that, so a power cut can leave the disk at any step before it. By the code nothing is lost: the next start finds a file left aside and puts it back. **Tests only:** this story proves that. One case has a test already, the file under its temporary name alone (`a_file_left_aside_by_a_crash_is_put_back` in `crates/am-config/tests/seat_removal.rs`). **Limits.** No source file changes. If a test shows that a file can be lost, the story stops and reports, and the fix becomes a story of its own."
+verify = "For each state that a power cut can leave during a put-back (the file under its temporary name alone, under both names, and under its own name alone) a test sets up that state, starts the app again and finds the person's file whole under its own name, byte for byte, with no newer file written over. With both names the start says where the second one is. The plan lists the states and says why there are no others. Because the tests may pass at once, each one is shown to fail on a trial change that breaks what it checks (for the first state, the put-back at the start is taken out); no trial is committed. The diff holds tests only."
+covers = ["R3"]
+after = []
+hitl = false
+risk = "low"
+notes = [
+  "The tests make the states by hand and cut no real power; the plan says so. DR-561 (1), a later removal refused while both names exist, stays with the batch review after v0.2.",
+]
+
+# 2026-12-30 (owner, DR-582): tests only, must close.
+[[entry]]
+id = 52
+type = "story"
+title = "A test proves that a waiting undo is dropped when a confirmation opens"
+description = "(Owner, 2026-12-30, relayed by the manager; from story 49's review, N3; register DR-582, must close.) Since story 49, ⌘Z and ⇧⌘Z wait behind a ⌥↑ or ⌥↓ that waits for the chart, and what waits is dropped when a confirmation opens (`EditsStore` in `web/src/sheet/edits.ts`). No test covers an undo that was queued before the confirmation opened. **Tests only:** this story adds it. **Limits.** No source file changes, and nothing about what is confirmed, its token or its answers. If a test shows that the undo is sent all the same, the story stops and reports, and the fix becomes a story of its own."
+verify = "With a move key waiting for the chart and an undo queued behind it, a confirmation opens: neither the move nor the undo is sent, not then and not after the confirmation is answered with yes or with no; the app says that the undo was not done; the confirmation asks for the same change as without the queue; and a new ⌘Z after it works as usual. The same for a queued ⇧⌘Z. Because the tests may pass at once, each one is shown to fail on a trial change that leaves the queue in place when a confirmation opens; the trial is not committed. The diff holds tests only."
+covers = ["R3"]
+after = [49]
+hitl = false
+risk = "medium"
+notes = [
+  "It touches a confirmation flow, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
+  "How long the words stay on the screen is DR-581 (3) and waits for the batch review after v0.2; the test does not fix today's behaviour there as right.",
 ]
 
 [[entry]]
@@ -626,7 +659,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, the web lint and unit tests and Playwright on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50]
+after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52]
 hitl = false
 risk = "low"
 

@@ -102,6 +102,35 @@ notes = [
   "Not built here (DR-554): when a seat's cap is passed, its Sources that read through an Account are all paused, also those on a free service. The owner confirmed decision 10 on 2026-12-30: only the paid ones. Story 28 builds it.",
 ]
 
+# 2026-12-30 (owner): 30 and 31 are small Stop everything fixes that build now, ahead of 27.
+[[entry]]
+id = 30
+type = "story"
+title = "A Stop everything that could not be saved also holds the drop folder"
+description = "(Owner, 2026-12-30, relayed by the manager; from story 26's review; register DR-579.) When Stop everything cannot be written to the store, the scheduler still holds what it starts, in memory, until the server restarts (`take_stop` in `crates/am-engine/src/scheduler.rs`). The drop folder's watch does not know that: it asks only the store for the stop (`crates/am-app/src/drop_watch.rs:361-370`), and with files that were never tried it starts the next load at once (`:426`). **This story** makes the watch hold too, so that no load starts by itself after a stop that was not saved, for as long as the scheduler holds. The plan also lists everything else that `agentic serve` starts by itself and shows that each one sees the unsaved stop. The person is still told that the stop was not saved. **Limits.** A load that a person starts is treated as today, and a stop that was saved works as before."
+verify = "Written first, failing: the write of the stop flag is made to fail, files wait in the drop folder, and no load starts over several looks of the watch, while today one starts at once; a file dropped after the stop starts none either; the scheduler and the watch let go together, never one alone. Also: with a stop that was saved nothing changes, and after its release the waiting files load as before."
+covers = ["R1", "R13"]
+after = [26]
+hitl = false
+risk = "high"
+notes = [
+  "Stop everything: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
+]
+
+[[entry]]
+id = 31
+type = "story"
+title = "`agentic stop` says that a load in a terminal is still running"
+description = "(Owner, 2026-12-30, relayed by the manager; register DR-550.) `agentic stop` cannot reach `agentic sources load` or `agentic sources test` once it runs in a terminal and holds the project. By the code its answer is also wrong: it looks for workflow runs only (`unfinished_runs` in `crates/am-store/src/lib.rs`), so it says 'nothing is running' and then that another process holds the project (`ask_the_holder` in `crates/am-app/src/run.rs`), while the load goes on and can spend up to its caps. **This story, at the least:** `agentic stop` says plainly that a load of the named Source is still running in a terminal, that it was not stopped, and how to stop it there (Ctrl-C, once the plan has checked what that does to a load); it never says that nothing is running. **If it is small,** `agentic stop` also stops the load, by the way it already asks a run in a terminal to stop, and the load ends as a stopped load does today. The plan says which of the two is built and why. `docs/config-schema.md` then says the same."
+verify = "Written first, failing: with a load running in another process, `agentic stop` names the Source, says that its load is still running and was not stopped, does not print 'nothing is running', and ends with an error code; the same for a Source's test. If the stop is built too: the load ends at its next safe point, starts no further request, settles or releases its reservation, and `agentic stop` says that it stopped it. With nothing running the words are as today, and a process that is not a load is never signalled."
+covers = ["R1", "R13"]
+after = [26]
+hitl = false
+risk = "high"
+notes = [
+  "Stop everything: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
+]
+
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
 [[entry]]
 id = 27
@@ -130,6 +159,21 @@ hitl = false
 risk = "high"
 notes = [
   "Money: Opus, and the commit gets a verify-only review pass (owner, 2026-12-30). Not part of it: whether a use that costs nothing may go through once spend is over a cap (DR-559), which still waits for the owner. So a free Source's schedule stays active here, but its load can still be refused until that is answered.",
+]
+
+# 2026-12-30 (owner, DR-578): money, must close before 12, the first paid connector.
+[[entry]]
+id = 29
+type = "story"
+title = "A scheduled load never runs twice for one fire"
+description = "(Owner, 2026-12-30, relayed by the manager; from story 26's review; register DR-578, must close.) The scheduler starts a Source's load first and records its fire afterwards, in a second write (`fire` in `crates/am-engine/src/scheduler.rs`). If the app is killed between the two, the fire still counts as due after the restart, and the same load starts again. With a paid Source the person can pay twice; the spend caps hold, but nothing else stops it. **This story** makes one fire start at most one load, however the app ends. The load's start already carries the time of its fire (`BeginScheduled` in `crates/am-store/src/sources.rs`), so the likely way is to record both in one write, or to refuse a second load for the same Source and fire; the plan chooses. It covers a fire on time and a caught-up one. The plan also says whether a workflow's scheduled run has the same gap; if so, that is reported to the manager and not built here. **Limits.** No cap, reservation or ledger rule changes; if one has to, the story stops and asks the owner."
+verify = "Written first, failing: a Source on a paid fixture service has a due fire; the app is stopped on purpose right after the load has begun and before the fire is recorded; after the restart no second load starts for that fire, the ledger holds one load's reservation and spend, and the next fire is the following one. The same for a caught-up fire. What the interrupted load already spent stays in the ledger, and its report says that it was interrupted. A fire whose load never began is not lost: it follows the catch-up rule. Two fires that are really due still start two loads, within the daily limit."
+covers = ["R1", "R13", "R14"]
+after = [26]
+hitl = false
+risk = "high"
+notes = [
+  "Money: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30). Story 12 waits for it.",
 ]
 
 [[entry]]
@@ -326,7 +370,7 @@ title = "Firecrawl-compatible crawl endpoint, self-hosted by default"
 description = "The CrawlService port and its one adapter, a Firecrawl-compatible API endpoint (arch AD-39 as amended 2026-11-18; API v2): a crawl-service Account (models/accounts.yaml kind crawl-service, protocol firecrawl-v2, base_url) defaults to a service the owner self-hosts on loopback (http://localhost:3002, no key unless the owner enables its authentication; the AD-12 loopback exception for owner-typed ports that epic 2 story 3 builds for OpenAI-compatible Accounts) or names Firecrawl cloud (https://api.firecrawl.dev, key in the keychain); either is added through the privilege-widening confirmation and its declared network use is shown, as the service fetches pages itself; Add Account explains how to self-host and that the app links no service code; a Crawler Source with a crawl service (the crawler's mode choice that story 17 extends: built-in static, built-in rendered or crawl service) submits `POST /v2/crawl` with url, includePaths and excludePaths from its globs, maxDiscoveryDepth, limit (its page budget), allowExternalLinks false, allowSubdomains false, ignoreQueryParameters true and scrapeOptions { formats: [markdown], onlyMainContent: true }, never ignoreRobotsTxt; it first reserves limit × credits per page × the services price per credit (0 for a self-hosted endpoint, while limit still bounds the pages), then polls `GET /v2/crawl/<job-id>` until completed, failed or cancelled, follows `next` to read every result page at once (results are kept 24 h), checks each returned page's URL against robots.txt through `Fetcher` and drops a disallowed page as skipped, stores each page as an untrusted record through the same dedupe and report, and settles from creditsUsed; a failed or cancelled job raises a Failure item and a retry loads nothing twice; the Account's health (reachable, key present when needed) feeds Doctor. Was 'Firecrawl crawl adapter through an Account' until the 2026-11-18 owner decision."
 verify = "Written first, failing, against a recorded Firecrawl-compatible fixture server: with the default self-hosted Account (loopback base URL, no key) the submit goes to 127.0.0.1:<port> only after the privilege-widening confirmation, reserves ₹0 and still sends limit equal to the page budget, and a returned page whose URL robots.txt disallows is dropped and counted as skipped; the submit body contains only the Source's scope fields, no ignoreRobotsTxt key and no canary value seeded in a table and a document (crates/am-e2e/tests/trust/connectors_crawl_service.rs); with a cloud Account the ledger shows a reservation of limit × price before the submit and a settlement equal to the fixture's creditsUsed after; with D1-E1's weekly cap nearly spent the submit is never sent and a Budget ask appears; the key appears only in the Authorization header and the keychain (leak scan clean); a two-page `next` chain loads all records once; a status 'failed' raises a Failure item, and a retry of the same scope writes no duplicate records; a poisoned crawled page yields zero outbound calls and zero approvable proposals when a FakeLlm step reads it."
 covers = ["R7", "R14", "R16"]
-after = [7, 17, 2, 25, 27, "2.3", "2.5"]
+after = [7, 17, 2, 25, 27, 29, "2.3", "2.5"]
 hitl = false
 risk = "high"
 notes = [
@@ -370,7 +414,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check` and CI on main are green, including the connectors_* trust tests and the injection pack, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 24, 2, 25, 26, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
+after = [1, 24, 2, 25, 26, 30, 31, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
 hitl = false
 risk = "low"
 
