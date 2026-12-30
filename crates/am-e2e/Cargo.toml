@@ -1209,6 +1209,16 @@ path = "tests/trust/connectors_web_desk.rs"
 name = "connectors_caps_spend"
 path = "tests/trust/connectors_caps_spend.rs"
 
+# Story 12.26 (AD-18, AD-39): a Source's schedule starts its loads, and an
+# import that brings a Source pauses it.
+[[test]]
+name = "connectors_schedule"
+path = "tests/trust/connectors_schedule.rs"
+
+[[test]]
+name = "connectors_schedule_import"
+path = "tests/trust/connectors_schedule_import.rs"
+
 [[test]]
 name = "rule_11_service_spend"
 path = "tests/trust/rule_11_service_spend.rs"

@@ -132,13 +132,15 @@ impl Running {
         // before the project is dropped.
         self.drop_stop.cancel();
         let _ = self.drop_watch.await;
-        // Story 12.1: then the loads a person started, which hold the store.
-        self.sources.close().await;
-        drop(self.sources);
         // Story 4.1: the loop (and with it its store handle and driver) ends
-        // before the project is dropped.
+        // before the project is dropped, and (story 12.26) before the loads:
+        // a fire that finds them closed would be recorded as skipped.
         self.schedules.abort();
         let _ = self.schedules.await;
+        // Story 12.1: then the loads a person or a schedule started, which
+        // hold the store.
+        self.sources.close().await;
+        drop(self.sources);
         // The client and the server's state hold handles on the store's
         // writer (the Inbox's resolve and the pin check, story 3.4): dropped
         // first.
@@ -265,7 +267,7 @@ impl Host {
         let clock = crate::cli::system_clock();
         // The owner's side as every command takes it; the driver never asks
         // its terminal anything.
-        let driver: Arc<dyn am_domain::RunDriver> = crate::serve_driver::ServeDriver::new(
+        let runs = crate::serve_driver::ServeDriver::new(
             RunContext {
                 places: places.clone(),
                 identity: self.identity.clone(),
@@ -280,6 +282,17 @@ impl Host {
             },
             root.clone(),
             store.clone(),
+        );
+        // Story 12.1 (AD-39): the project's Sources; story 12.26: a fire of
+        // a Source's schedule starts its load through the same driver.
+        let sources = crate::web_sources::ProjectSources::new(
+            places.clone(),
+            root.clone(),
+            Arc::new(o.store.handle()),
+            self.egress.clone(),
+        );
+        let driver: Arc<dyn am_domain::RunDriver> = Arc::new(
+            crate::schedule_driver::ScheduleDriver::new(runs, sources.clone()),
         );
         let say = self.output.say;
         // Story 4.4 (R6, AD-20): a restart with Stop everything set stays
@@ -318,20 +331,14 @@ impl Host {
             crate::grant_hold::reloader(places, project, Arc::new(o.store.handle()), &o.project_id);
         // Story 4.18c: the Inbox says why too (one open notice).
         crate::grant_hold::announce_hold(reloader.as_ref(), &o.store, &mut |line| say(line));
-        // Story 12.1 (AD-39): the project's Sources. The loads a process
-        // that is gone left running end here, before the drop folders'
-        // watch or a person can start one.
+        // Story 12.1 (AD-39): the loads a process that is gone left running
+        // end here, before the drop folders' watch, a schedule or a person
+        // can start one.
         if let Err(e) = am_engine::sources::end_interrupted_loads(&o.store) {
             say(&format!(
                 "agentic: the loads the last process left running could not be ended: {e}"
             ));
         }
-        let sources = crate::web_sources::ProjectSources::new(
-            places.clone(),
-            root.clone(),
-            Arc::new(o.store.handle()),
-            self.egress.clone(),
-        );
         // DR-058 (AD-30): the other projects this Mac has opened.
         let recent = crate::cli::other_recorded_roots(places, project);
         let builder = (self.extend)(builder.run_driver(driver), places, project, &o.store)

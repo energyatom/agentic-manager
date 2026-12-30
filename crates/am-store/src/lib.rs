@@ -196,7 +196,7 @@ pub use rows::{
 pub use schedule::{
     ACTIVE, AppStart, CatchUpRun, DroppedFires, DueBranch, DueJoin, ORIGIN_CATCH_UP,
     ORIGIN_SCHEDULED, PAUSED_INVALID, PAUSED_OWNER, ScheduleRow, is_scheduler_origin,
-    valid_start_key,
+    scheduled_words, valid_start_key,
 };
 pub use service_spend::{NewServiceCall, ServiceCommand, ServiceUse};
 pub use sources::{

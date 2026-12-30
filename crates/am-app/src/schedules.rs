@@ -2,8 +2,8 @@
 //! each `schedule:` trigger of each workflow in the checked config, as its
 //! workflow, its index in the workflow's `triggers:` list, its cron, its
 //! zone (the company's unless the trigger names one) and its catch-up
-//! policy. A project with no valid snapshot gives [`ScheduleConfig::Invalid`]
-//! (the loop pauses every schedule, removes none). Only am-config reads the
+//! policy; and each Source's, as trigger 0 of its loads' workflow. A
+//! project with no valid snapshot gives [`ScheduleConfig::Invalid`] (the loop pauses every schedule, removes none). Only am-config reads the
 //! files (AGENTS.md).
 
 use std::path::{Path, PathBuf};
@@ -65,6 +65,24 @@ pub fn schedule_config(root: &Path) -> ScheduleConfig {
                     cross_team: crosses(snapshot.workflows(), &workflow.team, on),
                 }),
             }
+        }
+    }
+    // Story 12.26 (AD-18, AD-39): a Source's one schedule. The config
+    // refuses an event on a Source.
+    for (id, source) in snapshot.sources() {
+        if let Some(Trigger::Schedule {
+            cron,
+            timezone,
+            catch_up,
+        }) = &source.trigger
+        {
+            specs.push(ScheduleSpec {
+                workflow: am_domain::source_workflow(id),
+                index: 0,
+                cron: cron.clone(),
+                timezone: timezone.clone().unwrap_or_else(|| zone.clone()),
+                catch_up: CatchUp::parse(catch_up),
+            });
         }
     }
     let max_chain_depth = snapshot.company().max_chain_depth;

@@ -64,6 +64,24 @@ fn known(tx: &Transaction, trigger_id: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Whether `workflow` has an `active` schedule.
+pub(crate) fn is_active(conn: &rusqlite::Connection, workflow: &str) -> Result<bool, StoreError> {
+    let mut st =
+        conn.prepare("SELECT state FROM triggers WHERE workflow = ?1 AND event_on IS NULL")?;
+    let states = st
+        .query_map(params![workflow], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(states.iter().any(|s| s == ACTIVE))
+}
+
+/// What a schedule starts, as a person reads it (story 12.26).
+pub fn scheduled_words(workflow: &str) -> String {
+    match am_domain::source_of_workflow(workflow) {
+        Some(source) => format!("Source `{source}`"),
+        None => format!("workflow `{workflow}`"),
+    }
+}
+
 /// A schedule's row as the loop and the list read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleRow {
@@ -423,6 +441,11 @@ pub(crate) fn record_catch_up(
                 "Catch-up `all` runs at most the newest {ran} missed fires: the first started and the others are queued behind it."
             ),
         )
+    } else if am_domain::source_of_workflow(&workflow).is_some() {
+        (
+            true,
+            "A Source starts at most one load for all the fires it missed.".to_string(),
+        )
     } else {
         (
             true,
@@ -481,13 +504,24 @@ pub(crate) fn skip_catch_up(
             actor.describe()
         )));
     }
+    let (workflow, _) = workflow_of(tx, trigger_id)?;
+    let source = am_domain::source_of_workflow(&workflow).is_some();
     let why = match (reason, blocking_run) {
         ("catch_up_skip", _) => "The schedule's catch-up is `skip`.".to_string(),
+        ("unfinished_run", Some(run)) if source => {
+            format!("A load of the Source was running already (run {run}), so none was started.")
+        }
         ("unfinished_run", Some(run)) => {
             format!("The workflow still had the unfinished run {run}, so nothing was started.")
         }
         ("stopped", _) => "Stop everything holds.".to_string(),
+        ("not_started", _) if source => {
+            "The load could not be started; the detail says why.".to_string()
+        }
         ("not_started", _) => "The run could not be started; the detail says why.".to_string(),
+        ("daily_limit", _) => {
+            format!("Nothing was started: {}.", crate::notice::DAILY_LIMIT_WORDS)
+        }
         ("not_active", _) => "The schedule was paused.".to_string(),
         _ => {
             return Err(refused(format!(
@@ -495,7 +529,6 @@ pub(crate) fn skip_catch_up(
             )));
         }
     };
-    let (workflow, _) = workflow_of(tx, trigger_id)?;
     let mut entries = Vec::new();
     if let Some(d) = dropped {
         entries.push(skipped_older(trigger_id, d, next_fire));
@@ -850,6 +883,11 @@ pub(crate) fn no_unfinished_run(tx: &Transaction, workflow: &str) -> Result<(), 
 }
 
 impl Reader {
+    /// Whether `workflow` has an `active` schedule.
+    pub fn has_active_schedule(&self, workflow: &str) -> Result<bool, StoreError> {
+        is_active(&self.conn, workflow)
+    }
+
     /// Every schedule's row, by workflow, then index.
     pub fn schedules(&self) -> Result<Vec<ScheduleRow>, StoreError> {
         let mut st = self.conn.prepare(

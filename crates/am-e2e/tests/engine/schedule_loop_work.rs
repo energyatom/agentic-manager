@@ -42,10 +42,13 @@ mod review;
 mod schedule;
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use am_domain::{Clock, InboxKind, RuntimeLayout};
+use am_domain::{
+    BoxFuture, Clock, InboxKind, RunDriver, RunDriverError, RunStartRequest, RunStarted,
+    RuntimeLayout,
+};
 use am_engine::run::{BranchFailure, JoinPlan, JoinWait, RunPlan};
 use am_engine::scheduler::StopWatch;
 use am_store::{HandOffPayload, Reader, StopRequest, WriteCommand};
@@ -483,6 +486,199 @@ fn runtime(dir: &Path) -> RuntimeLayout {
     let layout = RuntimeLayout::at(rt);
     std::fs::write(layout.lock(), b"").unwrap();
     layout
+}
+
+/// Story 12.26: a driver whose first start takes a while, as a Source's
+/// checks do; `meanwhile` lands during it, and it answers what that gives.
+struct SlowStart<F> {
+    meanwhile: F,
+    starts: Mutex<Vec<String>>,
+}
+
+impl<F> RunDriver for SlowStart<F>
+where
+    F: Fn() -> BoxFuture<Result<RunStarted, RunDriverError>> + Send + Sync,
+{
+    fn start(&self, request: RunStartRequest) -> BoxFuture<Result<RunStarted, RunDriverError>> {
+        let RunStartRequest::Scheduled { workflow, .. } = request else {
+            panic!("{request:?}");
+        };
+        self.starts.lock().unwrap().push(workflow);
+        (self.meanwhile)()
+    }
+    fn start_queued(&self, workflow: String) -> BoxFuture<Result<Option<String>, RunDriverError>> {
+        panic!("a run of {workflow} was queued")
+    }
+    fn driving(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn cancel_all(&self) {}
+}
+
+const SLOW: &str = "source:slow";
+
+/// `agentic stop` in a terminal while a start gets ready is taken then, not
+/// at the next tick: the start sees it, and nothing else of the tick starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_request_is_taken_while_a_start_gets_ready() {
+    let s = shared();
+    let layout = runtime(s.dir.path());
+    let clock = FakeClock::at(MONDAY);
+    let config = Config::valid(vec![spec(SLOW, 0, TUESDAY_8), spec(WF, 0, TUESDAY_8)]);
+    let (store, asked) = (s.store.clone(), layout.clone());
+    let driver = Arc::new(SlowStart {
+        meanwhile: move || {
+            let request = StopRequest {
+                pid: std::process::id(),
+                started_at: STARTED.into(),
+                runs: vec![],
+                nonce: "nonce-test-2".into(),
+            };
+            am_store::write_stop_request(&asked, &request).unwrap();
+            let store = store.clone();
+            Box::pin(async move {
+                for _ in 0..500 {
+                    if store.reader().unwrap().global_stop().unwrap().is_some() {
+                        return Err(RunDriverError::stopped());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Ok(RunStarted::Started {
+                    run_id: am_store::new_id(),
+                })
+            }) as BoxFuture<_>
+        },
+        starts: Mutex::default(),
+    });
+    let watch = StopWatch {
+        layout,
+        pid: std::process::id(),
+        started_at: STARTED.into(),
+        owner: owner(),
+    };
+    let mut l = watched_loop(&s.store, &clock, driver.clone(), &config, watch);
+    tick(&mut l).await;
+    for workflow in [SLOW, WF] {
+        resume_trigger(&s.store, &entry(&s.db, workflow, 0).id, MONDAY);
+    }
+    clock.set("2026-12-15T08:00:00Z");
+    tick(&mut l).await;
+    assert!(l.held(), "the stop was not taken during the start");
+    assert_eq!(*driver.starts.lock().unwrap(), [SLOW]);
+    assert_eq!(entry(&s.db, SLOW, 0).last_fired, None);
+}
+
+/// The same stop when its flag cannot be written: no Source could read it,
+/// so the loop itself ends the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_that_cannot_be_written_ends_a_sources_start() {
+    let s = shared();
+    let layout = runtime(s.dir.path());
+    let clock = FakeClock::at(MONDAY);
+    let config = Config::valid(vec![spec(SLOW, 0, TUESDAY_8)]);
+    let asked = layout.clone();
+    let driver = Arc::new(SlowStart {
+        meanwhile: move || {
+            let request = StopRequest {
+                pid: std::process::id(),
+                started_at: STARTED.into(),
+                runs: vec![],
+                nonce: "nonce-test-3".into(),
+            };
+            am_store::write_stop_request(&asked, &request).unwrap();
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(RunStarted::Started {
+                    run_id: am_store::new_id(),
+                })
+            }) as BoxFuture<_>
+        },
+        starts: Mutex::default(),
+    });
+    let watch = StopWatch {
+        layout,
+        pid: std::process::id(),
+        started_at: STARTED.into(),
+        owner: owner(),
+    };
+    let mut l = watched_loop(&s.store, &clock, driver.clone(), &config, watch);
+    tick(&mut l).await;
+    resume_trigger(&s.store, &entry(&s.db, SLOW, 0).id, MONDAY);
+    rusqlite::Connection::open(&s.db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+             BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+        )
+        .unwrap();
+    clock.set("2026-12-15T08:00:00Z");
+    tick(&mut l).await;
+    assert!(l.held());
+    assert_eq!(entry(&s.db, SLOW, 0).last_fired, None, "it started");
+}
+
+/// Paused and resumed meanwhile: the paused time is not caught up.
+#[tokio::test]
+async fn a_schedule_resumed_while_an_earlier_start_gets_ready_does_not_fire() {
+    let s = shared();
+    let clock = FakeClock::at(MONDAY);
+    let config = Config::valid(vec![spec(SLOW, 0, TUESDAY_8), spec(WF, 0, TUESDAY_8)]);
+    let (store, db) = (s.store.clone(), s.db.clone());
+    let driver = Arc::new(SlowStart {
+        meanwhile: move || {
+            let id = entry(&db, WF, 0).id;
+            if entry(&db, WF, 0).next_fire.as_deref() < Some("2026-12-16") {
+                am_engine::scheduler::pause_trigger(&store, owner(), &id).unwrap();
+                resume_trigger(&store, &id, "2026-12-15T08:00:01Z");
+            }
+            Box::pin(async {
+                Ok(RunStarted::Started {
+                    run_id: am_store::new_id(),
+                })
+            }) as BoxFuture<_>
+        },
+        starts: Mutex::default(),
+    });
+    let mut l = schedule_loop(&s.store, &clock, driver.clone(), &config);
+    tick(&mut l).await;
+    for workflow in [SLOW, WF] {
+        resume_trigger(&s.store, &entry(&s.db, workflow, 0).id, MONDAY);
+    }
+    clock.set("2026-12-15T08:00:00Z");
+    tick(&mut l).await;
+    assert_eq!(*driver.starts.lock().unwrap(), [SLOW]);
+    assert_eq!(entry(&s.db, WF, 0).last_fired, None);
+}
+
+/// A schedule paused while an earlier start of the same tick got ready does
+/// not fire.
+#[tokio::test]
+async fn a_schedule_paused_while_an_earlier_start_gets_ready_does_not_fire() {
+    let s = shared();
+    let clock = FakeClock::at(MONDAY);
+    let config = Config::valid(vec![spec(SLOW, 0, TUESDAY_8), spec(WF, 0, TUESDAY_8)]);
+    let (store, db) = (s.store.clone(), s.db.clone());
+    let driver = Arc::new(SlowStart {
+        meanwhile: move || {
+            let id = entry(&db, WF, 0).id;
+            am_engine::scheduler::pause_trigger(&store, owner(), &id).unwrap();
+            Box::pin(async {
+                Ok(RunStarted::Started {
+                    run_id: am_store::new_id(),
+                })
+            }) as BoxFuture<_>
+        },
+        starts: Mutex::default(),
+    });
+    let mut l = schedule_loop(&s.store, &clock, driver.clone(), &config);
+    tick(&mut l).await;
+    for workflow in [SLOW, WF] {
+        resume_trigger(&s.store, &entry(&s.db, workflow, 0).id, MONDAY);
+    }
+    clock.set("2026-12-15T08:00:00Z");
+    tick(&mut l).await;
+    assert_eq!(*driver.starts.lock().unwrap(), [SLOW]);
+    assert_eq!(entry(&s.db, WF, 0).last_fired, None);
 }
 
 /// Matrix "Stop request": `agentic stop` against the serve holder writes

@@ -112,7 +112,10 @@ pub use net::{
     AuthRef, AuthScheme, BodyChunks, Caller, EgressClient, EgressDirectory, EgressError, Endpoint,
     HttpMethod, HttpRequest, HttpResponse, reserved_local_account,
 };
-pub use run_driver::{DRIVER_STOPPED, RunDriver, RunDriverError, RunStartRequest, RunStarted};
+pub use run_driver::{
+    DRIVER_STOPPED, Fire, RunDriver, RunDriverError, RunStartRequest, RunStarted, StartSkipped,
+    source_of_workflow, source_workflow,
+};
 pub use runtime::{
     IdentityError, MacId, ProjectId, ProjectIdentity, RootIdentity, RuntimeBase, RuntimeLayout,
     VolumeState,

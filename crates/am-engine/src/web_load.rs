@@ -25,7 +25,7 @@ use serde_json::json;
 
 use crate::service_spend::{Load, Reserved};
 pub use crate::service_spend::{PaidService, no_paid_test};
-use crate::sources::{Begun, StopMark, begin, system};
+use crate::sources::{Begun, LoadStart, NotStarted, StopMark, begin, system};
 
 /// Where a Source's rows go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,15 +254,15 @@ pub async fn test_page(
     Ok(Some(Tested { page, named }))
 }
 
-/// Starts a load run of `spec` by `by`, asked for at `mark`;
+/// Starts a load run of `spec` as `start` says, asked for at `mark`;
 /// [`finish_load`] reads its pages.
 pub fn begin_load(
     store: &Store,
-    by: Actor,
+    start: impl Into<LoadStart>,
     spec: &SourceSpec,
     mark: StopMark,
-) -> Result<Begun, String> {
-    begin(store, by, spec, mark)
+) -> Result<Begun, NotStarted> {
+    begin(store, start.into(), spec, mark)
 }
 
 /// Ends a load that broke off, by an error or a panic: left running, it

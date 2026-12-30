@@ -5,6 +5,15 @@
 
 use crate::{Actor, BoxFuture};
 
+/// Story 12.26: when a fire was due, and since when its day counts, on the
+/// loop's clock (UTC RFC 3339, as the store writes times).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Fire {
+    pub scheduled_for: String,
+    /// One calendar day before the loop's now, in the schedule's time zone.
+    pub day_from: String,
+}
+
 /// What to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunStartRequest {
@@ -12,12 +21,14 @@ pub enum RunStartRequest {
     Scheduled {
         workflow: String,
         trigger_id: String,
+        fire: Fire,
     },
     /// Story 4.5: a missed fire's start on wake: origin `catch-up`, as
     /// `System(scheduler)`; else as [`RunStartRequest::Scheduled`].
     CatchUp {
         workflow: String,
         trigger_id: String,
+        fire: Fire,
     },
     /// A person's start with an idempotency key: origin `manual`; the same
     /// key again names the run it started.
@@ -41,6 +52,42 @@ pub enum RunStarted {
     /// A scheduled start the writer refused: the workflow has the unfinished
     /// run `blocking_run`; nothing was written.
     Busy { blocking_run: String },
+    /// Story 12.26: a Source's scheduled load that did not start, for a
+    /// reason its schedule's history keeps, and why in words; nothing was
+    /// written.
+    Skipped { reason: StartSkipped, why: String },
+}
+
+/// Why a scheduled load did not start (story 12.26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartSkipped {
+    /// The Source started as many loads as its limit allows in a day.
+    DailyLimit,
+    /// The schedule was paused while the load got ready.
+    NotActive,
+}
+
+impl StartSkipped {
+    /// The reason as the store records it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StartSkipped::DailyLimit => "daily_limit",
+            StartSkipped::NotActive => "not_active",
+        }
+    }
+}
+
+const SOURCE: &str = "source:";
+
+/// The workflow a Source's loads and its schedule go by (AD-39). No
+/// workflow has such an id: a config id has no colon.
+pub fn source_workflow(source: &str) -> String {
+    format!("{SOURCE}{source}")
+}
+
+/// The Source whose loads go by `workflow`; `None` for a workflow.
+pub fn source_of_workflow(workflow: &str) -> Option<&str> {
+    workflow.strip_prefix(SOURCE)
 }
 
 /// Why a start did not happen, in words.

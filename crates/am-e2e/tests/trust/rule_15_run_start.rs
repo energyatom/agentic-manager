@@ -640,6 +640,7 @@ async fn the_serve_drivers_stop_cancels_its_runs_and_refuses_starts_that_are_not
         .start(am_domain::RunStartRequest::Scheduled {
             workflow: WORKFLOW.into(),
             trigger_id: "t".into(),
+            fire: Default::default(),
         })
         .await
         .unwrap_err();
