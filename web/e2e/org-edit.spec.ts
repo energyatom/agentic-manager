@@ -138,6 +138,69 @@ test("a drag and ⌥↓ write the same change, and ⌘Z undoes each", async ({ p
   await expect.poll(() => text(served, "seats/scout.md")).toBe(before);
 });
 
+// Story 5.49 (DR-571): the race of the test above, made to happen each time.
+// The chart's answer is held back until the key was pressed, so the key falls
+// between "Undid …" (or the written file) and the chart that shows it.
+test("⌥↓ and ⌥↑ pressed before the chart shows the last change act on the chart that shows it", async ({ page, served }) => {
+  await openChart(page, served);
+  const before = text(served, "seats/scout.md");
+  await card(page, "Scout").dragTo(card(page, "Reader"));
+  await expect(page.getByRole("status").filter({ hasText: "Moved Scout" })).toBeVisible();
+  const dragged = text(served, "seats/scout.md");
+  expect(dragged).toContain("reports_to: reader");
+
+  let letGo = () => {};
+  const holdChart = () => {
+    const held = new Promise<void>((done) => (letGo = done));
+    return page.route("**/api/v1/org", async (route) => {
+      await held;
+      await route.continue();
+    });
+  };
+  await holdChart();
+  await undo(page);
+  expect(text(served, "seats/scout.md")).toBe(before);
+  await card(page, "Scout").focus();
+  await page.keyboard.press("Alt+ArrowDown");
+  letGo();
+  await expect.poll(() => text(served, "seats/scout.md")).toBe(dragged);
+
+  await page.unroute("**/api/v1/org");
+  await expect(page.getByRole("status").filter({ hasText: "Moved Scout" })).toBeVisible();
+  // The chart shows the move, then the undo of it: that undo's own read was
+  // answered, so what is held next is only the read after ⌥↓.
+  const underReader = card(page, "Reader").getByRole("treeitem", { name: /^Scout,/ });
+  await expect(underReader).toHaveCount(1);
+  await undo(page);
+  await expect(underReader).toHaveCount(0);
+  expect(text(served, "seats/scout.md")).toBe(before);
+  await holdChart();
+  await card(page, "Scout").focus();
+  await page.keyboard.press("Alt+ArrowDown");
+  await expect.poll(() => text(served, "seats/scout.md")).toBe(dragged);
+  await page.keyboard.press("Alt+ArrowUp");
+  letGo();
+  await expect.poll(() => text(served, "seats/scout.md")).toBe(before);
+});
+
+test("a moved card is drawn anew with the focus on it, never for a moment on nothing", async ({ page, served }) => {
+  await openChart(page, served);
+  await card(page, "Scout").focus();
+  await page.evaluate(() => {
+    const seen: string[] = [];
+    (window as unknown as { seen: string[] }).seen = seen;
+    // Runs right after React changed the page, before a key can come.
+    new MutationObserver(() => seen.push(document.activeElement?.getAttribute("data-node-id") ?? "nothing")).observe(
+      document.querySelector("[role='tree']")!,
+      { childList: true, subtree: true },
+    );
+  });
+  await page.keyboard.press("Alt+ArrowDown");
+  const seen = () => page.evaluate(() => (window as unknown as { seen: string[] }).seen);
+  await expect.poll(seen).toContain("seat:scout");
+  expect(await seen()).not.toContain("nothing");
+});
+
 test("Move to… another team, and Duplicate, wait for the confirmation", async ({ page, served }) => {
   await openChart(page, served);
   const before = text(served, "seats/clerk.md");
