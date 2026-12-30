@@ -26,6 +26,8 @@ fn lines(text: &str) -> Vec<String> {
 fn macos() -> Vec<String> {
     let ci = text(".github/workflows/ci.yml");
     let job = ci.split("\n  macos:\n").nth(1).expect("a macos job");
+    // The macOS job ends where the supply-chain job starts (DR-572).
+    let job = job.split("\n  supply:\n").next().unwrap();
     lines(job.split("\n  linux:\n").next().unwrap())
 }
 
@@ -89,7 +91,6 @@ fn the_macos_job_still_runs_every_check() {
         "name: macOS arm64 (just check)",
         "runs-on: macos-15",
         "run: just check",
-        "run: bash .github/retry.sh just supply-chain",
         "run: just web-build",
         "run: cargo build -p am-app --bin agentic --bin agentic-extract",
         "grep -q '<div id=\"root\">' web/dist/index.html",
