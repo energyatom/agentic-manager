@@ -649,6 +649,28 @@ async fn a_stop_before_sending_releases_and_after_sending_settles() {
     }
 }
 
+/// Story 12.31: a stop pressed while a free page is read means no request for
+/// the next one, however soon this one is answered.
+#[tokio::test]
+async fn a_stop_during_a_free_page_asks_for_no_other() {
+    let w = project("", None, None);
+    let opened = w.env.open();
+    let writer = opened.store.writer();
+    let free = Arc::new(Service {
+        most: None,
+        on: Box::new(move |at| {
+            if at == At::Read {
+                let stop = WriteCommand::SetGlobalStop { nonce: None };
+                writer.exec(owner(), stop).unwrap();
+            }
+        }),
+        ..Service::of(3, 0, None)
+    });
+    let ended = load_with(&opened, &free, None).await;
+    assert_eq!(free.asked(), 1, "{ended:?}");
+    assert!(ended.unwrap_err().contains("Stop everything was pressed"));
+}
+
 /// However a load ends: broken off by an error of the connector's, or left
 /// by a process that is gone.
 #[tokio::test]

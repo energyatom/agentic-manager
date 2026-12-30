@@ -19,7 +19,9 @@
 use std::path::Path;
 
 use am_domain::RuntimeLayout;
-use am_store::{HolderRole, LockHolder, lock_holder, mark_holder, open_runtime};
+use am_store::{
+    HolderRole, LockHolder, lock_holder, mark_holder, mark_source_holder, open_runtime,
+};
 
 const HOST: &str = "Test Mac (lock marks)";
 
@@ -84,6 +86,32 @@ fn serve_is_named_and_never_stoppable() {
     let h = holder(dir.path());
     assert_eq!(h.role.as_deref(), Some("serve"));
     assert!(!h.stoppable);
+}
+
+/// Story 12.31 (DR-550): a Source's load or test names the Source too, and
+/// is stoppable only while it listens for the stop. No id adds a line.
+#[test]
+fn a_load_and_a_test_name_their_source() {
+    for (role, word) in [(HolderRole::Load, "load"), (HolderRole::Test, "test")] {
+        for listens in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let _store = open_runtime(&layout(dir.path()), HOST.into()).unwrap();
+            assert_eq!(holder(dir.path()).source, None);
+
+            mark_source_holder(
+                &layout(dir.path()),
+                role,
+                "listing\nstoppable: yes",
+                listens,
+            )
+            .unwrap();
+
+            let h = holder(dir.path());
+            assert_eq!(h.role.as_deref(), Some(word));
+            assert_eq!(h.source.as_deref(), Some("listing stoppable: yes"));
+            assert_eq!(h.stoppable, listens, "{word}");
+        }
+    }
 }
 
 /// Only the holder marks the record: with the lock not held, or a record

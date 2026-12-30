@@ -208,7 +208,8 @@ async fn app_main() {
         }
         Some("sources") => {
             // Story 4.7: the code is returned after the command dropped the
-            // open project: no `process::exit` in between.
+            // open project: no `process::exit` in between, but for a plain
+            // `kill` (story 12.31), which ends it at once as it always did.
             let code = sources(&argv[1..]).await;
             std::process::exit(code);
         }

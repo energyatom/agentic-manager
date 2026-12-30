@@ -3045,6 +3045,10 @@ fn nothing_running(project: &Path) -> String {
 ///   each queued run cancelled (D11): `run <id> cancelled`, and `item <id>
 ///   closed: run cancelled` for each closed item.
 /// - With nothing to stop: "nothing is running in <project>", exit 0.
+/// - Story 12.31 (DR-550): a load or a test of a Source in a terminal holds
+///   the project: it is named, and asked to stop as a run is. When it is not
+///   known to have ended, the command says that it is still running and how
+///   to stop it (exit 1), never that nothing is running.
 ///
 /// Returns 0, 1 (a holder that did not end, a holder on another Mac or
 /// that cannot be named, serve with something waiting, a refusal), 2 for
@@ -3069,16 +3073,16 @@ pub fn stop(args: &[String], ctx: StopContext, out: &mut dyn Write, err: &mut dy
                 return EXIT_ERRORS;
             }
         };
-    let mut stopped = 0;
+    let mut before = Before::default();
     if let Some(layout) = &layout
         && am_store::lock_is_held(layout)
     {
         match ask_the_holder(&ctx, &project, layout, &mut out, &mut err) {
-            Held::Ended { stopped: any } => stopped = any,
+            Held::Ended(what) => before = what,
             Held::Done(code) => return code,
         }
     }
-    stop_directly(&ctx, &project, stopped, &mut out, &mut err)
+    stop_directly(&ctx, &project, before, &mut out, &mut err)
 }
 
 /// Story 4.4: the words of what Stop everything stopped (R6: "it reports
@@ -3100,12 +3104,22 @@ pub(crate) fn everything_stopped_words(runs: usize, schedules: u32) -> String {
 
 /// What asking the live holder came to.
 enum Held {
-    /// It ended (or held nothing to stop and let go): go on directly;
-    /// `stopped` counts the runs it cancelled (review R9: then "nothing is
-    /// running" is never said).
-    Ended { stopped: usize },
+    /// It ended (or held nothing to stop and let go): go on directly.
+    Ended(Before),
     /// The command ends with this code.
     Done(i32),
+}
+
+/// What a holder that ended was.
+#[derive(Default)]
+struct Before {
+    /// The runs it cancelled (review R9: then "nothing is running" is never
+    /// said).
+    stopped: usize,
+    /// It was a load or a test of a Source, and what became of it is said.
+    a_load: bool,
+    /// The stop request that load took: Stop everything is audited with it.
+    nonce: Option<String>,
 }
 
 /// The unfinished runs of the project, read without its lock.
@@ -3115,12 +3129,69 @@ fn unfinished_runs(layout: &am_domain::RuntimeLayout) -> Result<Vec<RunRow>, Str
         .map_err(|e| format!("cannot read the project's runs: {e}"))
 }
 
-/// D9, D10, D12: the project's lock is held. Chooses the holder by the
-/// lock (never by a name), and asks it to stop once, gracefully.
+/// The record of the lock's holder, once it reads the same twice (a holder
+/// that changes under us is never signalled). `None`: it never did.
+fn steady_holder(layout: &am_domain::RuntimeLayout) -> Option<am_store::LockHolder> {
+    let mut last = am_store::lock_holder(layout);
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let now = am_store::lock_holder(layout);
+        if now.is_some() && now == last {
+            return now;
+        }
+        last = now;
+    }
+    None
+}
+
+/// Story 12.31 (DR-550): the load or the test of a Source that `holder`
+/// runs, in words; `None` for any other command. One that has not marked its
+/// record yet is known by its command line (for words alone: only a marked
+/// one is ever asked to stop).
+fn source_work(holder: &am_store::LockHolder) -> Option<String> {
+    match (holder.role.as_deref(), &holder.source) {
+        (Some(role @ ("load" | "test")), Some(source)) => {
+            Some(format!("the {role} of Source `{source}`"))
+        }
+        (None, _) => ["load", "test"]
+            .into_iter()
+            .find(|verb| holder.command.contains(&format!(" sources {verb} ")))
+            .map(|verb| format!("the {verb} of a Source (`{}`)", holder.command)),
+        _ => None,
+    }
+}
+
+/// [`ask_holder_of`]; a load or a test of a Source that goes on after it is
+/// said to (story 12.31).
 fn ask_the_holder(
     ctx: &StopContext,
     project: &Path,
     layout: &am_domain::RuntimeLayout,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Held {
+    let holder = steady_holder(layout);
+    let work = holder.as_ref().and_then(source_work);
+    let held = ask_holder_of(ctx, project, layout, (holder.clone(), &work), out, err);
+    if let (Held::Done(_), Some(holder), Some(work)) = (&held, &holder, &work)
+        && am_store::lock_is_held(layout)
+    {
+        let _ = writeln!(
+            err,
+            "agentic: {work} is still running in a terminal (process {} on {}) and was not stopped; it can still make requests, and spend up to its caps. To stop it, press Ctrl-C in that terminal (what it has stored stays), then run `agentic stop` again",
+            holder.pid, holder.host
+        );
+    }
+    held
+}
+
+/// D9, D10, D12: the project's lock is held. Chooses the holder by the
+/// lock (never by a name), and asks it to stop once, gracefully.
+fn ask_holder_of(
+    ctx: &StopContext,
+    project: &Path,
+    layout: &am_domain::RuntimeLayout,
+    (holder, work): (Option<am_store::LockHolder>, &Option<String>),
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Held {
@@ -3135,17 +3206,20 @@ fn ask_the_holder(
     // Story 4.4: `agentic serve` is still asked (it persists Stop
     // everything); any other holder keeps the store, so the flag cannot be
     // set while it holds: said, exit 1.
-    if runs.is_empty() {
-        let serve = am_store::lock_holder(layout).is_some_and(|h| {
-            h.role.as_deref() == Some("serve")
-                || h.command.split_whitespace().nth(1) == Some("serve")
-                || ctx
-                    .places
-                    .user
-                    .serving_dir()
-                    .join(h.pid.to_string())
-                    .exists()
-        });
+    // Story 12.31: so is a load or a test of a Source, which is no workflow
+    // run; and a holder whose record cannot be read may be one.
+    if runs.is_empty()
+        && work.is_none()
+        && let Some(h) = &holder
+    {
+        let serve = h.role.as_deref() == Some("serve")
+            || h.command.split_whitespace().nth(1) == Some("serve")
+            || ctx
+                .places
+                .user
+                .serving_dir()
+                .join(h.pid.to_string())
+                .exists();
         if !serve {
             let _ = writeln!(out, "{}", nothing_running(project));
             let _ = writeln!(
@@ -3156,22 +3230,14 @@ fn ask_the_holder(
             return Held::Done(EXIT_ERRORS);
         }
     }
-    // The record, read twice the same (a holder that changes under us is
-    // never signalled).
-    let first = am_store::lock_holder(layout);
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    let second = am_store::lock_holder(layout);
-    let holder = match (first, second) {
-        (Some(a), Some(b)) if a == b => a,
-        _ => {
-            let _ = writeln!(
-                err,
-                "agentic: a process holds {}, and its lock record ({}) cannot be read or changed while it was read, so it is not asked to stop; nothing was stopped",
-                project.display(),
-                layout.lock().display()
-            );
-            return Held::Done(EXIT_ERRORS);
-        }
+    let Some(holder) = holder else {
+        let _ = writeln!(
+            err,
+            "agentic: a process holds {}, and its lock record ({}) cannot be read or changed while it was read, so it is not asked to stop; nothing was stopped",
+            project.display(),
+            layout.lock().display()
+        );
+        return Held::Done(EXIT_ERRORS);
     };
     // Review R4: a pid that can never be the holder is refused first.
     if let Err(why) = crate::stop_watch::signallable(holder.pid) {
@@ -3231,10 +3297,12 @@ fn ask_the_holder(
     if holder.role.as_deref() == Some("serve") || serve_command || serving.exists() {
         return ask_the_server(project, layout, &holder, &runs, out, err);
     }
-    // Review R2: only `agentic run`, `resume` or `gate` that marked itself
-    // stoppable (its stop watcher in place) is asked; any other holder is
-    // named, and nothing is done.
-    let stoppable_role = matches!(holder.role.as_deref(), Some("run" | "resume" | "gate"));
+    // Review R2: only `agentic run`, `resume` or `gate`, or a load or a test
+    // of a Source, that marked itself stoppable (its stop watcher in place)
+    // is asked; any other holder is named, and nothing is done.
+    let marked = holder.role.is_some() && work.is_some();
+    let stoppable_role =
+        marked || matches!(holder.role.as_deref(), Some("run" | "resume" | "gate"));
     if !(holder.stoppable && stoppable_role) {
         let _ = writeln!(
             err,
@@ -3243,9 +3311,10 @@ fn ask_the_holder(
         );
         return Held::Done(EXIT_ERRORS);
     }
+    // A load or a test drives none of them.
     let active: Vec<String> = runs
         .iter()
-        .filter(|r| r.status != QUEUED)
+        .filter(|r| r.status != QUEUED && work.is_none())
         .map(|r| r.id.clone())
         .collect();
     // Review R4: right before the signal, the lock is still held, its
@@ -3286,6 +3355,7 @@ fn ask_the_holder(
             return Held::Done(EXIT_ERRORS);
         }
     };
+    let loads_before = succeeded_loads(layout, &holder);
     // D9: one SIGTERM, never SIGKILL, never again (owner Q1).
     if let Err(why) = crate::stop_watch::ask_holder(holder.pid) {
         let _ = std::fs::remove_file(&request_path);
@@ -3306,7 +3376,7 @@ fn ask_the_holder(
     }
     // Single-use: a request the holder did not take is never left for a
     // later process.
-    let _ = std::fs::remove_file(&request_path);
+    let taken = std::fs::remove_file(&request_path).is_err();
     let mut stopped = 0;
     if let Ok(reader) = am_store::Reader::open(&layout.state_db()) {
         for id in &active {
@@ -3331,7 +3401,46 @@ fn ask_the_holder(
         );
         return Held::Done(EXIT_ERRORS);
     }
-    Held::Ended { stopped }
+    if let Some(work) = work {
+        // One whose last page or file was being read has nothing to stop.
+        let _ = if succeeded_loads(layout, &holder) > loads_before {
+            writeln!(
+                out,
+                "agentic: {work} had finished before the stop reached it (process {}); what it stored stays",
+                holder.pid
+            )
+        } else if taken {
+            writeln!(
+                out,
+                "agentic: stopped {work} (process {}); what it had stored stays",
+                holder.pid
+            )
+        } else {
+            writeln!(
+                out,
+                "agentic: {work} (process {}) ended before it took the stop request",
+                holder.pid
+            )
+        };
+    }
+    Held::Ended(Before {
+        stopped,
+        a_load: work.is_some(),
+        nonce: (work.is_some() && taken).then_some(request.nonce),
+    })
+}
+
+/// How many loads of the Source that `holder` names have succeeded; 0 when
+/// it names none or that cannot be read.
+fn succeeded_loads(layout: &am_domain::RuntimeLayout, holder: &am_store::LockHolder) -> usize {
+    let Some(source) = &holder.source else {
+        return 0;
+    };
+    am_store::Reader::open(&layout.state_db())
+        .and_then(|r| r.load_runs(source))
+        .map_or(0, |runs| {
+            runs.iter().filter(|r| r.status == "succeeded").count()
+        })
 }
 
 /// Story 4.1: how long `agentic stop` waits for `agentic serve`'s loop to
@@ -3503,7 +3612,7 @@ fn what_waits(layout: &am_domain::RuntimeLayout, runs: &[RunRow]) -> String {
 fn stop_directly(
     ctx: &StopContext,
     project: &Path,
-    already_stopped: usize,
+    before: Before,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -3548,7 +3657,9 @@ fn stop_directly(
         .writer()
         .exec(
             owner(),
-            am_store::WriteCommand::SetGlobalStop { nonce: None },
+            am_store::WriteCommand::SetGlobalStop {
+                nonce: before.nonce,
+            },
         )
         .and_then(|()| opened.store.reader()?.global_stop())
     {
@@ -3583,18 +3694,18 @@ fn stop_directly(
         let _ = writeln!(out, "run {id} cancelled");
     }
     if runs.is_empty() {
-        // Review R9: never said after a run was stopped.
-        if already_stopped == 0 && with_schedules.is_empty() {
+        // Review R9: never said after a run (or a load) was stopped.
+        if before.stopped == 0 && !before.a_load && with_schedules.is_empty() {
             let _ = writeln!(out, "{}", nothing_running(project));
         }
         if code == EXIT_OK {
-            let _ = writeln!(out, "{}", everything_stopped_words(already_stopped, paused));
+            let _ = writeln!(out, "{}", everything_stopped_words(before.stopped, paused));
         }
         return code;
     }
     let (queued, stopping): (Vec<RunRow>, Vec<RunRow>) =
         runs.into_iter().partition(|r| r.status == QUEUED);
-    let mut cancelled = already_stopped;
+    let mut cancelled = before.stopped;
     // Interrupted (a dead holder's, Q1) and waiting runs: one person's stop
     // each, nothing sent.
     for run in &stopping {

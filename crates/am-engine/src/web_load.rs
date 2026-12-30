@@ -415,10 +415,11 @@ async fn load_pages(
                 }
             }
         };
+        // Before every request: the look beside the load comes later.
+        if let Some(why) = mark.stopped(store) {
+            return Err(why);
+        }
         if let Some(id) = &call {
-            if let Some(why) = mark.stopped(store) {
-                return Err(why);
-            }
             load.sent(id)?;
         }
         let read = pages.read(&url).await;

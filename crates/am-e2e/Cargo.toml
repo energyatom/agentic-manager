@@ -1239,6 +1239,10 @@ name = "connectors_caps_stop_terminal"
 path = "tests/trust/connectors_caps_stop_terminal.rs"
 
 [[test]]
+name = "connectors_stop_other_terminal"
+path = "tests/trust/connectors_stop_other_terminal.rs"
+
+[[test]]
 name = "connectors_caps_pace"
 path = "tests/trust/connectors_caps_pace.rs"
 

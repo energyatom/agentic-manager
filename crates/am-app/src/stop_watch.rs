@@ -124,6 +124,54 @@ impl Drop for Watcher {
     }
 }
 
+/// Story 12.31 (DR-550): what a load or a test in a terminal is while it
+/// holds the project: named in the lock record, and asked by `agentic stop`
+/// as a run is. Only SIGTERM is listened for, so Ctrl-C ends the process as
+/// it always did.
+///
+/// Must run inside a tokio runtime, and after the load's stop mark was taken:
+/// a stop that comes sooner would be older than the mark. It listens until
+/// the process ends, because once a process has listened for SIGTERM the
+/// system no longer ends it on one. Best effort, as [`Watcher::mark`].
+pub(crate) fn watch_a_load(
+    layout: &am_domain::RuntimeLayout,
+    role: am_store::HolderRole,
+    source: &str,
+) {
+    let listens = listen_for_a_load(layout.clone());
+    let _ = am_store::mark_source_holder(layout, role, source, listens);
+}
+
+/// `agentic stop`'s request ends the load or the test as Stop everything
+/// does. Any other SIGTERM ends the process, as it would with nothing
+/// listening. Whether it listens.
+#[cfg(target_os = "macos")]
+fn listen_for_a_load(layout: am_domain::RuntimeLayout) -> bool {
+    use tokio::signal::unix::{SignalKind, signal};
+    let Ok(mut term) = signal(SignalKind::terminate()) else {
+        return false;
+    };
+    tokio::spawn(async move {
+        let pid = std::process::id();
+        while term.recv().await.is_some() {
+            let asked = am_store::lock_holder(&layout)
+                .filter(|h| h.pid == pid)
+                .and_then(|h| am_store::take_serve_stop_request(&layout, pid, &h.started_at));
+            if asked.is_none() {
+                // 128 + SIGTERM, as a shell reports it.
+                std::process::exit(143);
+            }
+            am_engine::sources::stop_loads();
+        }
+    });
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+fn listen_for_a_load(_layout: am_domain::RuntimeLayout) -> bool {
+    false
+}
+
 /// `agentic stop`'s request for this process and the run it drives, if it
 /// is there: taken (used up), its nonce returned (review round 2, N1).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
