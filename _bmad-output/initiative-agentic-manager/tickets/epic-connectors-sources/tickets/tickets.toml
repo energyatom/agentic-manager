@@ -115,6 +115,7 @@ hitl = false
 risk = "high"
 notes = [
   "Stop everything: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
+  "Merged on 2026-12-31 (PR 380, commit d184de7). DR-579 is closed; its review gave stories 32 and 33, DR-588 and DR-589.",
 ]
 
 [[entry]]

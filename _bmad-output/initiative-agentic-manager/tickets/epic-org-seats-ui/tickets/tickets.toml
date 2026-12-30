@@ -551,6 +551,7 @@ risk = "medium"
 notes = [
   "It touches a confirmation flow, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
   "How long the words stay on the screen is DR-581 (3) and waits for the batch review after v0.2; the test does not fix today's behaviour there as right.",
+  "Merged on 2026-12-31 (PR 379, commit dd50a56). DR-582 is closed.",
 ]
 
 [[entry]]
