@@ -33,6 +33,7 @@ use am_domain::routing::{
 };
 use am_domain::widening::WideningConsent;
 use am_domain::{Actor, BoxFuture, LocalHealth, LocalModel, LocalModelKind, SecretStore};
+use am_engine::scheduler::UnsavedStop;
 use am_providers::local;
 use am_server::{
     EditRefusal, EditRefusalKind, ModelDesk, ModelSlot, SetModelAsk, SetModelPlan, TestModelAsk,
@@ -59,6 +60,9 @@ pub struct ModelDeskParts {
     pub egress: EgressFactory,
     /// The sheet's editor, so a pick shares its Undo.
     pub editor: Arc<Editor>,
+    /// The server's hold after a stop that could not be saved: no test of an
+    /// Account off this Mac while it holds (story 12.40).
+    pub unsaved: UnsavedStop,
 }
 
 /// The desk over `parts`. Building it asks nobody anything.
@@ -272,6 +276,7 @@ impl Desk {
             store: &parts.store,
             root: &parts.root,
             snapshot: &project.snapshot,
+            unsaved: &parts.unsaved,
         };
         let (said, found) = probe_open(&over, &ask.account, &ask.model).await;
         match found {

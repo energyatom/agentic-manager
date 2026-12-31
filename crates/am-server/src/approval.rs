@@ -18,7 +18,9 @@
 //! The CLI token never reaches here (the route is UI class: the guard's
 //! `ui-class-only`). While Stop everything holds, Approve once is refused
 //! (409 `stop-holds`) at either call; an approved call running when Stop
-//! everything is set is cancelled ([`cancel_all`]).
+//! everything is set is cancelled ([`cancel_all`]). Story 12.40: a stop that
+//! could not be saved holds both the same way until the server restarts, and
+//! an approved call that had not begun is given back unrun.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

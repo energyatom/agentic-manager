@@ -21,6 +21,9 @@ use am_domain::runtime::{OPEN_MARKER, RUNTIME_BASE_NAME, legacy_dir, open_marker
 use am_domain::{MacId, ProjectId, RuntimeBase, RuntimeLayout};
 use am_store::SCHEMA_VERSION;
 
+#[path = "support/account_desk.rs"]
+mod account_desk;
+
 const WAIT: Duration = Duration::from_secs(60);
 const COMPANY: &str = "schema_version: 1\nname: Example\ntimezone: UTC\ncurrency: EUR\n";
 
@@ -1202,29 +1205,12 @@ fn a_stop_all_in_the_app_that_could_not_be_saved_holds_until_a_restart() {
     }
 
     // Its release, as the person in the app.
-    let line = serve.wait_line("pairing code", |l| {
-        l.contains("pairing code") && !base32_words(l).is_empty()
-    });
+    let (cookie, csrf) = signed_in(&mut serve, port);
     let origin = format!("http://127.0.0.1:{port}");
-    let (code, head, said) = ask(
-        port,
-        ("POST", "/api/v1/pair"),
-        &[("Origin", &origin)],
-        &format!("{{\"code\":\"{}\"}}", base32_words(&line)[0]),
-    );
-    assert_eq!(code, 200, "{said}");
-    let cookie = head
-        .lines()
-        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
-        .and_then(|l| l.split_once(':'))
-        .and_then(|(_, v)| v.split(';').next())
-        .unwrap()
-        .trim();
-    let body: serde_json::Value = serde_json::from_str(&said).unwrap();
     let as_the_person = [
-        ("Cookie", cookie),
-        ("X-AM-CSRF", body["csrf"].as_str().unwrap()),
-        ("Origin", &origin),
+        ("Cookie", cookie.as_str()),
+        ("X-AM-CSRF", csrf.as_str()),
+        ("Origin", origin.as_str()),
     ];
     let release = ("POST", "/api/v1/stop/release");
     let (code, _, said) = ask(port, release, &as_the_person, "{}");
@@ -1248,6 +1234,128 @@ fn a_stop_all_in_the_app_that_could_not_be_saved_holds_until_a_restart() {
     let told = status();
     assert!(!told.contains("everything is stopped"), "{told}");
     serve.stop(&root);
+}
+
+/// Story 12.40 (DR-605): "Test this model" on an Account off this Mac asks
+/// the same hold as the stop route sets, in the real server. The project was
+/// never approved, which refuses the test right after the stop is asked: even
+/// one that is let go on asks no Keychain and sends nothing.
+#[tokio::test]
+async fn a_paid_test_in_the_app_is_refused_after_a_stop_that_was_not_saved() {
+    use am_domain::net::EgressDirectory;
+    use am_domain::{AuditSink, EgressClient};
+    use am_testkit::{FakeEgress, FakeProjectIdentity, FakeSecretStore, FakeTerminal};
+    use std::sync::Arc;
+    let e = Env::new();
+    let root = e.project(
+        "p",
+        "schema_version: 2\nname: Example\ntimezone: UTC\ncurrency: USD\nteams:\n  - id: core\n    name: Core team\n",
+    );
+    for (file, text) in [
+        (
+            "seats/scout.md",
+            "---\nschema_version: 2\nname: Scout\nrole: Analyst\nteam: core\n---\nDo the work.\n",
+        ),
+        (
+            "models/prices.yaml",
+            "schema_version: 2\nupdated: 2026-11-25\nmodels:\n  - provider: openai-compatible\n    model: router-model\n    input_usd_per_mtok: 7.0\n    output_usd_per_mtok: 33.0\n",
+        ),
+    ] {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let term = FakeTerminal::new();
+    for line in ["router", "canary-serve-router-91c2", "yes"] {
+        term.line(line);
+    }
+    let ctx = am_app::cli::AccountsContext {
+        places: am_app::runtime::Places::under(e.base().dir().parent().unwrap(), &e.home()),
+        identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+        terminal: Box::new(term.clone()),
+        secrets: FakeSecretStore::new(),
+        egress: Arc::new(|_: Arc<dyn EgressDirectory>, _: Arc<dyn AuditSink>| {
+            FakeEgress::new() as Arc<dyn EgressClient>
+        }),
+    };
+    let add = [
+        "add",
+        "router",
+        "--provider",
+        "openai-compatible",
+        "--base-url",
+        "https://router.invalid/v1",
+    ]
+    .map(String::from);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = account_desk::accounts(&add, ctx, &mut out, &mut err).await;
+    assert_eq!(code, 0, "setup: {}", String::from_utf8_lossy(&err));
+
+    let mut serve = e.serve(&root, &[]);
+    let port = serve.wait_serving();
+    let (cookie, csrf) = signed_in(&mut serve, port);
+    let origin = format!("http://127.0.0.1:{port}");
+    let person = [
+        ("Cookie", cookie.as_str()),
+        ("X-AM-CSRF", csrf.as_str()),
+        ("Origin", origin.as_str()),
+    ];
+    let test = |cost: &str| {
+        let body = serde_json::json!({"account": "router", "model": "router-model", "cost": cost});
+        let route = ("POST", "/api/v1/seats/scout/test-model");
+        let (_, _, said) = ask(port, route, &person, &body.to_string());
+        said
+    };
+    let said = test("");
+    let cost = said
+        .split_once("was shown: ")
+        .and_then(|(_, rest)| rest.split_once(". Nothing was sent"))
+        .unwrap_or_else(|| panic!("{said}"))
+        .0
+        .to_string();
+    let before = test(&cost);
+    assert!(before.contains("is not probed"), "{before}");
+    assert!(!before.contains("could not be saved"), "{before}");
+
+    let db = rusqlite::Connection::open(e.layout(&root).state_db()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+    )
+    .unwrap();
+    let (code, _, said) = ask(port, ("POST", "/api/v1/stop"), &person, "{}");
+    assert_eq!(code, 500, "{said}");
+    let held = test(&cost);
+    assert!(held.contains("could not be saved"), "{held}");
+    assert!(held.contains("restart `agentic serve`"), "{held}");
+    assert!(!held.contains("--release"), "{held}");
+    serve.stop(&root);
+}
+
+/// Pairs a browser with `serve`'s printed code: its cookie and CSRF value.
+fn signed_in(serve: &mut Serve, port: u16) -> (String, String) {
+    let line = serve.wait_line("pairing code", |l| {
+        l.contains("pairing code") && !base32_words(l).is_empty()
+    });
+    let (code, head, said) = ask(
+        port,
+        ("POST", "/api/v1/pair"),
+        &[("Origin", &format!("http://127.0.0.1:{port}"))],
+        &format!("{{\"code\":\"{}\"}}", base32_words(&line)[0]),
+    );
+    assert_eq!(code, 200, "{said}");
+    let cookie = head
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .and_then(|l| l.split_once(':'))
+        .and_then(|(_, v)| v.split(';').next())
+        .unwrap()
+        .trim();
+    let body: serde_json::Value = serde_json::from_str(&said).unwrap();
+    (
+        cookie.to_string(),
+        body["csrf"].as_str().unwrap().to_string(),
+    )
 }
 
 /// Story 12.33 (DR-587, AD-13): a file copied into a drop folder while the

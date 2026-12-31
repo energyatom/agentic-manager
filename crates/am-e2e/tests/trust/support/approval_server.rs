@@ -9,6 +9,8 @@
 use std::sync::Arc;
 
 use am_domain::{Clock, RuntimeLayout};
+use am_engine::approval::ApprovalTools;
+use am_engine::scheduler::UnsavedStop;
 use am_server::{AppState, FixtureRoute, PinCheck, bind, router_with_fixture, serve_router};
 use am_store::{InboxItemRow, Store};
 use am_testkit::{ExternalTool, FakeClock};
@@ -26,20 +28,46 @@ pub async fn with_tool() -> (Rig, Arc<ExternalTool>) {
 
 /// Review round 1: the rig with `tools` as the server's approving tools and
 /// a pin check that finds `pinned`.
-pub async fn with(tools: am_engine::approval::ApprovalTools, pinned: &str) -> Rig {
+pub async fn with(tools: ApprovalTools, pinned: &str) -> Rig {
+    with_hold(tools, FakePin::new(pinned), UnsavedStop::default()).await
+}
+
+/// Story 12.40: the rig whose server holds after a stop that could not be
+/// saved once `unsaved` does.
+pub async fn with_hold(tools: ApprovalTools, pin: Arc<dyn PinCheck>, unsaved: UnsavedStop) -> Rig {
     let dir = tempfile::tempdir().unwrap();
-    let clock = FakeClock::at(T0);
-    let (listener, port) = bind(0).await.unwrap();
     let rt = dir.path().join("rt");
     private_dir(&rt);
     let layout = RuntimeLayout::at(rt);
     let store = Store::open(&layout.state_db()).unwrap();
+    serving(dir, layout, store, tools, pin, unsaved).await
+}
+
+/// Story 12.40: another server on `rig`'s project, as after a restart: the
+/// store is the same, and what the first held only in memory is gone.
+pub async fn restarted(rig: Rig, tools: ApprovalTools) -> Rig {
+    let (store, layout) = (rig.store.unwrap(), rig.runtime.unwrap());
+    let pin = FakePin::new(PINNED);
+    serving(rig.dir, layout, store, tools, pin, UnsavedStop::default()).await
+}
+
+async fn serving(
+    dir: tempfile::TempDir,
+    layout: RuntimeLayout,
+    store: Store,
+    tools: ApprovalTools,
+    pin: Arc<dyn PinCheck>,
+    unsaved: UnsavedStop,
+) -> Rig {
+    let clock = FakeClock::at(T0);
+    let (listener, port) = bind(0).await.unwrap();
     let state = AppState::builder(port)
         .clock(clock.clone() as Arc<dyn Clock>)
         .project_db(layout.state_db())
         .project_writer(store.writer())
-        .pin_check(FakePin::new(pinned) as Arc<dyn PinCheck>)
+        .pin_check(pin)
         .approval_tools(tools)
+        .unsaved_stop(unsaved)
         .build();
     let fixture = FixtureRoute::new();
     let router = router_with_fixture(state.clone(), fixture.clone());

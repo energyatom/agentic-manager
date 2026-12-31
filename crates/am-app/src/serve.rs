@@ -237,6 +237,10 @@ impl Host {
         // over the same editor; through the UI-class routes only.
         let editor = crate::config_edit::open_on_this_mac(places, &root, &o.store);
         let (make, keychain) = (self.egress.clone(), self.secrets.clone());
+        // Story 12.32 (DR-586): one hold for a stop that could not be saved,
+        // whoever took it, asked by all that starts work by itself and (story
+        // 12.40) by the Inbox's Approve once and a paid test of a model.
+        let unsaved = am_engine::scheduler::UnsavedStop::default();
         let builder = builder
             .accounts_desk(self.accounts(Some(self.project_reads(o, &root))))
             .config_editor(editor.clone())
@@ -247,6 +251,7 @@ impl Host {
                 secrets: self.secrets.clone(),
                 egress: Arc::new(move |directory, audit| make(directory, keychain.clone(), audit)),
                 editor: editor.clone(),
+                unsaved: unsaved.clone(),
             }))
             // Story 5.9 (AD-15, AD-46): what a seat has and can touch.
             .access_desk(access_desk::desk(access_desk::AccessDeskParts {
@@ -267,9 +272,6 @@ impl Host {
         let clock = crate::cli::system_clock();
         // The owner's side as every command takes it; the driver never asks
         // its terminal anything.
-        // Story 12.32 (DR-586): one hold for a stop that could not be saved,
-        // whoever took it, asked by all that starts work by itself.
-        let unsaved = am_engine::scheduler::UnsavedStop::default();
         let runs = crate::serve_driver::ServeDriver::holding(
             RunContext {
                 places: places.clone(),

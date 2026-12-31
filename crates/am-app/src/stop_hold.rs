@@ -67,6 +67,10 @@ pub(crate) fn held_line(places: &Places, project: &Path, unsaved: bool) -> Optio
 /// could not be saved holds too.
 pub(crate) const UNSAVED_TOO: &str = "an earlier stop could not be saved and holds too, and only a restart of `agentic serve` ends that one";
 
+/// Story 12.40: why no paid probe is sent while a stop that could not be
+/// saved holds.
+pub(crate) const UNSAVED_HOLDS: &str = "Stop everything is in force now, but it could not be saved, so it will not hold after a restart; to end it, restart `agentic serve`";
+
 /// How long the project's server is waited for, a step.
 const SERVER_ANSWERS: std::time::Duration = std::time::Duration::from_secs(3);
 
