@@ -418,6 +418,52 @@ fn ci_fails_the_coverage_job_under_80_percent_lines_on_engine_and_store() {
     assert!(!macos.contains("llvm-cov"), "coverage runs on Linux only");
 }
 
+/// PR #395's coverage job filled the runner disk twice, 3,474 of 5,856 tests
+/// in. It removes more preinstalled software it never uses, before anything
+/// is built, and the test processes of one binary share a few profile files
+/// (`%4m`, merged under a lock) instead of leaving one file each (`%p`).
+#[test]
+fn the_coverage_job_frees_more_disk_and_shares_its_profile_files() {
+    let ci = read(".github/workflows/ci.yml");
+    let coverage = job(&ci, "coverage");
+    let free = coverage.find("- name: Free runner disk space").unwrap();
+    let step = &coverage[free..];
+    let step = &step[..step.find("- name: Rust toolchain").unwrap()];
+    let removed: Vec<&str> = step
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("sudo rm -rf "))
+        .flat_map(str::split_whitespace)
+        .collect();
+    for path in [
+        "/usr/share/dotnet",
+        "/usr/local/lib/android",
+        "/opt/ghc",
+        "/usr/local/.ghcup",
+        "/opt/hostedtoolcache/CodeQL",
+        "/usr/share/swift",
+        "/usr/local/share/boost",
+        "/usr/share/miniconda",
+        "/usr/local/julia*",
+        "/usr/lib/jvm",
+        "/opt/az",
+        "/opt/microsoft",
+        "/usr/local/share/powershell",
+        "/usr/local/lib/node_modules",
+    ] {
+        assert!(removed.contains(&path), "{path} is not removed: {step}");
+    }
+    assert!(
+        step.contains("if command -v docker >/dev/null; then")
+            && step.contains("docker system prune --all --force"),
+        "docker images are removed where docker exists: {step}"
+    );
+    let gate = &coverage[coverage.find("- name: Line-coverage gate").unwrap()..];
+    assert!(
+        gate.contains("LLVM_PROFILE_FILE_NAME: agentic-manager-%4m.profraw"),
+        "one profile file per test process fills the disk: {gate}"
+    );
+}
+
 /// DR-273 (owner, 2026-12-04): a weekly coverage run on main backstops the
 /// per-PR job's change filter. It runs the same gate on every crate's tests
 /// with no change filter, on a schedule and on demand, never on a PR.
