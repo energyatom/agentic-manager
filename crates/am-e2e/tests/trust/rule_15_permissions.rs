@@ -285,18 +285,19 @@ fn a_loose_file_in_a_drop_folder_is_made_owner_only_and_starts() {
 }
 
 /// Story 12.33: only files directly in a Source's drop folder (and, story
-/// 12.34, its archive folder) are changed. A loose file beside those
-/// folders, in a folder inside one (a load never enters or makes one), or
-/// under a `drop` folder that is not the runtime folder's own is refused as
-/// before, and left as it is.
+/// 12.34, its archive folder; story 12.37, `drop/` itself) are changed. A
+/// loose file anywhere else, in a folder inside one (a load never enters or
+/// makes one), or under a `drop` folder that is not the runtime folder's own
+/// is refused as before, and left as it is.
 #[test]
 fn a_loose_file_beside_a_drop_folder_still_refuses_the_start() {
     for place in [
-        "drop",
         "drop/source-1/inner",
         "drop-archive",
         "drop-archive/source-1/inner",
+        "records",
         "records/source-1",
+        "one/drop",
         "one/drop/source-1",
     ] {
         let e = env();
@@ -307,11 +308,13 @@ fn a_loose_file_beside_a_drop_folder_still_refuses_the_start() {
         assert_eq!(mode(&file), 0o644, "{place}");
     }
     // The app data dir has no drop folders.
-    let e = env();
-    let file = private_dirs(&e.places.app_data, "drop/source-1").join("copied.txt");
-    file_at(&file, 0o644);
-    refused(&e, &file, "chmod 600");
-    assert_eq!(mode(&file), 0o644);
+    for place in ["drop", "drop/source-1"] {
+        let e = env();
+        let file = private_dirs(&e.places.app_data, place).join("copied.txt");
+        file_at(&file, 0o644);
+        refused(&e, &file, "chmod 600");
+        assert_eq!(mode(&file), 0o644, "{place}");
+    }
 }
 
 /// Story 12.33: a loose drop folder is refused as before.
@@ -378,6 +381,82 @@ fn a_file_whose_mode_cannot_be_changed_still_refuses_the_start() {
         "{err}"
     );
     assert!(err.contains("could not change that"), "{err}");
+    assert_eq!(mode(&file), 0o644);
+}
+
+// ------------------------------------------------ story 12.37 (DR-596)
+
+/// Story 12.37: a loose file directly in `drop/`, such as the one Finder
+/// writes when a person opens the folder, is made owner-only at the start,
+/// whatever its name, and the start goes on. Rights are only taken away, and
+/// the bytes, the name and the time stay.
+#[test]
+fn a_loose_file_directly_in_drop_is_made_owner_only_and_starts() {
+    let e = env();
+    drop_folder(&e);
+    let drops = e.runtime.drops();
+    let rows = [
+        (".DS_Store", 0o644, 0o600),
+        ("copied.txt", 0o666, 0o600),
+        ("read-only.txt", 0o444, 0o400),
+        ("program", 0o755, 0o700),
+        ("private.txt", 0o600, 0o600),
+    ];
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for (name, loose, _) in rows {
+        let path = drops.join(name);
+        std::fs::write(&path, name).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(old).unwrap();
+        chmod(&path, loose);
+    }
+
+    owner_only_at_start(&e.places, Some(&e.runtime)).unwrap();
+
+    for (name, loose, want) in rows {
+        let path = drops.join(name);
+        assert_eq!(mode(&path), want, "{name} was {loose:o}");
+        assert_eq!(std::fs::read(&path).unwrap(), name.as_bytes());
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(modified, old, "{name}");
+    }
+    // The files and the Source's folder: nothing added, nothing removed.
+    let entries = std::fs::read_dir(&drops).unwrap().count();
+    assert_eq!(entries, rows.len() + 1);
+}
+
+/// Story 12.37: directly in `drop/`, a symbolic link, a loose hard link to a
+/// file elsewhere and a loose folder are refused as before, as is a loose
+/// `drop/` itself, and nothing's mode changes.
+#[test]
+fn links_and_loose_folders_directly_in_drop_still_refuse_the_start() {
+    let e = env();
+    drop_folder(&e);
+    let drops = e.runtime.drops();
+    let target = e.dir.path().join("elsewhere");
+    file_at(&target, 0o644);
+    let link = drops.join("link.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    refused(&e, &link, "rm");
+    assert_eq!(mode(&target), 0o644);
+    std::fs::remove_file(&link).unwrap();
+
+    std::fs::hard_link(&target, &link).unwrap();
+    refused(&e, &link, "chmod 600");
+    assert_eq!(mode(&target), 0o644);
+    std::fs::remove_file(&link).unwrap();
+
+    let folder = private_dirs(&drops, "source-2");
+    chmod(&folder, 0o755);
+    refused(&e, &folder, "chmod 700");
+    assert_eq!(mode(&folder), 0o755);
+    chmod(&folder, 0o700);
+
+    let file = drops.join(".DS_Store");
+    file_at(&file, 0o644);
+    chmod(&drops, 0o755);
+    refused(&e, &drops, "chmod 700");
+    assert_eq!(mode(&drops), 0o755);
     assert_eq!(mode(&file), 0o644);
 }
 
