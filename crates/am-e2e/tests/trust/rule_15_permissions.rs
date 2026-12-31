@@ -284,16 +284,18 @@ fn a_loose_file_in_a_drop_folder_is_made_owner_only_and_starts() {
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), rows.len());
 }
 
-/// Story 12.33: only files directly in a Source's drop folder are changed.
-/// A loose file beside the drop folders, in the archive, in a folder inside
-/// a drop folder (a load never enters one), or under a `drop` folder that is
-/// not the runtime folder's own is refused as before, and left as it is.
+/// Story 12.33: only files directly in a Source's drop folder (and, story
+/// 12.34, its archive folder) are changed. A loose file beside those
+/// folders, in a folder inside one (a load never enters or makes one), or
+/// under a `drop` folder that is not the runtime folder's own is refused as
+/// before, and left as it is.
 #[test]
 fn a_loose_file_beside_a_drop_folder_still_refuses_the_start() {
     for place in [
         "drop",
         "drop/source-1/inner",
-        "drop-archive/source-1",
+        "drop-archive",
+        "drop-archive/source-1/inner",
         "records/source-1",
         "one/drop/source-1",
     ] {
@@ -377,6 +379,193 @@ fn a_file_whose_mode_cannot_be_changed_still_refuses_the_start() {
     );
     assert!(err.contains("could not change that"), "{err}");
     assert_eq!(mode(&file), 0o644);
+}
+
+// ------------------------------------------------ story 12.34 (DR-590)
+
+/// The archive folder of the Source of [`drop_folder`], owner-only.
+fn archive_folder(e: &Env) -> std::path::PathBuf {
+    private_dirs(e.runtime.dir(), "drop-archive/source-1");
+    e.runtime.drop_archive("source-1")
+}
+
+/// The hidden name a load gives a file while it moves it.
+fn aside(e: &Env) -> std::path::PathBuf {
+    drop_folder(e).join(format!(".loaded-{}", "a1".repeat(32)))
+}
+
+/// Story 12.34: a file archived with a loose mode before this story is made
+/// owner-only at the start, which then goes on.
+#[test]
+fn a_loose_file_in_an_archive_folder_is_made_owner_only_and_starts() {
+    let e = env();
+    let folder = archive_folder(&e);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let rows = [
+        ("copied.txt", 0o644, 0o600),
+        ("read-only.txt", 0o444, 0o400),
+        ("private.txt", 0o600, 0o600),
+    ];
+    for (name, loose, _) in rows {
+        let path = folder.join(name);
+        std::fs::write(&path, name).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(old).unwrap();
+        chmod(&path, loose);
+    }
+
+    owner_only_at_start(&e.places, Some(&e.runtime)).unwrap();
+
+    for (name, loose, want) in rows {
+        let path = folder.join(name);
+        assert_eq!(mode(&path), want, "{name} was {loose:o}");
+        assert_eq!(std::fs::read(&path).unwrap(), name.as_bytes());
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(modified, old, "{name}");
+    }
+}
+
+/// Story 12.34: in an archive folder a symbolic link, a loose hard link to a
+/// file elsewhere and a loose folder are refused as before, and the file
+/// each leads to keeps its mode.
+#[test]
+fn links_and_a_loose_archive_folder_still_refuse_the_start() {
+    let e = env();
+    let target = e.dir.path().join("elsewhere");
+    file_at(&target, 0o644);
+    let link = archive_folder(&e).join("link.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    refused(&e, &link, "rm");
+    std::fs::remove_file(&link).unwrap();
+
+    std::fs::hard_link(&target, &link).unwrap();
+    refused(&e, &link, "chmod 600");
+    assert_eq!(mode(&target), 0o644);
+    std::fs::remove_file(&link).unwrap();
+
+    let folder = archive_folder(&e);
+    chmod(&folder, 0o755);
+    refused(&e, &folder, "chmod 700");
+    assert_eq!(mode(&folder), 0o755);
+}
+
+/// Story 12.34: a crash between the hard link and the removal leaves a file
+/// under the hidden name and its new one, in the archive or (put back) in
+/// the drop folder. The next start leaves the one whole copy, owner-only.
+#[test]
+fn a_move_cut_in_half_leaves_one_owner_only_copy() {
+    for loose in [0o644, 0o600] {
+        for archived in [true, false] {
+            let e = env();
+            let hidden = aside(&e);
+            file_at(&hidden, loose);
+            let folder = if archived {
+                archive_folder(&e)
+            } else {
+                drop_folder(&e)
+            };
+            let kept = folder.join("copied.txt");
+            std::fs::hard_link(&hidden, &kept).unwrap();
+
+            owner_only_at_start(&e.places, Some(&e.runtime)).unwrap();
+
+            let row = format!("mode {loose:o}, archived {archived}");
+            assert!(!hidden.exists(), "{row}");
+            assert_eq!(std::fs::read(&kept).unwrap(), b"x\n", "{row}");
+            assert_eq!(mode(&kept), 0o600, "{row}");
+        }
+    }
+}
+
+/// Story 12.34: only a move's own two names are told apart. A hidden name
+/// whose other name lies elsewhere, one of three names, and a second name
+/// that is not a move's are left as they are, and refused when loose.
+#[test]
+fn a_hard_link_the_app_did_not_make_is_left_and_refused() {
+    // The other name is outside the runtime folder.
+    let e = env();
+    let outside = e.dir.path().join("elsewhere");
+    file_at(&outside, 0o644);
+    let hidden = aside(&e);
+    std::fs::hard_link(&outside, &hidden).unwrap();
+    refused(&e, &hidden, "chmod 600");
+    assert_eq!(mode(&outside), 0o644);
+
+    // The other name is another Source's.
+    let e = env();
+    let hidden = aside(&e);
+    file_at(&hidden, 0o600);
+    let other = private_dirs(e.runtime.dir(), "drop-archive/source-2").join("copied.txt");
+    std::fs::hard_link(&hidden, &other).unwrap();
+    owner_only_at_start(&e.places, Some(&e.runtime)).unwrap();
+    assert!(hidden.exists() && other.exists());
+
+    // A third name.
+    let e = env();
+    let hidden = aside(&e);
+    file_at(&hidden, 0o644);
+    let archived = archive_folder(&e).join("copied.txt");
+    std::fs::hard_link(&hidden, &archived).unwrap();
+    std::fs::hard_link(&hidden, e.dir.path().join("third")).unwrap();
+    assert!(owner_only_at_start(&e.places, Some(&e.runtime)).is_err());
+    assert!(hidden.exists());
+    assert_eq!(mode(&archived), 0o644);
+
+    // Not a move's name.
+    let e = env();
+    let named = drop_folder(&e).join(".loaded-notes");
+    file_at(&named, 0o644);
+    std::fs::hard_link(&named, archive_folder(&e).join("copied.txt")).unwrap();
+    assert!(owner_only_at_start(&e.places, Some(&e.runtime)).is_err());
+    assert!(named.exists());
+    assert_eq!(mode(&named), 0o644);
+}
+
+/// Story 12.34: no name is removed in or beside a folder that others can
+/// enter or that is a link; the start is refused for the folder, as before.
+#[test]
+fn a_move_cut_in_half_is_left_in_a_loose_or_linked_folder() {
+    let half = |e: &Env| {
+        let hidden = aside(e);
+        file_at(&hidden, 0o600);
+        let kept = archive_folder(e).join("copied.txt");
+        std::fs::hard_link(&hidden, &kept).unwrap();
+        (hidden, kept)
+    };
+    for place in ["", "drop", "drop/source-1", "drop-archive/source-1"] {
+        let e = env();
+        let (hidden, kept) = half(&e);
+        let folder = match place {
+            "" => e.runtime.dir().to_path_buf(),
+            place => e.runtime.dir().join(place),
+        };
+        chmod(&folder, 0o755);
+        refused(&e, &folder, "chmod 700");
+        assert!(hidden.exists() && kept.exists(), "{place}");
+    }
+    for place in ["drop", "drop/source-1", "drop-archive/source-1"] {
+        let e = env();
+        let (hidden, kept) = half(&e);
+        let folder = e.runtime.dir().join(place);
+        let moved = e.dir.path().join("elsewhere");
+        std::fs::rename(&folder, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &folder).unwrap();
+        refused(&e, &folder, "rm");
+        assert!(hidden.exists() && kept.exists(), "{place}");
+    }
+}
+
+/// Story 12.34: a hidden file with one name (a crash before the hard link)
+/// is the only copy, so it stays; it is made owner-only like any other.
+#[test]
+fn a_hidden_file_with_one_name_is_never_removed() {
+    let e = env();
+    let hidden = aside(&e);
+    file_at(&hidden, 0o644);
+    archive_folder(&e);
+    owner_only_at_start(&e.places, Some(&e.runtime)).unwrap();
+    assert_eq!(std::fs::read(&hidden).unwrap(), b"x\n");
+    assert_eq!(mode(&hidden), 0o600);
 }
 
 /// P1: a metadata error other than "not found" is refused, not taken for a

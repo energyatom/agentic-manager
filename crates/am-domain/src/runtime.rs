@@ -344,7 +344,12 @@ impl RuntimeLayout {
     /// `source`'s dropped files after their records committed, beside the
     /// drop folders and never inside one.
     pub fn drop_archive(&self, source: &str) -> PathBuf {
-        self.dir.join("drop-archive").join(source)
+        self.drop_archives().join(source)
+    }
+
+    /// Story 12.34: the folder that holds every Source's archive folder.
+    pub fn drop_archives(&self) -> PathBuf {
+        self.dir.join("drop-archive")
     }
 
     /// Story 4.7 (AD-30): `source`'s file records, content-addressed.

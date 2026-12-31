@@ -15,11 +15,13 @@
 //!   only on a path confined to the drop folder (and, for `archive`, to a
 //!   destination confined to `drop-archive/<source-id>/`), and only while
 //!   the file is still the one hashed; an archive move never replaces a
-//!   file already there.
+//!   file already there. A file is made owner-only before it is archived
+//!   (story 12.34), and a move that a crash cut in half is finished by the
+//!   next start ([`LocalRepository::finish_moves`]).
 
 use std::fs::{self, File, Metadata};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -203,6 +205,49 @@ impl LocalRepository {
         Ok(out)
     }
 
+    /// Story 12.34 (DR-590): finishes the moves that a crash cut between
+    /// the hard link and the removal, which left one file under two names:
+    /// its hidden `.loaded-<sha256>` name is removed. That is done only when
+    /// the file belongs to `owner`, has exactly two names and has the other
+    /// one directly in this Source's archive or drop folder, so its bytes
+    /// stay there. Anything else is left as it is: a name that cannot be
+    /// removed too, and every name in a folder that is a link or that others
+    /// can enter. Call it only while no load can run.
+    pub fn finish_moves(&self, owner: u32) {
+        let private = |dir: &Path| {
+            fs::symlink_metadata(dir)
+                .is_ok_and(|m| m.file_type().is_dir() && m.permissions().mode() & 0o077 == 0)
+        };
+        // The folder itself and the one that holds the Sources' folders.
+        let folders: Vec<&Path> = [self.drop.as_path(), self.archive.as_path()]
+            .into_iter()
+            .filter(|dir| dir.parent().is_some_and(private) && private(dir))
+            .collect();
+        if !private(&self.runtime) || !folders.contains(&self.drop.as_path()) {
+            return;
+        }
+        for name in self.leftovers().unwrap_or_default() {
+            let aside = self.drop.join(name);
+            let Ok(meta) = fs::symlink_metadata(&aside) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || meta.nlink() != 2 || meta.uid() != owner {
+                continue;
+            }
+            let has_other_name = folders
+                .iter()
+                .filter_map(|dir| fs::read_dir(dir).ok())
+                .flatten()
+                .flatten()
+                .filter(|entry| entry.path() != aside)
+                .filter_map(|entry| fs::symlink_metadata(entry.path()).ok())
+                .any(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()));
+            if has_other_name {
+                let _ = fs::remove_file(&aside);
+            }
+        }
+    }
+
     /// The drop folder's file `name`, confined to it.
     fn in_drop(&self, name: &str) -> Result<WorkspacePath, String> {
         let root = GrantRoot::new(
@@ -236,7 +281,7 @@ fn put_back(aside: &Path, name: &Path) -> String {
     match fs::hard_link(aside, name) {
         Ok(()) => {
             let _ = fs::remove_file(aside);
-            "the file was put back as it was".into()
+            "the file was put back".into()
         }
         Err(_) => {
             "the file was left in the drop folder under a hidden name starting `.loaded-`".into()
@@ -305,6 +350,25 @@ fn open_same(path: &Path, want: &FileStamp) -> Result<File, String> {
         return Err("it changed after it was listed, so it was left as it is".into());
     }
     Ok(f)
+}
+
+/// Story 12.34 (DR-590, AD-13): takes the rights of the group and of others
+/// from the file at `path`, and gives none. The mode is changed through the
+/// open file, which must be the very file `want` describes, so the mode of a
+/// file put in its place never changes.
+fn make_owner_only(path: &Path, want: &FileStamp) -> Result<(), String> {
+    let f = open_same(path, want)?;
+    let kept = |e| {
+        format!(
+            "it can be read by other users and that could not be changed ({e}), so it was left as it is"
+        )
+    };
+    let mode = f.metadata().map_err(kept)?.permissions().mode();
+    if mode & 0o077 == 0 {
+        return Ok(());
+    }
+    f.set_permissions(fs::Permissions::from_mode(mode & 0o700))
+        .map_err(kept)
 }
 
 /// Streams `f` into the hasher (and `out`, when given), at most `max`
@@ -489,6 +553,12 @@ impl Connector for LocalRepository {
             return Err(format!(
                 "a hidden file `{aside_name}` from an earlier cleanup is in the drop folder, so the file was left as it is"
             ));
+        }
+        // Before the first move, so that a file is owner-only under every
+        // name a crash can leave it (the change moves the ctime, which is
+        // not looked at again below).
+        if policy == CleanupPolicy::Archive {
+            make_owner_only(from.absolute(), &item.stamp)?;
         }
         fs::rename(from.absolute(), aside.absolute())
             .map_err(|e| format!("the file could not be moved ({e})"))?;
