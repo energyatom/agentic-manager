@@ -10,7 +10,8 @@
 use std::path::{Path, PathBuf};
 
 use am_domain::{Actor, Taint, Usage};
-use am_store::audit::TARGET_HASH;
+use am_store::audit::TARGET_HMAC;
+use am_store::audit_key::AuditKey;
 use am_store::{
     OpenReport, Reader, SCHEMA_VERSION, Store, StoreError, TriggerRow, WriteCommand, verify_jsonl,
 };
@@ -834,14 +835,16 @@ fn an_audit_entrys_named_args_are_stored_and_exported() {
 
 /// Story 5.47 (DR-574): whether a file has its entry. The action, the hash
 /// and the whole target count; a target the log redacts is told from another
-/// by its hash, and an entry with no such hash counts by its plain target.
+/// by its keyed hash, and an entry from before there was one counts by its
+/// plain target.
 #[test]
 fn an_entry_is_found_by_its_action_target_and_hash() {
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = open_project(dir.path()).unwrap();
+    let project = AuditKey::open(&layout(dir.path())).unwrap();
     let key = |n: &str| ["s1/sk-ant-", "api03-c25unit", n, "-0123456789.md"].concat();
     let write = |target: &str, named: bool| {
-        let args = named.then(|| (TARGET_HASH.to_string(), sha256_hex(target)));
+        let args = named.then(|| (TARGET_HMAC.to_string(), project.tag(target)));
         let entry = WriteCommand::Audit {
             action: "file.kept".into(),
             target: target.into(),
@@ -859,7 +862,7 @@ fn an_entry_is_found_by_its_action_target_and_hash() {
     let reader = store.reader().unwrap();
     let has = |action: &str, target: &str, text: &str| {
         reader
-            .has_audit_entry(action, target, &sha256_hex(text))
+            .has_audit_entry(&project, action, target, &sha256_hex(text))
             .unwrap()
     };
     for target in ["s1/a.md", "s1/old.md", &key("A")] {
@@ -871,6 +874,14 @@ fn an_entry_is_found_by_its_action_target_and_hash() {
     for target in ["s1/b.md", "s2/a.md", &key("B"), &key("C")] {
         assert!(!has("file.kept", target, "bytes"), "{target}");
     }
+    // Under another project's key, only the entry without a keyed hash counts.
+    let elsewhere = am_domain::RuntimeLayout::at(dir.path().to_path_buf());
+    let other = AuditKey::open(&elsewhere).unwrap();
+    for (target, found) in [("s1/a.md", false), (&key("A"), false), ("s1/old.md", true)] {
+        let has = reader.has_audit_entry(&other, "file.kept", target, &sha256_hex("bytes"));
+        assert_eq!(has.unwrap(), found, "{target}");
+    }
+    assert_eq!(reader.verify_audit_chain().unwrap(), None);
 }
 
 // ------------------------------------- ToolGate slice, review round 1 (3.23)

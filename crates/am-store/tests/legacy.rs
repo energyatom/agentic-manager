@@ -203,6 +203,19 @@ fn a_legacy_folder_with_only_reference_files_moves_the_same_way() {
     assert!(moved.kept.join("knowledge/seat-one/terms.txt").is_file());
 }
 
+/// Story 5.47: a project folder can come from someone else, so a file in its
+/// old folder never becomes the key of the audit log's keyed hashes.
+#[test]
+fn an_audit_key_in_the_old_folder_is_not_taken() {
+    let f = fixture(false);
+    let name = f.layout.audit_target_key();
+    let name = name.file_name().unwrap();
+    write(&legacy_dir(&f.root).join(name), &[7; 32]);
+    let moved = legacy::move_legacy(&request(&f, false)).unwrap();
+    assert!(!f.layout.audit_target_key().exists());
+    assert!(moved.kept.join(name).is_file(), "kept with the old folder");
+}
+
 #[test]
 fn a_taken_name_gets_the_next_number() {
     let f = fixture(false);

@@ -25,11 +25,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::audit_key::AuditKey;
 use crate::{Reader, StoreError, migrations};
 
 /// The argument an entry's writer may add for [`Reader::has_audit_entry`]:
-/// the sha256 of the whole `target`, which the log may hold redacted.
-pub const TARGET_HASH: &str = "target_sha256";
+/// the project's keyed hash ([`AuditKey::tag`]) of the whole `target`, which
+/// the log may hold redacted. Never a plain hash, which could be guessed back.
+pub const TARGET_HMAC: &str = "target_hmac_sha256";
 
 /// The `prev_hash` of the first entry.
 pub const GENESIS: &str = "genesis";
@@ -351,17 +353,19 @@ impl Reader {
     }
 
     /// Whether an entry of `action` on exactly `target`, for content of this
-    /// `sha256`, is there (story 5.47). [`TARGET_HASH`] decides when the
-    /// entry has it, so two targets that look the same redacted are told
-    /// apart; an entry without it counts by its target as stored.
+    /// `sha256`, is there (story 5.47). [`TARGET_HMAC`] under the project's
+    /// `key` decides when the entry has it, so two targets that look the same
+    /// redacted are told apart; an entry without it counts by its target as
+    /// stored.
     pub fn has_audit_entry(
         &self,
+        key: &AuditKey,
         action: &str,
         target: &str,
         sha256: &str,
     ) -> Result<bool, StoreError> {
         migrations::refuse_newer(migrations::user_version(&self.conn)?)?;
-        let whole = sha256_hex(target);
+        let whole = key.tag(target);
         let mut found = false;
         each_row(&self.conn, |row| {
             if found || row.action != action {
@@ -369,8 +373,8 @@ impl Reader {
             }
             let args = text_args_of(row.seq, row.args.as_deref())?;
             found = args.get("sha256").is_some_and(|h| h == sha256)
-                && match args.get(TARGET_HASH) {
-                    Some(hash) => *hash == whole,
+                && match args.get(TARGET_HMAC) {
+                    Some(tag) => *tag == whole,
                     None => row.target == target,
                 };
             Ok(())

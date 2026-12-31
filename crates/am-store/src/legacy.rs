@@ -699,6 +699,7 @@ fn reserved(layout: &RuntimeLayout, path: &str) -> bool {
     let own = |p: PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy() == first);
     own(layout.root_record())
         || own(layout.legacy_journal())
+        || own(layout.audit_target_key())
         || RuntimeLayout::is_kept_legacy(first)
 }
 

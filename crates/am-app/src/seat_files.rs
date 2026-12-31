@@ -14,7 +14,8 @@ use am_config::Seat;
 use am_connectors::LocalRepository;
 use am_domain::{Actor, RuntimeLayout};
 use am_server::EditRefusal;
-use am_store::audit::TARGET_HASH;
+use am_store::audit::TARGET_HMAC;
+use am_store::audit_key::AuditKey;
 use am_store::{Store, WriteCommand};
 
 use crate::access_desk::invalid;
@@ -63,12 +64,14 @@ fn not_saved(name: &str, why: &str) -> EditRefusal {
 
 fn audit(
     store: &Store,
+    layout: &RuntimeLayout,
     by: Actor,
     action: &str,
     target: String,
     bytes: &[u8],
 ) -> Result<(), String> {
-    let named = am_config::sha256_hex(target.as_bytes());
+    let key = AuditKey::open(layout).map_err(|e| e.to_string())?;
+    let named = key.tag(&target);
     store
         .writer()
         .exec(
@@ -78,7 +81,7 @@ fn audit(
                 target,
                 outcome: "ok".into(),
                 hash: Some(am_config::sha256_hex(bytes)),
-                args: [(TARGET_HASH.to_string(), named)].into(),
+                args: [(TARGET_HMAC.to_string(), named)].into(),
             },
         )
         .map(|_| ())
@@ -86,10 +89,16 @@ fn audit(
 }
 
 /// Whether the log has the entry of `action` for `target` with these bytes.
-fn recorded(store: &Store, action: &str, target: &str, bytes: &[u8]) -> Result<bool, String> {
-    store
-        .reader()
-        .and_then(|log| log.has_audit_entry(action, target, &am_config::sha256_hex(bytes)))
+fn recorded(
+    store: &Store,
+    layout: &RuntimeLayout,
+    action: &str,
+    target: &str,
+    bytes: &[u8],
+) -> Result<bool, String> {
+    let hash = am_config::sha256_hex(bytes);
+    AuditKey::open(layout)
+        .and_then(|key| store.reader()?.has_audit_entry(&key, action, target, &hash))
         .map_err(|e| e.to_string())
 }
 
@@ -169,7 +178,7 @@ pub(crate) fn keep(
             )));
         }
         done.file = name_there(&path, name).map_err(|why| not_recorded(name, &why))?;
-        if recorded(store, KEPT, &target(&done.file), bytes)
+        if recorded(store, layout, KEPT, &target(&done.file), bytes)
             .map_err(|why| not_recorded(name, &why))?
         {
             return Ok(done);
@@ -179,7 +188,8 @@ pub(crate) fn keep(
         write_once(&top, &layout.knowledge(&seat.id).join(name), bytes)
             .map_err(|why| not_saved(name, &why))?;
     }
-    audit(store, by, KEPT, target(&done.file), bytes).map_err(|why| not_recorded(name, &why))?;
+    audit(store, layout, by, KEPT, target(&done.file), bytes)
+        .map_err(|why| not_recorded(name, &why))?;
     Ok(done)
 }
 
@@ -296,7 +306,7 @@ pub(crate) fn paste(
     let target = |name: &str| format!("{source}/{name}");
     let mut missing = Vec::new();
     for name in same_lists(&folder, &list)? {
-        if !recorded(store, PASTED, &target(&name), list.as_bytes())
+        if !recorded(store, layout, PASTED, &target(&name), list.as_bytes())
             .map_err(|why| not_recorded(&name, &why))?
         {
             missing.push(name);
@@ -309,8 +319,15 @@ pub(crate) fn paste(
         missing.push(file);
     }
     for name in &missing {
-        audit(store, by.clone(), PASTED, target(name), list.as_bytes())
-            .map_err(|why| not_recorded(name, &why))?;
+        audit(
+            store,
+            layout,
+            by.clone(),
+            PASTED,
+            target(name),
+            list.as_bytes(),
+        )
+        .map_err(|why| not_recorded(name, &why))?;
     }
     let file = missing.swap_remove(0);
     let (mut not_allowed, mut cannot_open): (Vec<String>, Vec<String>) = Default::default();

@@ -14,7 +14,7 @@ lenses_ran: [quick]
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
-source_seal: ba03f21fe23f6b49b3446883dbd4e935de69798aa67827880c1405f6d5c790a1
+source_seal: d90df9e45f419840a34f5dd91b64be421f82f5ccf12ab47ab0257a057af1468d
 ---
 
 <frozen-after-approval reason="human-owned intent — do not modify unless human renegotiates">
@@ -76,8 +76,33 @@ error: test run failed
 
 Three other new tests passed on the old code. They pin what the fix must not break: one entry for a name the log redacts, one entry when a file is added many times at once, and no entry for a link, a person's own file or another list in the drop folder. After the red run only the key-shaped name in the first of them was respelled.
 
+### Red run: the keyed hash (owner, 2026-12-31)
+
+Before any change under `src/` for it. `cargo nextest run -p am-app -p am-store --test access_desk --test audit --test audit_key --test legacy --no-fail-fast`, which stopped at the compile (so the new tests in `access_desk.rs` had no run of their own):
+
+```
+error[E0432]: unresolved import `am_store::audit_key`
+  --> crates/am-store/tests/audit_key.rs:11:15
+error[E0432]: unresolved import `am_store::audit::TARGET_HMAC`
+  --> crates/am-store/tests/audit.rs:13:5
+error[E0599]: no method named `audit_target_key` found for struct `RuntimeLayout` in the current scope
+   --> crates/am-store/tests/legacy.rs:211:25
+error[E0061]: this method takes 3 arguments but 4 arguments were supplied
+   --> crates/am-store/tests/audit.rs:865:14
+error: could not compile `am-store` (test "audit_key") due to 6 previous errors
+error: could not compile `am-store` (test "legacy") due to 2 previous errors
+error: could not compile `am-store` (test "audit") due to 4 previous errors
+```
+
 ## Plan Change Log
 
+- **Owner, 2026-12-31 (reopened):** no unsalted `target_sha256` in the audit log. The entries of the two actions now have `target_hmac_sha256` instead: HMAC-SHA256 of the whole target under a random 32-byte key of the project, `audit-target.key` in its runtime folder (`RuntimeLayout::audit_target_key`), mode 600. Where the points above or below say `target_sha256`, this replaces it; it never was in a merged version. This part gets a separate verify-only review before the merge.
+  - **No new crate:** HMAC (RFC 2104) is written out over the pinned `sha2` and tested with RFC 4231's vectors; the key's 244 random bits are two v4 UUIDs, which `uuid` (already am-store's) takes from the OS random number generator.
+  - **The key stays in am-store's `audit_key.rs`:** it has no accessor, no `Serialize` and a redacted `Debug`; it is in no log line and no error, and the audit export and the database backups read only `state.db`.
+  - **Made once:** written in full to a file of its own, then linked to its name, so a crash leaves no cut key and two at once get one key. A key file that is a link, not 32 bytes or readable by others is refused (the try is not OK) and never replaced.
+  - **Entries from before:** not touched; one without a keyed hash counts by its target as stored, as decided above. If the key file is lost a new one is made, and adding a file again writes one more entry, once.
+  - **A legacy `.agentic` folder's file of that name is not taken over:** a project folder can come from someone else, who would then know the key.
+  - The entry's `sha256` of the file's content is as it was before this story; the owner's answer is about the target.
 - After review round 2, the commit's gate refused the code: `xtask check-deps` lets only listed sink files name `redact`, and `seat_files.rs` is not one. The list is not widened. The lookup moved into am-store's `audit.rs`, and `target_sha256` is now on every entry of the two actions, which also closes round 1's "a secret registered later". No review round has seen this part. The tests failed first:
 
 ```
@@ -129,10 +154,11 @@ every_list_of_the_same_links_gets_its_entry: assertion `left == right` failed: l
 ## Verification
 
 **Commands:**
-- `cargo nextest run -p am-app --test access_desk` and `cargo nextest run -p am-store --test audit` -- expected: all pass
+- `cargo nextest run -p am-app -p am-store --test access_desk --test audit --test audit_key --test legacy` -- expected: all pass (100 of 100 with the keyed hash)
 - the commit's `just check` -- expected: green
 
 ## Finishes
 
 - finished 2026-12-30T19:44:46Z, source 0de2b4a8f9f1
 - finished 2026-12-30T20:10:00Z, source ba03f21fe23f
+- finished 2026-12-31T07:05:20Z, source d90df9e45f41
