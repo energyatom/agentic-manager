@@ -356,6 +356,16 @@ pub(crate) fn drop_queued(
     trigger_id: &str,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
+    cancel_queued(tx, trigger_id, "schedule_paused", now)
+}
+
+/// [`drop_queued`], for the `reason` its entries name.
+pub(crate) fn cancel_queued(
+    tx: &Transaction,
+    trigger_id: &str,
+    reason: &str,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
     let mut entries = Vec::new();
     for run_id in queued_of(tx, trigger_id)? {
         tx.execute(
@@ -365,9 +375,7 @@ pub(crate) fn drop_queued(
         entries.push((
             "run.finished".into(),
             run_id,
-            Some(
-                json!({"reason": "schedule_paused", "status": "cancelled", "trigger": trigger_id}),
-            ),
+            Some(json!({"reason": reason, "status": "cancelled", "trigger": trigger_id})),
         ));
     }
     Ok(entries)

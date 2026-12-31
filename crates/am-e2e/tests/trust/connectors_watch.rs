@@ -611,6 +611,11 @@ async fn the_scheduler_and_the_watch_let_go_together() {
     assert_eq!(load_count(&env), 0, "the watch let go alone");
     w.stop().await;
 
+    // A restart opens the project's store anew: the hold is the store's
+    // (story 12.39).
+    drop(ticks);
+    drop(opened);
+    let opened = env.open();
     let mut ticks = scheduler(&env, &opened);
     let w = watch_beside(&env, &opened, &ticks);
     ticks.tick().await.unwrap();

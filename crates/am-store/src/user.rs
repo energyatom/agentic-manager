@@ -301,7 +301,8 @@ impl UserStore {
         self.with(|db| {
             let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
             check(&self.path, &tx)?;
-            crate::execute(&tx, actor, cmd)?;
+            // No run and no trigger is in this store, so no stop is either.
+            crate::execute(&tx, actor, cmd, &crate::UnsavedStop::default())?;
             tx.commit()?;
             Ok(())
         })
@@ -313,7 +314,7 @@ impl UserStore {
         self.with(|db| {
             let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
             check(&self.path, &tx)?;
-            crate::execute_config_intent(&tx, actor, cmd)?;
+            crate::execute_config_intent(&tx, actor, cmd, &crate::UnsavedStop::default())?;
             tx.commit()?;
             Ok(())
         })

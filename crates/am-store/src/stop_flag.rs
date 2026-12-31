@@ -16,9 +16,13 @@
 //! - [`refuse_unless_a_persons`]: while the flag holds, the writer creates,
 //!   queues or starts only a person's (`manual`) run; every other origin
 //!   (scheduled, catch-up, triggered, hand-off) is refused in words.
+//! - [`UnsavedStop`]: the hold after a stop whose flag could not be written.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use am_domain::Actor;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 use crate::{Entry, MissedFires, Reader, StoreError};
@@ -53,6 +57,51 @@ pub struct HeldFire {
     pub next_fire: String,
     /// Story 4.5: every fire the hold made it miss, for the notice.
     pub missed: MissedFires,
+}
+
+/// Stories 12.30 and 12.32 (DR-579, DR-586, AD-20): whether this process took
+/// a Stop everything (`agentic stop`, or Stop all in the app) whose flag could
+/// not be written. The database says nothing of it, so whatever starts work by
+/// itself in this process asks here too. Nothing clears it: it holds until the
+/// server restarts, whatever is saved or released meanwhile.
+///
+/// Story 12.39 (DR-611): each opened store has one ([`crate::Store::unsaved_stop`]),
+/// and its writer drops events while it holds.
+#[derive(Debug, Clone, Default)]
+pub struct UnsavedStop(Arc<AtomicBool>);
+
+impl UnsavedStop {
+    pub fn holds(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Set before the running work is told to stop: a start that did not see
+    /// this then sees that.
+    pub fn hold(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Story 12.39: after a person's stop that could not be saved, the queued
+/// runs that [`set`] would have cancelled are cancelled, in a transaction of
+/// their own. None of them started, so no event comes of it.
+pub(crate) fn cancel_queued(conn: &mut Connection, actor: &Actor) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = crate::now_ts();
+    for id in active(&tx)? {
+        for (action, target, args) in crate::schedule::cancel_queued(&tx, &id, "stopped", &now)? {
+            crate::audit::append(&tx, actor, &action, &target, "ok", args.as_ref(), &now)?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// The triggers a stop pauses.
+fn active(tx: &Transaction) -> Result<Vec<String>, StoreError> {
+    let mut st = tx.prepare("SELECT id FROM triggers WHERE state = 'active' ORDER BY rowid")?;
+    let ids = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(ids)
 }
 
 fn refused(why: String) -> StoreError {
@@ -111,10 +160,7 @@ pub(crate) fn set(
     person_only(actor, "sets")?;
     let by = serde_json::to_string(actor).map_err(|e| StoreError::Invalid(e.to_string()))?;
     let already = holds(tx)?;
-    let active: Vec<String> = {
-        let mut st = tx.prepare("SELECT id FROM triggers WHERE state = 'active' ORDER BY rowid")?;
-        st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
-    };
+    let active = active(tx)?;
     let mut entries: Vec<Entry> = Vec::new();
     for id in &active {
         tx.execute(

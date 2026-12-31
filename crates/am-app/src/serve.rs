@@ -268,8 +268,9 @@ impl Host {
         // The owner's side as every command takes it; the driver never asks
         // its terminal anything.
         // Story 12.32 (DR-586): one hold for a stop that could not be saved,
-        // whoever took it, asked by all that starts work by itself.
-        let unsaved = am_engine::scheduler::UnsavedStop::default();
+        // whoever took it, asked by all that starts work by itself; it is the
+        // store's, whose writer drops events while it holds (story 12.39).
+        let unsaved = o.store.unsaved_stop();
         let runs = crate::serve_driver::ServeDriver::holding(
             RunContext {
                 places: places.clone(),
