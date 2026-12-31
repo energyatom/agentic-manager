@@ -4659,11 +4659,14 @@ impl Run<'_> {
         let week = am_domain::week::budget_week(now, &money.timezone, money.week_start);
         // Story 4.2 (AD-9): the caps of this call's workflow, seat and
         // company, in the month the run's clock is in (company time).
-        let caps = money.budgets.call_caps(
+        let mut caps = money.budgets.call_caps(
             &self.plan.workflow,
             &step.seat,
             am_domain::week::budget_month(now, &money.timezone),
         );
+        // Story 12.38 (AD-9): decided for this try's own link.
+        caps.on_this_mac =
+            crate::source_inputs::runs_here(&link.price, &link.model, &link.provider);
         Ok(WriteCommand::ReserveCall {
             step_run_id: row.id.clone(),
             call_id: call_id.to_string(),
@@ -5925,6 +5928,9 @@ impl Run<'_> {
         // Owner answer (8), 2026-12-12 (a money cap only).
         if !count {
             body.push_str(" A cap of 0 refuses paid calls and allows free ones.");
+            if breach.kind == am_store::BreachKind::Over {
+                body.push_str(crate::service_spend::ONLY_FREE_HERE);
+            }
         }
         use am_store::CapScope as Scope;
         body.push_str(&match breach.scope {

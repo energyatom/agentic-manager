@@ -31,7 +31,7 @@ use am_domain::{
     Actor, BoxFuture, CleanupPolicy, FetchRefused, HumanActor, InboxKind, LlmProvider, LoadLimits,
     PageConnector, PageRead, PageRows, SourceSpec,
 };
-use am_engine::sources::{StopMark, end_interrupted_loads};
+use am_engine::sources::{LoadStart, StopMark, end_interrupted_loads};
 use am_engine::web_load::{
     PageOutcome, PaidService, TableTarget, begin_load, finish_load, test_page,
 };
@@ -325,11 +325,12 @@ async fn a_reservation_past_the_seats_week_calls_nothing_and_asks() {
         "EUR 0.02 is already settled or reserved",
         "EUR 0.01 more",
         "Nothing was called.",
-        "a free one is refused only once spend is over the cap",
+        "Once spend is over the cap, only a use that costs nothing and runs on this Mac goes on.",
         SEAT_PAUSED,
     ] {
         assert!(body.contains(words), "{words}: {body}");
     }
+    assert!(!body.contains(STAYS_ACTIVE), "{body}");
     let breach = &reader.budget_breaches(&outcome.run_id).unwrap()[0];
     assert_eq!(breach.scope, "seat_week");
     assert_eq!(
@@ -450,34 +451,125 @@ async fn a_seats_cap_pauses_only_its_paid_sources() {
 /// What the Budget ask of a seat's cap says is paused.
 const SEAT_PAUSED: &str = "The active schedules of the seat's workflows, and of its Sources that cost money or whose price cannot be decided, are paused (budget)";
 
-/// While DR-559 is open, a load that costs nothing is refused once spend is
-/// over the seat's cap. Its schedule stays active.
+/// What the ask of a refused load says when the schedule of its Source is not
+/// paused.
+const STAYS_ACTIVE: &str = "This Source's schedule stays active: its next loads are refused again, under this same ask, until the cap or its period changes.";
+
+/// The terms of the Source `id`, as the app works them out.
+fn terms_of(w: &Web, id: &str) -> Result<Option<PaidService>, String> {
+    let snapshot = am_config::load(&w.env.root).unwrap().snapshot.unwrap();
+    paid_service(&w.env.places, &snapshot, &snapshot.sources()[id])
+}
+
+/// A load of the Source `id`, of one page, started as `start` says.
+async fn load_of(
+    w: &Web,
+    opened: &Opened,
+    id: &str,
+    start: impl Into<LoadStart>,
+    service: &Arc<Service>,
+) -> PageOutcome {
+    let paid = terms_of(w, id).unwrap();
+    let spec = SourceSpec {
+        id: id.into(),
+        ..spec()
+    };
+    let store = &opened.store;
+    let begun = begin_load(store, start, &spec, StopMark::now(store).unwrap()).unwrap();
+    finish_load(
+        store,
+        begun,
+        &spec,
+        service.clone(),
+        &target(),
+        paid.as_ref(),
+    )
+    .await
+    .unwrap()
+}
+
+/// The fire of `day` of January 2027, by the schedules of [`schedule`].
+fn fire(day: u32) -> LoadStart {
+    LoadStart::Schedule(am_domain::Fire {
+        scheduled_for: format!("2027-01-{day:02}T08:00:00.000Z"),
+        day_from: format!("2027-01-{:02}T08:00:00.000Z", day - 1),
+        next_fire: format!("2027-01-{:02}T08:00:00.000Z", day + 7),
+        missed: None,
+    })
+}
+
+/// Story 12.38 (DR-559, option B): over the seat's cap or the company's, a
+/// load through a service on this Mac goes on, and is in the books at 0.
 #[tokio::test]
-async fn a_free_load_refused_at_the_seats_cap_keeps_its_schedule() {
+async fn over_a_cap_a_load_through_a_service_on_this_mac_goes_on() {
+    for (seat, company) in [(Some("0.04"), None), (None, Some("0.04"))] {
+        let w = with_free_sources(seat, company);
+        let opened = w.env.open();
+        let over = Arc::new(Service::of(1, 2, Some("5")));
+        load(&w, &opened, &over).await.unwrap();
+        schedule(&opened, "source:here");
+        let service = Arc::new(Service::of(1, 1, Some("1")));
+        for (start, asked) in [(LoadStart::By(owner()), 1), (fire(5), 2)] {
+            let ran = load_of(&w, &opened, "here", start, &service).await;
+            assert_eq!((ran.status.as_str(), service.asked()), ("succeeded", asked));
+            assert!(ran.ask.is_none());
+            assert_eq!(rows(&w).pop(), Some(ended("usage", "yes", 0, 0, 0)));
+        }
+        let paid = load(&w, &opened, &service).await.unwrap();
+        assert_eq!((paid.status.as_str(), service.asked()), ("failed", 2));
+    }
+}
+
+/// A service elsewhere that is priced at 0 stays refused. Its schedule stays
+/// active, the ask says so, and its fires share that ask.
+#[tokio::test]
+async fn a_cloud_service_priced_at_0_is_refused_and_its_fires_share_one_ask() {
     let (w, schedules) = over_the_seats_cap().await;
     let opened = w.env.open();
-    let snapshot = am_config::load(&w.env.root).unwrap().snapshot.unwrap();
-    let terms = paid_service(&w.env.places, &snapshot, &snapshot.sources()["here"]).unwrap();
+    let service = Arc::new(Service::of(1, 1, Some("1")));
+    let mut asked = Vec::new();
+    for day in [5, 12, 19] {
+        let ran = load_of(&w, &opened, "gratis", fire(day), &service).await;
+        assert_eq!((ran.status.as_str(), service.asked()), ("failed", 0));
+        let ask = ran.ask.unwrap();
+        if asked.is_empty() {
+            let body = w.env.reader().inbox_items(&ran.run_id).unwrap()[0]
+                .body
+                .words()
+                .to_string();
+            assert!(body.contains(STAYS_ACTIVE), "{body}");
+            opened.store.writer().leave_stopped(person(), &ask).unwrap();
+        } else {
+            assert!(w.env.reader().inbox_items(&ran.run_id).unwrap().is_empty());
+        }
+        asked.push(ask);
+    }
+    assert!(asked.iter().all(|a| *a == asked[0]), "{asked:?}");
+    assert_only_the_paid_are_paused(&w, &schedules);
+    // A price or an Account that cannot be found starts no load at all.
+    for id in ["unpriced", "gone"] {
+        assert!(terms_of(&w, id).is_err(), "{id}");
+    }
+    // A paused schedule fires nothing, free or not.
+    let pause = WriteCommand::PauseTrigger {
+        trigger_id: schedules
+            .iter()
+            .find(|(of, _)| *of == "source:here")
+            .unwrap()
+            .1
+            .clone(),
+        reason: "invalid-config".into(),
+    };
+    let app = Actor::System {
+        component: "scheduler".into(),
+    };
+    opened.store.writer().exec(app, pause).unwrap();
     let here = SourceSpec {
         id: "here".into(),
         ..spec()
     };
-    let store = &opened.store;
-    let service = Arc::new(Service::of(1, 1, Some("1")));
-    let begun = begin_load(store, owner(), &here, StopMark::now(store).unwrap()).unwrap();
-    let outcome = finish_load(
-        store,
-        begun,
-        &here,
-        service.clone(),
-        &target(),
-        terms.as_ref(),
-    )
-    .await
-    .unwrap();
-    assert_eq!((outcome.status.as_str(), service.asked()), ("failed", 0));
-    assert!(outcome.ask.is_some());
-    assert_only_the_paid_are_paused(&w, &schedules);
+    let mark = StopMark::now(&opened.store).unwrap();
+    assert!(begin_load(&opened.store, fire(5), &here, mark).is_err());
 }
 
 /// The same cap met by a step of the seat's workflow, in a run the app
@@ -513,9 +605,14 @@ async fn a_source_whose_price_cannot_be_decided_is_paused() {
 }
 
 /// [`with_free_sources`] with the seat's spend over its cap and no page left
-/// to be refused, and the seat's schedules, all active.
+/// to be refused, and the seat's schedules, all active. The seat's model is
+/// one that a local server forwards, so its step is refused (story 12.38).
 async fn over_the_seats_cap() -> (Web, Vec<(&'static str, String)>) {
     let w = with_free_sources(Some("0.04"), None);
+    edit(&w, "seats/keeper.md", |t| {
+        t.replace("model: example-local\n", "model: example-local-cloud\n")
+    });
+    w.env.owner_confirms_files();
     let opened = w.env.open();
     let over = Arc::new(Service::of(1, 2, Some("5")));
     let paid = load(&w, &opened, &over).await.unwrap();

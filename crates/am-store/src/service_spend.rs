@@ -241,7 +241,7 @@ fn reserve(
         &new.caps,
         &new.week,
         &new.rate,
-        money.company_micro,
+        (&money, new.price.local),
     )?;
     let chain = crate::chains::of(tx, &step.run_id)?.map(|c| c.chain_id);
     tx.execute(

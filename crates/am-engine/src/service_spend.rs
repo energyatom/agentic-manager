@@ -100,13 +100,14 @@ impl Load<'_> {
         failed: (usize, usize),
         output: String,
     ) -> Result<String, String> {
+        let stays_active = self.stays_active(&breach)?;
         let item = NewInboxItem {
             id: am_store::new_id(),
             kind: InboxKind::BudgetAsk,
             payload: None,
             taint: Taint::Clean,
             title: format!("A load of Source `{}` stopped at its budget", self.source),
-            body: ask_words(self.source, &breach, failed),
+            body: ask_words(self.source, &breach, failed, stays_active),
             max_returns: None,
         };
         self.exec(ServiceCommand::EndAtBudget {
@@ -125,14 +126,46 @@ impl Load<'_> {
             .map(|b| b.item_id)
             .ok_or_else(|| "the load ended at its budget with no Budget ask".into())
     }
+
+    /// Story 12.38 (DR-601 (2)): whether this Source has an active schedule
+    /// that `breach`, of its seat's cap, does not pause.
+    fn stays_active(&self, breach: &CapBreach) -> Result<bool, String> {
+        let own = format!("source:{}", self.source);
+        if !matches!(
+            breach.scope,
+            CapScope::SeatRun | CapScope::SeatWeek | CapScope::SeatMonth
+        ) || breach.workflows.contains(&own)
+        {
+            return Ok(false);
+        }
+        let schedules = self
+            .store
+            .reader()
+            .and_then(|r| r.schedules())
+            .map_err(|e| format!("the Source's schedule cannot be read: {e}"))?;
+        Ok(schedules
+            .iter()
+            .any(|s| s.workflow == own && s.state == "active"))
+    }
 }
 
 /// What a seat's cap pauses (story 12.28), in a load's Budget ask and in a
 /// step's.
 pub(crate) const SEAT_PAUSED: &str = "The active schedules of the seat's workflows, and of its Sources that cost money or whose price cannot be decided, are paused (budget)";
 
-/// The Budget ask's words, as a step's has them.
-fn ask_words(source: &str, breach: &CapBreach, failed: (usize, usize)) -> String {
+/// What still goes on above a cap (story 12.38, AD-9), in a load's Budget
+/// ask and in a step's.
+pub(crate) const ONLY_FREE_HERE: &str =
+    " Once spend is over the cap, only a use that costs nothing and runs on this Mac goes on.";
+
+/// The Budget ask's words, as a step's has them. `stays_active`: the
+/// Source's own schedule is not one that this breach pauses.
+fn ask_words(
+    source: &str,
+    breach: &CapBreach,
+    failed: (usize, usize),
+    stays_active: bool,
+) -> String {
     let cur = &breach.currency;
     let mut body = match &breach.kind {
         BreachKind::Over => format!(
@@ -155,7 +188,10 @@ fn ask_words(source: &str, breach: &CapBreach, failed: (usize, usize)) -> String
             units(breach.spend_micro.saturating_sub(breach.cap_micro))
         ));
     }
-    body.push_str(" Nothing was called. A cap of 0 refuses a paid page; a free one is refused only once spend is over the cap.");
+    body.push_str(" Nothing was called. A cap of 0 refuses a paid page.");
+    if breach.kind == BreachKind::Over {
+        body.push_str(ONLY_FREE_HERE);
+    }
     body.push_str(&match breach.scope {
         CapScope::CompanyWeek => {
             " Every active schedule is paused (budget) until you resume it.".to_string()
@@ -165,6 +201,9 @@ fn ask_words(source: &str, breach: &CapBreach, failed: (usize, usize)) -> String
         }
         _ => " This Source's active schedule is paused (budget) until you resume it.".to_string(),
     });
+    if stays_active {
+        body.push_str(" This Source's schedule stays active: its next loads are refused again, under this same ask, until the cap or its period changes.");
+    }
     body.push_str(" The load has ended; the pages it had stored stay, and the next load goes on with the pages it had not asked for.");
     let (reported, missing) = failed;
     if reported > 0 {

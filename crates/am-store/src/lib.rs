@@ -526,6 +526,10 @@ pub enum WriteCommand {
     /// row it cannot check, is [`StoreError::OverCap`] with nothing
     /// written. The row journals `caps.month`; a scope at or past 80% of
     /// its cap records its one alert (`budget.alerted`).
+    ///
+    /// Story 12.38 (AD-9): above a cap, only a call that costs 0 on a model
+    /// that runs on this Mac (`caps.on_this_mac` and a local `price`) goes
+    /// on; never above the cap of one call or step, or a count cap.
     ReserveCall {
         step_run_id: String,
         call_id: String,
@@ -558,7 +562,9 @@ pub enum WriteCommand {
     /// attempt whose reservation a cap refused: `waiting_human`, with its
     /// Budget ask (or, when an open Budget ask of the run already holds a
     /// breach of the same scope, key and period, linked to that one, with
-    /// no second item) and its `budget_breaches` record; every `active`
+    /// no second item; story 12.38: so is a run no person started whose
+    /// workflow's last ask at the same week, month or company cap was left
+    /// stopped) and its `budget_breaches` record; every `active`
     /// schedule of `breach.workflows` (all of them for the company week)
     /// goes `paused:budget`, audited `trigger.paused` with reason budget.
     /// Only an `Actor::System` sends it.
@@ -3057,8 +3063,8 @@ pub(crate) fn execute(
                 u64::from(*max_output_tokens),
             ) {
                 Ok(money) => {
-                    let reservation = money.company_micro;
-                    budget::check_call(tx, step_run_id, None, caps, week, rate, reservation)?
+                    let here = caps.on_this_mac && price.local;
+                    budget::check_call(tx, step_run_id, None, caps, week, rate, (&money, here))?
                 }
                 Err(_) => Vec::new(),
             };
