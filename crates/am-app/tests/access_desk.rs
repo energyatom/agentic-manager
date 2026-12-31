@@ -1475,6 +1475,485 @@ fn a_kept_file_and_a_pasted_list_are_audited() {
     assert!(!log.contains("CANARY-TEXT"));
 }
 
+// ------------------------------------- a kept file and its entry (story 5.47)
+
+const KEPT: &str = "knowledge.file-kept";
+const PASTED: &str = "inbox.links-pasted";
+
+impl Rig {
+    fn sql(&self, text: &str) {
+        rusqlite::Connection::open(self._opened.layout.state_db())
+            .unwrap()
+            .execute_batch(text)
+            .unwrap();
+    }
+
+    /// Every entry of `action` is refused by the database until
+    /// `audit_works` is called.
+    fn audit_fails(&self, action: &str) {
+        self.sql(&format!(
+            "CREATE TRIGGER test_no_entry BEFORE INSERT ON audit_log WHEN NEW.action = '{action}' \
+             BEGIN SELECT RAISE(ABORT, 'test fault: no entry'); END;"
+        ));
+    }
+
+    fn audit_works(&self) {
+        self.sql("DROP TRIGGER test_no_entry;");
+    }
+
+    /// The target and hash of each entry of `action`; the chain holds and no
+    /// entry has any of the files' text.
+    fn audited(&self, action: &str) -> Vec<(String, String)> {
+        let reader = self._opened.store.handle().reader().unwrap();
+        assert_eq!(reader.verify_audit_chain().unwrap(), None);
+        let mut out = Vec::new();
+        reader.export_audit_jsonl(&mut out).unwrap();
+        let log = String::from_utf8(out).unwrap();
+        assert!(!log.contains("CANARY"), "{log}");
+        log.lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|e| e["action"] == action)
+            .map(|e| {
+                assert_eq!(e["actor"], serde_json::to_value(owner()).unwrap());
+                let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+                (text(&e["target"]), text(&e["args"]["sha256"]))
+            })
+            .collect()
+    }
+
+    /// The names in the drop folder of the Source `mine`, sorted.
+    fn dropped(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self._opened.layout.drop("mine"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// A card whose seat owns the drop folder `mine`.
+fn card_with_a_drop_folder() -> Rig {
+    let r = card(SEAT);
+    put(
+        &r.root,
+        "tables/items.yaml",
+        "schema_version: 2\nname: Items\nteam: core\nkey: ref\ncolumns:\n  - id: ref\n    type: text\n    required: true\n",
+    );
+    put(
+        &r.root,
+        "sources/mine.yaml",
+        "schema_version: 2\nname: mine\ntype: local-repository\nowner_seat: scout\noutput:\n  table: items\n  key: ref\n  mapping:\n    ref: ref\n",
+    );
+    r
+}
+
+/// DR-574: the copy is there and its entry is not. Adding the file again is
+/// OK only once the entry is written; each try before that is refused.
+#[test]
+fn a_kept_file_without_its_entry_gets_it_on_the_next_try() {
+    let r = card(SEAT);
+    let text = b"CANARY-TEXT";
+    let copy = r._opened.layout.knowledge("scout").join("guide.md");
+    let add = || r.desk.keep_file(owner(), "scout", "guide.md", text);
+
+    r.audit_fails(KEPT);
+    for attempt in 1..=3 {
+        let e = add().expect_err("no entry, no OK");
+        assert_eq!(e.kind, EditRefusalKind::Failed, "try {attempt}");
+        assert!(e.words.contains("audit log"), "{}", e.words);
+        assert_eq!(std::fs::read(&copy).unwrap(), text, "try {attempt}");
+        assert!(r.audited(KEPT).is_empty());
+    }
+    r.audit_works();
+
+    // Another file of that name is refused, and is not what gets the entry.
+    let other = r.desk.keep_file(owner(), "scout", "guide.md", b"Other.");
+    assert_eq!(other.unwrap_err().kind, EditRefusalKind::Invalid);
+    assert!(r.audited(KEPT).is_empty());
+
+    let entry = [("scout/guide.md".to_string(), am_config::sha256_hex(text))];
+    for _ in 0..2 {
+        assert_eq!(add().expect("the entry is written").size, 11);
+        assert_eq!(r.audited(KEPT), entry);
+    }
+    assert_eq!(std::fs::read(&copy).unwrap(), text);
+}
+
+/// An entry counts for its own seat, name and content alone.
+#[test]
+fn another_files_entry_does_not_stand_in_for_a_missing_one() {
+    let r = card(SEAT);
+    let add = |name: &str, text: &[u8]| r.desk.keep_file(owner(), "scout", name, text);
+    add("one.md", b"Same.").unwrap();
+    r.audit_fails(KEPT);
+    add("two.md", b"Same.").unwrap_err();
+    r.audit_works();
+    add("two.md", b"Same.").unwrap();
+    // The name's entry is there, for what the copy held before.
+    std::fs::write(
+        r._opened.layout.knowledge("scout").join("one.md"),
+        "Changed.",
+    )
+    .unwrap();
+    add("one.md", b"Changed.").unwrap();
+    let hash = |text: &str| am_config::sha256_hex(text.as_bytes());
+    assert_eq!(
+        r.audited(KEPT),
+        [
+            ("scout/one.md".to_string(), hash("Same.")),
+            ("scout/two.md".to_string(), hash("Same.")),
+            ("scout/one.md".to_string(), hash("Changed.")),
+        ]
+    );
+}
+
+/// Owner, 2026-12-31: an entry names its file by a keyed hash under the
+/// project's own key, never by a plain one. The key is owner-only and in no
+/// entry, export or database file.
+#[test]
+fn an_entry_has_a_keyed_hash_of_its_target_and_never_the_key() {
+    let tags = |r: &Rig| -> Vec<String> {
+        r.desk
+            .keep_file(owner(), "scout", "guide.md", b"Read me.")
+            .unwrap();
+        let text = "https://site-a.example/one\n";
+        let list = r.desk.paste_links(owner(), "scout", "mine", text).unwrap();
+        let layout = &r._opened.layout;
+        let key = std::fs::read(layout.audit_target_key()).unwrap();
+        let meta = std::fs::metadata(layout.audit_target_key()).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+        assert_eq!((key.len(), mode & 0o777), (32, 0o600));
+
+        let mut out = Vec::new();
+        let reader = r._opened.store.handle().reader().unwrap();
+        reader.export_audit_jsonl(&mut out).unwrap();
+        let log = String::from_utf8(out.clone()).unwrap();
+        let mut places = vec![out];
+        for file in std::fs::read_dir(layout.dir()).unwrap() {
+            let path = file.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with("state.db") {
+                places.push(std::fs::read(&path).unwrap());
+            }
+        }
+        assert!(places.len() > 1, "the database was looked at");
+        let hex = hex::encode(&key);
+        for bytes in &places {
+            assert!(!bytes.windows(32).any(|w| w == key), "the key itself");
+            assert!(!bytes.windows(64).any(|w| w == hex.as_bytes()), "its hex");
+        }
+        let targets = ["scout/guide.md".to_string(), format!("mine/{}", list.file)];
+        for target in &targets {
+            let plain = am_config::sha256_hex(target.as_bytes());
+            assert!(!log.contains(&plain), "a plain hash of {target}");
+        }
+        assert!(!log.contains("target_sha256"), "{log}");
+        log.lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|e| e["action"] == KEPT || e["action"] == PASTED)
+            .map(|e| e["args"]["target_hmac_sha256"].as_str().unwrap().into())
+            .collect()
+    };
+    let (one, two) = (card_with_a_drop_folder(), card_with_a_drop_folder());
+    let (a, b) = (tags(&one), tags(&two));
+    assert_eq!((a.len(), b.len()), (2, 2));
+    assert_ne!(a[0], b[0], "one file, two projects, two keys");
+    assert_eq!(a[0].len(), 64);
+}
+
+/// In one project a name has one keyed hash, in every entry it gets, and
+/// another name has another.
+#[test]
+fn the_same_file_has_the_same_keyed_hash_again() {
+    let r = card(SEAT);
+    let layout = &r._opened.layout;
+    let add = |name: &str| {
+        r.desk
+            .keep_file(owner(), "scout", name, b"Read me.")
+            .unwrap()
+    };
+    let tag = |name: &str| {
+        let reader = r._opened.store.handle().reader().unwrap();
+        let args = reader.audit_args(KEPT, &format!("scout/{name}")).unwrap();
+        args.last().unwrap()["target_hmac_sha256"].clone()
+    };
+    add("one.md");
+    let first = tag("one.md");
+    std::fs::write(layout.knowledge("scout").join("one.md"), "Other.").unwrap();
+    r.desk
+        .keep_file(owner(), "scout", "one.md", b"Other.")
+        .unwrap();
+    assert_eq!(r.audited(KEPT).len(), 2);
+    assert_eq!(tag("one.md"), first);
+    add("two.md");
+    assert_ne!(tag("two.md"), first);
+}
+
+/// An entry of the version before the keyed hash still counts for its file,
+/// and stays as it is.
+#[test]
+fn an_entry_from_before_the_keyed_hash_still_counts() {
+    let r = card(SEAT);
+    let folder = r._opened.layout.knowledge("scout");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("guide.md"), "Read me.").unwrap();
+    let old = am_store::WriteCommand::Audit {
+        action: KEPT.into(),
+        target: "scout/guide.md".into(),
+        outcome: "ok".into(),
+        hash: Some(am_config::sha256_hex(b"Read me.")),
+        args: Default::default(),
+    };
+    r._opened.store.writer().exec(owner(), old).unwrap();
+    r.desk
+        .keep_file(owner(), "scout", "guide.md", b"Read me.")
+        .unwrap();
+    assert_eq!(r.audited(KEPT).len(), 1);
+    let reader = r._opened.store.handle().reader().unwrap();
+    let args = reader.audit_args(KEPT, "scout/guide.md").unwrap();
+    assert!(!args[0].contains_key("target_hmac_sha256"), "{args:?}");
+}
+
+/// A key that cannot be used is not an OK, and is not replaced.
+#[test]
+fn a_key_that_cannot_be_used_is_not_an_ok() {
+    let r = card_with_a_drop_folder();
+    let key = r._opened.layout.audit_target_key();
+    let add = || r.desk.keep_file(owner(), "scout", "guide.md", b"Read me.");
+    let paste = || {
+        let text = "https://site-a.example/one\n";
+        r.desk.paste_links(owner(), "scout", "mine", text)
+    };
+    std::fs::write(&key, "cut").unwrap();
+    for _ in 0..2 {
+        assert_eq!(add().unwrap_err().kind, EditRefusalKind::Failed);
+        assert_eq!(paste().unwrap_err().kind, EditRefusalKind::Failed);
+    }
+    assert_eq!(std::fs::read(&key).unwrap(), b"cut");
+    assert_eq!(r.dropped().len(), 1, "no second list");
+    assert!(r.audited(KEPT).is_empty() && r.audited(PASTED).is_empty());
+    std::fs::remove_file(&key).unwrap();
+    add().unwrap();
+    paste().unwrap();
+    assert_eq!((r.audited(KEPT).len(), r.audited(PASTED).len()), (1, 1));
+
+    // One that others can read: the person is told what to do about it.
+    let mode = |m| {
+        let to = std::os::unix::fs::PermissionsExt::from_mode(m);
+        std::fs::set_permissions(&key, to).unwrap();
+    };
+    mode(0o644);
+    let words = add().unwrap_err().words;
+    assert!(words.contains("chmod 600"), "{words}");
+    assert!(words.contains(&key.display().to_string()), "{words}");
+    mode(0o600);
+    add().unwrap();
+}
+
+/// The log keeps a key-shaped name redacted, and the entry is still found.
+#[test]
+fn a_file_whose_name_is_redacted_in_the_log_has_one_entry() {
+    let r = card(SEAT);
+    let name = ["sk-ant-", "api03-c25unitA-0123456789.md"].concat();
+    for _ in 0..2 {
+        r.desk
+            .keep_file(owner(), "scout", &name, b"Read me.")
+            .unwrap();
+    }
+    let entries = r.audited(KEPT);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0].0.contains("[redacted]"), "{entries:?}");
+}
+
+/// Review round 1: two names that look the same in the log are two files,
+/// and the entry of one does not count for the other.
+#[test]
+fn a_redacted_names_entry_does_not_stand_in_for_another() {
+    let r = card(SEAT);
+    let name = |n: &str| ["sk-ant-", "api03-c25unit", n, "-0123456789.md"].concat();
+    let add = |n: &str| r.desk.keep_file(owner(), "scout", &name(n), b"Same.");
+    add("A").unwrap();
+    r.audit_fails(KEPT);
+    for _ in 0..2 {
+        assert_eq!(add("B").unwrap_err().kind, EditRefusalKind::Failed);
+    }
+    r.audit_works();
+    for n in ["B", "B", "A"] {
+        add(n).unwrap();
+        assert_eq!(r.audited(KEPT).len(), 2, "{n}");
+    }
+}
+
+/// A name that the log redacts only from now on still has its entry.
+#[test]
+fn a_name_that_is_redacted_later_keeps_its_one_entry() {
+    let r = card(SEAT);
+    let secret = "c25unit-registered-after-the-entry";
+    let add = || {
+        r.desk
+            .keep_file(owner(), "scout", &format!("{secret}.md"), b"Read me.")
+            .unwrap()
+    };
+    add();
+    am_domain::redaction::register(secret);
+    add();
+    assert_eq!(r.audited(KEPT).len(), 1);
+}
+
+/// Review round 1: where the disk takes `GUIDE.md` for `guide.md`, the entry
+/// is that of the file that is there, by its own name.
+#[test]
+fn a_name_in_other_letters_gets_the_entry_of_the_file_that_is_there() {
+    let r = card(SEAT);
+    let add = |name: &str| r.desk.keep_file(owner(), "scout", name, b"Read me.");
+    r.audit_fails(KEPT);
+    add("guide.md").unwrap_err();
+    r.audit_works();
+    let folder = r._opened.layout.knowledge("scout");
+    if !folder.join("GUIDE.md").exists() {
+        return; // A disk that tells the two apart keeps two files.
+    }
+    for name in ["GUIDE.md", "guide.md", "Guide.md"] {
+        assert_eq!(add(name).unwrap().file, "guide.md");
+        let targets: Vec<_> = r.audited(KEPT).into_iter().map(|e| e.0).collect();
+        assert_eq!(targets, ["scout/guide.md"], "{name}");
+    }
+}
+
+/// A log that cannot be read says nothing about the entry: refused.
+#[test]
+fn a_log_that_cannot_be_read_is_not_an_ok() {
+    let r = card_with_a_drop_folder();
+    let add = || r.desk.keep_file(owner(), "scout", "guide.md", b"Read me.");
+    let paste = || {
+        let text = "https://site-a.example/one\n";
+        r.desk.paste_links(owner(), "scout", "mine", text)
+    };
+    add().unwrap();
+    paste().unwrap();
+    r.sql("ALTER TABLE audit_log RENAME TO test_log_away;");
+    assert_eq!(add().unwrap_err().kind, EditRefusalKind::Failed);
+    assert_eq!(paste().unwrap_err().kind, EditRefusalKind::Failed);
+    r.sql("ALTER TABLE test_log_away RENAME TO audit_log;");
+    assert_eq!(r.dropped().len(), 1, "no second list");
+    add().unwrap();
+    assert_eq!(r.audited(KEPT).len(), 1);
+}
+
+/// The same file added many times at once is one copy with one entry.
+#[test]
+fn a_file_added_twice_at_once_has_one_entry() {
+    let r = card(SEAT);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                r.desk
+                    .keep_file(owner(), "scout", "guide.md", b"Read me.")
+                    .unwrap_or_else(|e| panic!("{}", e.words));
+            });
+        }
+    });
+    assert_eq!(r.audited(KEPT).len(), 1);
+}
+
+/// The same gap for pasted links: the next try gives the list that is there
+/// its entry, and makes no second list.
+#[test]
+fn a_pasted_list_without_its_entry_gets_it_on_the_next_try() {
+    let r = card_with_a_drop_folder();
+    let text = "https://site-a.example/CANARY\n";
+    let paste = || r.desk.paste_links(owner(), "scout", "mine", text);
+
+    r.audit_fails(PASTED);
+    for attempt in 1..=3 {
+        let e = paste().expect_err("no entry, no OK");
+        assert_eq!(e.kind, EditRefusalKind::Failed, "try {attempt}");
+        assert_eq!(r.dropped().len(), 1, "one list, try {attempt}");
+        assert!(r.audited(PASTED).is_empty());
+    }
+    r.audit_works();
+    let first = r.dropped().remove(0);
+
+    let done = paste().expect("the entry is written");
+    assert_eq!((done.file.as_str(), done.links), (first.as_str(), 1));
+    assert_eq!(r.dropped(), std::slice::from_ref(&first));
+    let hash = am_config::sha256_hex(text.as_bytes());
+    assert_eq!(r.audited(PASTED), [(format!("mine/{first}"), hash.clone())]);
+    let folder = r._opened.layout.drop("mine");
+    assert_eq!(std::fs::read_to_string(folder.join(&first)).unwrap(), text);
+
+    // Its entry is there, so the same links pasted again are a new list.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let second = paste().unwrap().file;
+    assert_ne!(second, first);
+    assert_eq!(
+        r.audited(PASTED),
+        [
+            (format!("mine/{first}"), hash.clone()),
+            (format!("mine/{second}"), hash)
+        ]
+    );
+}
+
+/// Only a list this app names, with these links in it, is given an entry:
+/// not a link to one, not a person's own file, not another list.
+#[test]
+fn a_paste_gives_no_entry_to_what_is_not_its_list() {
+    let r = card_with_a_drop_folder();
+    let text = "https://site-a.example/one\n";
+    let folder = r._opened.layout.drop("mine");
+    std::fs::create_dir_all(&folder).unwrap();
+    let outside = r.home.dir.path().join("outside.txt");
+    std::fs::write(&outside, text).unwrap();
+    std::os::unix::fs::symlink(&outside, folder.join("links-20260101T000000000Z.txt")).unwrap();
+    std::fs::write(folder.join("links-of-mine.txt"), text).unwrap();
+    std::fs::write(
+        folder.join("links-20260102T000000000Z.txt"),
+        "https://site-a.example/two\n",
+    )
+    .unwrap();
+    let done = r.desk.paste_links(owner(), "scout", "mine", text).unwrap();
+    assert_eq!(r.dropped().len(), 4);
+    let entries = r.audited(PASTED);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].0, format!("mine/{}", done.file));
+}
+
+/// Two lists of an older version without their entries both get one, and the
+/// first is named. Review round 1: one that cannot be read is not passed over.
+#[test]
+fn every_list_of_the_same_links_gets_its_entry() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = card_with_a_drop_folder();
+    let text = "https://site-a.example/one\n";
+    let paste = || r.desk.paste_links(owner(), "scout", "mine", text);
+    let folder = r._opened.layout.drop("mine");
+    std::fs::create_dir_all(&folder).unwrap();
+    let names = [
+        "links-20260101T000000000Z.txt",
+        "links-20260102T000000000Z.txt",
+    ];
+    for name in names {
+        std::fs::write(folder.join(name), text).unwrap();
+    }
+    let mode = |m| {
+        let to = std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(folder.join(names[0]), to).unwrap();
+    };
+    mode(0o000);
+    let e = paste().unwrap_err();
+    assert_eq!(e.kind, EditRefusalKind::Failed, "{}", e.words);
+    assert!(e.words.contains(names[0]), "{}", e.words);
+    assert_eq!(r.dropped(), names);
+    assert!(r.audited(PASTED).is_empty());
+    mode(0o600);
+    assert_eq!(paste().unwrap().file, names[0]);
+    assert_eq!(r.dropped(), names);
+    let targets: Vec<_> = r.audited(PASTED).into_iter().map(|e| e.0).collect();
+    assert_eq!(targets, names.map(|n| format!("mine/{n}")));
+}
+
 /// The card says when the budget is still the role template's.
 #[test]
 fn a_budget_as_the_role_brings_it_is_said_to_be_so() {

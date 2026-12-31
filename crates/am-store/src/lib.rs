@@ -107,6 +107,7 @@ use serde_json::{Value, json};
 
 mod approval;
 pub mod audit;
+pub mod audit_key;
 mod budget;
 mod chains;
 mod config_history;
