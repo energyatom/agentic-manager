@@ -12,7 +12,8 @@
 //! a person's manual start runs only that run and never clears the flag
 //! (owner, 2026-12-12; the writer refuses every other start in the hold).
 //! A manual start's idempotency key commits with its run's row: a refused
-//! start leaves no key, and no run is left without its key.
+//! start leaves no key, and no run is left without its key. A schedule's
+//! start commits with its fire in the same way (story 12.36, DR-595).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -20,9 +21,10 @@ use std::time::Duration;
 
 use am_domain::{
     Actor, BoxFuture, Clock, RawStreamSink, RunDriver, RunDriverError, RunStartRequest, RunStarted,
+    StartSkipped,
 };
 use am_engine::limits::ExecLimits;
-use am_engine::run::{RunError, RunPlan, StartKey};
+use am_engine::run::{RunError, RunPlan, StartKey, StartWith};
 use am_engine::scheduler::UnsavedStop;
 use am_engine::stop::{StopAsk, StopBy};
 use am_store::Store;
@@ -196,7 +198,7 @@ impl Inner {
         plan: RunPlan,
         run_id: String,
         seen: u64,
-        key: Option<StartKey>,
+        with: StartWith,
     ) -> Result<RunStarted, RunDriverError> {
         let cancel = self.register(&run_id, seen)?;
         let (store, drives) = (self.store.clone(), self.drives.clone());
@@ -204,7 +206,15 @@ impl Inner {
         let task = tokio::spawn(async move {
             let out = am_engine::stop::asked_through(
                 ask,
-                am_engine::run::run_plan_as(&store, by, origin, &plan, cancel, id.clone(), key),
+                am_engine::run::run_plan_as(
+                    &store,
+                    by,
+                    origin,
+                    &plan,
+                    cancel,
+                    id.clone(),
+                    Some(with),
+                ),
             )
             .await;
             Inner::ended(&drives, &id);
@@ -281,9 +291,43 @@ impl Inner {
             plan,
             am_store::new_id(),
             seen,
-            Some(StartKey { key, from_app }),
+            StartWith::Key(StartKey { key, from_app }),
         )
         .await
+    }
+
+    /// What a schedule's start that ended in `e` comes to: a stop (also one
+    /// that landed while planning, which the writer refuses), a run that was
+    /// written all the same (story 12.36: its fire is recorded with it), or a
+    /// schedule that was paused, or paused and resumed, meanwhile.
+    fn not_started(
+        &self,
+        e: RunDriverError,
+        run_id: &str,
+        trigger_id: &str,
+        at: &str,
+    ) -> Result<RunStarted, RunDriverError> {
+        if e.is_stopped() {
+            return Err(e);
+        }
+        if e.0.contains("Stop everything holds") {
+            return Err(RunDriverError::stopped());
+        }
+        if matches!(self.row(run_id), Ok(Some(_))) {
+            tracing::warn!(run = %run_id, "a schedule's run began, and then: {e}");
+            return self.started(run_id);
+        }
+        let due = self
+            .store
+            .reader()
+            .and_then(|r| r.trigger_fire_is_due(trigger_id, at));
+        match due {
+            Ok(false) => Ok(RunStarted::Skipped {
+                reason: StartSkipped::NotActive,
+                why: e.0,
+            }),
+            _ => Err(e),
+        }
     }
 }
 
@@ -292,7 +336,7 @@ impl RunDriver for ServeDriver {
         let this = self.inner.clone();
         Box::pin(async move {
             let this = &this;
-            let (workflow, origin) = match request {
+            let (workflow, origin, trigger_id, fire) = match request {
                 RunStartRequest::Manual {
                     workflow,
                     key,
@@ -310,10 +354,16 @@ impl RunDriver for ServeDriver {
                         Err(RunDriverError(format!("the run's start failed: {e}")))
                     });
                 }
-                RunStartRequest::Scheduled { workflow, .. } => {
-                    (workflow, am_store::ORIGIN_SCHEDULED)
-                }
-                RunStartRequest::CatchUp { workflow, .. } => (workflow, am_store::ORIGIN_CATCH_UP),
+                RunStartRequest::Scheduled {
+                    workflow,
+                    trigger_id,
+                    fire,
+                } => (workflow, am_store::ORIGIN_SCHEDULED, trigger_id, fire),
+                RunStartRequest::CatchUp {
+                    workflow,
+                    trigger_id,
+                    fire,
+                } => (workflow, am_store::ORIGIN_CATCH_UP, trigger_id, fire),
             };
             let seen = this.stops();
             this.is_stopped()?;
@@ -321,18 +371,14 @@ impl RunDriver for ServeDriver {
             let scheduler = Actor::System {
                 component: "scheduler".into(),
             };
-            this.drive(scheduler, origin, plan, am_store::new_id(), seen, None)
+            let (run_id, at) = (am_store::new_id(), fire.scheduled_for.clone());
+            let with = StartWith::Fire {
+                trigger_id: trigger_id.clone(),
+                fire,
+            };
+            this.drive(scheduler, origin, plan, run_id.clone(), seen, with)
                 .await
-                .map_err(|e| {
-                    // Review round 1, finding 6: the writer's hold
-                    // refusal (a stop that landed while planning) is
-                    // a stop too.
-                    if !e.is_stopped() && e.0.contains("Stop everything holds") {
-                        RunDriverError::stopped()
-                    } else {
-                        e
-                    }
-                })
+                .or_else(|e| this.not_started(e, &run_id, &trigger_id, &at))
         })
     }
 

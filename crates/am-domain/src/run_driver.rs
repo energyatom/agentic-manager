@@ -12,11 +12,25 @@ pub struct Fire {
     pub scheduled_for: String,
     /// One calendar day before the loop's now, in the schedule's time zone.
     pub day_from: String,
-    /// Story 12.29: the schedule's fire after this one. A Source's load is
-    /// written together with its fire, so its start needs it.
+    /// Story 12.29: the schedule's fire after this one. What a fire starts is
+    /// written together with the fire (a workflow's run since story 12.36),
+    /// so its start needs it.
     pub next_fire: String,
     /// All the fires this one makes up for; `None` for one on time.
     pub missed: Option<MissedFires>,
+    /// Story 12.36: the missed fires after this one that run too (catch-up
+    /// `all`), in order: their runs are queued with this one's start.
+    pub later: Vec<String>,
+    /// The older missed fires that catch-up `all` leaves out.
+    pub dropped: Option<DroppedFires>,
+}
+
+/// The older missed fires `all` does not run (story 4.5): the first one
+/// and how many.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedFires {
+    pub first: String,
+    pub count: u32,
 }
 
 /// The fires a schedule missed: how many (a lower bound when `at_least`,
@@ -60,27 +74,26 @@ pub enum RunStartRequest {
 /// How a start ended once its run row committed (or was refused).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunStarted {
-    /// The run was created and is being driven. A Source's load is written
-    /// with its fire (story 12.29); a workflow's fire is still to be
-    /// recorded.
+    /// The run was created and is being driven. For a schedule's start, its
+    /// fire was recorded in the same write (stories 12.29 and 12.36).
     Started { run_id: String },
     /// The run was queued behind the workflow's active run (AD-19).
     Queued { run_id: String },
     /// A scheduled start the writer refused: the workflow has the unfinished
     /// run `blocking_run`; nothing was written.
     Busy { blocking_run: String },
-    /// Story 12.26: a Source's scheduled load that did not start, for a
-    /// reason its schedule's history keeps, and why in words; nothing was
-    /// written.
+    /// Story 12.26: a scheduled load (or, story 12.36, run) that did not
+    /// start, for a reason its schedule's history keeps, and why in words;
+    /// nothing was written.
     Skipped { reason: StartSkipped, why: String },
 }
 
-/// Why a scheduled load did not start (story 12.26).
+/// Why a schedule's start did not happen (story 12.26).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartSkipped {
     /// The Source started as many loads as its limit allows in a day.
     DailyLimit,
-    /// The schedule was paused while the load got ready.
+    /// The schedule was paused while the start got ready.
     NotActive,
 }
 

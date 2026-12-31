@@ -68,6 +68,18 @@ fn serve_loop(
     clock: &Arc<FakeClock>,
     provider: Arc<dyn am_domain::LlmProvider>,
 ) -> ScheduleLoop {
+    let driver = serve_driver(cli, root, store, clock, provider);
+    loop_of(root, store, clock, driver)
+}
+
+/// am-app's own run driver, as [`serve_loop`] has it.
+fn serve_driver(
+    cli: &Cli,
+    root: &Path,
+    store: &Arc<Store>,
+    clock: &Arc<FakeClock>,
+    provider: Arc<dyn am_domain::LlmProvider>,
+) -> Arc<ServeDriver> {
     let ctx = RunContext {
         places: cli.places.clone(),
         identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
@@ -77,7 +89,16 @@ fn serve_loop(
         limits: am_engine::limits::ExecLimits::new(),
         raw_stream: None,
     };
-    let driver = am_app::serve_driver::ServeDriver::new(ctx, root.to_path_buf(), store.clone());
+    ServeDriver::new(ctx, root.to_path_buf(), store.clone())
+}
+
+/// The loop over `driver` with am-app's config source of the copy at `root`.
+fn loop_of(
+    root: &Path,
+    store: &Arc<Store>,
+    clock: &Arc<FakeClock>,
+    driver: Arc<dyn RunDriver>,
+) -> ScheduleLoop {
     ScheduleLoop::new(am_engine::scheduler::LoopParts {
         clock: clock.clone() as Arc<dyn am_domain::Clock>,
         store: store.clone(),
@@ -484,6 +505,240 @@ async fn the_serve_driver_refuses_a_schedules_start_under_a_stop_that_was_not_sa
     assert!(matches!(started, RunStarted::Started { .. }), "{started:?}");
     assert_eq!(runs_of(&db, "hello").len(), 1);
     driver.cancel_all();
+}
+
+// ----------------------------------------------- one fire, at most one run
+//
+// Epic connectors-sources story 36 (DR-595): `agentic serve` is killed around
+// a schedule's start, through am-app's own driver. The tick is dropped there,
+// as a kill leaves it, and a new loop on the store opened again is the
+// restart.
+
+/// Kills the loop at its first start: once `inner` has begun the run, or
+/// before it is asked to (`before`).
+struct Killed {
+    inner: Arc<ServeDriver>,
+    before: bool,
+    now: Arc<tokio::sync::Notify>,
+}
+
+impl RunDriver for Killed {
+    fn start(&self, request: RunStartRequest) -> BoxFuture<Result<RunStarted, RunDriverError>> {
+        let begun = (!self.before).then(|| self.inner.start(request));
+        let now = self.now.clone();
+        Box::pin(async move {
+            if let Some(begun) = begun {
+                let begun = begun.await.unwrap();
+                assert!(matches!(begun, RunStarted::Started { .. }), "{begun:?}");
+            }
+            now.notify_one();
+            std::future::pending().await
+        })
+    }
+    fn start_queued(&self, workflow: String) -> BoxFuture<Result<Option<String>, RunDriverError>> {
+        self.inner.start_queued(workflow)
+    }
+    fn driving(&self) -> Vec<String> {
+        self.inner.driving()
+    }
+    fn cancel_all(&self) {
+        self.inner.cancel_all();
+    }
+}
+
+/// A resumed copy of the fixture, its catch-up policy `catch_up`.
+struct Project1 {
+    cli: Cli,
+    root: std::path::PathBuf,
+    db: std::path::PathBuf,
+    trigger: String,
+}
+
+async fn resumed(catch_up: &str) -> Project1 {
+    let cli = cli();
+    let root = cli.copy_of("scheduled");
+    let file = root.join("workflows/hello.yaml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let set = text.replace("catch_up: once", &format!("catch_up: {catch_up}"));
+    std::fs::write(&file, set).unwrap();
+    cli.open_confirmed(&root);
+    let db = cli.db(&root);
+    let store = Arc::new(Store::open(&db).unwrap());
+    let mut l = serve_loop(&cli, &root, &store, &FakeClock::at(MONDAY), never());
+    tick(&mut l).await;
+    let trigger = entry(&db, "hello", 0).id;
+    resume_trigger(&store, &trigger, MONDAY);
+    Project1 {
+        cli,
+        root,
+        db,
+        trigger,
+    }
+}
+
+impl Project1 {
+    /// Serves until the loop is killed at the start it makes at `at`; the
+    /// run it began, if any, then ends: by itself, or (`stopped`) because a
+    /// person stops it.
+    async fn killed_at(&self, at: &str, before: bool, stopped: bool) {
+        let store = Arc::new(Store::open(&self.db).unwrap());
+        let clock = FakeClock::at(at);
+        let model = if stopped { hanging() } else { texts(&["done"]) };
+        let inner = serve_driver(&self.cli, &self.root, &store, &clock, model);
+        let now = Arc::new(tokio::sync::Notify::new());
+        let driver = Arc::new(Killed {
+            inner: inner.clone(),
+            before,
+            now: now.clone(),
+        });
+        let mut l = loop_of(&self.root, &store, &clock, driver);
+        tokio::select! {
+            done = l.tick() => panic!("the tick ended: {done:?}"),
+            () = now.notified() => {}
+        }
+        drop(l);
+        if stopped {
+            inner.cancel_all();
+        }
+        self.settled(&inner).await;
+    }
+
+    /// Waits until `driver` drives nothing.
+    async fn settled(&self, driver: &ServeDriver) {
+        for _ in 0..1000 {
+            if driver.driving().is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("still driven: {:?}", driver.driving());
+    }
+
+    /// `agentic serve` started again at `at`: `ticks` ticks, each run it
+    /// drives ending before the next.
+    async fn served_at(&self, at: &str, ticks: usize) {
+        let store = Arc::new(Store::open(&self.db).unwrap());
+        let clock = FakeClock::at(at);
+        let driver = serve_driver(&self.cli, &self.root, &store, &clock, texts(&["again"]));
+        let mut l = loop_of(&self.root, &store, &clock, driver.clone());
+        for _ in 0..ticks {
+            tick(&mut l).await;
+            self.settled(&driver).await;
+        }
+    }
+
+    fn fires(&self) -> Vec<String> {
+        let reader = Reader::open(&self.db).unwrap();
+        let fires = reader.fires(&self.trigger).unwrap();
+        fires.into_iter().map(|f| f.scheduled_for).collect()
+    }
+}
+
+/// Verify: killed after the run of a due fire began, on time or caught up;
+/// the run then ends, by itself or stopped by a person. After the restart no
+/// second run starts for that fire, the ledger holds one run's spend and the
+/// next fire is the following one, which starts a run of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fire_whose_run_began_before_a_kill_starts_no_second_run() {
+    for (at, origin) in [
+        ("2026-12-15T08:00:00Z", "scheduled"),
+        ("2026-12-15T14:00:00Z", "catch-up"),
+    ] {
+        for stopped in [false, true] {
+            let p = resumed("once").await;
+            p.killed_at(at, false, stopped).await;
+            let before = journal(&p.db);
+            assert_eq!(before.runs.len(), 1, "{:#?}", before.runs);
+            let ended = if stopped { "cancelled" } else { "succeeded" };
+            assert_eq!(before.runs[0].status, ended, "{origin}");
+            assert!(!before.ledger.is_empty());
+
+            p.served_at("2026-12-15T14:00:10Z", 2).await;
+
+            let after = journal(&p.db);
+            assert_eq!(after.runs, before.runs, "{origin}, {ended}: a second run");
+            assert_eq!(after.ledger, before.ledger, "{origin}, {ended}");
+            let reader = Reader::open(&p.db).unwrap();
+            let run = &after.runs[0].id;
+            assert_eq!(reader.run_origin(run).unwrap().unwrap().origin, origin);
+            assert_eq!(p.fires(), [FIRST_FIRE]);
+            assert!(skips(&p.db).is_empty(), "{:#?}", skips(&p.db));
+            let e = entry(&p.db, "hello", 0);
+            assert_eq!(e.last_fired.as_deref(), Some(FIRST_FIRE));
+            assert_eq!(e.next_fire.as_deref(), Some(SECOND_FIRE));
+
+            // The following fire is really due, so it starts its own run.
+            p.served_at("2026-12-22T08:00:00Z", 2).await;
+            assert_eq!(runs_of(&p.db, "hello").len(), 2, "{origin}, {ended}");
+            assert_eq!(p.fires(), [FIRST_FIRE, SECOND_FIRE]);
+        }
+    }
+}
+
+/// The same for catch-up `all`: the first of two missed fires began its run
+/// before the kill, so the restart runs only the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kill_during_catch_up_all_runs_each_missed_fire_once() {
+    let p = resumed("all").await;
+    p.killed_at("2026-12-22T14:00:00Z", false, false).await;
+    p.served_at("2026-12-22T14:00:10Z", 3).await;
+    let runs = runs_of(&p.db, "hello");
+    assert_eq!(runs.len(), 2, "one run per missed fire: {runs:#?}");
+    assert!(runs.iter().all(|r| r.status == "succeeded"), "{runs:#?}");
+    assert_eq!(p.fires(), [FIRST_FIRE, SECOND_FIRE]);
+    assert_eq!(
+        entry(&p.db, "hello", 0).next_fire.as_deref(),
+        Some(THIRD_FIRE)
+    );
+}
+
+/// A fire whose run never began follows the catch-up rule, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fire_whose_run_never_began_before_a_kill_follows_the_catch_up_rule() {
+    for (policy, runs) in [("once", 1), ("skip", 0)] {
+        let p = resumed(policy).await;
+        p.killed_at("2026-12-15T08:00:00Z", true, false).await;
+        assert!(runs_of(&p.db, "hello").is_empty());
+        p.served_at("2026-12-15T09:00:00Z", 2).await;
+        assert_eq!(runs_of(&p.db, "hello").len(), runs, "{policy}");
+        assert_eq!(
+            entry(&p.db, "hello", 0).next_fire.as_deref(),
+            Some(SECOND_FIRE),
+            "{policy}"
+        );
+    }
+}
+
+/// A person pauses the schedule while the start is planned: the writer
+/// starts nothing for its fire, and the schedule stays paused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_schedule_paused_while_its_run_is_planned_starts_nothing() {
+    for at in ["2026-12-15T08:00:00Z", "2026-12-15T14:00:00Z"] {
+        let p = resumed("once").await;
+        let store = Arc::new(Store::open(&p.db).unwrap());
+        let (pausing, id) = (store.clone(), p.trigger.clone());
+        let fakes = am_app::cli::fixed(local(never()));
+        let ctx = RunContext {
+            places: p.cli.places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            terminal: Box::new(FakeTerminal::new()),
+            providers: Arc::new(move |wiring: &_| {
+                let _ = am_engine::scheduler::pause_trigger(&pausing, owner(), &id);
+                fakes(wiring)
+            }),
+            clock: FakeClock::at(at),
+            limits: am_engine::limits::ExecLimits::new(),
+            raw_stream: None,
+        };
+        let driver = ServeDriver::new(ctx, p.root.clone(), store.clone());
+        let mut l = loop_of(&p.root, &store, &FakeClock::at(at), driver.clone());
+        tick(&mut l).await;
+        p.settled(&driver).await;
+        assert!(runs_of(&p.db, "hello").is_empty(), "{at}");
+        assert!(p.fires().is_empty(), "{at}");
+        assert_eq!(skips(&p.db)[0]["args"]["reason"], "not_active", "{at}");
+        assert_eq!(entry(&p.db, "hello", 0).state, "paused:owner", "{at}");
+    }
 }
 
 /// AD-18 catch-up: asleep over the fire time, `once` fires one run on

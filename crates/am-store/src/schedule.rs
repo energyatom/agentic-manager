@@ -7,12 +7,14 @@
 //! 5); a scheduled create is refused while the workflow has any unfinished
 //! run, in the transaction that would create it.
 
-use am_domain::{Actor, Fire, InboxKind};
+use am_domain::{Actor, DroppedFires, Fire, InboxKind};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
 
 use crate::notice::{catch_up_skipped, fire_skipped};
-use crate::{Entry, MissedFires, NewInboxItem, Reader, StoreError, audit, create_item, step_of};
+use crate::{
+    Entry, MissedFires, NewInboxItem, Reader, StoreError, WriteCommand, audit, create_item, step_of,
+};
 
 /// A new trigger's state (owner answer 1, 2026-12-12).
 pub const PAUSED_OWNER: &str = "paused:owner";
@@ -38,14 +40,6 @@ pub fn is_scheduler_origin(origin: &str) -> bool {
 pub struct CatchUpRun {
     pub run_id: String,
     pub scheduled_for: String,
-}
-
-/// The older missed fires `all` does not run (story 4.5): the first one
-/// and how many.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DroppedFires {
-    pub first: String,
-    pub count: u32,
 }
 
 fn refused(why: String) -> StoreError {
@@ -87,11 +81,34 @@ fn active_schedule(
     let Some((id, next, _)) = rows.into_iter().find(|(_, _, state)| state == ACTIVE) else {
         return Ok(None);
     };
-    let due = match next {
-        Some(next) => time(&next)? <= time(at)?,
-        None => false,
-    };
-    Ok(Some((id, due)))
+    Ok(Some((id, not_behind(next, at)?)))
+}
+
+/// Whether a fire of `at` is not behind the schedule's `next` one.
+fn not_behind(next: Option<String>, at: &str) -> Result<bool, StoreError> {
+    match next {
+        Some(next) => Ok(time(&next)? <= time(at)?),
+        None => Ok(false),
+    }
+}
+
+/// The workflow of the schedule `trigger_id` if it is `active`, and whether
+/// its fire of `at` is not behind its next one.
+fn active_trigger(
+    conn: &rusqlite::Connection,
+    trigger_id: &str,
+    at: &str,
+) -> Result<Option<(String, bool)>, StoreError> {
+    let row: Option<(String, Option<String>, String)> = conn
+        .query_row(
+            "SELECT workflow, next_fire, state FROM triggers WHERE id = ?1 AND workflow IS NOT NULL AND event_on IS NULL",
+            params![trigger_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.filter(|(_, _, state)| state == ACTIVE)
+        .map(|(workflow, next, _)| Ok((workflow, not_behind(next, at)?)))
+        .transpose()
 }
 
 /// What a schedule starts, as a person reads it (story 12.26).
@@ -405,9 +422,7 @@ pub(crate) fn record_fire(
 /// Story 12.29 (DR-578): `fire` of Source `source_id`'s schedule, recorded
 /// in the transaction that starts its load `run_id`, so that a fire starts
 /// at most one load however the app ends. Refused unless the schedule is
-/// `active`, its next fire is not after this one, and this one was not
-/// recorded before (it comes round again when the clock is set back). That
-/// its time has come is the loop's to know, on its own clock.
+/// `active`; else as [`take`].
 pub(crate) fn take_fire(
     tx: &Transaction,
     actor: &Actor,
@@ -416,26 +431,116 @@ pub(crate) fn take_fire(
     fire: &Fire,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
-    let at = &fire.scheduled_for;
-    if time(&fire.next_fire)? <= time(at)? {
+    if !fire.later.is_empty() {
         return Err(refused(format!(
-            "the fire after the one of {at} cannot be at {}",
-            fire.next_fire
+            "Source {source_id} starts one load for all the fires it missed"
         )));
     }
-    let Some((trigger_id, due)) = active_schedule(tx, source_id, at)? else {
+    let Some((trigger_id, due)) = active_schedule(tx, source_id, &fire.scheduled_for)? else {
         return Err(refused(format!(
             "the schedule of Source {source_id} is not active, so it starts no load"
         )));
     };
-    let taken: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM fires WHERE trigger_id = ?1 AND scheduled_for = ?2)",
-        params![trigger_id, at],
-        |r| r.get(0),
-    )?;
-    if taken || !due {
+    // Nothing is queued behind a load, so there is nothing to hold.
+    take(tx, actor, &trigger_id, due, run_id, fire, false, now)
+}
+
+/// Story 12.36 (DR-595), [`crate::WriteCommand::StartForFire`]: `fire` of the
+/// schedule `trigger_id`, recorded in the transaction in which `start` created
+/// its workflow's run, so that a fire starts at most one run however the app
+/// ends. Refused, the run with it, unless the scheduler asks, the schedule is
+/// that workflow's and `active`, and the run is one of its fires; else as
+/// [`take`]. `unsaved`: as for [`record_catch_up`].
+pub(crate) fn take_run_fire(
+    tx: &Transaction,
+    actor: &Actor,
+    trigger_id: &str,
+    start: &WriteCommand,
+    fire: &Fire,
+    unsaved: bool,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    if !matches!(actor, Actor::System { component } if component == "scheduler") {
         return Err(refused(format!(
-            "the fire of {at} of Source {source_id}'s schedule is not due any more, so it starts no load"
+            "only the scheduler starts a schedule's run; {} cannot",
+            actor.describe()
+        )));
+    }
+    let Some((run_id, workflow, origin)) = created_run(start) else {
+        return Err(refused("only a run's start takes a schedule's fire".into()));
+    };
+    let expected = if fire.missed.is_some() {
+        ORIGIN_CATCH_UP
+    } else {
+        ORIGIN_SCHEDULED
+    };
+    if origin != expected {
+        return Err(refused(format!(
+            "a run of origin `{origin}` is not what this fire starts (`{expected}`)"
+        )));
+    }
+    let Some((scheduled, due)) = active_trigger(tx, trigger_id, &fire.scheduled_for)? else {
+        return Err(refused(format!(
+            "the schedule {trigger_id} is not active, so it starts no run"
+        )));
+    };
+    if scheduled != workflow {
+        return Err(refused(format!(
+            "the schedule {trigger_id} starts `{scheduled}`, not `{workflow}`"
+        )));
+    }
+    take(tx, actor, trigger_id, due, run_id, fire, unsaved, now)
+}
+
+/// The run `start` creates: its id, workflow and origin.
+fn created_run(start: &WriteCommand) -> Option<(&str, &str, &str)> {
+    match start {
+        WriteCommand::CreateRun {
+            run_id,
+            workflow,
+            origin,
+            ..
+        } => Some((run_id, workflow, origin)),
+        WriteCommand::StartEstimated { start, .. } => created_run(start),
+        _ => None,
+    }
+}
+
+/// Records `fire` of the active schedule `trigger_id`, which started
+/// `run_id`, and queues the runs of its `later` ones. Refused unless the
+/// schedule is not past it (`due`) and none of them was recorded before (a
+/// fire comes round again when the clock is set back). That its time has
+/// come is the loop's to know, on its own clock.
+#[allow(clippy::too_many_arguments)]
+fn take(
+    tx: &Transaction,
+    actor: &Actor,
+    trigger_id: &str,
+    due: bool,
+    run_id: &str,
+    fire: &Fire,
+    unsaved: bool,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    let at = &fire.scheduled_for;
+    let last = fire.later.last().unwrap_or(at);
+    if time(&fire.next_fire)? <= time(last)? {
+        return Err(refused(format!(
+            "the fire after the one of {last} cannot be at {}",
+            fire.next_fire
+        )));
+    }
+    let mut taken = !due;
+    for at in std::iter::once(at).chain(&fire.later) {
+        taken |= tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM fires WHERE trigger_id = ?1 AND scheduled_for = ?2)",
+            params![trigger_id, at],
+            |r| r.get::<_, bool>(0),
+        )?;
+    }
+    if taken {
+        return Err(refused(format!(
+            "the fire of {at} of the schedule {trigger_id} is not due any more, so it starts nothing"
         )));
     }
     if let Some(missed) = &fire.missed {
@@ -443,24 +548,34 @@ pub(crate) fn take_fire(
             run_id: run_id.to_string(),
             scheduled_for: at.clone(),
         };
+        let queued: Vec<CatchUpRun> = fire
+            .later
+            .iter()
+            .map(|at| CatchUpRun {
+                run_id: crate::new_id(),
+                scheduled_for: at.clone(),
+            })
+            .collect();
         return record_catch_up(
             tx,
             actor,
-            &trigger_id,
+            trigger_id,
             &first,
-            &[],
-            &None,
+            &queued,
+            &fire.dropped,
             missed,
             &fire.next_fire,
-            // Nothing is queued behind a load, so there is nothing to hold.
-            false,
+            unsaved,
             now,
         );
     }
-    record_fire(tx, &trigger_id, at, "on_time", &fire.next_fire, now)?;
+    if !fire.later.is_empty() {
+        return Err(refused("a fire on time has no missed ones".into()));
+    }
+    record_fire(tx, trigger_id, at, "on_time", &fire.next_fire, now)?;
     Ok(vec![(
         "trigger.fired".into(),
-        trigger_id,
+        trigger_id.to_string(),
         Some(json!({"kind": "on_time", "next_fire": fire.next_fire, "scheduled_for": at})),
     )])
 }
@@ -1001,6 +1116,11 @@ impl Reader {
     /// fire is not after the one of `at`.
     pub fn fire_is_due(&self, source_id: &str, at: &str) -> Result<bool, StoreError> {
         Ok(active_schedule(&self.conn, source_id, at)?.is_some_and(|(_, due)| due))
+    }
+
+    /// The same for the schedule `trigger_id` (story 12.36).
+    pub fn trigger_fire_is_due(&self, trigger_id: &str, at: &str) -> Result<bool, StoreError> {
+        Ok(active_trigger(&self.conn, trigger_id, at)?.is_some_and(|(_, due)| due))
     }
 
     /// Every schedule's row, by workflow, then index.
