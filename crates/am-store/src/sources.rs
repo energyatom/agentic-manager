@@ -44,14 +44,14 @@ pub enum LoadCommand {
         origin: String,
     },
     /// Story 12.26: the same for a fire of the Source's schedule, by the
-    /// scheduler alone; refused too unless the schedule is `active`.
+    /// scheduler alone; refused too unless the schedule is `active`. Story
+    /// 12.29: the fire is recorded in the same transaction, and one that was
+    /// recorded before, or that the schedule is past, starts nothing.
     BeginScheduled {
         run_id: String,
         step_run_id: String,
         source_id: String,
-        catch_up: bool,
-        /// When the fire was due (UTC RFC 3339, as the store writes times).
-        scheduled_for: String,
+        fire: am_domain::Fire,
     },
     /// Claims a file's content before it is read: a new claim, or the one
     /// retry of a claim whose load ended without committing it.
@@ -398,8 +398,7 @@ pub(crate) fn apply(
             run_id,
             step_run_id,
             source_id,
-            catch_up,
-            scheduled_for,
+            fire,
         } => {
             if !matches!(actor, Actor::System { component } if component == "scheduler") {
                 return Err(refused(format!(
@@ -407,32 +406,26 @@ pub(crate) fn apply(
                     actor.describe()
                 )));
             }
-            if scheduled_for.parse::<jiff::Timestamp>().is_err() {
-                return Err(refused(format!(
-                    "a schedule's load names no time it was due (`{scheduled_for}`)"
-                )));
-            }
-            let origin = if *catch_up {
+            let origin = if fire.missed.is_some() {
                 crate::ORIGIN_CATCH_UP
             } else {
                 crate::ORIGIN_SCHEDULED
             };
             crate::stop_flag::refuse_unless_a_persons(tx, origin)?;
-            // Read here, not before: the checks of a load take a while, and
-            // a pause (a person's, a cap's) may land meanwhile.
-            if !crate::schedule::is_active(tx, &am_domain::source_workflow(source_id))? {
-                return Err(refused(format!(
-                    "the schedule of Source {source_id} is not active, so it starts no load"
-                )));
-            }
+            // The schedule is read here, not before: the checks of a load
+            // take a while, and a pause (a person's, a cap's) may land
+            // meanwhile.
+            let fired = crate::schedule::take_fire(tx, actor, source_id, run_id, fire, now)?;
             started(tx, (run_id, step_run_id), source_id, origin, now)?;
-            Ok(vec![(
+            let mut entries = vec![(
                 "load.started".into(),
                 run_id.clone(),
                 Some(
-                    json!({"source": source_id, "origin": origin, "scheduled_for": scheduled_for}),
+                    json!({"source": source_id, "origin": origin, "scheduled_for": fire.scheduled_for}),
                 ),
-            )])
+            )];
+            entries.extend(fired);
+            Ok(entries)
         }
         LoadCommand::Claim {
             run_id,

@@ -37,7 +37,7 @@ use am_domain::{
     RunDriver, RunDriverError, RunStartRequest, RunStarted, SourceSpec, StartSkipped,
 };
 use am_engine::scheduler::{LoopParts, ScheduleEntry, ScheduleLoop, list};
-use am_engine::sources::{LoadStart, StopMark};
+use am_engine::sources::{LoadStart, StopMark, end_interrupted_loads};
 use am_engine::web_load::{PaidService, TableTarget, begin_load, finish_load};
 use am_server::SourceDesk;
 use am_store::{NoticeRow, Reader, Store, WriteCommand};
@@ -58,11 +58,13 @@ fn first_fire() -> Fire {
     Fire {
         scheduled_for: "2026-12-15T08:00:00.000Z".into(),
         day_from: "2026-12-14T08:00:01.000Z".into(),
+        next_fire: "2026-12-22T08:00:00.000Z".into(),
+        missed: None,
     }
 }
 
 fn first_schedule() -> LoadStart {
-    LoadStart::by_schedule(false, first_fire())
+    LoadStart::Schedule(first_fire())
 }
 
 fn owner() -> Actor {
@@ -597,8 +599,15 @@ async fn a_person_or_another_part_of_the_app_starts_no_scheduled_load() {
             run_id: am_store::new_id(),
             step_run_id: am_store::new_id(),
             source_id: "timed".into(),
-            catch_up: origin == "catch-up",
-            scheduled_for: first_fire().scheduled_for,
+            fire: Fire {
+                missed: (origin == "catch-up").then(|| am_domain::MissedFires {
+                    count: 1,
+                    at_least: false,
+                    first: first_fire().scheduled_for,
+                    last: first_fire().scheduled_for,
+                }),
+                ..first_fire()
+            },
         };
         let refused = writer.exec(by.clone(), WriteCommand::Load(begin));
         assert!(refused.is_err(), "{by:?} {origin}");
@@ -621,6 +630,8 @@ fn paid_spec() -> SourceSpec {
 /// A crawl service that reads each of three pages for one credit.
 struct Service {
     asked: Arc<AtomicUsize>,
+    /// Which page it never answers.
+    hangs_at: Option<usize>,
 }
 
 impl PageConnector for Service {
@@ -634,8 +645,12 @@ impl PageConnector for Service {
         Some(1)
     }
     fn read(&self, url: String, _max_bytes: u64) -> BoxFuture<PageRead> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
+        let page = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        let hangs = self.hangs_at == Some(page);
         Box::pin(async move {
+            if hangs {
+                std::future::pending::<()>().await;
+            }
             PageRead {
                 bytes: 1,
                 rows: Ok(PageRows {
@@ -656,22 +671,29 @@ struct PaidLoads {
     paid: PaidService,
     asked: Arc<AtomicUsize>,
     asks: Mutex<Vec<String>>,
+    hangs_at: Option<usize>,
 }
 
 impl RunDriver for PaidLoads {
     fn start(&self, request: RunStartRequest) -> BoxFuture<Result<RunStarted, RunDriverError>> {
-        assert!(
-            matches!(&request, RunStartRequest::Scheduled { workflow, .. } if workflow == "source:paid"),
-            "{request:?}"
-        );
+        let start = match request {
+            RunStartRequest::Scheduled { workflow, fire, .. }
+            | RunStartRequest::CatchUp { workflow, fire, .. }
+                if workflow == "source:paid" =>
+            {
+                LoadStart::Schedule(fire)
+            }
+            other => panic!("{other:?}"),
+        };
         let (store, paid) = (self.store.clone(), self.paid.clone());
         let service = Arc::new(Service {
             asked: self.asked.clone(),
+            hangs_at: self.hangs_at,
         });
         self.asks.lock().unwrap().push("start".into());
         Box::pin(async move {
             let mark = StopMark::now(&store).unwrap();
-            let begun = begin_load(&store, first_schedule(), &paid_spec(), mark).unwrap();
+            let begun = begin_load(&store, start, &paid_spec(), mark).unwrap();
             let run_id = begun.run_id.clone();
             let target = TableTarget {
                 table_id: "pages".into(),
@@ -693,11 +715,10 @@ impl RunDriver for PaidLoads {
     fn cancel_all(&self) {}
 }
 
-/// `max_spend_per_load` covers two of the Source's three pages.
-#[tokio::test]
-async fn a_budget_breach_pauses_the_sources_schedule() {
+/// The project with the paid Source, on Tuesdays at 08:00.
+fn paid_project(limits: &str, catch_up: &str) -> Web {
     let w = Web::new();
-    w.add_source("paid", 3, "  max_spend_per_load: 0.02\n");
+    w.add_source("paid", 3, limits);
     std::fs::create_dir_all(w.env.root.join("models")).unwrap();
     std::fs::write(
         w.env.root.join("models/prices.yaml"),
@@ -708,22 +729,34 @@ async fn a_budget_breach_pauses_the_sources_schedule() {
     std::fs::create_dir_all(accounts.parent().unwrap()).unwrap();
     let listed = std::fs::read(am_testkit::fixture("accounts/sources.yaml")).unwrap();
     std::fs::write(accounts, listed).unwrap();
-    let lines = format!("account: crawly\n{}", tuesdays("all"));
+    let lines = format!("account: crawly\n{}", tuesdays(catch_up));
     append(&w.env, "paid", &lines);
+    w
+}
 
-    let opened = w.env.open();
-    let store = Arc::new(opened.store.handle());
+/// The driver of [`paid_project`]'s loads over `store`.
+fn paid_loads(w: &Web, store: &Arc<Store>, hangs_at: Option<usize>) -> Arc<PaidLoads> {
     let snapshot = am_config::load(&w.env.root).unwrap().snapshot.unwrap();
     let paid = paid_service(&w.env.places, &snapshot, &snapshot.sources()["paid"])
         .unwrap()
         .unwrap();
-    let asked = Arc::new(AtomicUsize::new(0));
-    let driver = Arc::new(PaidLoads {
+    Arc::new(PaidLoads {
         store: store.clone(),
         paid,
-        asked: asked.clone(),
+        asked: Arc::new(AtomicUsize::new(0)),
         asks: Mutex::new(Vec::new()),
-    });
+        hangs_at,
+    })
+}
+
+/// `max_spend_per_load` covers two of the Source's three pages.
+#[tokio::test]
+async fn a_budget_breach_pauses_the_sources_schedule() {
+    let w = paid_project("  max_spend_per_load: 0.02\n", "all");
+    let opened = w.env.open();
+    let store = Arc::new(opened.store.handle());
+    let driver = paid_loads(&w, &store, None);
+    let asked = driver.asked.clone();
     let clock = FakeClock::at(MONDAY);
     let mut ticks = schedule_loop(&w.env, store.clone(), &clock, driver.clone());
     ticks.tick().await.unwrap();
@@ -772,4 +805,416 @@ async fn a_budget_breach_pauses_the_sources_schedule() {
         vec![("scheduled".to_string(), "failed".to_string()); 2]
     );
     drop(opened);
+}
+
+// ---------------------------------------------- one fire, at most one load
+//
+// Story 12.29 (DR-578): the app is killed after a scheduled load has begun
+// and before the loop goes on. The tick is dropped there, as a kill leaves it.
+
+/// `agentic serve` over the paid project, from its start to its kill.
+struct Serve {
+    opened: Opened,
+    clock: Arc<FakeClock>,
+    driver: Arc<PaidLoads>,
+    ticks: ScheduleLoop,
+}
+
+impl Serve {
+    fn start(w: &Web, now: &str, hangs_at: Option<usize>) -> Serve {
+        let opened = w.env.open();
+        end_interrupted_loads(&opened.store).unwrap();
+        let store = Arc::new(opened.store.handle());
+        let driver = paid_loads(w, &store, hangs_at);
+        let clock = FakeClock::at(now);
+        let ticks = schedule_loop(&w.env, store, &clock, driver.clone());
+        Serve {
+            opened,
+            clock,
+            driver,
+            ticks,
+        }
+    }
+
+    fn asked(&self) -> usize {
+        self.driver.asked.load(Ordering::SeqCst)
+    }
+
+    fn reader(&self) -> Reader {
+        self.opened.store.reader().unwrap()
+    }
+
+    fn entry(&self) -> ScheduleEntry {
+        list(&self.reader()).unwrap().remove(0)
+    }
+
+    async fn tick_at(&mut self, at: &str) {
+        self.clock.set(at);
+        self.ticks.tick().await.unwrap();
+    }
+
+    /// Ticks at `at` and is killed while the service reads its page
+    /// `hangs_at`.
+    async fn killed_at(mut self, at: &str) {
+        self.clock.set(at);
+        let (asked, hangs_at) = (self.driver.asked.clone(), self.driver.hangs_at.unwrap());
+        tokio::select! {
+            done = self.ticks.tick() => panic!("the load ended: {done:?}"),
+            () = async {
+                while asked.load(Ordering::SeqCst) < hangs_at {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+    }
+}
+
+/// The uses of the paid service: their load, how each ended, and what was
+/// reserved and settled, in micro-EUR.
+fn spend(db: &Path) -> Vec<(String, Option<String>, i64, Option<i64>)> {
+    let c = Connection::open(db).unwrap();
+    let mut st = c
+        .prepare(
+            "SELECT run_id, ended_as, reserved_micro_company, settled_micro_company
+             FROM service_spend ORDER BY rowid",
+        )
+        .unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_paid_load_cut_off_by_a_kill_is_not_started_again() {
+    struct Case {
+        killed: &'static str,
+        restarted: &'static str,
+        origin: &'static str,
+        fire: &'static str,
+        next: &'static str,
+        said: Option<&'static str>,
+        after: &'static str,
+    }
+    let on_time = Case {
+        killed: FIRST,
+        restarted: "2026-12-15T08:00:05Z",
+        origin: "scheduled",
+        fire: "2026-12-15T08:00:00.000Z",
+        next: "2026-12-22T08:00:00.000Z",
+        said: None,
+        after: SECOND,
+    };
+    for case in [
+        // By then the fire would be a missed one.
+        Case {
+            restarted: "2026-12-15T09:00:00Z",
+            ..on_time
+        },
+        on_time,
+        // Three Tuesdays were missed; the newest is caught up.
+        Case {
+            killed: "2026-12-30T12:00:00Z",
+            restarted: "2026-12-30T12:00:05Z",
+            origin: "catch-up",
+            fire: "2026-12-29T08:00:00.000Z",
+            next: "2027-01-05T08:00:00.000Z",
+            said: Some("3 missed; ran the newest 1; skipped 2"),
+            after: FOURTH,
+        },
+    ] {
+        let w = paid_project("", "once");
+        let db = w.env.layout.state_db();
+        let mut serve = Serve::start(&w, MONDAY, Some(2));
+        serve.tick_at(MONDAY).await;
+        let (id, now) = (serve.entry().id, MONDAY.parse().unwrap());
+        am_engine::scheduler::resume_trigger(&serve.opened.store, owner(), &id, now).unwrap();
+        serve.killed_at(case.killed).await;
+        let run = w.env.reader().load_runs("paid").unwrap().remove(0);
+        assert_eq!(run.status, "running", "nothing wrote its end");
+
+        let mut serve = Serve::start(&w, case.restarted, None);
+        serve.tick_at(case.restarted).await;
+        let began = (case.origin.to_string(), "failed".to_string());
+        let once = std::slice::from_ref(&began);
+        assert_eq!(origins(&db, "paid"), once, "{}", case.restarted);
+        assert_eq!(serve.asked(), 0, "the service is not asked again");
+        let entry = serve.entry();
+        assert_eq!(entry.last_fired.as_deref(), Some(case.fire));
+        assert_eq!(entry.next_fire.as_deref(), Some(case.next));
+        let fires = serve.reader().fires(&id).unwrap();
+        assert_eq!(fires.len(), 1, "{fires:?}");
+        assert_eq!(fires[0].scheduled_for, case.fire);
+        let fired = serve.reader().audit_args("trigger.fired", &id).unwrap();
+        assert_eq!(fired.len(), 1, "{fired:?}");
+
+        // What the first load spent stays: the page it read and the one it
+        // had asked for, each at its reservation.
+        let page = (
+            run.id.clone(),
+            Some("reservation".to_string()),
+            10_000,
+            Some(10_000),
+        );
+        assert_eq!(spend(&db), [page.clone(), page]);
+        assert_eq!(w.report(&run.id).len(), 1);
+        let step = serve.reader().steps(&run.id).unwrap().remove(0);
+        let output = step.output.unwrap();
+        assert!(output.contains("interrupted"), "{output}");
+        let said: Vec<String> = serve
+            .reader()
+            .open_notices()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.body)
+            .collect();
+        assert_eq!(said.len(), usize::from(case.said.is_some()), "{said:?}");
+        if let Some(words) = case.said {
+            assert!(said[0].contains(words), "{said:?}");
+        }
+
+        // The next fire is really due: a second load.
+        serve.tick_at(case.after).await;
+        let second = loaded("scheduled");
+        assert_eq!(origins(&db, "paid"), [began, second]);
+        assert_eq!(serve.asked(), 3);
+    }
+}
+
+/// The app's own driver, whose answer never reaches the loop: the app is
+/// killed first, before the load has begun (`begins` false) or after.
+struct Killed {
+    driver: Arc<dyn RunDriver>,
+    begins: bool,
+    now: Arc<tokio::sync::Notify>,
+}
+
+impl RunDriver for Killed {
+    fn start(&self, request: RunStartRequest) -> BoxFuture<Result<RunStarted, RunDriverError>> {
+        let begun = self.begins.then(|| self.driver.start(request));
+        let now = self.now.clone();
+        Box::pin(async move {
+            if let Some(begun) = begun {
+                let begun = begun.await.unwrap();
+                assert!(matches!(begun, RunStarted::Started { .. }), "{begun:?}");
+            }
+            now.notify_one();
+            std::future::pending().await
+        })
+    }
+    fn start_queued(&self, workflow: String) -> BoxFuture<Result<Option<String>, RunDriverError>> {
+        panic!("a run of {workflow} was queued")
+    }
+    fn driving(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn cancel_all(&self) {}
+}
+
+impl Rig {
+    /// Ticks at `at` and is killed there.
+    async fn killed_at(self, env: &Env, at: &str, begins: bool) {
+        let now = Arc::new(tokio::sync::Notify::new());
+        let killed = Arc::new(Killed {
+            driver: self.driver.clone(),
+            begins,
+            now: now.clone(),
+        });
+        let store = Arc::new(self.opened.store.handle());
+        let mut ticks = schedule_loop(env, store, &self.clock, killed);
+        self.clock.set(at);
+        tokio::select! {
+            done = ticks.tick() => panic!("the tick ended: {done:?}"),
+            () = now.notified() => {}
+        }
+        self.desk.close().await;
+    }
+}
+
+/// The app's own driver, on pages and on a drop folder.
+#[tokio::test]
+async fn one_fire_starts_at_most_one_load_of_any_source() {
+    let w = timed("", "once");
+    resumed(&w).await.killed_at(&w.env, FIRST, true).await;
+    let mut rig = Rig::web(&w);
+    rig.tick_at("2026-12-15T08:00:05Z").await;
+    let loads = rig.loads("timed").await;
+    assert_eq!(loads.len(), 1, "{loads:?}");
+    // The next one was missed: it is due, and all that was missed.
+    rig.tick_at("2026-12-22T12:00:00Z").await;
+    let loads = rig.loads("timed").await;
+    assert_eq!(loads.len(), 2, "{loads:?}");
+    assert_eq!(loads[1], loaded("catch-up"));
+    assert!(rig.notices().is_empty(), "{:#?}", rig.notices());
+    rig.desk.close().await;
+
+    let env = Env::confirmed();
+    append(&env, "drops", &tuesdays("once"));
+    let mut rig = Rig::of(&env, drop_rig::no_network());
+    rig.tick_at(MONDAY).await;
+    rig.resume();
+    rig.killed_at(&env, FIRST, true).await;
+    let mut rig = Rig::of(&env, drop_rig::no_network());
+    rig.tick_at("2026-12-15T08:00:05Z").await;
+    let loads = rig.loads("drops").await;
+    assert_eq!(loads.len(), 1, "{loads:?}");
+    rig.desk.close().await;
+}
+
+/// The load that was cut off counts towards the limit a day.
+#[tokio::test]
+async fn fires_after_a_kill_keep_to_the_daily_limit() {
+    let (w, rig) = one_a_day("0 8,20 * * *").await;
+    rig.killed_at(&w.env, "2026-03-27T19:00:00Z", true).await;
+    let mut rig = Rig::web(&w);
+    rig.tick_at("2026-03-27T19:00:05Z").await;
+    assert_eq!(rig.loads("timed").await.len(), 1);
+    assert!(rig.skips().is_empty(), "{:?}", rig.skips());
+    rig.tick_at("2026-03-28T07:00:00Z").await;
+    assert_eq!(rig.loads("timed").await.len(), 1);
+    assert_eq!(rig.skips(), ["daily_limit"]);
+    rig.tick_at("2026-03-28T19:00:00Z").await;
+    let loads = rig.loads("timed").await;
+    assert_eq!(loads.len(), 2, "{loads:?}");
+    assert_eq!(loads[1], loaded("scheduled"));
+    rig.desk.close().await;
+}
+
+/// Killed in the checks before the load: the fire goes by the catch-up rule.
+#[tokio::test]
+async fn a_fire_whose_load_never_began_is_not_lost() {
+    for (catch_up, restarted, expected) in [
+        ("once", "2026-12-15T08:00:05Z", vec![loaded("scheduled")]),
+        ("once", "2026-12-15T09:00:00Z", vec![loaded("catch-up")]),
+        ("skip", "2026-12-15T09:00:00Z", vec![]),
+    ] {
+        let w = timed("", catch_up);
+        resumed(&w).await.killed_at(&w.env, FIRST, false).await;
+        let mut rig = Rig::web(&w);
+        rig.tick_at(restarted).await;
+        rig.tick_at("2026-12-15T09:00:01Z").await;
+        assert_eq!(rig.loads("timed").await, expected, "{catch_up} {restarted}");
+        rig.desk.close().await;
+    }
+}
+
+/// The writer's own rule, whoever asks: also when the clock was set back and
+/// a person resumed the schedule, so that the same fire comes round again.
+#[tokio::test]
+async fn the_writer_starts_no_second_load_for_a_fire() {
+    let w = timed("", "once");
+    let rig = resumed(&w).await;
+    let store = &rig.opened.store;
+    let spec = SourceSpec {
+        id: "timed".into(),
+        ..paid_spec()
+    };
+    let begin_at = |fire: Fire| {
+        let mark = StopMark::now(store).unwrap();
+        begin_load(store, LoadStart::Schedule(fire), &spec, mark).map(|b| b.run_id)
+    };
+    let begin = || begin_at(first_fire());
+    // One that is not due yet, or whose next fire is not after it.
+    let early = begin_at(Fire {
+        scheduled_for: "2026-12-14T08:00:00.000Z".into(),
+        ..first_fire()
+    });
+    assert!(early.unwrap_err().words.contains("not due"));
+    begin_at(Fire {
+        next_fire: first_fire().scheduled_for,
+        ..first_fire()
+    })
+    .unwrap_err();
+    // A refused start leaves the fire due.
+    let next = rig.entry().next_fire;
+    assert_eq!(next.as_deref(), Some("2026-12-15T08:00:00.000Z"));
+
+    begin().unwrap();
+    end_interrupted_loads(store).unwrap();
+    begin().unwrap_err();
+
+    rig.pause();
+    rig.resume();
+    let next = rig.entry().next_fire;
+    assert_eq!(next.as_deref(), Some("2026-12-15T08:00:00.000Z"));
+    begin().unwrap_err();
+    assert_eq!(rig.loads("timed").await.len(), 1);
+}
+
+/// The app's own driver, before whose start something else happens.
+struct Before {
+    driver: Arc<dyn RunDriver>,
+    first: Box<dyn Fn() + Send + Sync>,
+}
+
+impl RunDriver for Before {
+    fn start(&self, request: RunStartRequest) -> BoxFuture<Result<RunStarted, RunDriverError>> {
+        (self.first)();
+        self.driver.start(request)
+    }
+    fn start_queued(&self, workflow: String) -> BoxFuture<Result<Option<String>, RunDriverError>> {
+        panic!("a run of {workflow} was queued")
+    }
+    fn driving(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn cancel_all(&self) {}
+}
+
+/// Paused and resumed while a load gets ready, over the time of another
+/// fire: neither fire starts a load, and the resume's next fire stays.
+#[tokio::test]
+async fn a_resume_while_a_load_gets_ready_keeps_its_own_next_fire() {
+    // On time, and caught up.
+    for (at, resumed_at, next) in [
+        (FIRST, "2026-12-22T08:00:30Z", "2026-12-29T08:00:00.000Z"),
+        (
+            "2026-12-15T12:00:00Z",
+            "2026-12-22T08:00:30Z",
+            "2026-12-29T08:00:00.000Z",
+        ),
+    ] {
+        let w = timed("", "once");
+        let rig = resumed(&w).await;
+        let store = Arc::new(rig.opened.store.handle());
+        let (own, id) = (store.clone(), rig.entry().id);
+        let driver = Arc::new(Before {
+            driver: rig.driver.clone(),
+            first: Box::new(move || {
+                let now = resumed_at.parse().unwrap();
+                am_engine::scheduler::pause_trigger(&own, owner(), &id).unwrap();
+                am_engine::scheduler::resume_trigger(&own, owner(), &id, now).unwrap();
+            }),
+        });
+        let mut ticks = schedule_loop(&w.env, store, &rig.clock, driver);
+        rig.clock.set(at);
+        ticks.tick().await.unwrap();
+        assert!(rig.loads("timed").await.is_empty());
+        assert_eq!(rig.skips(), ["not_active"], "{at}");
+        assert_eq!(rig.entry().next_fire.as_deref(), Some(next), "{at}");
+        for n in rig.notices() {
+            assert!(!n.body.contains("could not be started"), "{}", n.body);
+        }
+        rig.desk.close().await;
+    }
+}
+
+/// A start the writer refuses after it took the fire takes nothing: the fire
+/// and the load are one write.
+#[tokio::test]
+async fn a_refused_load_records_no_fire() {
+    let w = timed("", "once");
+    let rig = resumed(&w).await;
+    let store = &rig.opened.store;
+    let spec = SourceSpec {
+        id: "timed".into(),
+        ..paid_spec()
+    };
+    let mark = || StopMark::now(store).unwrap();
+    let _running = begin_load(store, owner(), &spec, mark()).unwrap();
+    assert!(begin_load(store, first_schedule(), &spec, mark()).is_err());
+    let entry = rig.entry();
+    assert_eq!(entry.next_fire.as_deref(), Some("2026-12-15T08:00:00.000Z"));
+    assert_eq!(entry.last_fired, None);
+    assert!(rig.reader().fires(&entry.id).unwrap().is_empty());
 }

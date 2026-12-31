@@ -142,6 +142,7 @@ mod tries;
 pub mod user;
 mod wizard;
 
+pub use am_domain::MissedFires;
 pub use approval::{
     DENIED, HeldCall, RETURNED, RETURNED_UNRUN, ToolApprovalRow, first_record, returned_item,
 };
@@ -171,8 +172,8 @@ pub use lineage::{
 };
 pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VERSION};
 pub use notice::{
-    MissedFires, NOTICE_BUDGET_ALERT, NOTICE_CONFIG_HELD, NOTICE_CONFIG_INVALID,
-    NOTICE_FIRE_SKIPPED, NOTICE_SCHEDULE_INVALID, NewNotice, NoticeRow,
+    NOTICE_BUDGET_ALERT, NOTICE_CONFIG_HELD, NOTICE_CONFIG_INVALID, NOTICE_FIRE_SKIPPED,
+    NOTICE_SCHEDULE_INVALID, NewNotice, NoticeRow,
 };
 pub use overflow::{CallWindow, NewOverflow, OverflowRow};
 pub use pages::{LoadPageRow, NewLoadPage, PAGE_REASONS_MAX, RowProvenance, SourceItemRow};
@@ -3972,24 +3973,7 @@ pub(crate) fn execute(
             kind,
             next_fire,
         } => {
-            let known: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM triggers WHERE id = ?1)",
-                params![trigger_id],
-                |r| r.get(0),
-            )?;
-            if !known {
-                return Err(StoreError::Invalid(format!(
-                    "refused: there is no trigger {trigger_id}; nothing was written"
-                )));
-            }
-            tx.execute(
-                "INSERT INTO fires (trigger_id, scheduled_for, fired_at, kind) VALUES (?1, ?2, ?3, ?4)",
-                params![trigger_id, scheduled_for, now, kind],
-            )?;
-            tx.execute(
-                "UPDATE triggers SET last_fired = ?2, next_fire = ?3 WHERE id = ?1",
-                params![trigger_id, scheduled_for, next_fire],
-            )?;
+            schedule::record_fire(tx, trigger_id, scheduled_for, kind, next_fire, &now)?;
         }
         WriteCommand::RecordCatchUp {
             trigger_id,

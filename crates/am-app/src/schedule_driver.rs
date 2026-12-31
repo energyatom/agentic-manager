@@ -24,14 +24,14 @@ impl ScheduleDriver {
 
 impl RunDriver for ScheduleDriver {
     fn start(&self, request: RunStartRequest) -> BoxFuture<Result<RunStarted, RunDriverError>> {
-        let (workflow, fire, catch_up) = match &request {
-            RunStartRequest::Scheduled { workflow, fire, .. } => (workflow, fire, false),
-            RunStartRequest::CatchUp { workflow, fire, .. } => (workflow, fire, true),
+        let (workflow, fire) = match &request {
+            RunStartRequest::Scheduled { workflow, fire, .. }
+            | RunStartRequest::CatchUp { workflow, fire, .. } => (workflow, fire),
             RunStartRequest::Manual { .. } => return self.runs.start(request),
         };
         match source_of_workflow(workflow) {
             Some(id) => {
-                let start = LoadStart::by_schedule(catch_up, fire.clone());
+                let start = LoadStart::Schedule(fire.clone());
                 Box::pin(self.sources.clone().scheduled(id.to_string(), start))
             }
             None => self.runs.start(request),
