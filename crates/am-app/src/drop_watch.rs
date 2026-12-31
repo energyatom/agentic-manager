@@ -419,7 +419,8 @@ async fn look(
             // waits after the load, never from its counts (which include
             // what no load takes). A file never tried starts the next load
             // at once; otherwise the folder is quiet, with a retry time
-            // when a file failed for a cause outside it.
+            // when a file failed for a cause outside it. Story 5.55: so did
+            // one the load could not read before its claim.
             let (layout, store, id) = (
                 parts.layout.clone(),
                 parts.store.handle(),
@@ -430,14 +431,16 @@ async fn look(
             })
             .await;
             match after {
-                Ok(Ok(a)) if a.files.is_empty() || a.untried => {
+                Ok(Ok(a))
+                    if a.files.is_empty() || a.untried.iter().any(|f| !o.unread.contains(f)) =>
+                {
                     quiet.remove(&i);
                 }
                 Ok(Ok(a)) => {
                     let q = after_nothing(
                         quiet.get(&i),
                         &a.files,
-                        a.retry,
+                        a.retry || !a.untried.is_empty(),
                         Instant::now(),
                         parts.retry,
                     );

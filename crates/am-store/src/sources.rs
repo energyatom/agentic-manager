@@ -10,6 +10,13 @@
 //! it left. A claim whose load never committed (the process died) is
 //! claimed once more by the next load, then failed. Records are untrusted
 //! at rest (`taint` 1 on every row) and are never changed or deleted.
+//!
+//! The tables name a file's content by its sha256, to tell what was loaded;
+//! the audit entries only by the project's keyed hash ([`ContentTag`], story
+//! 5.55, DR-603), since a file can hold tokens. Whoever sends a command
+//! makes that hash from the file's bytes, which the writer never has.
+
+use std::collections::BTreeMap;
 
 use am_domain::{
     Actor, ClaimState, InboxKind, SourceState, Taint, UntrustedContent, UntrustedData,
@@ -17,6 +24,8 @@ use am_domain::{
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde_json::json;
 
+use crate::audit::CONTENT_HMAC;
+use crate::audit_key::ContentTag;
 use crate::{Entry, NewInboxItem, Reader, Store, StoreError};
 
 /// The one step of a load run.
@@ -59,6 +68,8 @@ pub enum LoadCommand {
         run_id: String,
         source_id: String,
         sha256: String,
+        /// The same content, as the entry names it; so in each command.
+        content: ContentTag,
         file_name: String,
         size: u64,
     },
@@ -71,6 +82,7 @@ pub enum LoadCommand {
         cleanup: am_domain::CleanupPolicy,
         /// The loaded file's identity, kept with its cleanup.
         stamp: am_domain::FileStamp,
+        content: ContentTag,
         record: Box<NewSourceRecord>,
     },
     /// The claim `failed` with `reason` (fixed words; the file stays);
@@ -80,6 +92,7 @@ pub enum LoadCommand {
         run_id: String,
         source_id: String,
         sha256: String,
+        content: ContentTag,
         reason: String,
         retry: bool,
         /// The parser failed to start on it: counted for this file
@@ -103,6 +116,7 @@ pub enum LoadCommand {
         run_id: String,
         source_id: String,
         sha256: String,
+        content: ContentTag,
         left: bool,
     },
     /// A cleanup failed after its load committed: one notice (its detail,
@@ -125,7 +139,12 @@ pub enum LoadCommand {
     /// terminal): each gets its own release, audited, on which its next
     /// [`START_FAILURES_MAX`] start failures are counted. 4.7's count is
     /// never reset or deleted. Human only.
-    ReleaseHeld { source_id: String },
+    ReleaseHeld {
+        source_id: String,
+        /// By sha256, the hash the entry has for each held file that the drop
+        /// folder still lists; one that is gone is audited with none.
+        contents: BTreeMap<String, ContentTag>,
+    },
     /// Story 12.1: a page's rows and its line in the ingest report, in one
     /// transaction. The Source's own `Actor::Import` only.
     CommitPage { page: Box<crate::NewLoadPage> },
@@ -431,6 +450,7 @@ pub(crate) fn apply(
             run_id,
             source_id,
             sha256,
+            content,
             file_name,
             size,
         } => {
@@ -476,13 +496,14 @@ pub(crate) fn apply(
             Ok(vec![(
                 "load.claimed".into(),
                 run_id.clone(),
-                Some(json!({"sha256": sha256, "claims": claims})),
+                Some(json!({(CONTENT_HMAC): content.as_str(), "claims": claims})),
             )])
         }
         LoadCommand::Commit {
             run_id,
             cleanup,
             stamp,
+            content,
             record,
         } => {
             system_only(actor, "stores a record")?;
@@ -561,7 +582,7 @@ pub(crate) fn apply(
                 Some(json!({
                     "run": run_id,
                     "kind": record.kind,
-                    "sha256": record.sha256,
+                    (CONTENT_HMAC): content.as_str(),
                     "taint": 1,
                 })),
             )])
@@ -570,6 +591,7 @@ pub(crate) fn apply(
             run_id,
             source_id,
             sha256,
+            content,
             reason,
             retry,
             start_failed,
@@ -597,7 +619,9 @@ pub(crate) fn apply(
             let mut entries = vec![(
                 "load.claim_failed".into(),
                 run_id.clone(),
-                Some(json!({"sha256": sha256, "retry": retry, "start_failed": start_failed})),
+                Some(
+                    json!({(CONTENT_HMAC): content.as_str(), "retry": retry, "start_failed": start_failed}),
+                ),
             )];
             if !*start_failed {
                 return Ok(entries);
@@ -631,7 +655,7 @@ pub(crate) fn apply(
             entries.push((
                 "load.start_failed".into(),
                 run_id.clone(),
-                Some(json!({"sha256": sha256, "failures": failures})),
+                Some(json!({(CONTENT_HMAC): content.as_str(), "failures": failures})),
             ));
             // The notice once, as the count reaches 3 (a held file's count
             // never changes again, so never a second one).
@@ -711,6 +735,7 @@ pub(crate) fn apply(
             run_id,
             source_id,
             sha256,
+            content,
             left,
         } => {
             system_only(actor, "records a cleanup")?;
@@ -723,7 +748,7 @@ pub(crate) fn apply(
             Ok(vec![(
                 "load.cleanup_ran".into(),
                 run_id.clone(),
-                Some(json!({"sha256": sha256, "ran": ran})),
+                Some(json!({(CONTENT_HMAC): content.as_str(), "ran": ran})),
             )])
         }
         LoadCommand::CleanupFailed {
@@ -780,7 +805,10 @@ pub(crate) fn apply(
             };
             Ok(vec![crate::notice::raise(tx, actor, &notice, now)?])
         }
-        LoadCommand::ReleaseHeld { source_id } => {
+        LoadCommand::ReleaseHeld {
+            source_id,
+            contents,
+        } => {
             if !matches!(actor, Actor::Human { .. }) {
                 return Err(refused(format!(
                     "only a person releases a held file, on an interactive terminal; {} cannot",
@@ -802,10 +830,11 @@ pub(crate) fn apply(
                     "INSERT INTO start_failure_releases (source_id, sha256, file_dev, file_ino, file_mtime_ns, failures, released_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
                     params![source_id, sha256, dev, ino, mtime, now],
                 )?;
+                let content = contents.get(&sha256).map(ContentTag::as_str);
                 entries.push((
                     "load.held_released".into(),
                     source_id.clone(),
-                    Some(json!({"sha256": sha256, "tries": START_FAILURES_MAX})),
+                    Some(json!({(CONTENT_HMAC): content, "tries": START_FAILURES_MAX})),
                 ));
             }
             Ok(entries)

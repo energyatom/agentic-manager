@@ -1198,6 +1198,11 @@ path = "tests/trust/connectors_watch.rs"
 name = "connectors_retry_held"
 path = "tests/trust/connectors_retry_held.rs"
 
+# Story 5.55 (DR-603): a load's audit entries hold no plain hash of a file.
+[[test]]
+name = "connectors_keyed_hash"
+path = "tests/trust/connectors_keyed_hash.rs"
+
 # Story 12.1 (AD-39, AD-10, AD-13): a Source loads one page into a table:
 # provenance and the ingest report, robots.txt, taint and a poisoned page,
 # hostile pages through the real helper, and who may parse HTML.

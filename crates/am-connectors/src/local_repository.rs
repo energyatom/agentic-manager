@@ -450,6 +450,16 @@ impl Connector for LocalRepository {
         Ok(bytes)
     }
 
+    fn read_into(&self, item: &Acquired, out: &mut dyn Write) -> Result<(), String> {
+        let path = self.in_drop(&item.name)?;
+        let mut f = open_same(path.absolute(), &item.stamp)?;
+        let (sha256, _) = stream(&mut f, u64::MAX, Some(out))?;
+        if sha256 != item.sha256 {
+            return Err("it changed after it was listed, so it was left as it is".into());
+        }
+        Ok(())
+    }
+
     fn keep_copy(&self, item: &Acquired) -> Result<KeptCopy, String> {
         if !is_sha256(&item.sha256) {
             return Err("its content hash is not a sha256".into());

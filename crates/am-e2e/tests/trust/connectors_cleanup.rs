@@ -176,6 +176,7 @@ async fn delete_set_through_the_engine_removes_the_files_after_commit() {
             &drop_rig::isolated(&env.helper),
             &env.drop_dir("drops"),
         ),
+        key: am_store::audit_key::AuditKey::open(&env.layout).unwrap(),
     };
     let mark = am_engine::sources::StopMark::now(&opened.store).unwrap();
     let outcome = am_engine::sources::run_load(&opened.store, owner(), &spec, &deps, mark)
@@ -275,6 +276,7 @@ async fn an_interrupted_claim_is_loaded_once_after_restart() {
                 run_id,
                 source_id: "drops".into(),
                 sha256: sha256(&bytes),
+                content: content_of(&env, &bytes),
                 file_name: "crash.txt".into(),
                 size: bytes.len() as u64,
             }),
@@ -430,6 +432,7 @@ async fn a_committed_file_whose_cleanup_never_ran_is_archived_by_the_next_load()
                 run_id: run_id.clone(),
                 source_id: "drops".into(),
                 sha256: hash.clone(),
+                content: content_of(&env, &bytes),
                 file_name: "late.txt".into(),
                 size: bytes.len() as u64,
             }),
@@ -441,6 +444,7 @@ async fn a_committed_file_whose_cleanup_never_ran_is_archived_by_the_next_load()
                 run_id,
                 cleanup: CleanupPolicy::Archive,
                 stamp: stamp_of(&env.drop_dir("drops").join("late.txt")),
+                content: content_of(&env, &bytes),
                 record: Box::new(am_store::NewSourceRecord {
                     id: am_store::new_id(),
                     source_id: "drops".into(),
@@ -556,6 +560,15 @@ fn spec_with(cleanup: CleanupPolicy) -> SourceSpec {
     }
 }
 
+/// The audit log's hash of `bytes` in `env`'s project (story 5.55).
+fn content_of(env: &Env, bytes: &[u8]) -> am_store::audit_key::ContentTag {
+    use std::io::Write;
+    let key = am_store::audit_key::AuditKey::open(&env.layout).unwrap();
+    let mut tagger = key.content_tagger();
+    tagger.write_all(bytes).unwrap();
+    tagger.finish()
+}
+
 async fn engine_load(env: &Env, cleanup: CleanupPolicy) -> am_engine::sources::LoadOutcome {
     let opened = env.open();
     // As `agentic sources load` does after the open.
@@ -566,6 +579,7 @@ async fn engine_load(env: &Env, cleanup: CleanupPolicy) -> am_engine::sources::L
             &drop_rig::isolated(&env.helper),
             &env.drop_dir("drops"),
         ),
+        key: am_store::audit_key::AuditKey::open(&env.layout).unwrap(),
     };
     let mark = am_engine::sources::StopMark::now(&opened.store).unwrap();
     am_engine::sources::run_load(&opened.store, owner(), &spec_with(cleanup), &deps, mark)
@@ -620,6 +634,7 @@ async fn a_switch_to_delete_applies_only_to_files_loaded_after_it() {
                 run_id: run_id.clone(),
                 source_id: "drops".into(),
                 sha256: hash.clone(),
+                content: content_of(&env, &bytes),
                 file_name: "before.txt".into(),
                 size: bytes.len() as u64,
             }),
@@ -631,6 +646,7 @@ async fn a_switch_to_delete_applies_only_to_files_loaded_after_it() {
                 run_id,
                 cleanup: CleanupPolicy::Archive,
                 stamp: stamp_of(&env.drop_dir("drops").join("before.txt")),
+                content: content_of(&env, &bytes),
                 record: Box::new(am_store::NewSourceRecord {
                     id: am_store::new_id(),
                     source_id: "drops".into(),

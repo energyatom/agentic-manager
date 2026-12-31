@@ -59,6 +59,26 @@ fn the_tag_is_hmac_sha256() {
     }
 }
 
+/// Story 5.55: content written in pieces has the hash of the whole, the one
+/// a kept file's entry has.
+#[test]
+fn content_in_pieces_has_the_hash_of_the_whole() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let key = AuditKey::open(&layout(dir.path(), "p")).unwrap();
+    let content = vec![0xc3; 200];
+    for size in [1, 63, 64, 65, 200] {
+        let mut tagger = key.content_tagger();
+        for piece in content.chunks(size) {
+            tagger.write_all(piece).unwrap();
+        }
+        let tag = tagger.finish();
+        assert_eq!(tag.as_str(), key.tag_content(&content), "pieces of {size}");
+    }
+    let empty = key.content_tagger().finish();
+    assert_eq!(empty.as_str(), key.tag_content(b""));
+}
+
 /// Made once, owner-only, alone in the folder; the same key from then on.
 #[test]
 fn a_projects_key_is_made_once_and_owner_only() {
