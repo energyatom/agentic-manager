@@ -137,6 +137,9 @@ impl Connector for Pressing {
         }
         self.inner.read(item, max)
     }
+    fn read_into(&self, item: &Acquired, out: &mut dyn std::io::Write) -> Result<(), String> {
+        self.inner.read_into(item, out)
+    }
     fn keep_copy(&self, item: &Acquired) -> Result<KeptCopy, String> {
         self.inner.keep_copy(item)
     }
@@ -190,6 +193,7 @@ fn deps(env: &drop_rig::Env, store: &Store, at: u32) -> LoadDeps {
             at,
         }),
         extract: Arc::new(AsText),
+        key: am_store::audit_key::AuditKey::open(&env.layout).unwrap(),
     }
 }
 

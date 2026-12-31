@@ -27,6 +27,7 @@ use am_domain::{
     Acquired, Actor, ClaimState, CleanupDone, CleanupPolicy, Connector, ExtractAs, FileExtract,
     Fire, KeptCopy, SourceSpec, SourceState,
 };
+use am_store::audit_key::{AuditKey, ContentTag, ContentTagger};
 use am_store::{
     LoadCommand, LoadFailure, NewSourceRecord, Reader, START_FAILURES_MAX, Store, WriteCommand,
 };
@@ -40,6 +41,33 @@ pub const PARSE_MAX: u64 = 32 * 1024 * 1024;
 pub struct LoadDeps {
     pub connector: Arc<dyn Connector>,
     pub extract: Arc<dyn FileExtract>,
+    /// The project's key, under which the audit log names a file's content
+    /// (story 5.55, DR-603).
+    pub key: AuditKey,
+}
+
+impl LoadDeps {
+    /// The audit log's hash of `item`'s content, read from its file, which
+    /// must still be the one listed.
+    pub fn content_tag(&self, item: &Acquired) -> Result<ContentTag, String> {
+        tagged(self.connector.as_ref(), item, self.key.content_tagger())
+    }
+}
+
+fn tagged(
+    connector: &dyn Connector,
+    item: &Acquired,
+    mut tagger: ContentTagger,
+) -> Result<ContentTag, String> {
+    connector.read_into(item, &mut tagger)?;
+    Ok(tagger.finish())
+}
+
+/// [`LoadDeps::content_tag`], off the async workers.
+async fn tag_of(deps: &LoadDeps, item: &Acquired) -> Result<ContentTag, String> {
+    let (connector, item) = (deps.connector.clone(), item.clone());
+    let tagger = deps.key.content_tagger();
+    blocking(move || tagged(connector.as_ref(), &item, tagger)).await
 }
 
 /// How a load ended, with one line per file for the person who ran it.
@@ -240,7 +268,7 @@ fn is_the_loaded(c: &am_domain::LoadedCleanup, item: &Acquired) -> bool {
 async fn cleanup(
     spec: &SourceSpec,
     deps: &LoadDeps,
-    item: &Acquired,
+    (item, content): (&Acquired, ContentTag),
     policy: CleanupPolicy,
     exec: &(dyn Fn(LoadCommand) -> Result<(), am_store::StoreError> + Sync),
     out: &mut LoadOutcome,
@@ -274,6 +302,7 @@ async fn cleanup(
         run_id: run_id.to_string(),
         source_id: spec.id.clone(),
         sha256: item.sha256.clone(),
+        content,
         left,
     }) {
         out.lines
@@ -689,11 +718,21 @@ pub async fn finish_files(
                     // The loaded file is told by its name and identity: a
                     // later file with its name and content is a copy.
                     Some(c) if is_the_loaded(&c, item) && c.ran.is_none() => {
+                        // Before the cleanup, which may take the file away.
+                        let content = match tag_of(deps, item).await {
+                            Ok(content) => content,
+                            Err(why) => {
+                                out.lines.push(format!(
+                                    "{name}: loaded already (sha256 {short}…); its cleanup waits for the next load: {why}"
+                                ));
+                                continue;
+                            }
+                        };
                         out.lines.push(format!(
                             "{name}: loaded already (sha256 {short}…); its cleanup runs now"
                         ));
                         let policy = c.policy.least_destructive(spec.cleanup);
-                        cleanup(spec, deps, item, policy, &exec, &mut out).await;
+                        cleanup(spec, deps, (item, content), policy, &exec, &mut out).await;
                     }
                     // The loaded file itself, left in place (kept, or its
                     // cleanup failed with its notice): never touched again.
@@ -789,6 +828,16 @@ pub async fn finish_files(
             ));
             continue;
         }
+        // Before the claim, whose entry names the content by it.
+        let content = match tag_of(deps, item).await {
+            Ok(content) => content,
+            Err(why) => {
+                out.failed += 1;
+                out.lines.push(format!("{name}: failed: {why}"));
+                failures.push((name.clone(), why));
+                continue;
+            }
+        };
         if let Some(ClaimState::Claimed { claims, .. }) = state
             && claims >= 2
         {
@@ -797,6 +846,7 @@ pub async fn finish_files(
                 run_id: run_id.clone(),
                 source_id: id.clone(),
                 sha256: item.sha256.clone(),
+                content,
                 reason: why.clone(),
                 retry: false,
                 start_failed: false,
@@ -818,6 +868,7 @@ pub async fn finish_files(
             run_id: run_id.clone(),
             source_id: id.clone(),
             sha256: item.sha256.clone(),
+            content: content.clone(),
             file_name: name.clone(),
             size: item.size,
         }) {
@@ -835,6 +886,7 @@ pub async fn finish_files(
                     run_id: run_id.clone(),
                     cleanup: spec.cleanup,
                     stamp: item.stamp,
+                    content: content.clone(),
                     record: Box::new(record),
                 }) {
                     Ok(()) => Ok((kind, notice)),
@@ -865,7 +917,8 @@ pub async fn finish_files(
                     line.push_str(&format!("; {n}"));
                 }
                 out.lines.push(line);
-                cleanup(spec, deps, item, spec.cleanup, &exec, &mut out).await;
+                let loaded = (item, content);
+                cleanup(spec, deps, loaded, spec.cleanup, &exec, &mut out).await;
             }
             Err((why, retry, start_failed)) => {
                 out.failed += 1;
@@ -874,6 +927,7 @@ pub async fn finish_files(
                     run_id: run_id.clone(),
                     source_id: id.clone(),
                     sha256: item.sha256.clone(),
+                    content,
                     reason: why.clone(),
                     retry,
                     start_failed,

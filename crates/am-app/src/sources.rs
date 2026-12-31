@@ -17,6 +17,7 @@
 //! stored), `list` and `status <id>` (read-only, no lock, no request), and
 //! the load of an http-reader Source ([`crate::web_sources`]).
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -263,10 +264,11 @@ pub(crate) async fn load(
         });
     }
     let spec = spec_of(source);
-    if retry_held {
-        release_held(&opened.store, id, out)?;
-    }
+    // First, so that nothing is released when the load cannot start.
     let deps = deps_of(&opened.layout, id, &ctx.extract)?;
+    if retry_held {
+        release_held(&opened.store, id, &deps, out)?;
+    }
     let outcome =
         am_engine::sources::run_load(&opened.store, crate::runtime::owner(), &spec, &deps, mark)
             .await?;
@@ -443,8 +445,15 @@ fn loaded_words(last: Option<&am_api::LastLoadDto>) -> String {
 /// Story 4.32 (owner, 2026-12-14, PR 184): releases every file of Source
 /// `id` held after [`am_store::START_FAILURES_MAX`] start failures, as the
 /// person, in one audited write; each released file gets that many more
-/// starts. 4.7's counts are kept as they are.
-fn release_held(store: &am_store::Store, id: &str, out: &mut dyn Write) -> Result<(), String> {
+/// starts. 4.7's counts are kept as they are. Its audit entry names the file
+/// by the project's keyed hash (story 5.55), made from the file as it lies in
+/// the drop folder; a held file that is gone has none.
+fn release_held(
+    store: &am_store::Store,
+    id: &str,
+    deps: &am_engine::sources::LoadDeps,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     let held = store
         .reader()
         .and_then(|r| r.held_files(id))
@@ -456,15 +465,26 @@ fn release_held(store: &am_store::Store, id: &str, out: &mut dyn Write) -> Resul
         );
         return Ok(());
     }
+    let not_released =
+        |e: String| format!("the held files could not be released: {e}. {NOT_LOADED}");
+    let waiting = deps.connector.acquire().map_err(not_released)?.items;
+    let mut contents = BTreeMap::new();
+    for item in waiting {
+        if held.iter().any(|h| h.sha256 == item.sha256) {
+            let content = deps.content_tag(&item).map_err(not_released)?;
+            contents.insert(item.sha256, content);
+        }
+    }
     store
         .writer()
         .exec(
             crate::runtime::owner(),
             am_store::WriteCommand::Load(am_store::LoadCommand::ReleaseHeld {
                 source_id: id.to_string(),
+                contents,
             }),
         )
-        .map_err(|e| format!("the held files could not be released: {e}. {NOT_LOADED}"))?;
+        .map_err(|e| not_released(e.to_string()))?;
     let n = held.len();
     let _ = writeln!(
         out,
@@ -505,7 +525,9 @@ pub(crate) fn spec_of(source: &am_config::Source) -> SourceSpec {
 
 /// A load's connector and extractor for Source `id` (story 4.7): every
 /// extractor built from the isolated command through `checked_for(<drop
-/// folder>)`, or the Doctor's refusal when there is none.
+/// folder>)`, or the Doctor's refusal when there is none. The project's key
+/// for the audit log's hashes (story 5.55) is opened here, before anything is
+/// claimed: without it no load starts.
 pub(crate) fn deps_of(
     layout: &am_domain::RuntimeLayout,
     id: &str,
@@ -516,7 +538,14 @@ pub(crate) fn deps_of(
         Ok(isolated) => crate::extract::file_extract(isolated, &connector.drop_folder_made()?),
         Err(words) => crate::extract::refused_extract(words.clone()),
     };
-    Ok(am_engine::sources::LoadDeps { connector, extract })
+    let key = am_store::audit_key::AuditKey::open(layout).map_err(|e| {
+        format!("the project's key for its audit log could not be used: {e}. {NOT_LOADED}")
+    })?;
+    Ok(am_engine::sources::LoadDeps {
+        connector,
+        extract,
+        key,
+    })
 }
 
 /// Story 4.32: how many files in Source `id`'s drop folder a load would

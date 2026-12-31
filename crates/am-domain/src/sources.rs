@@ -179,6 +179,10 @@ pub trait Connector: Send + Sync {
     /// The item's bytes, at most `max`, refused unless they still hash to
     /// the item's sha256.
     fn read(&self, item: &Acquired, max: u64) -> Result<Vec<u8>, String>;
+    /// Writes the item's bytes to `out` as they are read, whatever their
+    /// size; an error unless they still hash to the item's sha256, and then
+    /// `out` is of no use.
+    fn read_into(&self, item: &Acquired, out: &mut dyn std::io::Write) -> Result<(), String>;
     /// The owner-only, content-addressed copy of the item, made from its
     /// file and checked against its sha256.
     fn keep_copy(&self, item: &Acquired) -> Result<KeptCopy, String>;

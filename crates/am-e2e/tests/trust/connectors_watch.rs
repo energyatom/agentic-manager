@@ -505,6 +505,7 @@ async fn a_stop_that_could_not_be_saved_holds_the_watch_too() {
     let deps = am_engine::sources::LoadDeps {
         connector: Arc::new(am_connectors::LocalRepository::new(&opened.layout, "kept")),
         extract: am_app::extract::file_extract(&isolated(&env.helper), &env.drop_dir("kept")),
+        key: am_store::audit_key::AuditKey::open(&env.layout).unwrap(),
     };
     let mark = am_engine::sources::StopMark::now(&opened.store).unwrap();
     let by_a_person = am_engine::sources::run_load(&opened.store, owner(), &spec, &deps, mark)

@@ -34,8 +34,8 @@ use crate::{Reader, StoreError, migrations};
 pub const TARGET_HMAC: &str = "target_hmac_sha256";
 
 /// The project's keyed hash ([`AuditKey::tag_content`]) of the content an
-/// entry is for (story 5.53, DR-598), in the place of the plain `sha256` that
-/// entries from before it have.
+/// entry is for (story 5.53, DR-598; a Source's load since story 5.55), in
+/// the place of the plain `sha256` that entries from before it have.
 pub const CONTENT_HMAC: &str = "content_hmac_sha256";
 
 /// The `prev_hash` of the first entry.

@@ -2,7 +2,8 @@
 //! the log may hold a target redacted, and a plain hash of it could be
 //! guessed back, so an entry names its whole target by HMAC-SHA256 under a
 //! random key of the project. Since story 5.53 the content of a
-//! kept file or a pasted list, which can hold tokens, is named the same way.
+//! kept file or a pasted list, which can hold tokens, is named the same way,
+//! and since story 5.55 that of a file a Source loads.
 //!
 //! The key is a file of the runtime folder
 //! ([`RuntimeLayout::audit_target_key`], mode 600), outside `state.db` and so
@@ -55,33 +56,85 @@ impl AuditKey {
 
     /// HMAC-SHA256 of `target`, as lowercase hex.
     pub fn tag(&self, target: &str) -> String {
-        self.hmac(&[target.as_bytes()])
+        let mut hmac = self.hmac();
+        hmac.inner.update(target.as_bytes());
+        hmac.finish()
     }
 
     /// The same of `content`, after `content` and a NUL: the log refuses a
     /// target with a NUL, so no content has the tag of a target.
     pub fn tag_content(&self, content: &[u8]) -> String {
-        self.hmac(&[b"content\0", content])
+        let mut tagger = self.content_tagger();
+        tagger.0.inner.update(content);
+        tagger.finish().0
     }
 
-    /// HMAC-SHA256 (RFC 2104) of `parts`, one after the other.
-    fn hmac(&self, parts: &[&[u8]]) -> String {
+    /// [`AuditKey::tag_content`] of content that is written to it in pieces
+    /// (story 5.55: a file a Source loads may be large).
+    pub fn content_tagger(&self) -> ContentTagger {
+        let mut hmac = self.hmac();
+        hmac.inner.update(b"content\0");
+        ContentTagger(hmac)
+    }
+
+    /// HMAC-SHA256 (RFC 2104) under this key, of nothing yet.
+    fn hmac(&self) -> Hmac {
         let pad = |with: u8| {
             let mut block = [with; BLOCK];
             for (b, k) in block.iter_mut().zip(self.0) {
                 *b ^= k;
             }
-            block
+            Sha256::new().chain_update(block)
         };
-        let mut inner = Sha256::new().chain_update(pad(0x36));
-        for part in parts {
-            inner.update(part);
+        Hmac {
+            inner: pad(0x36),
+            outer: pad(0x5c),
         }
-        let outer = Sha256::new()
-            .chain_update(pad(0x5c))
-            .chain_update(inner.finalize())
-            .finalize();
-        hex::encode(outer)
+    }
+}
+
+struct Hmac {
+    inner: Sha256,
+    outer: Sha256,
+}
+
+impl Hmac {
+    fn finish(self) -> String {
+        let outer = self.outer.chain_update(self.inner.finalize());
+        hex::encode(outer.finalize())
+    }
+}
+
+/// Takes content as it is read ([`AuditKey::content_tagger`]). No `Debug`:
+/// it is made from the key.
+pub struct ContentTagger(Hmac);
+
+impl ContentTagger {
+    pub fn finish(self) -> ContentTag {
+        ContentTag(self.0.finish())
+    }
+}
+
+impl Write for ContentTagger {
+    fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
+        self.0.inner.update(piece);
+        Ok(piece.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The project's keyed hash of some content. Only the key makes one, so a
+/// command that takes it cannot be given a plain hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentTag(String);
+
+impl ContentTag {
+    /// Lowercase hex.
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
