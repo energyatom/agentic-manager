@@ -1120,7 +1120,12 @@ fn resolve(
         legacy::discard_abandoned(&layout, &root).map_err(store_words)?;
     }
     let journal = legacy::read_journal(&layout).map_err(store_words)?;
-    let unfinished = journal.as_ref().is_some_and(|j| j.unfinished());
+    // A refused move left only its journal, and the person kept the store
+    // that is there (story 5.54): an ordinary open, which ends the journal.
+    let nothing_moved = journal
+        .as_ref()
+        .is_some_and(|j| legacy::nothing_moved(&layout, j, &root));
+    let unfinished = !nothing_moved && journal.as_ref().is_some_and(|j| j.unfinished());
     let has_legacy = old.is_dir();
     if has_legacy {
         legacy::check_lock(&old).map_err(store_words)?;
@@ -1287,6 +1292,7 @@ fn resolve(
         // audited first there too (story 5.42).
         audit_first: decided && (confirmed_move || legacy_move.is_none()),
         legacy_move,
+        nothing_moved,
     };
     work.run(&mut audited).inspect_err(|_| {
         if work.audit_first && new_folder && !audited {
@@ -1340,6 +1346,8 @@ struct Writes<'a> {
     re_record: Option<PathBuf>,
     audit_first: bool,
     legacy_move: Option<LegacyMove>,
+    /// A journal is there that stands for no move ([`legacy::nothing_moved`]).
+    nothing_moved: bool,
 }
 
 impl Writes<'_> {
@@ -1626,7 +1634,8 @@ impl Writes<'_> {
         }
         let minted = match &legacy_move {
             Some(m) => m.id_minted,
-            None => matches!(class, Class::New(_)),
+            // To resume with no move: its id was minted and never written.
+            None => matches!(class, Class::New(_) | Class::ResumeLegacy(_)),
         };
         let head_now = am_config::read_company(root).map_err(words)?;
         if minted && head_now.project_id.is_none() {
@@ -1642,6 +1651,11 @@ impl Writes<'_> {
         }
         if legacy_move.is_some() && minted {
             legacy::mark(layout, Phase::IdWritten).map_err(store_words)?;
+        }
+        // Last: until the id is written, the journal is what says why the
+        // project has none.
+        if self.nothing_moved {
+            legacy::forget(layout).map_err(store_words)?;
         }
         if let Some(k) = &kept {
             audit(

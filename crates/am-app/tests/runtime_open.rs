@@ -705,6 +705,56 @@ fn a_held_legacy_lock_or_a_legacy_folder_beside_runtime_state_is_refused() {
     assert!(legacy_dir(&root).join("state.db").exists());
 }
 
+/// Story 5.54, round 2 of the review: a move is refused, the person puts a
+/// live store into the runtime folder and keeps that one, as the refusal
+/// says: with the old folder out of the way the project opens.
+#[test]
+fn after_a_refused_move_the_runtime_store_can_be_kept() {
+    let id = ProjectId::mint();
+    let with_id = format!(
+        "schema_version: 1\nproject_id: {id}\nname: Example\ntimezone: UTC\ncurrency: EUR\n"
+    );
+    for company in [with_id.as_str(), COMPANY] {
+        let e = env();
+        let root = legacy_project(&e, "a", company, true);
+        let old = legacy_dir(&root);
+        // A write that was cut short: the move is refused.
+        std::fs::write(old.join("state.db-journal"), [0xd9, 0xd5]).unwrap();
+        let msg = err(e.open(&root));
+        assert!(msg.contains("state.db-journal"), "{msg}");
+        let folders = e.runtime_folders();
+        assert_eq!(folders.len(), 1);
+        let layout = e.layout(&ProjectId::parse(&folders[0]).unwrap());
+        // Without a store the old folder is still the only one there is.
+        let away = root.with_file_name("old-runtime-folder");
+        std::fs::rename(&old, &away).unwrap();
+        let msg = err(e.open(&root));
+        assert!(msg.contains("put it back"), "{msg}");
+        std::fs::rename(&away, &old).unwrap();
+
+        let db = layout.state_db();
+        am_store::testing::database_at_version(&db, SCHEMA_VERSION).unwrap();
+        am_store::testing::insert_fixture_trigger(&db, "live").unwrap();
+        let msg = err(e.open(&root));
+        assert!(msg.contains("Keep the one you want"), "{msg}");
+        std::fs::rename(&old, &away).unwrap();
+        // Also when an open stops on the way.
+        write_marker(&root, "another-mac", 1, "Other Mac");
+        let msg = err(e.open(&root));
+        assert!(msg.contains("Other Mac"), "{msg}");
+        std::fs::remove_file(open_marker(&root)).unwrap();
+        for _ in 0..2 {
+            let o = e.open(&root).unwrap();
+            assert_eq!(o.project_id.to_string(), folders[0]);
+            assert_eq!(id_of(&root), Some(o.project_id));
+            let live = o.store.reader().unwrap().trigger("live").unwrap();
+            assert!(live.is_some(), "the live store");
+            assert!(am_store::legacy::read_journal(&layout).unwrap().is_none());
+        }
+        assert!(away.join("state.db").is_file(), "the old one is untouched");
+    }
+}
+
 #[test]
 fn a_legacy_folder_under_a_cloud_root_is_copied_verified_and_removed() {
     let e = env();

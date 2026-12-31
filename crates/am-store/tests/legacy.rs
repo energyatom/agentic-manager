@@ -430,6 +430,33 @@ fn a_refused_move_forgets_the_copies_it_removed() {
     assert_eq!(std::fs::read(f.layout.state_db()).unwrap(), live);
 }
 
+/// Round 2 of the review, R2: a file of the runtime folder where the old
+/// folder has a folder is found before anything is copied, and a clean-up
+/// goes past it.
+#[test]
+fn a_file_where_the_old_folder_has_a_folder_refuses_the_move_whole() {
+    for after_a_copy in [false, true] {
+        let f = fixture(true);
+        let own = f.layout.knowledge_dir();
+        if after_a_copy {
+            legacy::testing::fail_at(Some(FailPoint::AfterCopy));
+            legacy::move_legacy(&request(&f, false)).unwrap_err();
+            legacy::testing::fail_at(None);
+            std::fs::remove_dir_all(&own).unwrap();
+        }
+        write(&own, b"a file");
+        let said = legacy::move_legacy(&request(&f, false))
+            .unwrap_err()
+            .to_string();
+        let want = format!("{} is already there", own.display());
+        assert!(said.contains(&want), "{said}");
+        let live = put_live_store(&f);
+        legacy::move_legacy(&request(&f, false)).unwrap_err();
+        assert_eq!(std::fs::read(f.layout.state_db()).unwrap(), live);
+        assert_eq!(std::fs::read(&own).unwrap(), b"a file");
+    }
+}
+
 /// An old folder without a database: the store that was made after its copy
 /// for a decision that has no entry does not stop the next try, and is kept.
 #[test]

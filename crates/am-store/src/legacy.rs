@@ -490,6 +490,24 @@ pub fn discard_abandoned(layout: &RuntimeLayout, project_root: &Path) -> Result<
     Ok(true)
 }
 
+/// Whether the unfinished journal `j` stands for no move: no copy of it is
+/// in the runtime folder, the project at `project_root` has no old folder,
+/// and a store is there that no move wrote (a move was refused, and the
+/// person kept that store). [`forget`] ends it once the project is open.
+pub fn nothing_moved(layout: &RuntimeLayout, j: &Journal, project_root: &Path) -> bool {
+    j.phase == Phase::Copying
+        && j.manifest.is_empty()
+        && layout.state_db().is_file()
+        && std::fs::symlink_metadata(legacy_dir(project_root))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Removes the journal of a move of which there is nothing
+/// ([`nothing_moved`]).
+pub fn forget(layout: &RuntimeLayout) -> Result<(), StoreError> {
+    remove_if_there(&layout.legacy_journal())
+}
+
 fn lock_if_there(old: &Path) -> Result<HeldLock, StoreError> {
     if old.is_dir() {
         take_lock(old)
@@ -654,8 +672,10 @@ fn remove_copied(layout: &RuntimeLayout, manifest: &[ManifestEntry]) -> Result<(
 }
 
 fn remove_if_there(path: &Path) -> Result<(), StoreError> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(StoreError::io(
+        // A file where the path has a folder: nothing is at the path.
+        Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => Err(StoreError::io(
             format!("cannot remove {}", path.display()),
             e,
         )),
@@ -811,6 +831,7 @@ fn refuse_unread(old: &Path, db: &str, manifest: &[ManifestEntry]) -> Result<(),
         )))
     };
     let log = format!("{db}-wal");
+    let journal = format!("{db}-journal");
     let listed = |name: &str| manifest.iter().any(|e| e.path == name);
     for e in manifest {
         let file = old.join(&e.path);
@@ -821,11 +842,14 @@ fn refuse_unread(old: &Path, db: &str, manifest: &[ManifestEntry]) -> Result<(),
             // Where the disk takes the two names for one, SQLite finds it.
             let found = old.join(&log).exists() && !listed(&log);
             if rows && !found {
+                let what = if listed(&log) {
+                    "Move it out of the folder".into()
+                } else {
+                    format!("Rename it to that if it belongs to {db}, or move it out of the folder")
+                };
                 return refuse(
                     &e.path,
-                    &format!(
-                        "holds rows, but SQLite looks for {log}. Rename it to that if it belongs to {db}, or move it out of the folder"
-                    ),
+                    &format!("holds rows, but SQLite looks for {log}. {what}"),
                 );
             }
         }
@@ -836,10 +860,16 @@ fn refuse_unread(old: &Path, db: &str, manifest: &[ManifestEntry]) -> Result<(),
                 .map_err(io(cannot_read()))?;
             // SQLite zeroes the header of a journal it is done with.
             if read > 0 && first[0] != 0 {
-                return refuse(
-                    &e.path,
-                    "says that a write to it was cut short. Open the project once with the older app, which finishes it",
-                );
+                let what = if e.path == journal {
+                    "Open the project once with the older app, which finishes it".into()
+                } else if listed(&journal) {
+                    "Move it out of the folder".into()
+                } else {
+                    format!(
+                        "Rename it to {journal} if it belongs to {db}, or move it out of the folder"
+                    )
+                };
+                return refuse(&e.path, &format!("says that a write was cut short. {what}"));
             }
         }
     }
@@ -867,10 +897,17 @@ fn refuse_taken(
     if let Some(db) = database_in(old, manifest)? {
         refuse_unread(old, &db.path, manifest)?;
     }
-    for e in manifest {
+    for e in manifest.iter().filter(|e| plainly_copied(layout, &e.path)) {
         let dst = layout.dir().join(&e.path);
-        if plainly_copied(layout, &e.path) && std::fs::symlink_metadata(&dst).is_ok() {
+        if std::fs::symlink_metadata(&dst).is_ok() {
             return Err(taken(old, &dst));
+        }
+        // A file, or a link to nothing, where the old folder has a folder.
+        let folders = dst.ancestors().skip(1);
+        for at in folders.take_while(|at| *at != layout.dir()) {
+            if std::fs::symlink_metadata(at).is_ok() && !at.is_dir() {
+                return Err(taken(old, at));
+            }
         }
     }
     Ok(())
@@ -878,7 +915,7 @@ fn refuse_taken(
 
 fn taken(old: &Path, dst: &Path) -> StoreError {
     StoreError::Invalid(format!(
-        "{} is already there, perhaps in other upper and lower case letters, so the file of that name in the project's old runtime folder {} is not copied over it; the old folder is left where it is, untouched. Rename one of the two, then open the project again",
+        "{} is already there, perhaps in other upper and lower case letters, so what has that name in the project's old runtime folder {} is not copied over it; the old folder is left where it is, untouched. Rename one of the two, then open the project again",
         dst.display(),
         old.display()
     ))

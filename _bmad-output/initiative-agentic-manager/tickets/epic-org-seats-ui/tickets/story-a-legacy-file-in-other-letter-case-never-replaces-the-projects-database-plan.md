@@ -11,7 +11,7 @@ risk: high
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
-source_seal: ca46c42ef4f048df5f31ddb6954d7557e0f7f25ac6d0144eb02e0b85a8b429ef
+source_seal: d423739624d1f2740ab59d3874c99691266618a0733ab957502e397ed0807039
 ---
 
 <frozen-after-approval reason="human-owned intent — do not modify unless human renegotiates">
@@ -26,7 +26,7 @@ source_seal: ca46c42ef4f048df5f31ddb6954d7557e0f7f25ac6d0144eb02e0b85a8b429ef
 
 ## Implementation Notes
 
-Oneshot, one source file: `crates/am-store/src/legacy.rs`. The ticket is the approved intent; no open question.
+Oneshot, in `crates/am-store/src/legacy.rs`, and since round 2 of the review a few lines in `crates/am-app/src/runtime.rs`. The ticket is the approved intent; no open question.
 
 ### Every comparison of a name in `legacy.rs`
 
@@ -59,7 +59,7 @@ Oneshot, one source file: `crates/am-store/src/legacy.rs`. The ticket is the app
 
 ### Limits, accepted
 
-- After a copy that finished but whose move did not (a crash in between), the journal still lists the store. A person who then puts another `state.db` in its place by hand loses that one at the next try, as before this story.
+- After a crash during the copy, or after it and before the move went on, the journal still lists what was copied: the store and every other file. A person who then puts a file of their own by hand at one of those names, `state.db` included, loses it at the next try, as before this story. A refusal in words leaves no such list.
 - Two ordinary files that differ only in letters, moved from a disk that keeps them apart to one that does not, now refuse the move until one is renamed; before, one silently replaced the other. No test has two such disks: the two halves are tested with a file that is there already, and with a hard link in the kept folder.
 
 ### Red run
@@ -124,14 +124,36 @@ Verify-only review of 06e278fc (relayed by the manager):
 | L2: `remove_copied` used its own rule | Fixed: `plainly_copied` |
 | L3, L4 | Registered by the manager |
 
+Round 2, of dabbe146 (relayed by the manager; a third, narrow check of R1 to R3 follows):
+
+| Finding | Result |
+|---|---|
+| R1, medium: a person who keeps the runtime store, as the refusal offers, could never open the project again | Fixed: with the old folder gone, a journal that lists nothing and a `state.db` there, nothing of a move exists (`nothing_moved`), so the project opens. The journal goes last, once the store is open and the id written: an open that stops on the way asks nothing new |
+| R2, low: a file where the old folder has a folder was found only in the middle of the copy, and stopped the clean-up | Fixed: refused before the copy, and "not a directory" counts as "not there" for a removal |
+| R3, low: the words offered a rename to a taken name, and the older app for a journal it would not find | Fixed |
+
+### Red run: round 2
+
+Before the fixes. `cargo nextest run -p am-store -p am-app --test legacy --test runtime_open --no-fail-fast`:
+
+```
+        FAIL [   1.420s] (28/66) am-app::runtime_open after_a_refused_move_the_runtime_store_can_be_kept
+    runtime_open.rs:747:35: Refusal("the move journal in .. says the old runtime folder ../projects/a/.agentic is still being copied, but it is gone; put it back and open the project again")
+        FAIL [   1.090s] (41/66) am-store::legacy a_file_where_the_old_folder_has_a_folder_refuses_the_move_whole
+    legacy.rs:452:9: cannot create ../rt/knowledge: File exists (os error 17)
+     Summary [   6.716s] 66 tests run: 64 passed, 2 failed, 0 skipped
+error: test run failed
+```
+
 ## Verification
 
 **Commands:**
 - `cargo nextest run -p am-store --test legacy` -- expected: all pass
-- `cargo nextest run -p am-app --test runtime_open --test confirm_move_legacy --test open_decisions` -- expected: all pass (103 of 103 with the line above)
+- `cargo nextest run -p am-app --test runtime_open --test confirm_move_legacy --test open_decisions` -- expected: all pass (109 of 109 with the line above and xtask's `runtime_paths`)
 - the commit's `just check` -- expected: green
 
 ## Finishes
 
 - finished 2026-12-31T10:18:15Z, source cb4d31c731c4
 - finished 2026-12-31T10:44:17Z, source ca46c42ef4f0
+- finished 2026-12-31T11:18:01Z, source d423739624d1
