@@ -15,6 +15,7 @@ afterEach(cleanup);
 
 const NOTHING: StopStateDto = {
   held: false,
+  heldUntilRestart: false,
   runningWorkflows: 0,
   branchesInFlight: 0,
   approvedCalls: 0,
@@ -365,5 +366,74 @@ describe("Release", () => {
     expect(screen.getByRole("dialog")).toBeTruthy();
     await act(async () => answer({ ok: true, status: 200, data: {} }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+});
+
+// Story 12.32 (DR-586): such a stop holds until the server restarts.
+describe("A stop that could not be saved", () => {
+  const UNSAVED: StopStateDto = { ...NOTHING, heldUntilRestart: true };
+  const BOTH: StopStateDto = { ...HELD, heldUntilRestart: true };
+  const release = async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Release…" }));
+    return screen.findByRole("dialog", { name: "Release Stop everything?" });
+  };
+
+  it("says it is in force now, will not hold after a restart, and that Release cannot end it", async () => {
+    const { become } = rig(CLEAR, { "/api/v1/stop": () => no("It could not be saved.") });
+    period();
+    const dialog = await popover();
+    become(UNSAVED);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Stop all" }));
+    await within(dialog).findByRole("alert");
+    expect(banner()!.textContent).toBe(
+      "Everything is stopped. This stop is in force now, but it could not be saved, so it will not hold after a restart. Nothing starts on its own until the server restarts; Release cannot end it. A run you start yourself still runs.",
+    );
+    expect(within(banner()!).queryAllByRole("button")).toEqual([]);
+  });
+
+  it("with a saved stop too, says that it takes a release and a restart", () => {
+    rig(BOTH);
+    expect(banner()!.textContent).toContain(
+      "Nothing starts on its own until you release Stop everything and the server restarts: an earlier stop could not be saved, and only a restart ends that one.",
+    );
+    expect(within(banner()!).getByRole("button", { name: "Release…" })).toBeTruthy();
+  });
+
+  it("a release of the saved stop does not say released alone, and the banner stays", async () => {
+    rig(BOTH);
+    const dialog = await release();
+    expect(dialog.textContent).toContain(
+      "This releases the saved stop only. An earlier stop could not be saved and still holds: nothing starts on its own until the server restarts.",
+    );
+    expect(dialog.textContent).not.toContain("can start runs again");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Release" }));
+    const toast = await screen.findByRole("status");
+    expect(toast.textContent).toContain(
+      "The saved stop is released, but an earlier stop that could not be saved still holds until the server restarts.",
+    );
+    expect(toast.textContent).not.toContain("Stop everything is released");
+    expect(banner()!.textContent).toContain("Release cannot end it");
+  });
+
+  it("a refused release does not say that nothing is stopped any more", async () => {
+    const { become } = rig(BOTH, { "/api/v1/stop/release": () => no("It is not set.") });
+    const dialog = await release();
+    become(UNSAVED);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Release" }));
+    expect((await within(dialog).findByRole("alert")).textContent).toBe(
+      "A stop that could not be saved still holds until the server restarts. It is not set.",
+    );
+  });
+
+  it("the other words name the restart too", async () => {
+    expect(willStop(UNSAVED)).toBe(
+      "Nothing is running now. Nothing starts on its own until you release it and the server restarts.",
+    );
+    rig(BOTH);
+    fireEvent.click(screen.getByRole("button", { name: "Resume schedules…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Resume schedules" });
+    expect(dialog.textContent).toContain(
+      "It starts again only after you release Stop everything and the server restarts.",
+    );
   });
 });

@@ -17,7 +17,7 @@ import type { OpenTarget } from "../pages/OrgPage";
 import { OrgRoute } from "../pages/OrgRoute";
 import { WorkflowsPage } from "../pages/WorkflowsPage";
 import type { EditsStore } from "../sheet/edits";
-import type { Stop } from "../stop/StopEverything";
+import { type Stop, stoppedUntil } from "../stop/StopEverything";
 import type { ConfigUpdateDto } from "../api/generated/ConfigUpdateDto";
 import { ConfigUpdatePage, type ConfigUpdatePageProps, type Held, type Lost } from "../update/ConfigUpdatePage";
 
@@ -95,7 +95,7 @@ export const ROUTES: AppRoute[] = [
         revision={`${edits.getSnapshot().revision} ${edits.getSnapshot().saves} ${outside?.files.join() ?? ""}`}
         teams={namesOf(org.teams)}
         seats={namesOf(org.seats)}
-        stopped={stop.state?.held === true}
+        stoppedUntil={stoppedUntil(stop.state)}
         onResumed={stop.reread}
         navigate={navigate}
       />

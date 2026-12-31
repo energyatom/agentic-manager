@@ -12,7 +12,9 @@
 //!   the flag set, then the person types `release`; then the engine's
 //!   `release_stop` as the owner: the flag cleared, no schedule resumed,
 //!   each fire that fell due during the hold skipped and logged.
-//! - [`held_line`]: `agentic status`'s first line while the flag holds.
+//! - [`held_line`]: `agentic status`'s first line while the flag holds, or
+//!   while the project's server holds after a stop that could not be saved
+//!   ([`unsaved_hold`], story 12.32).
 
 use std::io::Write;
 use std::path::Path;
@@ -38,14 +40,60 @@ pub struct ReleaseContext {
 }
 
 /// `agentic status`'s line while Stop everything holds, else `None` (also
-/// when the store cannot be read: `status` says that itself).
-pub(crate) fn held_line(places: &Places, project: &Path) -> Option<String> {
-    let db = crate::lineage::database(places, project).ok()?;
-    let flag = am_store::Reader::open(&db).ok()?.global_stop().ok()??;
-    Some(format!(
-        "agentic: everything is stopped (Stop everything since {}): nothing starts on its own, and a run you start yourself runs only that run. To release it, run `agentic stop --release`",
-        flag.set_at
-    ))
+/// when the store cannot be read: `status` says that itself). `unsaved`: the
+/// project's server holds after a stop that could not be saved (story 12.32).
+pub(crate) fn held_line(places: &Places, project: &Path, unsaved: bool) -> Option<String> {
+    let flag = crate::lineage::database(places, project)
+        .ok()
+        .and_then(|db| am_store::Reader::open(&db).ok()?.global_stop().ok()?);
+    let starts = "nothing starts on its own, and a run you start yourself runs only that run";
+    match (flag, unsaved) {
+        (Some(flag), false) => Some(format!(
+            "agentic: everything is stopped (Stop everything since {}): {starts}. To release it, run `agentic stop --release`",
+            flag.set_at
+        )),
+        (Some(flag), true) => Some(format!(
+            "agentic: everything is stopped (Stop everything since {}): {starts}. `agentic stop --release` releases this stop; {UNSAVED_TOO}",
+            flag.set_at
+        )),
+        (None, true) => Some(format!(
+            "agentic: everything is stopped, but the stop could not be saved: it is in force now and will not hold after a restart. Until then {starts}. Only a restart of `agentic serve` ends it"
+        )),
+        (None, false) => None,
+    }
+}
+
+/// Story 12.32: what is said beside a saved stop while an earlier one that
+/// could not be saved holds too.
+pub(crate) const UNSAVED_TOO: &str = "an earlier stop could not be saved and holds too, and only a restart of `agentic serve` ends that one";
+
+/// How long the project's server is waited for, a step.
+const SERVER_ANSWERS: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Story 12.32 (DR-586): whether the server that holds the project of
+/// `layout`, if one does, holds after a stop that could not be saved. Only
+/// that process knows, so it is asked over loopback; `Err` says why it could
+/// not be.
+pub(crate) fn unsaved_hold(
+    places: &Places,
+    layout: &am_domain::RuntimeLayout,
+) -> Result<bool, String> {
+    if !am_store::lock_is_held(layout) {
+        return Ok(false);
+    }
+    let Some(pid) = am_store::lock_holder(layout)
+        .filter(|h| h.role.as_deref() == Some("serve"))
+        .map(|h| h.pid)
+    else {
+        return Ok(false);
+    };
+    crate::open_cli::get(places, pid, "/api/v1/stop", SERVER_ANSWERS)
+        .map(|state| state["heldUntilRestart"] == true)
+        .map_err(|why| {
+            format!(
+                "`agentic serve` (process {pid}) could not be asked whether a stop that could not be saved holds: {why}"
+            )
+        })
 }
 
 /// `agentic stop --release [--project <folder>]`, called through

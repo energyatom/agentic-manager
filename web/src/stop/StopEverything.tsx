@@ -17,6 +17,17 @@ import "./stop.css";
 
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
+/**
+ * What has to happen before anything starts on its own again, to follow
+ * "once" or "until"; `null` while nothing is stopped. Story 12.32: a stop
+ * that could not be saved ends only with a restart, whatever is released.
+ */
+export function stoppedUntil(state: StopStateDto | null): string | null {
+  if (state === null || !(state.held || state.heldUntilRestart)) return null;
+  if (!state.heldUntilRestart) return "you release Stop everything";
+  return state.held ? "you release Stop everything and the server restarts" : "the server restarts";
+}
+
 /** What Stop all does now, in words (DR-248: the runs that wait for a person too); `null`: not read. */
 export function willStop(state: StopStateDto | null): string {
   if (state === null) {
@@ -43,7 +54,10 @@ export function willStop(state: StopStateDto | null): string {
     parts.push(`pauses ${count(activeSchedules, "schedule")}${queued}`);
   }
   const last = parts.pop();
-  if (last === undefined) return "Nothing is running now. Nothing starts on its own until you release it.";
+  if (last === undefined) {
+    const restart = state.heldUntilRestart ? " and the server restarts" : "";
+    return `Nothing is running now. Nothing starts on its own until you release it${restart}.`;
+  }
   const all = parts.length === 0 ? last : `${parts.join(", ")} and ${last}`;
   const after = activeSchedules > 0 ? "Nothing is deleted; you resume each schedule yourself." : "Nothing is deleted.";
   return `${all.charAt(0).toUpperCase()}${all.slice(1)}. ${after}`;
@@ -108,13 +122,21 @@ export function StopButton({ stop }: { stop: Stop }) {
   );
 }
 
+/** What the banner says of the stop that holds. */
+function holdWords({ held, heldUntilRestart }: StopStateDto): string {
+  if (!heldUntilRestart) return "Nothing starts on its own until you release it.";
+  if (!held) {
+    return "This stop is in force now, but it could not be saved, so it will not hold after a restart. Nothing starts on its own until the server restarts; Release cannot end it.";
+  }
+  return "Nothing starts on its own until you release Stop everything and the server restarts: an earlier stop could not be saved, and only a restart ends that one.";
+}
+
 export function StopBanner({ stop }: { stop: Stop }) {
-  if (stop.state?.held !== true) return null;
+  if (stop.state === null || stoppedUntil(stop.state) === null) return null;
   return (
     <section className="config-banner stop-banner" aria-label="Everything is stopped">
       <p className="config-banner-text">
-        <strong>Everything is stopped.</strong> Nothing starts on its own until you release it. A run you start yourself
-        still runs.
+        <strong>Everything is stopped.</strong> {holdWords(stop.state)} A run you start yourself still runs.
       </p>
       <div className="config-banner-actions">
         {stop.state.stoppedSchedules > 0 && (
@@ -122,9 +144,11 @@ export function StopBanner({ stop }: { stop: Stop }) {
             Resume schedules…
           </button>
         )}
-        <button type="button" className="button-secondary" aria-haspopup="dialog" onClick={() => stop.show("release")}>
-          Release…
-        </button>
+        {stop.state.held && (
+          <button type="button" className="button-secondary" aria-haspopup="dialog" onClick={() => stop.show("release")}>
+            Release…
+          </button>
+        )}
       </div>
     </section>
   );
@@ -145,7 +169,9 @@ export function StopToast({ stop, onOpenWorkflows }: { stop: Stop; onOpenWorkflo
   return (
     <div className="undo-toast stop-toast" role="status">
       <span>
-        Stop everything is released.
+        {stop.state.heldUntilRestart
+          ? "The saved stop is released, but an earlier stop that could not be saved still holds until the server restarts."
+          : "Stop everything is released."}
         {paused > 0 && still}
       </span>
       {paused > 0 && (
@@ -286,7 +312,9 @@ function ReleaseDialog({ stop }: { stop: Stop }) {
     ? "It could not be released."
     : stop.state?.held === true
       ? "It could not be released, so everything is still stopped."
-      : "Nothing is stopped any more.";
+      : stop.state?.heldUntilRestart === true
+        ? "A stop that could not be saved still holds until the server restarts."
+        : "Nothing is stopped any more.";
   const release = async () => {
     if (!(await send("/api/v1/stop/release"))) return;
     stop.setReleased(true);
@@ -297,10 +325,14 @@ function ReleaseDialog({ stop }: { stop: Stop }) {
     paused === 0
       ? ""
       : ` No schedule is resumed for you: ${paused === 1 ? "1 stays paused until you resume it." : `${paused} stay paused until you resume each one.`}`;
+  const after =
+    stop.state?.heldUntilRestart === true
+      ? "This releases the saved stop only. An earlier stop could not be saved and still holds: nothing starts on its own until the server restarts."
+      : "Triggers, and schedules you have resumed, can start runs again.";
   return (
     <Popover title="Release Stop everything?" onClose={leave}>
       <p className="widening-lead">
-        {`Triggers, and schedules you have resumed, can start runs again.${stay} Times missed during the stop are skipped, not caught up.`}
+        {`${after}${stay} Times missed during the stop are skipped, not caught up.`}
       </p>
       <Refused words={failed === null ? null : `${stands} ${failed}`} />
       <div className="widening-actions">
@@ -317,6 +349,7 @@ function ReleaseDialog({ stop }: { stop: Stop }) {
 
 function ResumeDialog({ stop, waiter }: { stop: Stop; waiter: TokenWaiter }) {
   const { api, reread } = stop;
+  const until = stoppedUntil(stop.state);
   const [list, setList] = useState<ScheduleDto[] | null>(null);
   const [unread, setUnread] = useState<string | null>(null);
   const done = useRef<HTMLButtonElement>(null);
@@ -342,7 +375,7 @@ function ResumeDialog({ stop, waiter }: { stop: Stop; waiter: TokenWaiter }) {
     <Popover title="Resume schedules" onClose={leave}>
       <p className="widening-lead">
         Each one resumes on its own.
-        {stop.state?.held === true && " It starts again only after you release Stop everything."}
+        {until !== null && ` It starts again only after ${until}.`}
       </p>
       <Refused words={unread} />
       {list === null && unread === null && <p className="hold-note">Reading the schedules…</p>}

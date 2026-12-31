@@ -656,10 +656,11 @@ pub struct StopWatch {
     pub owner: Actor,
 }
 
-/// Story 12.30 (DR-579, AD-20): whether a [`ScheduleLoop`] took a Stop
-/// everything whose flag could not be written. The store says nothing of it,
-/// so whatever else starts work by itself in this process asks here too. It
-/// holds as long as the loop does: until the server restarts.
+/// Stories 12.30 and 12.32 (DR-579, DR-586, AD-20): whether this process took
+/// a Stop everything (`agentic stop`, or Stop all in the app) whose flag could
+/// not be written. The store says nothing of it, so whatever starts work by
+/// itself in this process asks here too. Nothing clears it: it holds until the
+/// server restarts, whatever is saved or released meanwhile.
 #[derive(Debug, Clone, Default)]
 pub struct UnsavedStop(Arc<AtomicBool>);
 
@@ -668,7 +669,9 @@ impl UnsavedStop {
         self.0.load(Ordering::SeqCst)
     }
 
-    fn hold(&self) {
+    /// Set before the running work is told to stop: a start that did not see
+    /// this then sees that.
+    pub fn hold(&self) {
         self.0.store(true, Ordering::SeqCst);
     }
 }
@@ -1079,11 +1082,10 @@ pub fn pause_trigger_with(
 pub struct ScheduleLoop {
     parts: LoopParts,
     /// Story 4.4: Stop everything holds (the persisted flag, read every
-    /// tick, or a taken request whose flag could not be written): nothing
-    /// starts on its own.
+    /// tick): nothing starts on its own. [`Self::held`] asks both holds.
     held: bool,
-    /// A stop request was taken and its flag could not be persisted: the
-    /// loop holds until it restarts (4.1's hold, kept as the fallback).
+    /// A stop whose flag could not be persisted was taken, by this loop or
+    /// (story 12.32) by the app: the loop holds until it restarts.
     unpersisted: UnsavedStop,
     /// Story 5.6: the runs a taken stop found driven and that are not let
     /// go yet; one that then waits for a person is cancelled.
@@ -1124,13 +1126,21 @@ impl ScheduleLoop {
         }
     }
 
-    /// Whether Stop everything holds (story 4.4: the persisted flag, as of
-    /// the last tick): the loop starts nothing on its own.
-    pub fn held(&self) -> bool {
-        self.held
+    /// Story 12.32: `unsaved` is the hold that the server's other tasks set
+    /// too, in place of one of this loop's own.
+    pub fn holding(mut self, unsaved: UnsavedStop) -> ScheduleLoop {
+        self.unpersisted = unsaved;
+        self
     }
 
-    /// This loop's own hold after a stop that could not be saved, shared.
+    /// Whether Stop everything holds (story 4.4: the persisted flag, as of
+    /// the last tick; story 12.32: a stop that could not be saved, as of now):
+    /// the loop starts nothing on its own.
+    pub fn held(&self) -> bool {
+        self.held || self.unpersisted.holds()
+    }
+
+    /// The hold after a stop that could not be saved, shared.
     pub fn unsaved_stop(&self) -> UnsavedStop {
         self.unpersisted.clone()
     }
@@ -1157,7 +1167,7 @@ impl ScheduleLoop {
                 true
             }
         };
-        self.held = persisted || self.unpersisted.holds();
+        self.held = persisted;
     }
 
     fn exec(&self, cmd: WriteCommand) -> Result<(), StoreError> {
@@ -1177,7 +1187,7 @@ impl ScheduleLoop {
         self.note("sync", sync, &mut first);
         let fire = self.fire(now).await;
         self.note("fire", fire, &mut first);
-        if !self.held {
+        if !self.held() {
             let at = ts(now);
             // DR-264: a person's review past its due time.
             let expired = crate::review::expire_overdue(&self.parts.store, &at)
@@ -1252,6 +1262,7 @@ impl ScheduleLoop {
             owner.clone(),
             WriteCommand::SetGlobalStop { nonce: Some(nonce) },
         );
+        let saved = persisted.is_ok();
         if let Err(e) = persisted {
             tracing::error!(
                 "agentic stop: the stop flag could not be written ({e}); this server starts nothing until it restarts"
@@ -1260,8 +1271,17 @@ impl ScheduleLoop {
             // this.
             self.unpersisted.hold();
         }
+        // Story 12.32 (DR-589): the release is named only where it ends the
+        // hold.
+        let until = match (saved, self.unpersisted.holds()) {
+            (true, false) => "until `agentic stop --release`",
+            (true, true) => {
+                "until `agentic stop --release` and a restart of this server (an earlier stop could not be saved, and only a restart ends that one)"
+            }
+            (false, _) => "until this server restarts",
+        };
         tracing::warn!(
-            "agentic stop: every run this server drives is stopped at its next safe point, and nothing starts on its own until `agentic stop --release`"
+            "agentic stop: every run this server drives is stopped at its next safe point, and nothing starts on its own {until}"
         );
         let driven = self.parts.driver.driving();
         self.parts.driver.cancel_all();
@@ -1328,7 +1348,7 @@ impl ScheduleLoop {
     fn cancel_let_go(&mut self) {
         // Not after a release (DR-494): a run that waits since is not the
         // stop's, so nothing it still owed is tried again.
-        if !self.held {
+        if !self.held() {
             self.waiting_owed = false;
             self.stopping.clear();
             self.tries.clear();
@@ -1561,7 +1581,7 @@ impl ScheduleLoop {
             // A load reads the flag, which could not be written; it starts
             // nothing before it answers. (A workflow's start was told.)
             if load && self.unpersisted.holds() {
-                return Err(RunDriverError::stopped());
+                return Err(RunDriverError::stopped_until_restart());
             }
         }
     }
@@ -1637,7 +1657,7 @@ impl ScheduleLoop {
                 continue;
             }
             for (at, kind) in fires {
-                if self.held {
+                if self.held() {
                     self.skip(&row, at, new_next, None, "stopped")?;
                     continue;
                 }
@@ -1723,7 +1743,7 @@ impl ScheduleLoop {
         // Read again: a budget pause of an earlier start in this tick.
         let (blocking, reason, error) = if !self.is_active_now(row)? {
             (None, "not_active", None)
-        } else if self.held {
+        } else if self.held() {
             (None, "stopped", None)
         } else {
             let request = RunStartRequest::CatchUp {

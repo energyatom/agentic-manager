@@ -6,7 +6,9 @@
 //!   paused with reason stop, then every run this server drives cancelled
 //!   at its next safe point, and every run that waits for a person
 //!   cancelled with its Inbox item (story 5.6); the answer says what it
-//!   stopped. `GET` says what that would be, and whether the stop holds.
+//!   stopped. `GET` says what that would be, and whether the stop holds. One
+//!   whose flag cannot be written holds until the server restarts, and the
+//!   answer says so (story 12.32).
 //! - `POST /api/v1/stop/release`: only a person's browser session releases
 //!   it. The CLI token is refused in words, with nothing written, as a
 //!   schedule resume is until story 9.6 (owner decision on PR 145, Q5: any
@@ -17,6 +19,7 @@
 
 use am_api::{StopDto, StopStateDto};
 use am_domain::Actor;
+use am_engine::scheduler::UnsavedStop;
 use am_store::Reader;
 use axum::Extension;
 use axum::extract::State;
@@ -48,14 +51,26 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Response {
     let (Some(db), Some(writer)) = (state.project_db(), state.project_writer()) else {
         return envelope::no_project();
     };
+    // Story 12.32 (DR-586): a stop that cannot be saved holds all that starts
+    // by itself until the server restarts. Set with the failed write, whether
+    // or not this answer is still waited for, and before the runs and loads
+    // are told to stop: one asked for after that sees it.
+    let unsaved = state.unsaved_stop();
+    let hold = unsaved.clone();
     let set = tokio::task::spawn_blocking(move || {
-        writer.exec(
-            owner(),
-            am_store::WriteCommand::SetGlobalStop { nonce: None },
-        )?;
-        Reader::open(&db)?.global_stop()
+        writer
+            .exec(
+                owner(),
+                am_store::WriteCommand::SetGlobalStop { nonce: None },
+            )
+            .inspect_err(|_| hold.hold())?;
+        // Saved: a flag that cannot be read back only leaves out the count.
+        Ok::<_, am_store::StoreError>(Reader::open(&db).and_then(|r| r.global_stop()))
     })
     .await;
+    if set.is_err() {
+        unsaved.hold();
+    }
     // Review round 1, finding 1: the runs are stopped whether or not the
     // flag was written (as `agentic stop` and the loop do).
     // Story 4.8 (AD-20): an approved external-effect call running now is
@@ -76,28 +91,40 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Response {
     }
     let set = set.unwrap_or_else(|e| Err(am_store::StoreError::Invalid(e.to_string())));
     let paused = match set {
-        Ok(flag) => flag.map_or(0, |f| f.paused),
+        Ok(Ok(flag)) => Some(flag.map_or(0, |f| f.paused)),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "Stop everything is saved, but cannot be read back");
+            None
+        }
         Err(e) => {
-            tracing::warn!(error = %e, "Stop everything could not be persisted");
+            tracing::warn!(error = %e, "Stop everything could not be saved; this server starts nothing on its own until it restarts");
+            let left = if complete {
+                ""
+            } else {
+                " A run that waits for you could not be cancelled: its Inbox item can still be answered."
+            };
             return envelope::error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "stop-not-persisted",
                 &format!(
-                    "The running workflows were stopped ({}{cancelled}), but Stop everything could not be written, so it does not hold across a restart and schedules were not paused.",
+                    "Everything is stopped ({}{cancelled}). This stop is in force now, but it could not be saved, so it will not hold after a restart. Until then nothing starts on its own; no schedule was paused.{left}",
                     plural(stopped, "running workflow")
                 ),
-                Some("Try again, or run `agentic stop` with `agentic serve` stopped."),
+                Some(
+                    "Press Stop all again to try to save it. Only restarting `agentic serve` ends this stop; the app's release cannot.",
+                ),
             );
         }
     };
+    let paused_words = paused.map_or("the schedules".into(), |n| plural(n, "schedule"));
     if !complete {
         return envelope::error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "stop-incomplete",
             &format!(
-                "Everything is stopped ({}{cancelled}, {} paused), but a run that waits for you could not be cancelled: its Inbox item can still be answered.",
+                "Everything is stopped ({}{cancelled}, {paused_words} paused), but a run that waits for you could not be cancelled: its Inbox item can still be answered.{}",
                 plural(stopped, "running workflow"),
-                plural(paused, "schedule")
+                earlier(&unsaved)
             ),
             Some("Press Stop all again."),
         );
@@ -112,14 +139,24 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Response {
             held: true,
             stopped_runs: stopped,
             waiting_runs: waiting,
-            paused_schedules: paused,
+            paused_schedules: paused.unwrap_or(0),
             words: format!(
-                "Stopped {}{cancelled} and paused {}; nothing starts on its own until Stop everything is released (`agentic stop --release`, or the app's release). A run you start yourself runs, only that run.",
+                "Stopped {}{cancelled} and paused {paused_words}; nothing starts on its own until Stop everything is released (`agentic stop --release`, or the app's release). A run you start yourself runs, only that run.{}",
                 plural(stopped, "running workflow"),
-                plural(paused, "schedule")
+                earlier(&unsaved)
             ),
         },
     )
+}
+
+/// Story 12.32: what a saved stop's words add while an earlier one, which
+/// could not be saved, holds too.
+fn earlier(unsaved: &UnsavedStop) -> &'static str {
+    if unsaved.holds() {
+        " An earlier stop could not be saved and holds too: no release ends that one, only a restart of `agentic serve`."
+    } else {
+        ""
+    }
 }
 
 fn count(n: usize) -> u32 {
@@ -187,6 +224,7 @@ async fn cancel_late_waiting(state: AppState, driven: Vec<String>) {
 pub(crate) async fn state(State(state): State<AppState>) -> Response {
     let driven = driving(&state);
     let approved = count(state.approvals_running().len());
+    let held_until_restart = state.unsaved_stop().holds();
     let found = crate::runs::read(&state, move |r| {
         let mut branches = 0;
         for run in &driven {
@@ -199,6 +237,7 @@ pub(crate) async fn state(State(state): State<AppState>) -> Response {
         let waiting = r.waiting_runs()?;
         Ok(StopStateDto {
             held: r.global_stop()?.is_some(),
+            held_until_restart,
             running_workflows: count(driven.len()),
             branches_in_flight: count(branches),
             waiting_runs: count(waiting.iter().filter(|id| !driven.contains(id)).count()),
@@ -238,20 +277,39 @@ pub(crate) async fn release(
         am_engine::scheduler::release_stop_with(&reader, &writer, owner(), now)
     })
     .await;
+    // Story 12.32: what no release ends.
+    let unsaved = state.unsaved_stop().holds();
     match done {
-        Ok(Ok(skipped)) => redacted::json(
-            StatusCode::OK,
-            &StopDto {
-                held: false,
-                stopped_runs: 0,
-                waiting_runs: 0,
-                paused_schedules: 0,
-                words: format!(
-                    "Stop everything released: {} missed during the stop skipped and logged, not caught up; no schedule was resumed.",
-                    plural(u32::try_from(skipped).unwrap_or(u32::MAX), "fire")
-                ),
-            },
-        ),
+        Ok(Ok(skipped)) => {
+            let fires = plural(u32::try_from(skipped).unwrap_or(u32::MAX), "fire");
+            let released = if unsaved {
+                "The saved stop is released, but an earlier stop that could not be saved still holds: nothing starts on its own until `agentic serve` is restarted. Of the saved stop"
+            } else {
+                "Stop everything released"
+            };
+            redacted::json(
+                StatusCode::OK,
+                &StopDto {
+                    held: unsaved,
+                    stopped_runs: 0,
+                    waiting_runs: 0,
+                    paused_schedules: 0,
+                    words: format!(
+                        "{released}: {fires} missed during the stop skipped and logged, not caught up; no schedule was resumed."
+                    ),
+                },
+            )
+        }
+        Ok(Err(am_engine::scheduler::ScheduleError::Store(am_store::StoreError::Invalid(_))))
+            if unsaved =>
+        {
+            envelope::error(
+                StatusCode::CONFLICT,
+                "stop-not-released",
+                "The stop that holds could not be saved, so there is nothing a release can end: nothing starts on its own until `agentic serve` is restarted. Nothing was released.",
+                Some("Restart `agentic serve` to end it."),
+            )
+        }
         Ok(Err(am_engine::scheduler::ScheduleError::Store(am_store::StoreError::Invalid(
             words,
         )))) => envelope::error(

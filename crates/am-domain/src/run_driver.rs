@@ -124,15 +124,24 @@ impl std::error::Error for RunDriverError {}
 /// run starts on its own.
 pub const DRIVER_STOPPED: &str = "Stop everything holds (`agentic stop`): no run starts on its own until `agentic stop --release`";
 
+/// The same for a stop that could not be saved (story 12.32), which no release
+/// ends.
+const DRIVER_STOPPED_UNSAVED: &str = "Stop everything holds, though it could not be saved: no run starts on its own until `agentic serve` is restarted";
+
 impl RunDriverError {
     /// The refusal of a start after the stop.
     pub fn stopped() -> RunDriverError {
         RunDriverError(format!("{DRIVER_STOPPED}. No run was started"))
     }
 
-    /// Whether this is [`RunDriverError::stopped`]'s refusal.
+    /// The refusal of a start after a stop that could not be saved.
+    pub fn stopped_until_restart() -> RunDriverError {
+        RunDriverError(format!("{DRIVER_STOPPED_UNSAVED}. No run was started"))
+    }
+
+    /// Whether this is the refusal of a start after a stop.
     pub fn is_stopped(&self) -> bool {
-        self.0.starts_with(DRIVER_STOPPED)
+        self.0.starts_with(DRIVER_STOPPED) || self.0.starts_with(DRIVER_STOPPED_UNSAVED)
     }
 }
 

@@ -17,6 +17,7 @@ use am_domain::rows::{ColumnKind, ColumnSpec};
 use am_domain::{
     BoxFuture, HostPattern, PageConnector, RunDriverError, RunStarted, SourceSpec, StartSkipped,
 };
+use am_engine::scheduler::UnsavedStop;
 use am_engine::sources::{LoadStart, NotStarted, NotStartedCause, StopMark};
 use am_engine::web_load::{self, PageCounts, PaidService, TableTarget, Tested};
 use am_server::SourceRefusal;
@@ -382,6 +383,8 @@ pub struct ProjectSources {
     hosts: Arc<Hosts>,
     /// The loads running now; `None` once the project closes.
     loads: Arc<Mutex<Option<Loads>>>,
+    /// A stop that could not be saved (story 12.32).
+    unsaved: UnsavedStop,
     /// Tests only: what the self-test answers, in place of running it.
     #[cfg(feature = "test-support")]
     pub parser: Option<Result<IsolatedCommand, String>>,
@@ -438,9 +441,16 @@ impl ProjectSources {
             store,
             egress,
             loads: Arc::new(Mutex::new(Some(Loads::default()))),
+            unsaved: UnsavedStop::default(),
             #[cfg(feature = "test-support")]
             parser: None,
         }
+    }
+
+    /// Story 12.32: no schedule starts a load while `unsaved` holds.
+    pub fn holding(mut self, unsaved: UnsavedStop) -> Self {
+        self.unsaved = unsaved;
+        self
     }
 
     async fn parser(&self) -> Result<IsolatedCommand, String> {
@@ -633,6 +643,9 @@ impl ProjectSources {
     ) -> Result<RunStarted, RunDriverError> {
         // Before the checks: a stop pressed during them ends the load.
         let mark = StopMark::now(&self.store).map_err(RunDriverError)?;
+        if self.unsaved.holds() {
+            return Err(RunDriverError::stopped_until_restart());
+        }
         let held = self.store.reader().and_then(|r| r.global_stop());
         if held.map_err(|e| RunDriverError(e.to_string()))?.is_some() {
             return Err(RunDriverError::stopped());

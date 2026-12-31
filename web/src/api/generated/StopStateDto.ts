@@ -7,4 +7,13 @@
  * for a person, the active schedules and triggers and their queued runs
  * (cancelled with the pause); `stoppedSchedules` are those a stop paused.
  */
-export type StopStateDto = { held: boolean, runningWorkflows: number, branchesInFlight: number, approvedCalls: number, waitingRuns: number, activeSchedules: number, queuedRuns: number, stoppedSchedules: number, };
+export type StopStateDto = { 
+/**
+ * The saved stop holds: until a person releases it.
+ */
+held: boolean, 
+/**
+ * Story 12.32 (DR-586): a stop that could not be saved holds, with or
+ * without a saved one: until the server restarts, whatever is released.
+ */
+heldUntilRestart: boolean, runningWorkflows: number, branchesInFlight: number, approvedCalls: number, waitingRuns: number, activeSchedules: number, queuedRuns: number, stoppedSchedules: number, };

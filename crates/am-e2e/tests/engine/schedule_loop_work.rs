@@ -678,6 +678,56 @@ async fn a_stop_that_cannot_be_written_holds_all_the_loop_starts() {
     assert_eq!(r.pending_hand_offs().unwrap().len(), 1);
 }
 
+/// Story 12.32 (DR-589): the log names `agentic stop --release` only for a
+/// hold that it ends. After a stop that could not be written only a restart
+/// ends it, also once a later stop is written.
+#[tokio::test]
+async fn the_log_of_a_stop_that_cannot_be_written_names_no_release() {
+    let logs = capture();
+    let s = shared();
+    let layout = runtime(s.dir.path());
+    let watch = StopWatch {
+        layout: layout.clone(),
+        pid: std::process::id(),
+        started_at: STARTED.into(),
+        owner: owner(),
+    };
+    let driver = FakeDriver::new(&s.db);
+    let clock = FakeClock::at(MONDAY);
+    let mut l = watched_loop(&s.store, &clock, driver, &no_schedules(), watch);
+    let stop = |nonce: &str| {
+        let request = StopRequest {
+            pid: std::process::id(),
+            started_at: STARTED.into(),
+            runs: vec![],
+            nonce: nonce.into(),
+        };
+        am_store::write_stop_request(&layout, &request).unwrap();
+    };
+    let releases = || -> Vec<String> {
+        let text = logs.text();
+        let named = text.lines().filter(|l| l.contains("--release"));
+        named.map(str::to_string).collect()
+    };
+    let db = rusqlite::Connection::open(&s.db).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+    )
+    .unwrap();
+    stop("nonce-test-5");
+    tick(&mut l).await;
+    assert!(l.unsaved_stop().holds());
+    assert_eq!(releases(), Vec::<String>::new());
+
+    db.execute_batch("DROP TRIGGER no_stop").unwrap();
+    stop("nonce-test-6");
+    tick(&mut l).await;
+    let both = releases();
+    assert_eq!(both.len(), 1, "{both:#?}");
+    assert!(both[0].contains("restart"), "{both:#?}");
+}
+
 /// Paused and resumed meanwhile: the paused time is not caught up.
 #[tokio::test]
 async fn a_schedule_resumed_while_an_earlier_start_gets_ready_does_not_fire() {

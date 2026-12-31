@@ -312,6 +312,29 @@ async fn stop_everything_holds_it_until_a_person_resumes() {
     rig.desk.close().await;
 }
 
+/// Story 12.32 (DR-586): a stop that the app could not save holds a Source's
+/// schedule as a saved one does. The loads of this driver read it themselves,
+/// so one asked for after the stop told the loads is refused too.
+#[tokio::test]
+async fn a_stop_that_was_not_saved_holds_a_sources_schedule() {
+    let w = timed("", "once");
+    let rig = resumed(&w).await;
+    let unsaved = am_engine::scheduler::UnsavedStop::default();
+    let desk = rig.desk.clone().holding(unsaved.clone());
+    let driver = ScheduleDriver::new(Arc::new(NoRuns), desk);
+    unsaved.hold();
+    driver.cancel_all();
+    let asked = driver.start(RunStartRequest::Scheduled {
+        workflow: "source:timed".into(),
+        trigger_id: rig.entry().id,
+        fire: first_fire(),
+    });
+    assert!(asked.await.unwrap_err().is_stopped());
+    assert!(rig.loads("timed").await.is_empty());
+    assert!(w.requested().is_empty(), "{:?}", w.requested());
+    rig.desk.close().await;
+}
+
 /// The checks before a load take a while; what lands meanwhile holds it.
 #[tokio::test]
 async fn a_pause_or_a_stop_while_a_load_gets_ready_sends_nothing() {
