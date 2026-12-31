@@ -177,6 +177,7 @@ risk = "medium"
 notes = [
   "It touches a security check at the start and moves a person's files, so tests come first and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
   "Not part of it: a loose file directly in `drop/`, such as the `.DS_Store` that Finder writes, is still refused at the start (DR-591, point 1). It fails closed and the message gives the `chmod`. This story does not widen the rule for it.",
+  "Merged on 2026-12-31 (PR 388, commit 972a145). DR-590 is closed, and with it all of DR-587; the low findings are DR-594.",
 ]
 
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
