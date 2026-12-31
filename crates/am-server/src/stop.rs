@@ -151,7 +151,7 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Response {
 
 /// Story 12.32: what a saved stop's words add while an earlier one, which
 /// could not be saved, holds too.
-fn earlier(unsaved: &UnsavedStop) -> &'static str {
+pub(crate) fn earlier(unsaved: &UnsavedStop) -> &'static str {
     if unsaved.holds() {
         " An earlier stop could not be saved and holds too: no release ends that one, only a restart of `agentic serve`."
     } else {

@@ -42,6 +42,7 @@ mod approval_server;
 use std::time::Duration;
 
 use am_domain::Decision;
+use am_engine::scheduler::UnsavedStop;
 use am_testkit::ExternalTool;
 use approval::{ARGS, FIRST};
 use approval_server::*;
@@ -236,12 +237,217 @@ async fn stop_everything_holds_approve_once() {
         )
         .unwrap();
 
+    // Story 12.40: a saved stop is answered in the words it always was.
+    let as_before = |r: &server::Resp| {
+        envelope(r, 409, "stop-holds");
+        let said: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+        assert_eq!(
+            said["message"],
+            "Stop everything holds, so no external-effect call is approved or run until it is released. Nothing was written."
+        );
+        assert_eq!(
+            said["fix"],
+            "Release Stop everything in the app, then approve the call again."
+        );
+    };
     let r = resolve(&rig, &s, &item.id, &approve_with(&token.token)).await;
-    refused_in_words(&r);
+    as_before(&r);
     assert_eq!(status_of(&rig, &item.id), "held");
     assert!(tool.calls().is_empty());
     let r = resolve(&rig, &s, &item.id, APPROVE).await;
-    refused_in_words(&r);
+    as_before(&r);
+    assert!(tool.calls().is_empty());
+}
+
+// ------------------------- story 12.40: a stop that could not be saved
+
+fn sql(rig: &Rig, text: &str) {
+    let db = rusqlite::Connection::open(rig.runtime.as_ref().unwrap().state_db()).unwrap();
+    db.execute_batch(text).unwrap();
+}
+
+/// Refused because of a stop that could not be saved: the words name the
+/// restart that ends it, and no release.
+fn waits_for_the_restart(r: &server::Resp) {
+    envelope(r, 409, "stop-holds");
+    let said: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    let message = said["message"].as_str().unwrap();
+    for words in [
+        "in force now",
+        "could not be saved",
+        "will not hold after a restart",
+        "Nothing was written",
+    ] {
+        assert!(message.contains(words), "`{words}` in: {message}");
+    }
+    let fix = said["fix"].as_str().unwrap();
+    assert!(fix.contains("Restart `agentic serve`"), "{fix}");
+    assert!(!r.body.to_lowercase().contains("release"), "{}", r.body);
+}
+
+fn still_open(rig: &Rig, item: &str) {
+    assert_eq!(status_of(rig, item), "held");
+    let it = reader(rig).inbox_item(item).unwrap().unwrap();
+    assert_eq!((it.status.as_str(), it.decision), ("open", None));
+}
+
+/// Stop all in the app, its flag not written: Approve once is refused before
+/// any token, and after a restart it works.
+#[tokio::test]
+async fn a_stop_that_could_not_be_saved_holds_approve_once_until_a_restart() {
+    let (rig, tool) = with_tool().await;
+    let s = rig.sign_in().await;
+    sql(
+        &rig,
+        "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+    );
+    let r = rig
+        .send("POST", "/api/v1/stop", &[(TOKEN_HEADER, rig.token())], "{}")
+        .await;
+    envelope(&r, 500, "stop-not-persisted");
+    // The stop closed what waited then; this is asked after it.
+    let (_run, item) = held_on(&rig).await;
+
+    let mut ws = rig.events_with_session(&s, None).await;
+    let r = resolve(&rig, &s, &item.id, APPROVE).await;
+    waits_for_the_restart(&r);
+    assert!(confirm_frame(&mut ws, QUIET).await.is_none(), "no token");
+    still_open(&rig, &item.id);
+    assert!(tool.calls().is_empty());
+
+    let tools = am_engine::run::approval_tools_with(tool.clone());
+    let rig = restarted(rig, tools).await;
+    let s = rig.sign_in().await;
+    let mut ws = rig.events_with_session(&s, None).await;
+    let token = issue(&rig, &s, &mut ws, &item.id).await;
+    let r = resolve(&rig, &s, &item.id, &approve_with(&token.token)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(tool.calls(), vec![ARGS.to_string()]);
+}
+
+/// The second step too: a token given before the stop approves nothing. Deny
+/// still works.
+#[tokio::test]
+async fn a_token_given_before_a_stop_that_could_not_be_saved_approves_nothing() {
+    let tool = ExternalTool::new();
+    let unsaved = UnsavedStop::default();
+    let rig = with_hold(
+        am_engine::run::approval_tools_with(tool.clone()),
+        inbox::FakePin::new(inbox::PINNED),
+        unsaved.clone(),
+    )
+    .await;
+    let (_run, item) = held_on(&rig).await;
+    let s = rig.sign_in().await;
+    let mut ws = rig.events_with_session(&s, None).await;
+    let token = issue(&rig, &s, &mut ws, &item.id).await;
+    unsaved.hold();
+
+    let r = resolve(&rig, &s, &item.id, &approve_with(&token.token)).await;
+    waits_for_the_restart(&r);
+    still_open(&rig, &item.id);
+    assert!(tool.calls().is_empty());
+
+    // With a saved stop too, both ends are named.
+    rig.store
+        .as_ref()
+        .unwrap()
+        .writer()
+        .exec(
+            support::owner(),
+            am_store::WriteCommand::SetGlobalStop { nonce: None },
+        )
+        .unwrap();
+    let r = resolve(&rig, &s, &item.id, APPROVE).await;
+    envelope(&r, 409, "stop-holds");
+    let said: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    let message = said["message"].as_str().unwrap();
+    assert!(message.contains("until it is released"), "{message}");
+    assert!(message.contains("could not be saved"), "{message}");
+    let fix = said["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("Release") && fix.contains("restart `agentic serve`"),
+        "{fix}"
+    );
+    still_open(&rig, &item.id);
+
+    // Deny still works while both hold.
+    let r = resolve(&rig, &s, &item.id, DENY).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(status_of(&rig, &item.id), "denied");
+    assert!(tool.calls().is_empty());
+}
+
+/// The pin check, at whose `at`th call a stop that cannot be saved lands.
+struct StopLands {
+    at: usize,
+    asked: std::sync::atomic::AtomicUsize,
+    unsaved: UnsavedStop,
+}
+
+impl am_server::PinCheck for StopLands {
+    fn current_snapshot(&self) -> Result<String, String> {
+        let asked = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if asked == self.at {
+            self.unsaved.hold();
+        }
+        Ok(inbox::PINNED.to_string())
+    }
+}
+
+async fn landing(at: usize) -> (Rig, std::sync::Arc<ExternalTool>) {
+    let tool = ExternalTool::new();
+    let unsaved = UnsavedStop::default();
+    let pin = std::sync::Arc::new(StopLands {
+        at,
+        asked: Default::default(),
+        unsaved: unsaved.clone(),
+    });
+    let tools = am_engine::run::approval_tools_with(tool.clone());
+    (with_hold(tools, pin, unsaved).await, tool)
+}
+
+/// The stop lands after the approval was recorded and before the call
+/// begins: the call is given back to the person, not run.
+#[tokio::test]
+async fn an_approved_call_does_not_begin_once_an_unsaved_stop_holds() {
+    let (rig, tool) = landing(3).await;
+    let (run, item) = held_on(&rig).await;
+    let s = rig.sign_in().await;
+    let mut ws = rig.events_with_session(&s, None).await;
+    let token = issue(&rig, &s, &mut ws, &item.id).await;
+    let r = resolve(&rig, &s, &item.id, &approve_with(&token.token)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let said: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(said["applied"], false, "{said}");
+    assert!(tool.calls().is_empty(), "nothing is sent");
+    assert_eq!(status_of(&rig, &item.id), "returned");
+    let failures = reader(&rig)
+        .inbox_items(&run)
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.kind == am_domain::InboxKind::Failure)
+        .count();
+    assert_eq!(failures, 1);
+}
+
+/// An approval the store refuses while the hold landed is told as the stop.
+#[tokio::test]
+async fn an_approval_that_is_not_written_while_the_stop_lands_names_the_stop() {
+    let (rig, tool) = landing(2).await;
+    let (_run, item) = held_on(&rig).await;
+    let s = rig.sign_in().await;
+    let mut ws = rig.events_with_session(&s, None).await;
+    let token = issue(&rig, &s, &mut ws, &item.id).await;
+    sql(
+        &rig,
+        "CREATE TRIGGER no_approval BEFORE UPDATE ON tool_approvals
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+    );
+    let r = resolve(&rig, &s, &item.id, &approve_with(&token.token)).await;
+    waits_for_the_restart(&r);
+    still_open(&rig, &item.id);
     assert!(tool.calls().is_empty());
 }
 

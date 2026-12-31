@@ -16,7 +16,7 @@ followup_review_recommended: false
 context: []
 warnings: []
 deferred: []
-source_seal: 9280d7f9f6d62f3be4fead6f5b035788f41fbece5cc4e8591ce40cd725313e09
+source_seal: 1a6d7445679c96b068cd543100c69d40e5a3796f35033dd9ecdd580e680b0ef1
 ---
 
 <intent-contract>
@@ -82,6 +82,23 @@ it was queued: Some(
 Summary [   1.938s] 23 tests run: 22 passed, 1 failed, 0 skipped
 ```
 
+### Red run, for the merge with 12.40 (one hold in `serve`)
+
+In the merge of `origin/main` (25ae6aa), with the conflict in `serve.rs` first resolved the wrong way: main's `UnsavedStop::default()` kept, so the app has a hold of its own beside the writer's. It compiles. `cargo nextest run -p am-app --test serve_project --no-fail-fast`:
+
+```
+FAIL [   0.919s] ( 1/25) am-app::serve_project a_hold_the_writer_sets_refuses_approve_once_and_a_paid_test
+panicked at crates/am-app/tests/serve_project.rs:1447:5:
+assertion `left == right` failed: Approve once: {"code":"decision-not-allowed","message":"This call cannot be approved: this app has no external-effect tool, ..."}
+the paid test: {"code":"test-refused","message":"The Account 'router' is not probed: this project has not been confirmed on this Mac yet, ..."}
+  left: (422, false, false)
+ right: (409, true, true)
+PASS [   4.430s] ( 5/25) am-app::serve_project a_paid_test_in_the_app_is_refused_after_a_stop_that_was_not_saved
+Summary [  17.269s] 25 tests run: 24 passed, 1 failed, 0 skipped
+```
+
+12.40's own test passes even so, because the stop route sets the app's hold itself. The new test tells only the writer of the stop.
+
 ## Plan Change Log
 
 None.
@@ -101,8 +118,10 @@ Quick lens, by the builder over the diff. A separate verify-only review (money) 
 - `cargo nextest run -p am-store -p am-engine -p am-server -p am-app -p am-e2e`: 4,389 of 4,390 passed. The one that failed, `connectors_watch the_scheduler_and_the_watch_let_go_together` (12.30), imitated a restart with a second loop on the store that was still open. The hold is the store's now, so the test closes the project and opens it again, as a restart does; its assertions are unchanged.
 - `cargo clippy` on am-store, am-engine, am-app and am-e2e, all targets, `-D warnings`: clean. `xtask check-deps`: clean.
 - After the catch-up fix: all of am-store's tests and the schedule, stop, trigger and connector tests of am-e2e and am-app, 1,141 of 1,141 passed. Clippy on am-store and am-e2e, all targets, `-D warnings`: clean.
+- After the merge with 12.40, with `serve` on the store's hold: the serve, model desk, probe, stop, schedule, trigger, RULE-10 and RULE-11 tests of am-app and am-e2e, 503 of 503 passed. Clippy on am-app and am-e2e, all targets, `-D warnings`: clean.
 - No Cargo.toml, licence, API type or migration changes. The full gate runs in the commit.
 
 ## Finishes
 - finished 2026-12-31T17:46:09Z, source f61ae1da74b1
 - finished 2026-12-31T18:12:22Z, source 9280d7f9f6d6
+- finished 2026-12-31T18:44:59Z, source 1a6d7445679c

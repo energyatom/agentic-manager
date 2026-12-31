@@ -22,6 +22,7 @@ use am_app::runtime::{OpenRequest, Opened, Prompt, open_project};
 use am_domain::net::EgressDirectory;
 use am_domain::widening::WideningConsent;
 use am_domain::{Actor, AuditSink, BoxFuture, EgressClient, EgressError, HttpResponse};
+use am_engine::scheduler::UnsavedStop;
 use am_net::{Hop, NetEgress, Seams, Transport};
 use am_server::{
     ConfigEditor, EditRefusalKind, ModelDesk, ModelSlot, SetModelAsk, TestModelAsk, TestRefusalKind,
@@ -87,6 +88,7 @@ struct Rig {
     editor: Arc<Editor>,
     desk: Arc<dyn ModelDesk>,
     secrets: Arc<Recording>,
+    unsaved: UnsavedStop,
 }
 
 /// The desk over `files`, opened, with `egress` built from the Keychain the
@@ -96,6 +98,17 @@ fn rig(
     keychain: &Arc<FakeSecretStore>,
     files: &[(&str, String)],
     egress: impl FnOnce(Arc<Recording>) -> EgressFactory,
+) -> Rig {
+    rig_holding(home, keychain, files, egress, UnsavedStop::default())
+}
+
+/// [`rig`], whose server holds once `unsaved` does (story 12.40).
+fn rig_holding(
+    home: Home,
+    keychain: &Arc<FakeSecretStore>,
+    files: &[(&str, String)],
+    egress: impl FnOnce(Arc<Recording>) -> EgressFactory,
+    unsaved: UnsavedStop,
 ) -> Rig {
     let root = home.dir.path().join("project");
     for (file, text) in files {
@@ -125,6 +138,7 @@ fn rig(
         secrets: secrets.clone(),
         egress: egress(secrets.clone()),
         editor: editor.clone(),
+        unsaved: unsaved.clone(),
     });
     Rig {
         home,
@@ -133,6 +147,7 @@ fn rig(
         editor,
         desk,
         secrets,
+        unsaved,
     }
 }
 
@@ -1210,6 +1225,13 @@ async fn a_second_test_waits_its_turn() {
 
 /// A priced cloud Account, its price high enough to show in cents.
 async fn priced(fake: &Arc<FakeEgress>) -> Rig {
+    priced_over(UnsavedStop::default(), faked(fake)).await
+}
+
+async fn priced_over(
+    unsaved: UnsavedStop,
+    egress: impl FnOnce(Arc<Recording>) -> EgressFactory,
+) -> Rig {
     let home = home();
     let keychain = FakeSecretStore::new();
     add_keyed(&home, &keychain, "cloud", "anthropic", None, KEY).await;
@@ -1221,7 +1243,7 @@ async fn priced(fake: &Arc<FakeEgress>) -> Rig {
         (SCOUT, seat("Scout", "Analyst", &model("cloud", HAIKU))),
         ("models/prices.yaml", prices),
     ];
-    rig(home, &keychain, &files, faked(fake))
+    rig_holding(home, &keychain, &files, egress, unsaved)
 }
 
 fn replaying() -> Arc<FakeEgress> {
@@ -1298,6 +1320,221 @@ async fn a_cloud_test_costs_at_most_what_was_shown() {
         reserved <= bound && bound - reserved < 10_000,
         "{shown} for {reserved} micro-units reserved"
     );
+}
+
+// ------------------------- story 12.40: a stop that could not be saved
+
+fn anthropic_at_443() -> ApprovedDestination {
+    ApprovedDestination {
+        account_id: "cloud".into(),
+        provider: "anthropic".into(),
+        scheme: "https".into(),
+        host: "api.anthropic.com".into(),
+        port: 443,
+        path: String::new(),
+    }
+}
+
+impl Rig {
+    async fn cloud_cost(&self) -> String {
+        let p = self.picker("scout").await;
+        row(&p, "cloud", HAIKU).test_cost.clone().expect("a cost")
+    }
+
+    /// How many calls a cloud test reserved.
+    fn reserved(&self) -> i64 {
+        rusqlite::Connection::open_with_flags(
+            self.opened.layout.state_db(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row("SELECT count(*) FROM probe_spend", [], |r| r.get(0))
+        .unwrap()
+    }
+
+    /// The desk of the next `agentic serve` on this project: what the last
+    /// one held only in memory is gone.
+    fn after_a_restart(&self, fake: &Arc<FakeEgress>) -> Arc<dyn ModelDesk> {
+        desk(ModelDeskParts {
+            places: self.home.places.clone(),
+            root: self.root.clone(),
+            store: Arc::new(self.opened.store.handle()),
+            secrets: self.secrets.clone(),
+            egress: faked(fake)(self.secrets.clone()),
+            editor: self.editor.clone(),
+            unsaved: UnsavedStop::default(),
+        })
+    }
+}
+
+fn waits_for_the_restart(words: &str) {
+    for part in [
+        "in force now",
+        "could not be saved",
+        "will not hold after a restart",
+        "restart `agentic serve`",
+    ] {
+        assert!(words.contains(part), "`{part}` in: {words}");
+    }
+    assert!(!words.contains("--release"), "{words}");
+}
+
+/// While a stop that could not be saved holds, a paid test is refused: no
+/// key is read, nothing is reserved, sent or stored. After a restart it runs.
+#[tokio::test]
+async fn an_unsaved_stop_holds_a_cloud_test_until_a_restart() {
+    let fake = replaying();
+    let r = priced(&fake).await;
+    r.approve(vec![anthropic_at_443()]);
+    let cost = r.cloud_cost().await;
+    r.unsaved.hold();
+
+    let e = r
+        .desk
+        .test(owner(), test_ask("cloud", HAIKU, &cost))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind, TestRefusalKind::Refused, "{}", e.words);
+    waits_for_the_restart(&e.words);
+    assert!(sent(&fake).is_empty());
+    assert_eq!((r.reserved(), r.probes()), (0, 0));
+    assert!(r.secrets.calls().is_empty(), "{:?}", r.secrets.calls());
+
+    // With a saved stop too, both ends are named.
+    r.opened
+        .store
+        .writer()
+        .exec(
+            owner(),
+            am_store::WriteCommand::SetGlobalStop { nonce: None },
+        )
+        .unwrap();
+    let e = r
+        .desk
+        .test(owner(), test_ask("cloud", HAIKU, &cost))
+        .await
+        .unwrap_err();
+    assert!(
+        e.words.contains("release it with `agentic stop --release`"),
+        "{}",
+        e.words
+    );
+    assert!(e.words.contains("could not be saved"), "{}", e.words);
+    assert!(sent(&fake).is_empty());
+    am_engine::scheduler::release_stop(&r.opened.store, owner(), jiff::Timestamp::now()).unwrap();
+
+    let next = r.after_a_restart(&fake);
+    next.test(owner(), test_ask("cloud", HAIKU, &cost))
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.words));
+    assert_eq!((sent(&fake).len(), r.reserved()), (2, 2));
+}
+
+/// A test of a model on this Mac costs nothing and a person starts it: it is
+/// treated as after a saved stop, which does not refuse it.
+#[tokio::test]
+async fn an_unsaved_stop_does_not_hold_a_test_on_this_mac() {
+    let wire = LocalWire::both_running();
+    wire.on_each(LMS_CHAT, vec![tool_call(), says(GOOD_JSON)]);
+    let r = local_rig(&wire, seat("Scout", "Analyst", ""), &[]);
+    r.unsaved.hold();
+    let done = r
+        .desk
+        .test(owner(), test_ask(LMSTUDIO, LOADED, FREE))
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.words));
+    assert!(done.passed, "{:?}", done.lines);
+}
+
+/// The fake wire, on whose first chat call a stop that cannot be saved lands.
+struct StopLands {
+    fake: Arc<FakeEgress>,
+    unsaved: UnsavedStop,
+}
+
+impl EgressClient for StopLands {
+    fn send(
+        &self,
+        request: am_domain::HttpRequest,
+    ) -> BoxFuture<Result<HttpResponse, EgressError>> {
+        if request.url == MESSAGES {
+            self.unsaved.hold();
+        }
+        self.fake.send(request)
+    }
+}
+
+/// The stop lands while the first of a test's two calls runs: the second is
+/// neither reserved nor sent, and nothing is stored.
+#[tokio::test]
+async fn an_unsaved_stop_during_a_cloud_test_ends_it_before_the_next_call() {
+    let fake = replaying();
+    let unsaved = UnsavedStop::default();
+    let lands: Arc<dyn EgressClient> = Arc::new(StopLands {
+        fake: fake.clone(),
+        unsaved: unsaved.clone(),
+    });
+    let r = priced_over(unsaved, move |_| {
+        Arc::new(move |_: Arc<dyn EgressDirectory>, _: Arc<dyn AuditSink>| lands.clone())
+    })
+    .await;
+    r.approve(vec![anthropic_at_443()]);
+    let cost = r.cloud_cost().await;
+
+    let e = r
+        .desk
+        .test(owner(), test_ask("cloud", HAIKU, &cost))
+        .await
+        .unwrap_err();
+    waits_for_the_restart(&e.words);
+    assert_eq!((sent(&fake).len(), r.reserved(), r.probes()), (1, 1, 0));
+}
+
+/// Review of PR 403, L2: a test's first call is reserved behind a stop whose
+/// write fails. The hold was not on when the call asked to be reserved, but
+/// it is before the call would be sent: it is not sent, and costs nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_reserved_behind_a_stop_that_fails_is_not_sent() {
+    let fake = replaying();
+    let r = priced(&fake).await;
+    r.approve(vec![anthropic_at_443()]);
+    let cost = r.cloud_cost().await;
+
+    // Another program holds the database: the stop's write gives up after
+    // the store's 5 s, and all that time the hold is not on.
+    let lock = rusqlite::Connection::open(r.opened.layout.state_db()).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (writer, hold) = (r.opened.store.writer(), r.unsaved.clone());
+    let (asked, asking) = std::sync::mpsc::channel();
+    let stop = std::thread::spawn(move || {
+        asked.send(()).unwrap();
+        writer
+            .exec(
+                owner(),
+                am_store::WriteCommand::SetGlobalStop { nonce: None },
+            )
+            .inspect_err(|_| hold.hold())
+    });
+    asking.recv().unwrap();
+    let test = tokio::spawn(r.desk.test(owner(), test_ask("cloud", HAIKU, &cost)));
+    let stopped = tokio::task::spawn_blocking(move || stop.join().unwrap())
+        .await
+        .unwrap();
+    assert!(stopped.is_err(), "the stop could not be saved");
+    lock.execute_batch("ROLLBACK").unwrap();
+
+    let e = test.await.unwrap().unwrap_err();
+    waits_for_the_restart(&e.words);
+    assert!(sent(&fake).is_empty(), "nothing is sent");
+    assert_eq!((r.reserved(), r.probes()), (1, 0), "{}", e.words);
+    let (state, spent): (String, i64) = lock
+        .query_row(
+            "SELECT state, settled_micro_company FROM probe_spend",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((state.as_str(), spent), ("settled", 0));
 }
 
 /// Row "Unrecorded destination": the picker says so, and a test is refused
