@@ -130,6 +130,7 @@ hitl = false
 risk = "high"
 notes = [
   "Stop everything: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
+  "Merged on 2026-12-31 (PR 382, commit 46ff867). Both parts are built: on macOS `agentic stop` also stops the load. DR-550 is closed; its review's low findings are DR-592.",
 ]
 
 # 2026-12-31 (from PR 380's review): 32 waits for the owner's answer (DR-586), so it is hitl; 33 can build.
