@@ -551,6 +551,11 @@ path = "tests/trust/widening_account_card.rs"
 name = "widening_org_change"
 path = "tests/trust/widening_org_change.rs"
 
+# Story 5.48: the Undo that gives a seat its skill file tool back.
+[[test]]
+name = "widening_skill_undo"
+path = "tests/trust/widening_skill_undo.rs"
+
 # Story 5.21: a key replaced from the Account card, and its two calls.
 [[test]]
 name = "rule_12_account_key_replace"
