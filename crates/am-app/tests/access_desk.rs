@@ -1501,16 +1501,22 @@ impl Rig {
         self.sql("DROP TRIGGER test_no_entry;");
     }
 
-    /// The hash an entry has for content `text`: keyed, by this project's key.
-    fn keyed(&self, text: &str) -> String {
+    /// This project's keyed hash of `data`, as an entry has it for a target.
+    fn tag(&self, data: &str) -> String {
         let key = am_store::audit_key::AuditKey::open(&self._opened.layout);
-        key.unwrap().tag(text)
+        key.unwrap().tag(data)
+    }
+
+    /// The hash an entry has for content `text`: keyed, and never that of a
+    /// target, which holds no NUL.
+    fn keyed(&self, text: &str) -> String {
+        self.tag(&format!("content\0{text}"))
     }
 
     /// Puts an entry of an older version in the log: a plain hash of `text`,
     /// and since story 5.47 (`named`) a keyed one of the target.
     fn old_entry(&self, action: &str, target: &str, text: &str, named: bool) {
-        let tag = named.then(|| ("target_hmac_sha256".to_string(), self.keyed(target)));
+        let tag = named.then(|| ("target_hmac_sha256".to_string(), self.tag(target)));
         let old = am_store::WriteCommand::Audit {
             action: action.into(),
             target: target.into(),
@@ -1812,6 +1818,21 @@ fn no_plain_hash_of_the_content_is_kept_anywhere() {
     let (a, b) = (hashes(), hashes());
     assert_ne!(a[0], b[0], "one file, two projects, two keys");
     assert_ne!(a[1], b[1], "one list, two projects, two keys");
+}
+
+/// Story 5.53, its review: a file that holds just its own target's words has
+/// two different hashes in its entry, and the target's is as 5.47 wrote it.
+#[test]
+fn a_files_content_never_has_the_hash_of_a_target() {
+    let r = card(SEAT);
+    let target = "scout/guide.md";
+    r.desk
+        .keep_file(owner(), "scout", "guide.md", target.as_bytes())
+        .unwrap();
+    let reader = r._opened.store.handle().reader().unwrap();
+    let args = reader.audit_args(KEPT, target).unwrap().remove(0);
+    assert_eq!(args["target_hmac_sha256"], r.tag(target));
+    assert_ne!(args["content_hmac_sha256"], args["target_hmac_sha256"]);
 }
 
 /// Story 5.53: an entry of either older version, with a plain hash of the

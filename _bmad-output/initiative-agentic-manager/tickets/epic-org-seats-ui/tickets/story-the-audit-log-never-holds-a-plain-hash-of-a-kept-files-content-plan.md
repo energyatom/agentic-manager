@@ -12,7 +12,7 @@ review: 'separate verify-only security review of the PR'
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
-source_seal: 0b6ce6559cdc4b0763cea6700887edb39646b55746c5c08c7a143963339c81a0
+source_seal: 3c9b2b0f7dd507553cca59478bedfe6da1e3699b24e0a3012a5147b18e71121a
 ---
 
 <frozen-after-approval reason="human-owned intent — do not modify unless human renegotiates">
@@ -55,7 +55,7 @@ Two forms are in real logs: `sha256` alone (before 47) and `sha256` with `target
 
 - **The name:** `content_hmac_sha256`, like `target_hmac_sha256`. It tells the two apart: an entry that has it is judged by it alone; one that has not, by its `sha256`. No version number and no migration.
 - **The lookup takes the content**, not a hash of it: `has_audit_entry(key, action, target, content)`. The plain hash is then computed only inside am-store, only to read an old entry.
-- **One key, one function:** `AuditKey::tag` takes bytes now, since a kept file need not be text. A target's tag is the same as before.
+- **One key, two kinds of tag:** `AuditKey::tag` for a target, as before, and `AuditKey::tag_content` for content, which need not be text and is kept apart by a prefix (change log).
 - **A lost key** gives a new one, and adding the file again writes one more entry, once: as for the target since 47.
 - **What still shows:** two entries of one project with the same content have the same keyed hash. The lookup needs that, and it says nothing to one without the key.
 
@@ -106,16 +106,38 @@ error[E0308]: mismatched types
 error: could not compile `am-store` (test "audit") due to 6 previous errors
 ```
 
+### Red run: the verify-only review's finding
+
+Before the fix. `cargo nextest run -p am-app --test access_desk --no-fail-fast`; the other five fail because they expect the new form of the hash:
+
+```
+        FAIL [   0.901s] ( 2/55) am-app::access_desk a_files_content_never_has_the_hash_of_a_target
+    thread 'a_files_content_never_has_the_hash_of_a_target' (73751517) panicked at crates/am-app/tests/access_desk.rs:1835:5:
+    assertion `left != right` failed
+      left: "1e6b687168c3da22868bbeda5cabbe1656110ce1a1e141d22d6a830d54ef67a8"
+     right: "1e6b687168c3da22868bbeda5cabbe1656110ce1a1e141d22d6a830d54ef67a8"
+     Summary [   5.256s] 55 tests run: 49 passed, 6 failed, 0 skipped
+```
+
+`cargo nextest run -p am-store --test audit --no-fail-fast`:
+
+```
+error[E0599]: no method named `tag_content` found for struct `AuditKey` in the current scope
+   --> crates/am-store/tests/audit.rs:848:58
+error: could not compile `am-store` (test "audit") due to 4 previous errors
+```
+
+## Plan Change Log
+
+- **Verify-only review of PR 398 (reopened):** can merge, with two small fixes. (1) A file whose content is its own target's words had one hash for both, since one key tagged both alike. The content is now tagged as `content`, a NUL, then the bytes (`AuditKey::tag_content`); a stored target holds no NUL, so the two never meet. A target's tag is as 47 wrote it. The form without the prefix was never in a merged version. (2) Stray tool text at the end of this plan is removed.
+- The `load.*` entries become a story of their own (manager, 2026-12-31).
+
 ## Verification
 
-- `cargo nextest run -p am-app -p am-store --test access_desk --test audit --test audit_key --test legacy --test audit_cli` -- expected: all pass (113 of 113)
+- `cargo nextest run -p am-app -p am-store --test access_desk --test audit --test audit_key --test legacy --test audit_cli` -- expected: all pass (114 of 114)
 - the commit's `just check` -- expected: green
-
-</content>
-</invoke>
-<invoke name="Bash">
-<parameter name="command">grep -rn "unknown:{}" -B6 -A12 /Users/hiteshmamgain/Developer/agentic-manager/.claude/worktrees/s553/crates/am-engine/src/toolgate.rs
 
 ## Finishes
 
 - finished 2026-12-31T13:35:22Z, source 0b6ce6559cdc
+- finished 2026-12-31T13:57:36Z, source 3c9b2b0f7dd5

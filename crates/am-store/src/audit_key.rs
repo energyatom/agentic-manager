@@ -53,8 +53,19 @@ impl AuditKey {
         })
     }
 
-    /// HMAC-SHA256 (RFC 2104) of `data`, as lowercase hex.
-    pub fn tag(&self, data: impl AsRef<[u8]>) -> String {
+    /// HMAC-SHA256 of `target`, as lowercase hex.
+    pub fn tag(&self, target: &str) -> String {
+        self.hmac(&[target.as_bytes()])
+    }
+
+    /// The same of `content`, after `content` and a NUL: the log refuses a
+    /// target with a NUL, so no content has the tag of a target.
+    pub fn tag_content(&self, content: &[u8]) -> String {
+        self.hmac(&[b"content\0", content])
+    }
+
+    /// HMAC-SHA256 (RFC 2104) of `parts`, one after the other.
+    fn hmac(&self, parts: &[&[u8]]) -> String {
         let pad = |with: u8| {
             let mut block = [with; BLOCK];
             for (b, k) in block.iter_mut().zip(self.0) {
@@ -62,13 +73,13 @@ impl AuditKey {
             }
             block
         };
-        let inner = Sha256::new()
-            .chain_update(pad(0x36))
-            .chain_update(data.as_ref())
-            .finalize();
+        let mut inner = Sha256::new().chain_update(pad(0x36));
+        for part in parts {
+            inner.update(part);
+        }
         let outer = Sha256::new()
             .chain_update(pad(0x5c))
-            .chain_update(inner)
+            .chain_update(inner.finalize())
             .finalize();
         hex::encode(outer)
     }

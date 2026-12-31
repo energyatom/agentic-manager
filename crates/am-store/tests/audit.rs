@@ -845,7 +845,7 @@ fn an_entry_is_found_by_its_action_target_and_content() {
     let key = |n: &str| ["s1/sk-ant-", "api03-c25unit", n, "-0123456789.md"].concat();
     let write = |target: &str, named: bool| {
         let args = named.then(|| (TARGET_HMAC.to_string(), project.tag(target)));
-        let content = (CONTENT_HMAC.to_string(), project.tag("bytes"));
+        let content = (CONTENT_HMAC.to_string(), project.tag_content(b"bytes"));
         let entry = WriteCommand::Audit {
             action: "file.kept".into(),
             target: target.into(),
@@ -911,9 +911,12 @@ fn an_entry_of_an_older_version_still_counts_for_its_content() {
     let named = |target: &str| (TARGET_HMAC, key.tag(target));
     write("s1/first.md", Some(&plain), &[]);
     write("s1/second.md", Some(&plain), &[named("s1/second.md")]);
-    let new = [named("s1/new.md"), (CONTENT_HMAC, key.tag(content))];
+    let new = [named("s1/new.md"), (CONTENT_HMAC, key.tag_content(content))];
     write("s1/new.md", None, &new);
-    let other = [named("s1/both.md"), (CONTENT_HMAC, key.tag("other"))];
+    let other = [
+        named("s1/both.md"),
+        (CONTENT_HMAC, key.tag_content(b"other")),
+    ];
     write("s1/both.md", Some(&plain), &other);
     write("s1/none.md", None, &[named("s1/none.md")]);
 
@@ -933,7 +936,7 @@ fn an_entry_of_an_older_version_still_counts_for_its_content() {
     let args = reader.audit_args("file.kept", "s1/first.md").unwrap();
     assert_eq!(args, [[("sha256".to_string(), plain.clone())].into()]);
     let args = reader.audit_args("file.kept", "s1/new.md").unwrap();
-    assert_eq!(args[0].get(CONTENT_HMAC), Some(&key.tag(content)));
+    assert_eq!(args[0].get(CONTENT_HMAC), Some(&key.tag_content(content)));
     assert!(!args[0].contains_key("sha256"), "{args:?}");
     assert_eq!(reader.verify_audit_chain().unwrap(), None);
     let (text, _, _) = export(&store);

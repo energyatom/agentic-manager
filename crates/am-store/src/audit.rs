@@ -33,8 +33,9 @@ use crate::{Reader, StoreError, migrations};
 /// the log may hold redacted. Never a plain hash, which could be guessed back.
 pub const TARGET_HMAC: &str = "target_hmac_sha256";
 
-/// The same of the content an entry is for (story 5.53, DR-598), in the
-/// place of the plain `sha256` that entries from before it have.
+/// The project's keyed hash ([`AuditKey::tag_content`]) of the content an
+/// entry is for (story 5.53, DR-598), in the place of the plain `sha256` that
+/// entries from before it have.
 pub const CONTENT_HMAC: &str = "content_hmac_sha256";
 
 /// The `prev_hash` of the first entry.
@@ -372,7 +373,7 @@ impl Reader {
     ) -> Result<bool, StoreError> {
         migrations::refuse_newer(migrations::user_version(&self.conn)?)?;
         let whole = key.tag(target);
-        let keyed = key.tag(content);
+        let keyed = key.tag_content(content);
         let plain = hex::encode(Sha256::digest(content));
         let mut found = false;
         each_row(&self.conn, |row| {

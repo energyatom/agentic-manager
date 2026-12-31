@@ -75,7 +75,7 @@ fn audit(
     // could test a guess against a plain hash of it (story 5.53, DR-598).
     let args = [
         (TARGET_HMAC.to_string(), key.tag(&target)),
-        (CONTENT_HMAC.to_string(), key.tag(bytes)),
+        (CONTENT_HMAC.to_string(), key.tag_content(bytes)),
     ];
     store
         .writer()
