@@ -14,7 +14,7 @@ use am_config::Seat;
 use am_connectors::LocalRepository;
 use am_domain::{Actor, RuntimeLayout};
 use am_server::EditRefusal;
-use am_store::audit::TARGET_HMAC;
+use am_store::audit::{CONTENT_HMAC, TARGET_HMAC};
 use am_store::audit_key::AuditKey;
 use am_store::{Store, WriteCommand};
 
@@ -71,7 +71,12 @@ fn audit(
     bytes: &[u8],
 ) -> Result<(), String> {
     let key = AuditKey::open(layout).map_err(|e| e.to_string())?;
-    let named = key.tag(&target);
+    // Keyed, both: a list of links can hold tokens, and whoever reads the log
+    // could test a guess against a plain hash of it (story 5.53, DR-598).
+    let args = [
+        (TARGET_HMAC.to_string(), key.tag(&target)),
+        (CONTENT_HMAC.to_string(), key.tag(bytes)),
+    ];
     store
         .writer()
         .exec(
@@ -80,8 +85,8 @@ fn audit(
                 action: action.into(),
                 target,
                 outcome: "ok".into(),
-                hash: Some(am_config::sha256_hex(bytes)),
-                args: [(TARGET_HMAC.to_string(), named)].into(),
+                hash: None,
+                args: args.into(),
             },
         )
         .map(|_| ())
@@ -96,9 +101,8 @@ fn recorded(
     target: &str,
     bytes: &[u8],
 ) -> Result<bool, String> {
-    let hash = am_config::sha256_hex(bytes);
     AuditKey::open(layout)
-        .and_then(|key| store.reader()?.has_audit_entry(&key, action, target, &hash))
+        .and_then(|key| store.reader()?.has_audit_entry(&key, action, target, bytes))
         .map_err(|e| e.to_string())
 }
 
