@@ -737,6 +737,172 @@ fn stamp_of(path: &std::path::Path) -> am_domain::FileStamp {
     }
 }
 
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+fn chmod(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The connector of `drops` and its one waiting file.
+fn acquired(env: &Env) -> (am_connectors::LocalRepository, am_domain::Acquired) {
+    use am_domain::Connector;
+    let connector = am_connectors::LocalRepository::new(&env.layout, "drops");
+    let mut items = connector.acquire().unwrap().items;
+    assert_eq!(items.len(), 1, "{items:?}");
+    (connector, items.remove(0))
+}
+
+/// Story 12.34 (DR-590, AD-13): a load takes the other users' rights from a
+/// file before it archives it, and gives none. The bytes, the name and the
+/// modification time stay.
+#[tokio::test]
+async fn an_archived_file_is_readable_by_its_owner_only() {
+    let env = Env::confirmed();
+    let rows = [
+        ("copied.txt", 0o644, 0o600),
+        ("shared.txt", 0o666, 0o600),
+        ("read-only.txt", 0o444, 0o400),
+        ("program.txt", 0o755, 0o700),
+        ("private.txt", 0o600, 0o600),
+    ];
+    let mut before = Vec::new();
+    for (name, loose, _) in rows {
+        let path = env.put("drops", name, name.as_bytes());
+        chmod(&path, loose);
+        before.push(std::fs::metadata(&path).unwrap().modified().unwrap());
+    }
+    let ran = env.load("drops").await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(env.names(&env.drop_dir("drops")).is_empty());
+    for ((name, loose, want), before) in rows.into_iter().zip(before) {
+        let path = env.archive_dir("drops").join(name);
+        assert_eq!(mode(&path), want, "{name} was {loose:o}");
+        assert_eq!(std::fs::read(&path).unwrap(), name.as_bytes());
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(modified, before, "{name}");
+    }
+}
+
+/// Story 12.34: under `keep` the person's file keeps its mode.
+#[tokio::test]
+async fn a_kept_file_keeps_its_mode() {
+    let env = Env::confirmed();
+    let path = env.put("kept", "notes.txt", b"kept notes\n");
+    chmod(&path, 0o644);
+    assert_eq!(env.load("kept").await.code, 0);
+    assert_eq!(mode(&path), 0o644);
+}
+
+/// Story 12.34: a file put in the loaded one's place after the load, or a
+/// link to another file, is not archived and keeps its mode.
+#[test]
+fn a_file_swapped_in_after_the_load_keeps_its_mode_and_place() {
+    use am_domain::Connector;
+    let env = Env::confirmed();
+    let path = env.put("drops", "notes.txt", b"the loaded one\n");
+    let (connector, item) = acquired(&env);
+    std::fs::remove_file(&path).unwrap();
+    env.put("drops", "notes.txt", b"the loaded one\n");
+    chmod(&path, 0o644);
+    connector
+        .cleanup(&item, CleanupPolicy::Archive)
+        .unwrap_err();
+    assert_eq!(mode(&path), 0o644);
+
+    let elsewhere = env.dir.path().join("elsewhere.txt");
+    std::fs::rename(&path, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    connector
+        .cleanup(&item, CleanupPolicy::Archive)
+        .unwrap_err();
+    assert_eq!(mode(&elsewhere), 0o644);
+    assert_eq!(env.names(&env.drop_dir("drops")), vec!["notes.txt"]);
+    assert!(env.names(&env.archive_dir("drops")).is_empty());
+}
+
+/// Story 12.34: a file whose move to the archive fails is put back in the
+/// drop folder, whole and owner-only, so it does not block the next start.
+#[test]
+fn a_file_put_back_is_owner_only() {
+    use am_domain::Connector;
+    let env = Env::confirmed();
+    let path = env.put("drops", "notes.txt", b"put back\n");
+    chmod(&path, 0o644);
+    let (connector, item) = acquired(&env);
+    let archive = env.archive_dir("drops");
+    drop_rig::private_dir(archive.parent().unwrap());
+    drop_rig::private_dir(&archive);
+    chmod(&archive, 0o500);
+    let done = connector.cleanup(&item, CleanupPolicy::Archive);
+    chmod(&archive, 0o700);
+    let why = done.unwrap_err();
+    assert!(why.contains("put back"), "{why}");
+    assert_eq!(env.names(&env.drop_dir("drops")), vec!["notes.txt"]);
+    assert_eq!(std::fs::read(&path).unwrap(), b"put back\n");
+    assert_eq!(mode(&path), 0o600);
+}
+
+/// Story 12.34: a move cut in half is finished only for a file of the
+/// runtime folder's owner. (A test cannot make a file of another owner, so
+/// the owner asked for is another one here.)
+#[test]
+fn a_move_of_another_owners_file_is_never_finished() {
+    use std::os::unix::fs::MetadataExt;
+    let env = Env::confirmed();
+    let hidden = env.put("drops", &format!(".loaded-{}", sha256(b"x")), b"x");
+    drop_rig::private_dir(&env.layout.drops());
+    let archive = env.archive_dir("drops");
+    drop_rig::private_dir(archive.parent().unwrap());
+    drop_rig::private_dir(&archive);
+    let kept = archive.join("notes.txt");
+    std::fs::hard_link(&hidden, &kept).unwrap();
+    let owner = std::fs::metadata(&hidden).unwrap().uid();
+    let connector = am_connectors::LocalRepository::new(&env.layout, "drops");
+    connector.finish_moves(owner + 1);
+    assert!(hidden.exists() && kept.exists());
+    connector.finish_moves(owner);
+    assert!(!hidden.exists() && kept.exists());
+}
+
+/// Story 12.34: a file whose mode cannot be changed (locked in the Finder)
+/// stays in the drop folder, whole, and the load's Notice says why.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_file_whose_mode_cannot_be_changed_stays_with_a_notice() {
+    let env = Env::confirmed();
+    let path = env.put("drops", "locked.txt", b"locked\n");
+    chmod(&path, 0o644);
+    let chflags = |flag: &str| {
+        let ran = std::process::Command::new("/usr/bin/chflags")
+            .arg(flag)
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(ran.success(), "chflags {flag}");
+    };
+    chflags("uchg");
+    let ran = env.load("drops").await;
+    chflags("nouchg");
+    assert_eq!(ran.code, 0, "the load committed: {}", ran.all());
+    assert_eq!(env.records("drops").len(), 1);
+    assert_eq!(env.names(&env.drop_dir("drops")), vec!["locked.txt"]);
+    assert_eq!(std::fs::read(&path).unwrap(), b"locked\n");
+    assert_eq!(mode(&path), 0o644);
+    let notices = env.reader().open_notices().unwrap();
+    let notice = notices
+        .iter()
+        .find(|n| n.kind == "load_cleanup_failed")
+        .unwrap_or_else(|| panic!("no cleanup notice: {notices:?}"));
+    let am_domain::UntrustedContent::Text(detail) = notice.detail.content() else {
+        panic!("{notice:?}");
+    };
+    assert!(detail.contains("read by other users"), "{detail}");
+}
+
 /// Owner, 2026-12-14 (PR 184): a copy of loaded content whose move to the
 /// archive fails raises a Notice naming the file (once while it is open),
 /// not only a line in the load's log.

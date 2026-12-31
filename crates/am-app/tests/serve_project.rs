@@ -1093,6 +1093,71 @@ fn a_copied_file_in_a_drop_folder_is_made_owner_only_and_loaded() {
     serve.stop(&root);
 }
 
+/// Story 12.34 (DR-590, AD-13): a file others can read (0644) is dropped and
+/// loaded while the app runs. The load archives it owner-only, with its bytes
+/// and its time as they were, so the next start is not refused.
+#[test]
+fn a_copied_file_loaded_while_serving_does_not_block_the_next_start() {
+    use am_store::{GrantApproval, GrantReason};
+    // Its cleanup is not set: the default, `archive`.
+    const SOURCE: &str = "drops";
+    let e = Env::new();
+    let root = e.dir.path().join("projects/p");
+    am_testkit::copy_tree(&am_testkit::fixture("projects/drop-folder"), &root);
+    let root = root.canonicalize().unwrap();
+    let layout = e.base().project(&e.open_once(&root));
+    let (store, _) = am_store::open_runtime(&layout, "seed".into()).unwrap();
+    let confirmed = GrantApproval {
+        reason: GrantReason::FirstLoad,
+        files: am_config::grant_files(&root),
+        outside_edits: Vec::new(),
+        widened: Vec::new(),
+    };
+    let owner = am_domain::HumanActor::new("owner", "Owner");
+    store
+        .writer()
+        .approve_grant_set(owner.into(), confirmed)
+        .unwrap();
+    drop(store);
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + WAIT;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    let mut serve = e.serve(&root, &[]);
+    serve.wait_serving();
+    until("the drop folder", &|| layout.drop(SOURCE).is_dir());
+    // Written elsewhere and moved in, so that it is dropped whole. Not a
+    // kind that needs the parser.
+    let bytes = "\u{89}PNG copied";
+    let outside = e.dir.path().join("copied.png");
+    std::fs::write(&outside, bytes).unwrap();
+    std::fs::set_permissions(&outside, PermissionsExt::from_mode(0o644)).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(60);
+    let file = std::fs::File::options().write(true).open(&outside).unwrap();
+    file.set_modified(old).unwrap();
+    drop(file);
+    let modified = std::fs::metadata(&outside).unwrap().modified().unwrap();
+    std::fs::rename(&outside, layout.drop(SOURCE).join("copied.png")).unwrap();
+
+    let archived = layout.drop_archive(SOURCE).join("copied.png");
+    until("the archived file", &|| archived.exists());
+    serve.stop(&root);
+
+    let mut serve = e.serve(&root, &[]);
+    serve.wait_serving();
+    serve.stop(&root);
+    assert_eq!(mode(&archived), 0o600);
+    assert_eq!(std::fs::read(&archived).unwrap(), bytes.as_bytes());
+    assert_eq!(
+        std::fs::metadata(&archived).unwrap().modified().unwrap(),
+        modified
+    );
+}
+
 // ------------------------------------------------------------ 3.2
 
 /// The 8-character RFC 4648 base32 words of `text` (pairing codes).

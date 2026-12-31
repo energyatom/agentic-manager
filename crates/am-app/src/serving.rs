@@ -10,7 +10,8 @@
 //!   passes). It is 2.12's check ([`crate::user::owner_only`]) extended to
 //!   the whole tree and to the runtime folder (review P1). A person's own
 //!   file directly in a Source's drop folder (story 12.33; a copy is
-//!   usually 0644) is made owner-only first and then checked like the rest.
+//!   usually 0644) or its archive folder (12.34) is made owner-only first
+//!   and then checked like the rest.
 //! - [`write_cli_token`]: the token's 64 hex digits in
 //!   `AppDataLayout::cli_token(pid)` = `<app data dir>/serving/<pid>.token`,
 //!   0600 in the 0700 `serving` folder (both created owner-only), beside
@@ -132,17 +133,42 @@ impl am_server::PinCheck for ProjectPin {
 
 /// Refuses the start when a folder the server keeps state in, or anything
 /// inside it at any depth, is not owner-only. The person's own files in the
-/// project's drop folders are made owner-only on the way (story 12.33).
+/// project's drop folders and their archives are made owner-only on the way
+/// (stories 12.33, 12.34). The caller holds the project's lock, so no load
+/// moves files meanwhile.
 pub fn owner_only_at_start(
     places: &Places,
     runtime: Option<&RuntimeLayout>,
 ) -> Result<(), Refusal> {
     crate::user::owner_only(&places.user).map_err(Refusal)?;
-    owner_only_tree(&places.app_data, "this Mac's app data folder", None)?;
+    owner_only_tree(&places.app_data, "this Mac's app data folder", Vec::new())?;
     if let Some(rt) = runtime {
-        owner_only_tree(rt.dir(), "the project's runtime folder", Some(rt.drops()))?;
+        #[cfg(unix)]
+        finish_moves(rt);
+        let drops = vec![rt.drops(), rt.drop_archives()];
+        owner_only_tree(rt.dir(), "the project's runtime folder", drops)?;
     }
     Ok(())
+}
+
+/// Story 12.34: in each Source's drop folder, finishes the moves a crash cut
+/// in half. What cannot be finished is left for the check, which judges it
+/// like any other file.
+#[cfg(unix)]
+fn finish_moves(rt: &RuntimeLayout) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(top) = std::fs::symlink_metadata(rt.dir()) else {
+        return;
+    };
+    for source in std::fs::read_dir(rt.drops())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if let Some(source) = source.file_name().to_str() {
+            am_connectors::LocalRepository::new(rt, source).finish_moves(top.uid());
+        }
+    }
 }
 
 /// The words of a start refused for `path`.
@@ -157,18 +183,18 @@ fn refused(words: String) -> Refusal {
 /// depth, and no symbolic link anywhere (the top included). A missing `top`
 /// passes (it is created owner-only); any other error looking at it
 /// refuses. An entry that vanishes during the walk (a temporary file
-/// renamed meanwhile) is skipped. `drops` is the folder that holds the
-/// Sources' drop folders, whose files are made owner-only first.
+/// renamed meanwhile) is skipped. `drops` are the folders that hold the
+/// Sources' drop and archive folders, whose files are made owner-only first.
 #[cfg(unix)]
-fn owner_only_tree(top: &Path, what: &str, drops: Option<PathBuf>) -> Result<(), Refusal> {
+fn owner_only_tree(top: &Path, what: &str, drops: Vec<PathBuf>) -> Result<(), Refusal> {
     use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(top) {
         Ok(m) => {
-            let drops = drops.map(|dir| Drops {
-                dir,
+            let drops = Drops {
+                dirs: drops,
                 owner: m.uid(),
-            });
-            owner_only_entry(top, &m, what, drops.as_ref())
+            };
+            owner_only_entry(top, &m, what, Some(&drops))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(refused(format!(
@@ -179,22 +205,25 @@ fn owner_only_tree(top: &Path, what: &str, drops: Option<PathBuf>) -> Result<(),
     }
 }
 
-/// The Sources' drop folders (story 12.33, DR-587): `dir` holds one folder
-/// for each Source, and `owner` owns the runtime folder.
+/// The Sources' drop folders (story 12.33, DR-587) and archive folders
+/// (12.34, DR-590): each of `dirs` holds one folder for each Source, and
+/// `owner` owns the runtime folder.
 #[cfg(unix)]
 struct Drops {
-    dir: PathBuf,
+    dirs: Vec<PathBuf>,
     owner: u32,
 }
 
 #[cfg(unix)]
 impl Drops {
     /// Whether the entry `m` at `path` is the person's own file, put
-    /// directly in a Source's drop folder. A file with another name (a hard
-    /// link) is not: its mode is that name's too, wherever it lies.
+    /// directly in a Source's drop folder or moved from there to its archive
+    /// folder. A file with another name (a hard link) is not: its mode is
+    /// that name's too, wherever it lies.
     fn holds(&self, path: &Path, m: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
-        path.parent().and_then(Path::parent) == Some(self.dir.as_path())
+        let holder = path.parent().and_then(Path::parent);
+        self.dirs.iter().any(|dir| holder == Some(dir.as_path()))
             && m.file_type().is_file()
             && m.nlink() == 1
             && m.uid() == self.owner
@@ -289,7 +318,7 @@ fn owner_only_entry(
 }
 
 #[cfg(not(unix))]
-fn owner_only_tree(_top: &Path, _what: &str, _drops: Option<PathBuf>) -> Result<(), Refusal> {
+fn owner_only_tree(_top: &Path, _what: &str, _drops: Vec<PathBuf>) -> Result<(), Refusal> {
     Ok(())
 }
 
@@ -572,7 +601,7 @@ mod tests {
         let (other, _) = loose("b.txt");
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().mode() & 0o777;
         let drops = |owner| super::Drops {
-            dir: dir.path().to_path_buf(),
+            dirs: vec![dir.path().to_path_buf()],
             owner,
         };
 
