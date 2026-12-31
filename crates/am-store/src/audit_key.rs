@@ -1,7 +1,8 @@
 //! The key of the audit log's keyed hashes (story 5.47; owner, 2026-12-31):
 //! the log may hold a target redacted, and a plain hash of it could be
 //! guessed back, so an entry names its whole target by HMAC-SHA256 under a
-//! random key of the project.
+//! random key of the project. Since story 5.53 the content of a
+//! kept file or a pasted list, which can hold tokens, is named the same way.
 //!
 //! The key is a file of the runtime folder
 //! ([`RuntimeLayout::audit_target_key`], mode 600), outside `state.db` and so
@@ -23,7 +24,8 @@ const KEY_LEN: usize = 32;
 /// SHA-256's block, which HMAC fills the key up to.
 const BLOCK: usize = 64;
 
-/// A project's key for [`crate::audit::TARGET_HMAC`].
+/// A project's key for [`crate::audit::TARGET_HMAC`] and
+/// [`crate::audit::CONTENT_HMAC`].
 pub struct AuditKey([u8; KEY_LEN]);
 
 impl fmt::Debug for AuditKey {
@@ -51,8 +53,19 @@ impl AuditKey {
         })
     }
 
-    /// HMAC-SHA256 (RFC 2104) of `target`, as lowercase hex.
+    /// HMAC-SHA256 of `target`, as lowercase hex.
     pub fn tag(&self, target: &str) -> String {
+        self.hmac(&[target.as_bytes()])
+    }
+
+    /// The same of `content`, after `content` and a NUL: the log refuses a
+    /// target with a NUL, so no content has the tag of a target.
+    pub fn tag_content(&self, content: &[u8]) -> String {
+        self.hmac(&[b"content\0", content])
+    }
+
+    /// HMAC-SHA256 (RFC 2104) of `parts`, one after the other.
+    fn hmac(&self, parts: &[&[u8]]) -> String {
         let pad = |with: u8| {
             let mut block = [with; BLOCK];
             for (b, k) in block.iter_mut().zip(self.0) {
@@ -60,13 +73,13 @@ impl AuditKey {
             }
             block
         };
-        let inner = Sha256::new()
-            .chain_update(pad(0x36))
-            .chain_update(target.as_bytes())
-            .finalize();
+        let mut inner = Sha256::new().chain_update(pad(0x36));
+        for part in parts {
+            inner.update(part);
+        }
         let outer = Sha256::new()
             .chain_update(pad(0x5c))
-            .chain_update(inner)
+            .chain_update(inner.finalize())
             .finalize();
         hex::encode(outer)
     }

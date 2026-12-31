@@ -33,6 +33,11 @@ use crate::{Reader, StoreError, migrations};
 /// the log may hold redacted. Never a plain hash, which could be guessed back.
 pub const TARGET_HMAC: &str = "target_hmac_sha256";
 
+/// The project's keyed hash ([`AuditKey::tag_content`]) of the content an
+/// entry is for (story 5.53, DR-598), in the place of the plain `sha256` that
+/// entries from before it have.
+pub const CONTENT_HMAC: &str = "content_hmac_sha256";
+
 /// The `prev_hash` of the first entry.
 pub const GENESIS: &str = "genesis";
 
@@ -352,27 +357,35 @@ impl Reader {
         Ok(found)
     }
 
-    /// Whether an entry of `action` on exactly `target`, for content of this
-    /// `sha256`, is there (story 5.47). [`TARGET_HMAC`] under the project's
+    /// Whether an entry of `action` on exactly `target`, for exactly this
+    /// `content`, is there (story 5.47). [`TARGET_HMAC`] under the project's
     /// `key` decides when the entry has it, so two targets that look the same
     /// redacted are told apart; an entry without it counts by its target as
-    /// stored.
+    /// stored. [`CONTENT_HMAC`] decides in the same way for the content; an
+    /// entry without it is from before story 5.53 and counts by its plain
+    /// `sha256`.
     pub fn has_audit_entry(
         &self,
         key: &AuditKey,
         action: &str,
         target: &str,
-        sha256: &str,
+        content: &[u8],
     ) -> Result<bool, StoreError> {
         migrations::refuse_newer(migrations::user_version(&self.conn)?)?;
         let whole = key.tag(target);
+        let keyed = key.tag_content(content);
+        let plain = hex::encode(Sha256::digest(content));
         let mut found = false;
         each_row(&self.conn, |row| {
             if found || row.action != action {
                 return Ok(());
             }
             let args = text_args_of(row.seq, row.args.as_deref())?;
-            found = args.get("sha256").is_some_and(|h| h == sha256)
+            let same_content = match args.get(CONTENT_HMAC) {
+                Some(tag) => *tag == keyed,
+                None => args.get("sha256") == Some(&plain),
+            };
+            found = same_content
                 && match args.get(TARGET_HMAC) {
                     Some(tag) => *tag == whole,
                     None => row.target == target,

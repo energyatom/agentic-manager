@@ -1501,8 +1501,35 @@ impl Rig {
         self.sql("DROP TRIGGER test_no_entry;");
     }
 
-    /// The target and hash of each entry of `action`; the chain holds and no
-    /// entry has any of the files' text.
+    /// This project's keyed hash of `data`, as an entry has it for a target.
+    fn tag(&self, data: &str) -> String {
+        let key = am_store::audit_key::AuditKey::open(&self._opened.layout);
+        key.unwrap().tag(data)
+    }
+
+    /// The hash an entry has for content `text`: keyed, and never that of a
+    /// target, which holds no NUL.
+    fn keyed(&self, text: &str) -> String {
+        self.tag(&format!("content\0{text}"))
+    }
+
+    /// Puts an entry of an older version in the log: a plain hash of `text`,
+    /// and since story 5.47 (`named`) a keyed one of the target.
+    fn old_entry(&self, action: &str, target: &str, text: &str, named: bool) {
+        let tag = named.then(|| ("target_hmac_sha256".to_string(), self.tag(target)));
+        let old = am_store::WriteCommand::Audit {
+            action: action.into(),
+            target: target.into(),
+            outcome: "ok".into(),
+            hash: Some(am_config::sha256_hex(text.as_bytes())),
+            args: tag.into_iter().collect(),
+        };
+        self._opened.store.writer().exec(owner(), old).unwrap();
+    }
+
+    /// The target and hash of each entry of `action`, the plain hash for one
+    /// of an older version; the chain holds and no entry has any of the
+    /// files' text.
     fn audited(&self, action: &str) -> Vec<(String, String)> {
         let reader = self._opened.store.handle().reader().unwrap();
         assert_eq!(reader.verify_audit_chain().unwrap(), None);
@@ -1516,7 +1543,9 @@ impl Rig {
             .map(|e| {
                 assert_eq!(e["actor"], serde_json::to_value(owner()).unwrap());
                 let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
-                (text(&e["target"]), text(&e["args"]["sha256"]))
+                let args = &e["args"];
+                let hash = args.get("content_hmac_sha256").or(args.get("sha256"));
+                (text(&e["target"]), text(hash.unwrap()))
             })
             .collect()
     }
@@ -1572,7 +1601,7 @@ fn a_kept_file_without_its_entry_gets_it_on_the_next_try() {
     assert_eq!(other.unwrap_err().kind, EditRefusalKind::Invalid);
     assert!(r.audited(KEPT).is_empty());
 
-    let entry = [("scout/guide.md".to_string(), am_config::sha256_hex(text))];
+    let entry = [("scout/guide.md".to_string(), r.keyed("CANARY-TEXT"))];
     for _ in 0..2 {
         assert_eq!(add().expect("the entry is written").size, 11);
         assert_eq!(r.audited(KEPT), entry);
@@ -1597,7 +1626,7 @@ fn another_files_entry_does_not_stand_in_for_a_missing_one() {
     )
     .unwrap();
     add("one.md", b"Changed.").unwrap();
-    let hash = |text: &str| am_config::sha256_hex(text.as_bytes());
+    let hash = |text: &str| r.keyed(text);
     assert_eq!(
         r.audited(KEPT),
         [
@@ -1698,14 +1727,7 @@ fn an_entry_from_before_the_keyed_hash_still_counts() {
     let folder = r._opened.layout.knowledge("scout");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("guide.md"), "Read me.").unwrap();
-    let old = am_store::WriteCommand::Audit {
-        action: KEPT.into(),
-        target: "scout/guide.md".into(),
-        outcome: "ok".into(),
-        hash: Some(am_config::sha256_hex(b"Read me.")),
-        args: Default::default(),
-    };
-    r._opened.store.writer().exec(owner(), old).unwrap();
+    r.old_entry(KEPT, "scout/guide.md", "Read me.", false);
     r.desk
         .keep_file(owner(), "scout", "guide.md", b"Read me.")
         .unwrap();
@@ -1713,6 +1735,149 @@ fn an_entry_from_before_the_keyed_hash_still_counts() {
     let reader = r._opened.store.handle().reader().unwrap();
     let args = reader.audit_args(KEPT, "scout/guide.md").unwrap();
     assert!(!args[0].contains_key("target_hmac_sha256"), "{args:?}");
+}
+
+/// Story 5.53 (DR-598): a pasted list can hold tokens, so a plain hash of
+/// what was kept is nowhere: not in the log, its export, the database's
+/// files or the app's log. The keyed one is another in another project, and
+/// the key is in none of these places.
+#[test]
+fn no_plain_hash_of_the_content_is_kept_anywhere() {
+    let file = "Read me.";
+    let list = "https://site-a.example/one?token=c25unit-CANARY-0123\n";
+    let hashes = || -> Vec<String> {
+        let r = card_with_a_drop_folder();
+        let layout = &r._opened.layout;
+        let logger = am_app::logging::Logger::new(Box::new(std::io::sink()));
+        logger.open_file(layout).unwrap();
+        let _default = tracing::subscriber::set_default(logger.clone());
+        tracing::info!("the log is open");
+        let add = |text: &str| {
+            let text = text.as_bytes();
+            r.desk.keep_file(owner(), "scout", "guide.md", text)
+        };
+        let paste = || r.desk.paste_links(owner(), "scout", "mine", list);
+        // The failed tries are what the app's log speaks of.
+        for action in [KEPT, PASTED] {
+            r.audit_fails(action);
+            assert_eq!(add(file).is_err(), action == KEPT);
+            assert_eq!(paste().is_err(), action == PASTED);
+            r.audit_works();
+        }
+        add(file).unwrap();
+        paste().unwrap();
+        add("Other.").unwrap_err();
+
+        let reader = r._opened.store.handle().reader().unwrap();
+        let mut export = Vec::new();
+        reader.export_audit_jsonl(&mut export).unwrap();
+        am_store::verify_jsonl(export.as_slice()).unwrap();
+        let mut places = vec![("the export".to_string(), export)];
+        let app_log = am_app::logging::LOG_FILE;
+        let mut dirs = vec![layout.dir().to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if name.starts_with("state.db") || name.starts_with(app_log) {
+                    places.push((name, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        for name in ["state.db", app_log] {
+            assert!(places.iter().any(|p| p.0 == name), "{name} was looked at");
+        }
+        let logged = places.iter().find(|p| p.0 == app_log).unwrap();
+        let logged = String::from_utf8_lossy(&logged.1).into_owned();
+        assert!(logged.contains("could not be written"), "{logged}");
+
+        let key = std::fs::read(layout.audit_target_key()).unwrap();
+        let mut secret = vec![
+            ("the key", key.clone()),
+            ("its hex", hex::encode(key).into()),
+        ];
+        for text in [file, list, "Other."] {
+            let plain = am_config::sha256_hex(text.as_bytes());
+            secret.push(("a plain hash", hex::decode(&plain).unwrap()));
+            secret.push(("a plain hash in hex", plain.into_bytes()));
+        }
+        for (place, bytes) in &places {
+            for (what, never) in &secret {
+                let there = bytes.windows(never.len()).any(|w| w == never);
+                assert!(!there, "{what} in {place}");
+            }
+        }
+        let (kept, pasted) = (r.audited(KEPT), r.audited(PASTED));
+        assert_eq!((kept.len(), pasted.len()), (1, 2));
+        assert_eq!(kept[0].1, r.keyed(file));
+        assert!(pasted.iter().all(|e| e.1 == r.keyed(list)), "{pasted:?}");
+        vec![kept[0].1.clone(), pasted[0].1.clone()]
+    };
+    let (a, b) = (hashes(), hashes());
+    assert_ne!(a[0], b[0], "one file, two projects, two keys");
+    assert_ne!(a[1], b[1], "one list, two projects, two keys");
+}
+
+/// Story 5.53, its review: a file that holds just its own target's words has
+/// two different hashes in its entry, and the target's is as 5.47 wrote it.
+#[test]
+fn a_files_content_never_has_the_hash_of_a_target() {
+    let r = card(SEAT);
+    let target = "scout/guide.md";
+    r.desk
+        .keep_file(owner(), "scout", "guide.md", target.as_bytes())
+        .unwrap();
+    let reader = r._opened.store.handle().reader().unwrap();
+    let args = reader.audit_args(KEPT, target).unwrap().remove(0);
+    assert_eq!(args["target_hmac_sha256"], r.tag(target));
+    assert_ne!(args["content_hmac_sha256"], args["target_hmac_sha256"]);
+}
+
+/// Story 5.53: an entry of either older version, with a plain hash of the
+/// content, still counts for that content and no other, and stays as it is.
+#[test]
+fn an_entry_with_a_plain_hash_still_counts_for_its_content() {
+    for named in [false, true] {
+        let r = card_with_a_drop_folder();
+        let folder = r._opened.layout.knowledge("scout");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("guide.md"), "Read me.").unwrap();
+        r.old_entry(KEPT, "scout/guide.md", "Read me.", named);
+        let list = "https://site-a.example/one\n";
+        let first = "links-20260101T000000000Z.txt";
+        let drop = r._opened.layout.drop("mine");
+        std::fs::create_dir_all(&drop).unwrap();
+        std::fs::write(drop.join(first), list).unwrap();
+        r.old_entry(PASTED, &format!("mine/{first}"), list, named);
+
+        let add = |text: &[u8]| r.desk.keep_file(owner(), "scout", "guide.md", text);
+        let plain = |text: &str| am_config::sha256_hex(text.as_bytes());
+        let old = ("scout/guide.md".to_string(), plain("Read me."));
+        for _ in 0..2 {
+            add(b"Read me.").unwrap();
+            assert_eq!(r.audited(KEPT), std::slice::from_ref(&old), "{named}");
+        }
+        // Its list has its entry, so the same links pasted again are a new
+        // list, and the old one gets no second entry.
+        let second = r.desk.paste_links(owner(), "scout", "mine", list).unwrap();
+        assert_eq!(
+            r.audited(PASTED),
+            [
+                (format!("mine/{first}"), plain(list)),
+                (format!("mine/{}", second.file), r.keyed(list)),
+            ],
+            "{named}"
+        );
+        // Other content under that name is not what the old entry is for.
+        std::fs::write(folder.join("guide.md"), "Changed.").unwrap();
+        for _ in 0..2 {
+            add(b"Changed.").unwrap();
+            let new = ("scout/guide.md".to_string(), r.keyed("Changed."));
+            assert_eq!(r.audited(KEPT), [old.clone(), new], "{named}");
+        }
+    }
 }
 
 /// A key that cannot be used is not an OK, and is not replaced.
@@ -1878,7 +2043,7 @@ fn a_pasted_list_without_its_entry_gets_it_on_the_next_try() {
     let done = paste().expect("the entry is written");
     assert_eq!((done.file.as_str(), done.links), (first.as_str(), 1));
     assert_eq!(r.dropped(), std::slice::from_ref(&first));
-    let hash = am_config::sha256_hex(text.as_bytes());
+    let hash = r.keyed(text);
     assert_eq!(r.audited(PASTED), [(format!("mine/{first}"), hash.clone())]);
     let folder = r._opened.layout.drop("mine");
     assert_eq!(std::fs::read_to_string(folder.join(&first)).unwrap(), text);
