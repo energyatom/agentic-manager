@@ -452,6 +452,8 @@ pub(crate) fn take_fire(
             &None,
             missed,
             &fire.next_fire,
+            // Nothing is queued behind a load, so there is nothing to hold.
+            false,
             now,
         );
     }
@@ -468,7 +470,8 @@ pub(crate) fn take_fire(
 /// further missed fire's run queued behind it, in order, in one
 /// transaction; `dropped` are the older fires over the limit, logged once.
 /// Nothing is queued when the schedule is no longer active or Stop
-/// everything holds (the first run's own budget pause, a person's stop).
+/// everything holds (the first run's own budget pause, a person's stop),
+/// saved or not (`unsaved`: one that could not be saved holds, story 12.39).
 /// Only the app.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_catch_up(
@@ -480,6 +483,7 @@ pub(crate) fn record_catch_up(
     dropped: &Option<DroppedFires>,
     missed: &MissedFires,
     next_fire: &str,
+    unsaved: bool,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
     if !matches!(actor, Actor::System { .. }) {
@@ -489,7 +493,7 @@ pub(crate) fn record_catch_up(
         )));
     }
     let (workflow, state) = workflow_of(tx, trigger_id)?;
-    let goes_on = state == ACTIVE && !crate::stop_flag::holds(tx)?;
+    let goes_on = state == ACTIVE && !(crate::stop_flag::holds(tx)? || unsaved);
     let mut entries = Vec::new();
     if let Some(d) = dropped {
         entries.push(skipped_older(trigger_id, d, next_fire));

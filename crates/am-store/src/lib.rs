@@ -2803,7 +2803,7 @@ const OUTCOME_NO_CHANGE: &str = "no change";
 /// store's writer thread and the user store's guard ([`user::UserStore`])
 /// both call it, so the two stores record intents, History and audit alike.
 /// `unsaved`: the store's hold after a stop that could not be saved, which
-/// only the events a commit makes ask here (story 12.39).
+/// the events a commit makes and a recorded catch-up ask here (story 12.39).
 pub(crate) fn execute(
     tx: &rusqlite::Transaction,
     actor: &Actor,
@@ -4028,7 +4028,16 @@ pub(crate) fn execute(
             next_fire,
         } => {
             built = Some(schedule::record_catch_up(
-                tx, actor, trigger_id, first, queued, dropped, missed, next_fire, &now,
+                tx,
+                actor,
+                trigger_id,
+                first,
+                queued,
+                dropped,
+                missed,
+                next_fire,
+                unsaved.holds(),
+                &now,
             )?);
         }
         WriteCommand::SkipCatchUp {

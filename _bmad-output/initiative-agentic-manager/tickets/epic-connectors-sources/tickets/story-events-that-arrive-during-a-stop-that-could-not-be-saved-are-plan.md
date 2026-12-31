@@ -16,7 +16,7 @@ followup_review_recommended: false
 context: []
 warnings: []
 deferred: []
-source_seal: f61ae1da74b1070fdee01f1a45b55f1058efc8c9ca074cc82340866bf99bee81
+source_seal: 9280d7f9f6d62f3be4fead6f5b035788f41fbece5cc4e8591ce40cd725313e09
 ---
 
 <intent-contract>
@@ -64,6 +64,24 @@ Summary [   1.141s] 11 tests run: 8 passed, 3 failed, 0 skipped
 
 The eight that pass include the saved stop's drop and the depth, cycle and merge rules.
 
+### Red run, after the money review (the catch-up)
+
+On the source of commit `363c96c`, before its `src/` fix. `cargo nextest run -p am-e2e --test schedule_catch_up --no-fail-fast`:
+
+```
+FAIL [   0.499s] ( 6/23) am-e2e::schedule_catch_up fires_are_not_queued_once_a_stop_that_was_not_saved_holds
+panicked at crates/am-e2e/tests/engine/schedule_catch_up.rs:666:9:
+it was queued: Some(
+    RunRow {
+        id: "01a2cd49-9765-77bf-89e0-de8ca913ea10",
+        workflow: "wf",
+        status: "queued",
+        ...
+    },
+)
+Summary [   1.938s] 23 tests run: 22 passed, 1 failed, 0 skipped
+```
+
 ## Plan Change Log
 
 None.
@@ -72,15 +90,19 @@ None.
 
 Quick lens, by the builder over the diff. A separate verify-only review (money) follows on the PR.
 
-- Low, left: if nothing at all can be written from the stop until the restart, a run that was queued before the stop stays queued and starts after it. No event can queue one in that time, because that is a write too.
-- Low, left: an open notice from an earlier saved stop has the same title, so an event dropped under an unsaved stop raises no second one; each is in the audit log.
-- Found, not changed: a catch-up of several missed fires that is being recorded just as an unsaved stop lands still queues its later runs (`goes_on` in `crates/am-store/src/schedule.rs` asks the saved flag alone). They start after the restart. It is not an event, so it is outside this ticket.
+- Medium, fixed after the money review: a catch-up of several missed fires that was being recorded just as an unsaved stop landed still queued its later runs, up to nine, and they started after the restart. `record_catch_up` now asks the same hold as well as the saved flag, so none is queued and each is audited `trigger.skipped`, as under a saved stop.
+- Low, registered: the cancel of the runs queued before the stop is tried again only after a later command. If nothing at all can be written until the restart, such a run stays queued and starts after it. One more try after the writer's loop ends would narrow this.
+- Low, registered: an open notice from an earlier saved stop has the same title, so an event dropped under an unsaved stop raises no second one; each is in the audit log.
+- Low, registered: `agentic stop` in a terminal with no server may print "run X was not cancelled" for a run that was just cancelled (`run.rs`).
+- Low, registered: no test shows that a hand-off's queued run stays queued after an unsaved stop.
 
 ## Verification
 
 - `cargo nextest run -p am-store -p am-engine -p am-server -p am-app -p am-e2e`: 4,389 of 4,390 passed. The one that failed, `connectors_watch the_scheduler_and_the_watch_let_go_together` (12.30), imitated a restart with a second loop on the store that was still open. The hold is the store's now, so the test closes the project and opens it again, as a restart does; its assertions are unchanged.
 - `cargo clippy` on am-store, am-engine, am-app and am-e2e, all targets, `-D warnings`: clean. `xtask check-deps`: clean.
+- After the catch-up fix: all of am-store's tests and the schedule, stop, trigger and connector tests of am-e2e and am-app, 1,141 of 1,141 passed. Clippy on am-store and am-e2e, all targets, `-D warnings`: clean.
 - No Cargo.toml, licence, API type or migration changes. The full gate runs in the commit.
 
 ## Finishes
 - finished 2026-12-31T17:46:09Z, source f61ae1da74b1
+- finished 2026-12-31T18:12:22Z, source 9280d7f9f6d6
