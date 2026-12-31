@@ -52,7 +52,7 @@ interface World {
   post(path: string, body: unknown): Answer<unknown> | Promise<Answer<unknown>>;
 }
 
-function rig(over: Partial<World> & { stopped?: boolean } = {}) {
+function rig(over: Partial<World> & { stoppedUntil?: string } = {}) {
   const world: World = {
     workflows: yes([flow("a"), flow("b")]),
     schedules: yes([]),
@@ -78,7 +78,7 @@ function rig(over: Partial<World> & { stopped?: boolean } = {}) {
       revision={revision}
       teams={new Map([["t1", "The team"]])}
       seats={new Map()}
-      stopped={over.stopped ?? false}
+      stoppedUntil={over.stoppedUntil ?? null}
       onResumed={async () => void (resumed += 1)}
       navigate={(to) => went.push(to)}
       locale="en-IN"
@@ -287,9 +287,16 @@ describe("a paused schedule", () => {
   });
 
   it("while Stop everything holds, an active one promises no next run", async () => {
-    rig({ stopped: true, schedules: yes([schedule("s1", "a")]) });
+    rig({ stoppedUntil: "you release Stop everything", schedules: yes([schedule("s1", "a")]) });
     const a = await row("A");
     await within(a).findByText("Starts again once you release Stop everything");
+    expect(a.textContent).not.toContain("Next run");
+  });
+
+  it("nor while a stop that could not be saved holds (story 12.32)", async () => {
+    rig({ stoppedUntil: "the server restarts", schedules: yes([schedule("s1", "a")]) });
+    const a = await row("A");
+    await within(a).findByText("Starts again once the server restarts");
     expect(a.textContent).not.toContain("Next run");
   });
 

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use am_domain::Clock;
+use am_engine::scheduler::UnsavedStop;
 use axum::http::{HeaderMap, Uri, header};
 use jiff::{SignedDuration, Timestamp};
 
@@ -82,6 +83,8 @@ struct Shared {
     /// Story 5.10: am-app's org desk, released with the writer.
     org_desk: Mutex<Option<Arc<dyn crate::org_change::OrgDesk>>>,
     run_driver: Mutex<Option<Arc<dyn am_domain::RunDriver>>>,
+    /// Story 12.32: the hold that a stop which could not be saved sets.
+    unsaved_stop: Mutex<UnsavedStop>,
     budget_source: Mutex<Option<Arc<dyn BudgetSource>>>,
     workflow_source: Mutex<Option<Arc<dyn WorkflowSource>>>,
     source_status: Mutex<Option<Arc<dyn SourceStatus>>>,
@@ -137,6 +140,7 @@ pub struct AppStateBuilder {
     access_desk: Option<Arc<dyn crate::seat_access::AccessDesk>>,
     org_desk: Option<Arc<dyn crate::org_change::OrgDesk>>,
     run_driver: Option<Arc<dyn am_domain::RunDriver>>,
+    unsaved_stop: UnsavedStop,
     budget_source: Option<Arc<dyn BudgetSource>>,
     workflow_source: Option<Arc<dyn WorkflowSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
@@ -275,6 +279,13 @@ impl AppStateBuilder {
     /// not depend on am-app). Without one, the route refuses.
     pub fn run_driver(mut self, driver: Arc<dyn am_domain::RunDriver>) -> Self {
         self.run_driver = Some(driver);
+        self
+    }
+
+    /// Story 12.32 (DR-586): the hold that the project's scheduler, driver
+    /// and drop folders ask; the stop route sets it when it cannot save.
+    pub fn unsaved_stop(mut self, unsaved: UnsavedStop) -> Self {
+        self.unsaved_stop = unsaved;
         self
     }
 
@@ -421,6 +432,7 @@ impl AppStateBuilder {
                 access_desk: Mutex::new(self.access_desk),
                 org_desk: Mutex::new(self.org_desk),
                 run_driver: Mutex::new(self.run_driver),
+                unsaved_stop: Mutex::new(self.unsaved_stop),
                 budget_source: Mutex::new(self.budget_source),
                 workflow_source: Mutex::new(self.workflow_source),
                 source_status: Mutex::new(self.source_status),
@@ -466,6 +478,7 @@ impl AppState {
             access_desk: None,
             org_desk: None,
             run_driver: None,
+            unsaved_stop: UnsavedStop::default(),
             budget_source: None,
             workflow_source: None,
             source_status: None,
@@ -586,6 +599,9 @@ impl AppState {
         install(&s.access_desk, parts.access_desk);
         install(&s.org_desk, parts.org_desk);
         install(&s.run_driver, parts.run_driver);
+        *s.unsaved_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = parts.unsaved_stop;
         install(&s.budget_source, parts.budget_source);
         install(&s.workflow_source, parts.workflow_source);
         install(&s.source_status, parts.source_status);
@@ -607,6 +623,15 @@ impl AppState {
     pub(crate) fn run_driver(&self) -> Option<Arc<dyn am_domain::RunDriver>> {
         self.shared
             .run_driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Story 12.32: the hold of a stop that could not be saved.
+    pub(crate) fn unsaved_stop(&self) -> UnsavedStop {
+        self.shared
+            .unsaved_stop
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()

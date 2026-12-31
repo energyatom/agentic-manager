@@ -197,7 +197,12 @@ pub struct StopDto {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct StopStateDto {
+    /// The saved stop holds: until a person releases it.
     pub held: bool,
+    /// Story 12.32 (DR-586): a stop that could not be saved holds, with or
+    /// without a saved one: until the server restarts, whatever is released.
+    #[serde(default)]
+    pub held_until_restart: bool,
     pub running_workflows: u32,
     pub branches_in_flight: u32,
     pub approved_calls: u32,

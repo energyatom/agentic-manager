@@ -32,11 +32,12 @@ mod support;
 mod schedule;
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use am_app::cli::RunContext;
-use am_domain::RunDriver;
-use am_engine::scheduler::{CatchUp, ScheduleLoop};
+use am_app::serve_driver::ServeDriver;
+use am_domain::{BoxFuture, RunDriver, RunDriverError, RunStartRequest, RunStarted};
+use am_engine::scheduler::{CatchUp, ScheduleLoop, UnsavedStop};
 use am_store::{Reader, Store, WriteCommand};
 use am_testkit::{FakeClock, FakeProjectIdentity, FakeTerminal};
 use schedule::*;
@@ -361,6 +362,128 @@ async fn the_serve_driver_records_a_missed_fire_as_a_catch_up_run() {
     tick(&mut l).await;
     assert_eq!(runs_of(&db, "hello").len(), 1, "skipped, not queued");
     assert_eq!(skips(&db).len(), 1);
+}
+
+/// Story 12.32 (DR-586): the server's other tasks (Stop all in the app) set
+/// the loop's hold too, at any moment: here during the first start of a
+/// tick, which `inner` then has started. Nothing else of the tick starts.
+struct StopsDuring {
+    inner: Arc<FakeDriver>,
+    unsaved: UnsavedStop,
+}
+
+impl RunDriver for StopsDuring {
+    fn start(&self, request: RunStartRequest) -> BoxFuture<Result<RunStarted, RunDriverError>> {
+        self.unsaved.hold();
+        self.inner.start(request)
+    }
+    fn start_queued(&self, workflow: String) -> BoxFuture<Result<Option<String>, RunDriverError>> {
+        self.inner.start_queued(workflow)
+    }
+    fn driving(&self) -> Vec<String> {
+        self.inner.driving()
+    }
+    fn cancel_all(&self) {
+        self.inner.cancel_all();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_the_app_could_not_save_holds_the_rest_of_a_tick() {
+    let s = shared();
+    let clock = FakeClock::at(MONDAY);
+    // The second starts late enough to be a catch-up, the third on time.
+    let config = Config::valid(vec![
+        spec(WF, 0, TUESDAY_8),
+        spec(WF, 1, "0 5 * * 2"),
+        spec(WF, 2, TUESDAY_8),
+    ]);
+    let inner = FakeDriver::new(&s.db).with(one_step(texts(&["done"])));
+    let unsaved = UnsavedStop::default();
+    let driver = Arc::new(StopsDuring {
+        inner: inner.clone(),
+        unsaved: unsaved.clone(),
+    });
+    let mut l = schedule_loop(&s.store, &clock, driver, &config).holding(unsaved);
+    tick(&mut l).await;
+    for index in 0..3 {
+        resume_trigger(&s.store, &entry(&s.db, WF, index).id, MONDAY);
+    }
+    let queue = WriteCommand::QueueRun {
+        run_id: am_store::new_id(),
+        workflow: "idle".into(),
+        origin: "manual".into(),
+    };
+    s.store.writer().exec(owner(), queue).unwrap();
+    clock.set("2026-12-15T08:00:00Z");
+    tick(&mut l).await;
+    tick(&mut l).await;
+    inner.settle();
+    assert_eq!(inner.calls(), [format!("start:{WF}")], "one start only");
+    assert!(l.held());
+    let fired = (0..3).filter(|i| entry(&s.db, WF, *i).last_fired.is_some());
+    assert_eq!(fired.count(), 1);
+}
+
+/// Story 12.32: am-app's own driver sees that hold as it sees the saved
+/// flag. A scheduled start is refused, in words that name no release, for
+/// none ends it; a person's own start runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_serve_driver_refuses_a_schedules_start_under_a_stop_that_was_not_saved() {
+    let cli = cli();
+    let root = cli.copy_of("scheduled");
+    cli.open_confirmed(&root);
+    let db = cli.db(&root);
+    let store = Arc::new(Store::open(&db).unwrap());
+    let unsaved = UnsavedStop::default();
+    // The stop comes while the first start is planned.
+    let serving: Arc<OnceLock<Arc<ServeDriver>>> = Arc::default();
+    let (stopped, hold) = (serving.clone(), unsaved.clone());
+    let fakes = am_app::cli::fixed(local(hanging()));
+    let ctx = RunContext {
+        places: cli.places.clone(),
+        identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+        terminal: Box::new(FakeTerminal::new()),
+        providers: Arc::new(move |wiring: &_| {
+            if !hold.holds() {
+                hold.hold();
+                stopped.get().unwrap().cancel_all();
+            }
+            fakes(wiring)
+        }),
+        clock: FakeClock::at(MONDAY),
+        limits: am_engine::limits::ExecLimits::new(),
+        raw_stream: None,
+    };
+    let driver = ServeDriver::holding(ctx, root.clone(), store.clone(), unsaved.clone());
+    assert!(serving.set(driver.clone()).is_ok());
+
+    let scheduled = || RunStartRequest::Scheduled {
+        workflow: "hello".into(),
+        trigger_id: "t".into(),
+        fire: Default::default(),
+    };
+    let across = driver.start(scheduled()).await.unwrap_err();
+    assert!(unsaved.holds());
+    let after = driver.start(scheduled()).await.unwrap_err();
+    let queued = driver.start_queued("hello".into()).await.unwrap_err();
+    for refused in [across, after, queued] {
+        assert!(refused.is_stopped(), "{refused}");
+        assert!(refused.0.contains("restart"), "{refused}");
+        assert!(!refused.0.contains("--release"), "{refused}");
+    }
+    assert!(runs_of(&db, "hello").is_empty());
+
+    let manual = RunStartRequest::Manual {
+        workflow: "hello".into(),
+        key: "key-a".into(),
+        by: owner(),
+        from_app: true,
+    };
+    let started = driver.start(manual).await.unwrap();
+    assert!(matches!(started, RunStarted::Started { .. }), "{started:?}");
+    assert_eq!(runs_of(&db, "hello").len(), 1);
+    driver.cancel_all();
 }
 
 /// AD-18 catch-up: asleep over the fire time, `once` fires one run on

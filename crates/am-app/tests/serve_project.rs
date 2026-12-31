@@ -1025,6 +1025,231 @@ fn a_stop_that_could_not_be_saved_holds_the_drop_folders_until_a_restart() {
     serve.stop(&root);
 }
 
+/// One request to the server on `port`: the status, the head and the body.
+fn ask(
+    port: u16,
+    (method, path): (&str, &str),
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String, String) {
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(WAIT)).unwrap();
+    let extra: String = headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, head.to_string(), body.to_string())
+}
+
+/// Story 12.32 (DR-586, DR-589; AD-20): Stop all in the app when its flag
+/// cannot be written. The answer says that the stop is in force now, was not
+/// saved and will not hold after a restart; no schedule fires and no dropped
+/// file is loaded until then. A stop saved later, and its release, do not end
+/// it: the release, the app's state, `agentic status` and `agentic stop` all
+/// say so.
+#[test]
+fn a_stop_all_in_the_app_that_could_not_be_saved_holds_until_a_restart() {
+    use am_store::{GrantApproval, GrantReason, Reader};
+    const SOURCE: &str = "kept";
+    const STOP: &str = "/api/v1/stop";
+    let e = Env::new();
+    let root = e.dir.path().join("projects/p");
+    am_testkit::copy_tree(&am_testkit::fixture("projects/drop-folder"), &root);
+    std::fs::write(
+        root.join("workflows/timed.yaml"),
+        "schema_version: 2\nname: Timed\nteam: core\ndescription: One step on a schedule.\ntriggers:\n  - schedule:\n      cron: \"0 0 1 1 *\"\n      catch_up: once\nsteps:\n  - id: say\n    seat: keeper\n    instruction: Say hello in one line.\n",
+    )
+    .unwrap();
+    let root = root.canonicalize().unwrap();
+    let layout = e.base().project(&e.open_once(&root));
+    let (store, _) = am_store::open_runtime(&layout, "seed".into()).unwrap();
+    let confirmed = GrantApproval {
+        reason: GrantReason::FirstLoad,
+        files: am_config::grant_files(&root),
+        outside_edits: Vec::new(),
+        widened: Vec::new(),
+    };
+    let owner = am_domain::HumanActor::new("owner", "Owner");
+    store
+        .writer()
+        .approve_grant_set(owner.into(), confirmed)
+        .unwrap();
+    drop(store);
+
+    let put = |name: &str| {
+        let path = layout.drop(SOURCE).join(name);
+        // Not a kind that needs the parser.
+        std::fs::write(&path, format!("\u{89}PNG {name}")).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+    };
+    let reader = || Reader::open(&layout.state_db()).unwrap();
+    let loads = || reader().load_runs(SOURCE).unwrap().len();
+    // Why each due fire of the schedule started nothing.
+    let skips = || -> Vec<String> {
+        let mut out = Vec::new();
+        reader().export_audit_jsonl(&mut out).unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("trigger.") && l.contains("skipped"))
+            .map(str::to_string)
+            .collect()
+    };
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + WAIT;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let status = || {
+        let args = ["status", "--project", root.to_str().unwrap()];
+        let ran = e.cmd(&args).stdin(Stdio::null()).output().unwrap();
+        assert!(ran.status.success(), "{ran:?}");
+        String::from_utf8(ran.stdout).unwrap()
+    };
+
+    let mut serve = e.serve(&root, &[]);
+    let port = serve.wait_serving();
+    until("the drop folder", &|| layout.drop(SOURCE).is_dir());
+    put("before.png");
+    until("the watch's first load", &|| loads() == 1);
+    until("the schedule", &|| {
+        !reader().schedules().unwrap().is_empty()
+    });
+    assert!(!status().contains("everything is stopped"), "{}", status());
+
+    let db = rusqlite::Connection::open(layout.state_db()).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    // No run of the schedule's workflow is ever written, so no model is
+    // asked; a start that is tried is a skip `not_started`.
+    db.execute_batch(
+        "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;
+         CREATE TRIGGER no_run BEFORE INSERT ON runs WHEN NEW.workflow = 'timed'
+         BEGIN SELECT RAISE(ABORT, 'test fault: no run'); END;",
+    )
+    .unwrap();
+    let app_data = am_domain::runtime::AppDataLayout::new(e.app_data());
+    let token = std::fs::read_to_string(app_data.cli_token(serve.pid())).unwrap();
+    let by_token = [("X-AM-CLI-Token", token.trim())];
+
+    let (code, _, said) = ask(port, ("POST", STOP), &by_token, "{}");
+    assert_eq!(code, 500, "{said}");
+    assert!(reader().global_stop().unwrap().is_none(), "it was saved");
+
+    put("after.png");
+    db.execute(
+        "UPDATE triggers SET state = 'active', next_fire = ?1",
+        [am_store::ts(
+            am_store::now() - jiff::SignedDuration::from_secs(5),
+        )],
+    )
+    .unwrap();
+    until("the due fire", &|| !skips().is_empty());
+    std::thread::sleep(Duration::from_secs(4));
+    let held = skips()[0].contains("stopped");
+    assert_eq!(
+        (loads(), held),
+        (1, true),
+        "the loads, and whether the stop held the schedule: {:?}",
+        skips()
+    );
+    for words in [
+        "stop-not-persisted",
+        "in force now",
+        "could not be saved",
+        "will not hold after a restart",
+    ] {
+        assert!(said.contains(words), "`{words}` in: {said}");
+    }
+
+    let (_, _, state) = ask(port, ("GET", STOP), &by_token, "");
+    assert!(state.contains("\"held\":false"), "{state}");
+    assert!(state.contains("\"heldUntilRestart\":true"), "{state}");
+    let told = status();
+    assert!(told.contains("could not be saved"), "{told}");
+    assert!(told.contains("restart"), "{told}");
+    assert!(!told.contains("--release"), "{told}");
+
+    // A stop that is saved, on top of it.
+    db.execute_batch("DROP TRIGGER no_stop").unwrap();
+    let (code, _, said) = ask(port, ("POST", STOP), &by_token, "{}");
+    assert_eq!(code, 200, "{said}");
+    assert!(said.contains("could not be saved"), "{said}");
+    let told = status();
+    assert!(told.contains("--release"), "{told}");
+    assert!(told.contains("could not be saved"), "{told}");
+    if cfg!(target_os = "macos") {
+        let stop = ["stop", "--project", root.to_str().unwrap()];
+        let ran = e.cmd(&stop).stdin(Stdio::null()).output().unwrap();
+        let told = String::from_utf8_lossy(&ran.stdout);
+        assert_eq!(ran.status.code(), Some(0), "{told}");
+        assert!(told.contains("could not be saved"), "{told}");
+    }
+
+    // Its release, as the person in the app.
+    let line = serve.wait_line("pairing code", |l| {
+        l.contains("pairing code") && !base32_words(l).is_empty()
+    });
+    let origin = format!("http://127.0.0.1:{port}");
+    let (code, head, said) = ask(
+        port,
+        ("POST", "/api/v1/pair"),
+        &[("Origin", &origin)],
+        &format!("{{\"code\":\"{}\"}}", base32_words(&line)[0]),
+    );
+    assert_eq!(code, 200, "{said}");
+    let cookie = head
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .and_then(|l| l.split_once(':'))
+        .and_then(|(_, v)| v.split(';').next())
+        .unwrap()
+        .trim();
+    let body: serde_json::Value = serde_json::from_str(&said).unwrap();
+    let as_the_person = [
+        ("Cookie", cookie),
+        ("X-AM-CSRF", body["csrf"].as_str().unwrap()),
+        ("Origin", &origin),
+    ];
+    let release = ("POST", "/api/v1/stop/release");
+    let (code, _, said) = ask(port, release, &as_the_person, "{}");
+    assert_eq!(code, 200, "{said}");
+    assert!(said.contains("\"held\":true"), "{said}");
+    assert!(said.contains("still holds"), "{said}");
+    assert!(said.contains("restart"), "{said}");
+    assert!(reader().global_stop().unwrap().is_none(), "still saved");
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(loads(), 1, "the release let the drop folders go");
+    let told = status();
+    assert!(told.contains("could not be saved"), "{told}");
+    let (code, _, said) = ask(port, release, &as_the_person, "{}");
+    assert_eq!(code, 409, "{said}");
+    assert!(said.contains("restart"), "{said}");
+    serve.stop(&root);
+
+    let mut serve = e.serve(&root, &[]);
+    serve.wait_serving();
+    until("the load after a restart", &|| loads() == 2);
+    let told = status();
+    assert!(!told.contains("everything is stopped"), "{told}");
+    serve.stop(&root);
+}
+
 /// Story 12.33 (DR-587, AD-13): a file copied into a drop folder while the
 /// app is closed is usually readable by other users (0644). The next start
 /// makes it owner-only itself, with its bytes and its time as they were, and

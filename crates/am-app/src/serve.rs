@@ -267,7 +267,10 @@ impl Host {
         let clock = crate::cli::system_clock();
         // The owner's side as every command takes it; the driver never asks
         // its terminal anything.
-        let runs = crate::serve_driver::ServeDriver::new(
+        // Story 12.32 (DR-586): one hold for a stop that could not be saved,
+        // whoever took it, asked by all that starts work by itself.
+        let unsaved = am_engine::scheduler::UnsavedStop::default();
+        let runs = crate::serve_driver::ServeDriver::holding(
             RunContext {
                 places: places.clone(),
                 identity: self.identity.clone(),
@@ -282,6 +285,7 @@ impl Host {
             },
             root.clone(),
             store.clone(),
+            unsaved.clone(),
         );
         // Story 12.1 (AD-39): the project's Sources; story 12.26: a fire of
         // a Source's schedule starts its load through the same driver.
@@ -290,7 +294,8 @@ impl Host {
             root.clone(),
             Arc::new(o.store.handle()),
             self.egress.clone(),
-        );
+        )
+        .holding(unsaved.clone());
         let driver: Arc<dyn am_domain::RunDriver> = Arc::new(
             crate::schedule_driver::ScheduleDriver::new(runs, sources.clone()),
         );
@@ -323,7 +328,9 @@ impl Host {
             config: crate::schedules::config_source(root.clone()),
             stop,
             project: root.clone(),
-        });
+        })
+        .holding(unsaved.clone());
+        let builder = builder.unsaved_stop(unsaved);
         // Story 4.18a (AD-15, AD-16): a person takes outside config changes
         // in through the UI-class Reload route; the hold is said here, at
         // startup, beside the stop line.

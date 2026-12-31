@@ -187,7 +187,12 @@ pub(crate) async fn start(
             StatusCode::CONFLICT,
             "server-stopped",
             "Stop everything holds (`agentic stop`), so this start was refused. Nothing was started.",
-            Some("Release it with `agentic stop --release`, then start the run again."),
+            // Story 12.32: no release ends a stop that could not be saved.
+            Some(if state.unsaved_stop().holds() {
+                "Start the run again: a run you start yourself runs, only that run."
+            } else {
+                "Release it with `agentic stop --release`, then start the run again."
+            }),
         ),
         Err(e) => {
             tracing::warn!("a run start over the API was refused: {e}");

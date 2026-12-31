@@ -248,16 +248,51 @@ impl am_server::BrowserLauncher for SystemBrowser {
     }
 }
 
+/// Story 12.32: what the server that runs as `pid` answers to a GET of
+/// `route` with its CLI token, asked as [`open`] asks and for no longer than
+/// `timeout` a step.
+pub(crate) fn get(
+    places: &Places,
+    pid: u32,
+    route: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let (_, port) = crate::runtime::running_servers(&places.app_data)
+        .into_iter()
+        .find(|(p, _)| *p == pid)
+        .ok_or("its port is not known")?;
+    let token = std::fs::read_to_string(places.user.cli_token(pid)).unwrap_or_default();
+    let token = token.trim();
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("it has no CLI token file that can be read".into());
+    }
+    match request(port, token, &format!("GET {route}"), "", timeout)? {
+        (200, body) => serde_json::from_str(&body).map_err(|e| e.to_string()),
+        (status, _) => Err(format!("it answered {status}")),
+    }
+}
+
 /// One POST of `body` to the open route; `(status, body)`.
 fn post(port: u16, token: &str, body: &str) -> Result<(u16, String), String> {
+    request(port, token, &format!("POST {ROUTE}"), body, TIMEOUT)
+}
+
+/// One request (`what`: its method and route); `(status, body)`.
+fn request(
+    port: u16,
+    token: &str,
+    what: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut s = TcpStream::connect_timeout(&addr, TIMEOUT).map_err(|e| e.to_string())?;
-    s.set_read_timeout(Some(TIMEOUT))
+    let mut s = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
-    s.set_write_timeout(Some(TIMEOUT))
+    s.set_write_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
     let request = format!(
-        "POST {ROUTE} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{TOKEN_HEADER}: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{what} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{TOKEN_HEADER}: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     s.write_all(request.as_bytes()).map_err(|e| e.to_string())?;

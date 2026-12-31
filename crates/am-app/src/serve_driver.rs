@@ -23,6 +23,7 @@ use am_domain::{
 };
 use am_engine::limits::ExecLimits;
 use am_engine::run::{RunError, RunPlan, StartKey};
+use am_engine::scheduler::UnsavedStop;
 use am_engine::stop::{StopAsk, StopBy};
 use am_store::Store;
 use tokio_util::sync::CancellationToken;
@@ -61,6 +62,8 @@ struct Inner {
     limits: Arc<ExecLimits>,
     raw_stream: Option<Arc<dyn RawStreamSink>>,
     store: Arc<Store>,
+    /// A stop that could not be saved (story 12.32).
+    unsaved: UnsavedStop,
     /// The runs driven now; a drive is removed when it ends. Its lock also
     /// guards `stop`, so a stop and a drive's registration never cross.
     drives: Arc<Mutex<Drives>>,
@@ -74,7 +77,19 @@ struct Inner {
 
 impl ServeDriver {
     pub fn new(ctx: RunContext, root: PathBuf, store: Arc<Store>) -> Arc<ServeDriver> {
+        ServeDriver::holding(ctx, root, store, UnsavedStop::default())
+    }
+
+    /// Story 12.32: [`ServeDriver::new`], which also starts nothing of its
+    /// own while `unsaved` holds.
+    pub fn holding(
+        ctx: RunContext,
+        root: PathBuf,
+        store: Arc<Store>,
+        unsaved: UnsavedStop,
+    ) -> Arc<ServeDriver> {
         let inner = Arc::new(Inner {
+            unsaved,
             places: ctx.places,
             root,
             providers: ctx.providers,
@@ -116,9 +131,14 @@ impl Inner {
     }
 
     /// Story 4.4: refused while Stop everything holds (the persisted flag;
-    /// a store that cannot be read refuses too, failing closed). Only a
-    /// start that is not a person's asks.
+    /// a store that cannot be read refuses too, failing closed), or a stop
+    /// that could not be saved does (story 12.32). Only a start that is not a
+    /// person's asks, after it read [`Self::stops`]: a stop that is not seen
+    /// here then ends it at [`Self::register`].
     fn is_stopped(&self) -> Result<(), RunDriverError> {
+        if self.unsaved.holds() {
+            return Err(RunDriverError::stopped_until_restart());
+        }
         match self.store.reader().and_then(|r| r.global_stop()) {
             Ok(None) => Ok(()),
             Ok(Some(_)) => Err(RunDriverError::stopped()),
@@ -140,7 +160,11 @@ impl Inner {
     fn register(&self, run_id: &str, seen: u64) -> Result<CancellationToken, RunDriverError> {
         let mut drives = self.drives.lock().unwrap_or_else(|p| p.into_inner());
         if drives.stops != seen {
-            return Err(RunDriverError::stopped());
+            return Err(if self.unsaved.holds() {
+                RunDriverError::stopped_until_restart()
+            } else {
+                RunDriverError::stopped()
+            });
         }
         let cancel = self
             .stop
@@ -303,7 +327,7 @@ impl RunDriver for ServeDriver {
                     // Review round 1, finding 6: the writer's hold
                     // refusal (a stop that landed while planning) is
                     // a stop too.
-                    if e.0.contains("Stop everything holds") {
+                    if !e.is_stopped() && e.0.contains("Stop everything holds") {
                         RunDriverError::stopped()
                     } else {
                         e

@@ -21,6 +21,7 @@ const budgets = (): BudgetsDto => ({
 });
 const RUNS: StopStateDto = {
   held: false,
+  heldUntilRestart: false,
   runningWorkflows: 1,
   branchesInFlight: 0,
   approvedCalls: 0,

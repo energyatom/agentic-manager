@@ -34,8 +34,8 @@ export interface WorkflowsPageProps {
   /** Each team's and each seat's name, by id. */
   teams: ReadonlyMap<string, string>;
   seats: ReadonlyMap<string, string>;
-  /** Whether Stop everything holds. */
-  stopped: boolean;
+  /** What ends the stop that holds, to follow "once"; null while none does. */
+  stoppedUntil: string | null;
   /** Reads again what a resume changed outside this page. */
   onResumed(): Promise<void>;
   navigate(path: string): void;
@@ -71,7 +71,7 @@ function useList<T>(api: Api, path: string) {
 }
 
 export function WorkflowsPage(props: WorkflowsPageProps) {
-  const { api, bus, waiter, revision, teams, seats, stopped, onResumed, navigate, locale } = props;
+  const { api, bus, waiter, revision, teams, seats, stoppedUntil, onResumed, navigate, locale } = props;
   const workflows = useList<WorkflowDto>(api, "/api/v1/workflows");
   const schedules = useList<ScheduleDto>(api, "/api/v1/schedules");
   const [readFlows, readSchedules] = [workflows.read, schedules.read];
@@ -161,7 +161,7 @@ export function WorkflowsPage(props: WorkflowsPageProps) {
               team={teams.get(one.team) ?? one.team}
               seats={seats}
               schedules={schedules.list?.filter((s) => s.workflow === one.id) ?? null}
-              stopped={stopped}
+              stoppedUntil={stoppedUntil}
               resume={resume}
               onStarted={readAll}
               onWorkedIn={() => (current.current = one.id)}
@@ -181,7 +181,7 @@ interface RowProps {
   seats: ReadonlyMap<string, string>;
   /** Null until they were read. */
   schedules: ScheduleDto[] | null;
-  stopped: boolean;
+  stoppedUntil: string | null;
   resume: Resume;
   onStarted(): Promise<unknown>;
   onWorkedIn(): void;
@@ -266,7 +266,8 @@ function useRunNow(api: Api, workflow: string, last: string | undefined, onStart
   return { busy, failed, started, start };
 }
 
-function WorkflowRow({ api, workflow, team, seats, schedules, stopped, resume, onStarted, onWorkedIn, locale }: RowProps) {
+function WorkflowRow(props: RowProps) {
+  const { api, workflow, team, seats, schedules, stoppedUntil, resume, onStarted, onWorkedIn, locale } = props;
   const { id, name, estimate, problem, capWarning, lastRun, active } = workflow;
   const { busy, failed, started, start } = useRunNow(api, id, lastRun?.id, onStarted);
   const about = `about-${id}`;
@@ -284,7 +285,14 @@ function WorkflowRow({ api, workflow, team, seats, schedules, stopped, resume, o
         <p className="workflow-note">{team}</p>
         {schedules?.length === 0 && <p className="workflow-note">No schedule</p>}
         {schedules?.map((one) => (
-          <ScheduleLine key={one.id} schedule={one} name={name} stopped={stopped} resume={resume} locale={locale} />
+          <ScheduleLine
+            key={one.id}
+            schedule={one}
+            name={name}
+            stoppedUntil={stoppedUntil}
+            resume={resume}
+            locale={locale}
+          />
         ))}
       </div>
       <div className="workflow-last">
@@ -351,12 +359,12 @@ interface ScheduleLineProps {
   schedule: ScheduleDto;
   /** The workflow's name. */
   name: string;
-  stopped: boolean;
+  stoppedUntil: string | null;
   resume: Resume;
   locale: string | undefined;
 }
 
-function ScheduleLine({ schedule, name, stopped, resume, locale }: ScheduleLineProps) {
+function ScheduleLine({ schedule, name, stoppedUntil, resume, locale }: ScheduleLineProps) {
   const { id, words, state, nextFire } = schedule;
   const paused = state !== "active";
   const asked = resume.asked?.id === id ? resume.asked : null;
@@ -366,8 +374,8 @@ function ScheduleLine({ schedule, name, stopped, resume, locale }: ScheduleLineP
       <p className="workflow-words">{words}</p>
       {paused ? (
         <p className="workflow-note">{PAUSED[state] ?? "Paused"}</p>
-      ) : stopped ? (
-        <p className="workflow-note">Starts again once you release Stop everything</p>
+      ) : stoppedUntil !== null ? (
+        <p className="workflow-note">Starts again once {stoppedUntil}</p>
       ) : (
         nextFire !== null && (
           <p className="workflow-note">

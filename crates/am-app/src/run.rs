@@ -2876,7 +2876,15 @@ fn status_redacted(
         }
     };
     // Story 4.4 (R6): while Stop everything holds, the first line says so.
-    if let Some(line) = crate::stop_hold::held_line(places, &project) {
+    // Story 12.32: also a hold that only the project's server knows of.
+    let unsaved = crate::runtime::find_runtime(places, &project)
+        .map_err(|e| e.to_string())
+        .and_then(|layout| crate::stop_hold::unsaved_hold(places, &layout))
+        .unwrap_or_else(|why| {
+            let _ = writeln!(err, "agentic: {why}");
+            false
+        });
+    if let Some(line) = crate::stop_hold::held_line(places, &project, unsaved) {
         let _ = writeln!(out, "{line}");
     }
     // Story 4.1, Q8 addendum: a line per open notice (the app's title;
@@ -3300,7 +3308,7 @@ fn ask_holder_of(
     let serving = ctx.places.user.serving_dir().join(holder.pid.to_string());
     let serve_command = holder.command.split_whitespace().nth(1) == Some("serve");
     if holder.role.as_deref() == Some("serve") || serve_command || serving.exists() {
-        return ask_the_server(project, layout, &holder, &runs, out, err);
+        return ask_the_server(ctx, project, layout, &holder, &runs, out, err);
     }
     // Review R2: only `agentic run`, `resume` or `gate`, or a load or a test
     // of a Source, that marked itself stoppable (its stop watcher in place)
@@ -3457,6 +3465,7 @@ const SERVE_TAKES: std::time::Duration = std::time::Duration::from_secs(3);
 /// What the server does not drive (a run waiting on a person, a queued run)
 /// is not stopped here and is named.
 fn ask_the_server(
+    ctx: &StopContext,
     project: &Path,
     layout: &am_domain::RuntimeLayout,
     holder: &am_store::LockHolder,
@@ -3553,6 +3562,16 @@ fn ask_the_server(
             Ok(Some(flag)) if flag.nonce.as_deref() == Some(request.nonce.as_str()) => {
                 let _ = writeln!(out, "{}", everything_stopped_words(cancelled, flag.paused));
                 not_persisted = false;
+                // Story 12.32: an earlier stop may hold beyond the release.
+                match crate::stop_hold::unsaved_hold(&ctx.places, layout) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let _ = writeln!(out, "agentic: {}", crate::stop_hold::UNSAVED_TOO);
+                    }
+                    Err(why) => {
+                        let _ = writeln!(err, "agentic: {why}");
+                    }
+                }
             }
             _ => {
                 let _ = writeln!(
