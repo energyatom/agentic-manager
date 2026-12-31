@@ -177,9 +177,9 @@ pub(crate) fn keep(
                 one_line(name)
             )));
         }
-        done.file = name_there(&path, name).map_err(|why| not_recorded(name, &why))?;
+        done.file = name_there(&path, name).map_err(|why| not_recorded(layout, name, &why))?;
         if recorded(store, layout, KEPT, &target(&done.file), bytes)
-            .map_err(|why| not_recorded(name, &why))?
+            .map_err(|why| not_recorded(layout, name, &why))?
         {
             return Ok(done);
         }
@@ -189,17 +189,22 @@ pub(crate) fn keep(
             .map_err(|why| not_saved(name, &why))?;
     }
     audit(store, layout, by, KEPT, target(&done.file), bytes)
-        .map_err(|why| not_recorded(name, &why))?;
+        .map_err(|why| not_recorded(layout, name, &why))?;
     Ok(done)
 }
 
-/// The file is there but its audit entry is not: said, never hidden.
-fn not_recorded(name: &str, why: &str) -> EditRefusal {
+/// The file is there but its audit entry is not: said, never hidden, and with
+/// what is wrong with the project's key when it is that.
+fn not_recorded(layout: &RuntimeLayout, name: &str, why: &str) -> EditRefusal {
     tracing::warn!("the audit entry of a seat's file could not be written: {why}");
+    let key = match AuditKey::open(layout) {
+        Err(am_store::StoreError::Invalid(wrong)) => format!(" {wrong}."),
+        _ => String::new(),
+    };
     EditRefusal {
         kind: am_server::EditRefusalKind::Failed,
         words: format!(
-            "{} was saved, but the audit log could not be written. Nothing else was changed.",
+            "{} was saved, but the audit log could not be written. Nothing else was changed.{key}",
             one_line(name)
         ),
     }
@@ -307,7 +312,7 @@ pub(crate) fn paste(
     let mut missing = Vec::new();
     for name in same_lists(&folder, &list)? {
         if !recorded(store, layout, PASTED, &target(&name), list.as_bytes())
-            .map_err(|why| not_recorded(&name, &why))?
+            .map_err(|why| not_recorded(layout, &name, &why))?
         {
             missing.push(name);
         }
@@ -327,7 +332,7 @@ pub(crate) fn paste(
             target(name),
             list.as_bytes(),
         )
-        .map_err(|why| not_recorded(name, &why))?;
+        .map_err(|why| not_recorded(layout, name, &why))?;
     }
     let file = missing.swap_remove(0);
     let (mut not_allowed, mut cannot_open): (Vec<String>, Vec<String>) = Default::default();

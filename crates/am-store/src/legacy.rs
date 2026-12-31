@@ -693,14 +693,18 @@ fn private_dirs(base: &Path, dir: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// A runtime-folder name a legacy file may not take.
+/// A runtime-folder name a legacy file may not take, in any letters: a Mac's
+/// disk takes `AUDIT-TARGET.KEY` for `audit-target.key` (story 5.47).
 fn reserved(layout: &RuntimeLayout, path: &str) -> bool {
-    let first = path.split('/').next().unwrap_or("");
-    let own = |p: PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy() == first);
+    let first = path.split('/').next().unwrap_or("").to_lowercase();
+    let own = |p: PathBuf| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().to_lowercase() == first)
+    };
     own(layout.root_record())
         || own(layout.legacy_journal())
         || own(layout.audit_target_key())
-        || RuntimeLayout::is_kept_legacy(first)
+        || RuntimeLayout::is_kept_legacy(&first)
 }
 
 /// Copies the legacy files the runtime folder takes, each checked.

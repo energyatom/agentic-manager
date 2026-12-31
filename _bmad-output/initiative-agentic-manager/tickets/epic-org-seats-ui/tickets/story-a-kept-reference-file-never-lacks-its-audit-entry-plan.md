@@ -14,7 +14,7 @@ lenses_ran: [quick]
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
-source_seal: d90df9e45f419840a34f5dd91b64be421f82f5ccf12ab47ab0257a057af1468d
+source_seal: 4bba01032f58f4cdc872393befd480696a5e5dc64eaff084c115fe7d6c46090e
 ---
 
 <frozen-after-approval reason="human-owned intent — do not modify unless human renegotiates">
@@ -94,8 +94,23 @@ error: could not compile `am-store` (test "legacy") due to 2 previous errors
 error: could not compile `am-store` (test "audit") due to 4 previous errors
 ```
 
+### Red run: the verify-only review's findings
+
+Before the fixes. `cargo nextest run -p am-app -p am-store --test access_desk --test legacy --no-fail-fast`:
+
+```
+        FAIL [   1.268s] (17/71) am-app::access_desk a_key_that_cannot_be_used_is_not_an_ok
+    thread 'a_key_that_cannot_be_used_is_not_an_ok' (70766416) panicked at crates/am-app/tests/access_desk.rs:1748:5:
+    guide.md was saved, but the audit log could not be written. Nothing else was changed.
+        FAIL [   0.079s] (49/71) am-store::legacy a_reserved_name_in_other_letters_is_not_taken
+    thread 'a_reserved_name_in_other_letters_is_not_taken' (70767267) panicked at crates/am-store/tests/legacy.rs:234:9:
+    AUDIT-TARGET.KEY
+     Summary [   6.920s] 71 tests run: 69 passed, 2 failed, 0 skipped
+```
+
 ## Plan Change Log
 
+- **Verify-only review of the keyed hash (reopened):** one medium. On a disk that ignores case, a legacy folder's `AUDIT-TARGET.KEY` was taken over and then used as the key, so whoever supplied the folder knew it. Fixed: am-store's `reserved` compares in lower case, for every name it holds. One low, also fixed: the refusal for a key that cannot be used now says why, with the `chmod 600` advice. The other lows are registered by the manager.
 - **Owner, 2026-12-31 (reopened):** no unsalted `target_sha256` in the audit log. The entries of the two actions now have `target_hmac_sha256` instead: HMAC-SHA256 of the whole target under a random 32-byte key of the project, `audit-target.key` in its runtime folder (`RuntimeLayout::audit_target_key`), mode 600. Where the points above or below say `target_sha256`, this replaces it; it never was in a merged version. This part gets a separate verify-only review before the merge.
   - **No new crate:** HMAC (RFC 2104) is written out over the pinned `sha2` and tested with RFC 4231's vectors; the key's 244 random bits are two v4 UUIDs, which `uuid` (already am-store's) takes from the OS random number generator.
   - **The key stays in am-store's `audit_key.rs`:** it has no accessor, no `Serialize` and a redacted `Debug`; it is in no log line and no error, and the audit export and the database backups read only `state.db`.
@@ -162,3 +177,4 @@ every_list_of_the_same_links_gets_its_entry: assertion `left == right` failed: l
 - finished 2026-12-30T19:44:46Z, source 0de2b4a8f9f1
 - finished 2026-12-30T20:10:00Z, source ba03f21fe23f
 - finished 2026-12-31T07:05:20Z, source d90df9e45f41
+- finished 2026-12-31T07:55:34Z, source 4bba01032f58

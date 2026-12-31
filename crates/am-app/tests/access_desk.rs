@@ -1737,6 +1737,18 @@ fn a_key_that_cannot_be_used_is_not_an_ok() {
     add().unwrap();
     paste().unwrap();
     assert_eq!((r.audited(KEPT).len(), r.audited(PASTED).len()), (1, 1));
+
+    // One that others can read: the person is told what to do about it.
+    let mode = |m| {
+        let to = std::os::unix::fs::PermissionsExt::from_mode(m);
+        std::fs::set_permissions(&key, to).unwrap();
+    };
+    mode(0o644);
+    let words = add().unwrap_err().words;
+    assert!(words.contains("chmod 600"), "{words}");
+    assert!(words.contains(&key.display().to_string()), "{words}");
+    mode(0o600);
+    add().unwrap();
 }
 
 /// The log keeps a key-shaped name redacted, and the entry is still found.
