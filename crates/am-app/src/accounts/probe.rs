@@ -677,8 +677,8 @@ struct ProbeLedger {
     /// Story 4.49: the plain sentence of a call the provider refused for
     /// the key, the model or the credit.
     refused: std::sync::OnceLock<String>,
-    /// Story 12.40: asked before each call is reserved; the writer knows of a
-    /// saved stop only.
+    /// Story 12.40: asked before each call is reserved and again before it is
+    /// sent; the writer knows of a saved stop only.
     unsaved: UnsavedStop,
 }
 
@@ -916,7 +916,8 @@ fn same_destination(
 /// Story 4.18d: a cloud probe's provider. Each call is reserved in
 /// `probe_spend` by the owner before it is sent (refused over the company
 /// week, with nothing sent) and settled after from the reply's usage, or
-/// at the reservation when there is none (a failed call counts in full).
+/// at the reservation when there is none (a failed call counts in full; one
+/// that a stop kept from being sent counts nothing).
 /// It reports every model off this Mac.
 struct Ledgered {
     inner: Arc<dyn LlmProvider>,
@@ -977,7 +978,17 @@ impl LlmProvider for Ledgered {
                         "the probe's call was not reserved, so nothing was sent: {e}"
                     ))
                 })?;
-            let outcome = inner.stream(request, cancel, sink).await;
+            // The reservation may have waited behind a stop whose write
+            // failed, so the hold is asked again before the call is sent.
+            let unsent = ledger.unsaved.holds();
+            let outcome = if unsent {
+                Err(ProviderError::Egress(format!(
+                    "the probe's call was not sent: {}",
+                    crate::stop_hold::UNSAVED_HOLDS
+                )))
+            } else {
+                inner.stream(request, cancel, sink).await
+            };
             if let Err(e) = &outcome
                 && let Some(words) = super::error_words::known_words(
                     &ledger.provider,
@@ -989,7 +1000,15 @@ impl LlmProvider for Ledgered {
                 // The first is kept; a later call says the same.
                 let _ = ledger.refused.set(words);
             }
-            let usage = outcome.as_ref().ok().and_then(|o| o.usage);
+            // A call that was not sent cost nothing.
+            let usage = if unsent {
+                Some(am_domain::Usage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                })
+            } else {
+                outcome.as_ref().ok().and_then(|o| o.usage)
+            };
             // Review round 1 (low 1): a settle the store refuses leaves the
             // reservation counted in full; it is said, and the call's
             // outcome is kept.

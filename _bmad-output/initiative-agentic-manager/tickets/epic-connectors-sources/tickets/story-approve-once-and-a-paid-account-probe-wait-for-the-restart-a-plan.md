@@ -16,7 +16,7 @@ followup_review_recommended: false
 context: []
 warnings: []
 deferred: []
-source_seal: a2a1c02d69a6418334973cf76f72dd40793f94652dc572f65ea3f67d15828bd1
+source_seal: 9acdefa8b53b81b37272a041258aefa18b3178c759d118524cd21c9fc9f6dd12
 ---
 
 <intent-contract>
@@ -33,12 +33,12 @@ source_seal: a2a1c02d69a6418334973cf76f72dd40793f94652dc572f65ea3f67d15828bd1
 
 No second mechanism: the hold made in `serve.rs` is given to the model desk too, and the Inbox reads it from the app's state, where 12.32 put it.
 
-- **Approve once** (`am-server/src/inbox.rs`). The hold is asked at both steps, before the token is given and before the approval is recorded, and once more as the approved call is about to begin. That third check closes the gap between the recorded approval and the call: the call is in the list of running calls before the check, and the stop sets the hold before it cancels that list, so the call sees one or the other. A call stopped there is given back unrun, as a changed config does today.
+- **Approve once** (`am-server/src/inbox.rs`). The hold is asked at both steps, before the token is given and before the approval is recorded, and once more as the approved call is about to begin. A call stopped there is given back unrun, as a changed config does today. For the app's Stop all (`stop.rs`, `cancel_all`) that third check closes the gap between the recorded approval and the call: the call is in the list of running calls before the check, and the stop sets the hold before it cancels that list, so the call meets one or the other. It does not for an `agentic stop` that the server takes (`take_stop` in `scheduler.rs`): that sets the hold too, but cancels only the driver's runs, so an approved call already past the check runs on. Left as it is: the shipped app has no external-effect tool. It is registered as must-close before the first one (story 9.6, with DR-588).
 - **Each way to start a paid probe.**
   - "Test this model" in the app (`model_desk.rs`): in the server's process, so it reads the shared hold.
   - `agentic accounts probe` (`accounts/probe.rs`): another process. Before it opens the project it asks the running server, as `agentic status` does (`unsaved_hold`).
 - **When the server does not answer** the command goes on to open the project, which is refused while that server holds it ("already open on this Mac"). So nothing is read, reserved or sent. When the server is gone its hold is gone with it, and the probe works.
-- **A stop that lands during a probe.** Each call is reserved before it is sent. With a saved stop the writer refuses the reservation; the hold is asked at the same place, so the next call is neither reserved nor sent.
+- **A stop that lands during a probe.** Each call is reserved before it is sent. With a saved stop the writer refuses the reservation; the hold is asked at the same place, so the next call is neither reserved nor sent. It is asked again once the call is reserved: the reservation may have waited behind a stop whose write failed. That call is not sent, and its reservation is settled at zero, because nothing was spent.
 
 ### Other places that ask the saved flag and not the hold
 
@@ -99,9 +99,22 @@ error: could not compile `am-app` (test "model_desk") due to 2 previous errors
 
 A first run failed twice on the tests' own setup, corrected before the run above: a second call held in one workflow is queued, and an Account off this Mac always has a key. The real-server test therefore uses a canary key in a fake store; its project is not approved, which refuses a test before the Keychain is asked.
 
+### Red run (review of PR 403, L2)
+
+On the source of 64f0582, before the fix. `cargo nextest run -p am-app --test model_desk --no-fail-fast -E 'test(reserved_behind)'`:
+
+```
+FAIL [   5.633s] (1/1) am-app::model_desk a_call_reserved_behind_a_stop_that_fails_is_not_sent
+thread 'a_call_reserved_behind_a_stop_that_fails_is_not_sent' panicked at crates/am-app/tests/model_desk.rs:1528:5:
+nothing is sent
+Summary [   5.636s] 1 test run: 0 passed, 1 failed, 33 skipped
+```
+
+The stop's write really fails there: another connection holds the database past the store's 5 s wait, with the reservation queued behind the stop.
+
 ## Plan Change Log
 
-None.
+- Reopened for the verify-only review of PR 403 (64f0582). L2: the hold is asked again after a probe's call is reserved and before it is sent. L1: the words on an approved call and the hold corrected, no code change.
 
 ## Review Triage Log
 
@@ -109,6 +122,8 @@ Quick lens, by the builder over the diff. A separate verify-only review (money) 
 
 - Low, left: a probe's call already sent when an unsaved stop lands is not cancelled; its next call is not made. A saved stop does the same today.
 - Low, left: when the stop lands between the recorded approval and the call, the answer is 200 with `applied: false`, and the Failure item says that the call did not run. It does not name the stop, as for a changed config today.
+- Verify-only review of PR 403, L2, fixed: a probe's call reserved behind a stop whose write fails is not sent. What is left: the hold is set by the stop's own thread just after its write is refused, so a reservation that commits before that thread runs could still send one call.
+- Verify-only review of PR 403, L1, words only: see Approve once above.
 - Checked, nothing to do: the check of a new key asks only for the provider's list of models, which costs nothing.
 
 ## Verification
@@ -116,8 +131,10 @@ Quick lens, by the builder over the diff. A separate verify-only review (money) 
 - The six test files of this story: 87 passed (`rule_10_approve_once_confirm_token`, `rule_10_approve_once_owner_child`, `rule_11_stop_unsaved`, `probe_cloud`, `serve_project`, `model_desk`).
 - `cargo nextest run -p am-server -p am-app -p am-engine -p am-store`: 2581 passed, 1 skipped.
 - `cargo clippy -p am-server -p am-app -p am-e2e --all-targets -- -D warnings`: clean. `xtask check-deps`: clean.
+- After the review fix: `model_desk`, `probe_cloud` and `rule_10_approve_once_confirm_token`, 61 passed; clippy on am-server and am-app clean.
 - No Cargo.toml, licence, API type or migration changes. The full gate runs in the commit.
 
 ## Finishes
 
 - finished 2026-12-31T16:49:26Z, source a2a1c02d69a6
+- finished 2026-12-31T17:11:37Z, source 9acdefa8b53b

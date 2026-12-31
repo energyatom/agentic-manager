@@ -1490,6 +1490,53 @@ async fn an_unsaved_stop_during_a_cloud_test_ends_it_before_the_next_call() {
     assert_eq!((sent(&fake).len(), r.reserved(), r.probes()), (1, 1, 0));
 }
 
+/// Review of PR 403, L2: a test's first call is reserved behind a stop whose
+/// write fails. The hold was not on when the call asked to be reserved, but
+/// it is before the call would be sent: it is not sent, and costs nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_reserved_behind_a_stop_that_fails_is_not_sent() {
+    let fake = replaying();
+    let r = priced(&fake).await;
+    r.approve(vec![anthropic_at_443()]);
+    let cost = r.cloud_cost().await;
+
+    // Another program holds the database: the stop's write gives up after
+    // the store's 5 s, and all that time the hold is not on.
+    let lock = rusqlite::Connection::open(r.opened.layout.state_db()).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (writer, hold) = (r.opened.store.writer(), r.unsaved.clone());
+    let (asked, asking) = std::sync::mpsc::channel();
+    let stop = std::thread::spawn(move || {
+        asked.send(()).unwrap();
+        writer
+            .exec(
+                owner(),
+                am_store::WriteCommand::SetGlobalStop { nonce: None },
+            )
+            .inspect_err(|_| hold.hold())
+    });
+    asking.recv().unwrap();
+    let test = tokio::spawn(r.desk.test(owner(), test_ask("cloud", HAIKU, &cost)));
+    let stopped = tokio::task::spawn_blocking(move || stop.join().unwrap())
+        .await
+        .unwrap();
+    assert!(stopped.is_err(), "the stop could not be saved");
+    lock.execute_batch("ROLLBACK").unwrap();
+
+    let e = test.await.unwrap().unwrap_err();
+    waits_for_the_restart(&e.words);
+    assert!(sent(&fake).is_empty(), "nothing is sent");
+    assert_eq!((r.reserved(), r.probes()), (1, 0), "{}", e.words);
+    let (state, spent): (String, i64) = lock
+        .query_row(
+            "SELECT state, settled_micro_company FROM probe_spend",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((state.as_str(), spent), ("settled", 0));
+}
+
 /// Row "Unrecorded destination": the picker says so, and a test is refused
 /// before a key is read or anything is sent.
 #[tokio::test]

@@ -1403,9 +1403,13 @@ async fn resolve_approval(
                         match still_pinned(&reader, run, pin.as_deref()) {
                             // Story 12.40: the store refuses to begin the call
                             // after a saved stop; one that could not be saved
-                            // is asked here. It holds before it cancels the
-                            // running calls, and this one is among them, so it
-                            // meets the hold or the cancel.
+                            // is asked here. The app's Stop all holds before
+                            // it cancels the running calls, and this one is
+                            // among them, so it meets the hold or the cancel.
+                            // An `agentic stop` the server takes holds too,
+                            // but cancels only the driver's runs: a call past
+                            // this check runs on (to close before the first
+                            // external-effect tool: story 9.6, DR-588).
                             Ok(Ok(())) if unsaved.holds() => Err(UNSAVED_STOP_HOLDS.into()),
                             Ok(Ok(())) => Ok(()),
                             Ok(Err(refusal)) => Err(refusal.words()),
