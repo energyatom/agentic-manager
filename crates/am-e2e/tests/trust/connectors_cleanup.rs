@@ -32,6 +32,7 @@ mod extract;
 #[path = "support/drop.rs"]
 mod drop_rig;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use am_domain::{Actor, CleanupPolicy, LoadLimits, SourceSpec};
@@ -866,6 +867,61 @@ fn a_move_of_another_owners_file_is_never_finished() {
     assert!(hidden.exists() && kept.exists());
     connector.finish_moves(owner);
     assert!(!hidden.exists() && kept.exists());
+}
+
+/// Story 12.35 (DR-597): the start never removes the last copy. The file's
+/// other name is deleted, or another file is put in its place, after the
+/// start found it and before the hidden name would be removed: the hidden
+/// name stays, with its bytes. With both names in place it is removed.
+#[test]
+fn the_last_copy_is_kept_when_the_other_name_goes_during_the_start() {
+    use std::os::unix::fs::MetadataExt;
+    let gone = |kept: &Path| std::fs::remove_file(kept).unwrap();
+    let replaced = |kept: &Path| {
+        std::fs::remove_file(kept).unwrap();
+        std::fs::write(kept, b"another file\n").unwrap();
+    };
+    let untouched = |_: &Path| {};
+    type Meanwhile = dyn Fn(&Path);
+    let rows: [(&str, &Meanwhile, bool); 3] = [
+        ("deleted", &gone, true),
+        ("replaced", &replaced, true),
+        ("untouched", &untouched, false),
+    ];
+    for (row, meanwhile, stays) in rows {
+        for archived in [true, false] {
+            let row = format!("{row}, archived {archived}");
+            let env = Env::confirmed();
+            let bytes = b"the only copy\n";
+            let hidden = env.put("drops", &format!(".loaded-{}", sha256(bytes)), bytes);
+            drop_rig::private_dir(&env.layout.drops());
+            let archive = env.archive_dir("drops");
+            drop_rig::private_dir(archive.parent().unwrap());
+            drop_rig::private_dir(&archive);
+            let folder = if archived {
+                archive
+            } else {
+                env.drop_dir("drops")
+            };
+            let kept = folder.join("notes.txt");
+            std::fs::hard_link(&hidden, &kept).unwrap();
+            let owner = std::fs::metadata(&hidden).unwrap().uid();
+
+            let found = std::cell::RefCell::new(Vec::new());
+            am_connectors::LocalRepository::new(&env.layout, "drops").finish_moves_after(
+                owner,
+                &|other| {
+                    found.borrow_mut().push(other.to_path_buf());
+                    meanwhile(other);
+                },
+            );
+
+            assert_eq!(found.into_inner(), vec![kept.clone()], "{row}");
+            assert_eq!(hidden.exists(), stays, "{row}");
+            let whole = if stays { &hidden } else { &kept };
+            assert_eq!(std::fs::read(whole).unwrap(), bytes, "{row}");
+        }
+    }
 }
 
 /// Story 12.34: a file whose mode cannot be changed (locked in the Finder)
