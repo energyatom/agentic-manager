@@ -424,8 +424,21 @@ fn ci_fails_the_coverage_job_under_80_percent_lines_on_engine_and_store() {
 /// (`%4m`, merged under a lock) instead of leaving one file each (`%p`).
 #[test]
 fn the_coverage_job_frees_more_disk_and_shares_its_profile_files() {
-    let ci = read(".github/workflows/ci.yml");
-    let coverage = job(&ci, "coverage");
+    assert_coverage_job_saves_disk(".github/workflows/ci.yml");
+}
+
+/// Story 5.56 (DR-609): the weekly run is the same instrumented build on the
+/// same runner, so it needs the same disk settings.
+#[test]
+fn the_weekly_coverage_job_frees_more_disk_and_shares_its_profile_files() {
+    assert_coverage_job_saves_disk(".github/workflows/coverage-weekly.yml");
+}
+
+/// The `coverage` job of `workflow` removes the unused software before it
+/// installs anything, and names its profile files with `%4m`.
+fn assert_coverage_job_saves_disk(workflow: &str) {
+    let text = read(workflow);
+    let coverage = job(&text, "coverage");
     let free = coverage.find("- name: Free runner disk space").unwrap();
     let step = &coverage[free..];
     let step = &step[..step.find("- name: Rust toolchain").unwrap()];
@@ -453,9 +466,10 @@ fn the_coverage_job_frees_more_disk_and_shares_its_profile_files() {
         assert!(removed.contains(&path), "{path} is not removed: {step}");
     }
     assert!(
-        step.contains("if command -v docker >/dev/null; then")
-            && step.contains("docker system prune --all --force"),
-        "docker images are removed where docker exists: {step}"
+        step.contains(
+            "if command -v docker >/dev/null; then docker system prune --all --force || true; fi"
+        ),
+        "docker images are removed where docker exists, and a failed prune never fails the job: {step}"
     );
     let gate = &coverage[coverage.find("- name: Line-coverage gate").unwrap()..];
     assert!(
