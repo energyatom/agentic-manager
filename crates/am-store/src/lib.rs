@@ -179,8 +179,8 @@ pub use pages::{LoadPageRow, NewLoadPage, PAGE_REASONS_MAX, RowProvenance, Sourc
 pub use probes::{FileProbe, FileProbeRow, ProbeRow};
 use project::ProjectLock;
 pub use project::{
-    HolderRole, LockHolder, lock_holder, lock_is_held, mark_holder, open_runtime,
-    open_runtime_unchanged,
+    HolderRole, LockHolder, lock_holder, lock_is_held, mark_holder, mark_source_holder,
+    open_runtime, open_runtime_unchanged,
 };
 pub use prompt::{CallPurpose, NewPromptPart, PromptKind, PromptPartRow, PromptSlot};
 pub use proposal::{

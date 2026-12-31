@@ -468,6 +468,13 @@ does and stores nothing.
 - Stop everything ends a load that runs, within about a second; what it
   stored stays. Pressed in the app while a load or a test still gets ready,
   it means no request is made.
+- `agentic stop` also stops an `agentic sources load` or `agentic sources
+  test` that runs in a terminal, in the same way, and names its Source. A
+  load that was reading its last page or file is said to have finished. When
+  it could not (on another system than macOS, or when the load has not ended
+  after 10 seconds), it says that the load is still running and was not
+  stopped, and ends with an error. Ctrl-C in the load's own terminal ends it
+  at once; what it stored stays, and the next load goes on.
 - Not loaded yet, and refused in words before any request: `render: true`,
   `account`, `scope.include` and `scope.exclude`, and an output of `records`
   or `knowledge`.

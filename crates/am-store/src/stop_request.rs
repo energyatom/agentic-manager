@@ -129,7 +129,8 @@ pub fn take_stop_request(
 /// Story 4.1 (AD-20): the serve holder's take. `agentic stop` against
 /// `agentic serve` asks it to stop every run it drives and to start nothing
 /// more until it restarts, so the request is taken whatever runs it names;
-/// every other check is [`take_stop_request`]'s.
+/// every other check is [`take_stop_request`]'s. Story 12.31: a load or a
+/// test in a terminal takes it the same way, as a test has no run to name.
 #[cfg(unix)]
 pub fn take_serve_stop_request(
     layout: &RuntimeLayout,

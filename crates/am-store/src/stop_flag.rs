@@ -37,7 +37,8 @@ pub struct GlobalStop {
     pub set_at: String,
     /// The person who set it, as the actor's JSON.
     pub set_by: String,
-    /// The stop request's nonce when it came through `agentic serve`.
+    /// The stop request's nonce when it came through `agentic serve`, or
+    /// when a load or a test in a terminal took it first (story 12.31).
     pub nonce: Option<String>,
     /// How many schedules the last set paused with reason stop.
     pub paused: u32,

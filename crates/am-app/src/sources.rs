@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use am_domain::{LoadLimits, PageConnector, ProjectIdentity, SourceSpec, Terminal};
 use am_engine::sources::StopMark;
+use am_store::HolderRole;
 
 use crate::extract::IsolatedCommand;
 use crate::runtime::{OpenRequest, Places};
@@ -110,18 +111,22 @@ struct OpenedByOwner {
     opened: crate::runtime::Opened,
     root: PathBuf,
     snapshot: am_config::ConfigSnapshot,
+    mark: StopMark,
 }
 
-/// The checks before `verb` (`load` or `test`) reads anything; see the
-/// module's list. `not_done` says what did not happen.
+/// The checks before `role` (a load or a test) of Source `id` reads
+/// anything; see the module's list. `not_done` says what did not happen.
+/// Once the project is open, `agentic stop` can name it and ask it to stop
+/// (story 12.31).
 fn open_by_owner(
-    verb: &str,
+    (role, id): (HolderRole, &str),
     project: &Path,
     released: &str,
     not_done: &str,
-    ctx: &SourcesContext,
+    (ctx, asked): (&SourcesContext, Asked),
     out: &mut dyn Write,
 ) -> Result<OpenedByOwner, String> {
+    let verb = role.as_str();
     if !ctx.terminal.interactive() {
         return Err(format!(
             "`agentic sources {verb}` runs only in an interactive terminal: stdin and stdout must both be a terminal, not a pipe, a file or another program, because a {verb} is your decision. {not_done} and the project was not opened;{released} run the command yourself in a terminal"
@@ -158,6 +163,8 @@ fn open_by_owner(
             project.display()
         )
     })?;
+    let mark = mark_or_now(asked, &opened.store, not_done)?;
+    crate::stop_watch::watch_a_load(&opened.layout, role, id);
     for line in &opened.lines {
         let _ = writeln!(out, "agentic: project {}: {line}", project.display());
     }
@@ -170,6 +177,7 @@ fn open_by_owner(
         opened,
         root,
         snapshot,
+        mark,
     })
 }
 
@@ -196,12 +204,13 @@ pub(crate) async fn load(
     } else {
         ""
     };
+    let what = (HolderRole::Load, id);
     let OpenedByOwner {
         opened,
         root,
         snapshot,
-    } = open_by_owner("load", project, released, NOT_LOADED, &ctx, out)?;
-    let mark = mark_or_now(mark, &opened.store, NOT_LOADED)?;
+        mark,
+    } = open_by_owner(what, project, released, NOT_LOADED, (&ctx, mark), out)?;
     let source = source_of(&snapshot, id, NOT_LOADED)?;
     am_engine::sources::end_interrupted_loads(&opened.store)
         .map_err(|e| format!("{e}. {NOT_LOADED}"))?;
@@ -307,12 +316,13 @@ pub(crate) async fn test(
     out: &mut dyn Write,
 ) -> Result<bool, String> {
     const NOT_READ: &str = "Nothing was read";
+    let what = (HolderRole::Test, id);
     let OpenedByOwner {
         opened,
         root,
         snapshot,
-    } = open_by_owner("test", project, "", NOT_READ, &ctx, out)?;
-    let mark = mark_or_now(mark, &opened.store, NOT_READ)?;
+        mark,
+    } = open_by_owner(what, project, "", NOT_READ, (&ctx, mark), out)?;
     let source = source_of(&snapshot, id, NOT_READ)?;
     if source.source_type != am_connectors::HttpReader::KIND {
         return Err(format!(

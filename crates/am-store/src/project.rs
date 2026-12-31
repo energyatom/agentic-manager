@@ -42,9 +42,12 @@ pub struct LockHolder {
     /// UTC RFC 3339 with ms and `Z`.
     pub started_at: String,
     /// Story 3.11 review R2, R3: what the holder runs (`run`, `resume`,
-    /// `gate` or `serve`), as it marked itself ([`mark_holder`]); `None`
-    /// for any other command, or before the holder marked its record.
+    /// `gate`, `serve`, `load` or `test`), as it marked itself
+    /// ([`mark_holder`], [`mark_source_holder`]); `None` for any other
+    /// command, or before the holder marked its record.
     pub role: Option<String>,
+    /// Story 12.31: the Source a `load` or a `test` is of.
+    pub source: Option<String>,
     /// Story 3.11 review R2: the holder marked itself as one that a SIGTERM
     /// stops gracefully (its stop watcher is installed). Only such a holder
     /// is ever asked by `agentic stop`.
@@ -63,6 +66,10 @@ pub enum HolderRole {
     Gate,
     /// `agentic serve`: named, never stoppable.
     Serve,
+    /// `agentic sources load`, marked with [`mark_source_holder`].
+    Load,
+    /// `agentic sources test`, marked with [`mark_source_holder`].
+    Test,
 }
 
 impl HolderRole {
@@ -72,6 +79,8 @@ impl HolderRole {
             HolderRole::Resume => "resume",
             HolderRole::Gate => "gate",
             HolderRole::Serve => "serve",
+            HolderRole::Load => "load",
+            HolderRole::Test => "test",
         }
     }
 
@@ -104,6 +113,7 @@ impl LockHolder {
             command,
             started_at: now_ts(),
             role: None,
+            source: None,
             stoppable: false,
         }
     }
@@ -115,6 +125,9 @@ impl LockHolder {
         );
         if let Some(role) = &self.role {
             text.push_str(&format!("role: {role}\n"));
+        }
+        if let Some(source) = &self.source {
+            text.push_str(&format!("source: {source}\n"));
         }
         if self.stoppable {
             text.push_str("stoppable: yes\n");
@@ -134,6 +147,7 @@ impl LockHolder {
             command: field("command")?,
             started_at: field("started")?,
             role: field("role"),
+            source: field("source"),
             stoppable: field("stoppable").as_deref() == Some("yes"),
         })
     }
@@ -298,9 +312,30 @@ fn acquire(layout: &RuntimeLayout, host: String) -> Result<ProjectLock, StoreErr
 /// that a SIGTERM stops it gracefully. It is called once the holder's stop
 /// watcher is installed (`agentic serve` right after its open). Refused,
 /// with nothing written, unless this process holds the lock: the lock is
-/// held and the record names this process. Only the two mark lines change;
+/// held and the record names this process. Only the mark lines change;
 /// pid, host, command and start time stay as the open wrote them.
 pub fn mark_holder(layout: &RuntimeLayout, role: HolderRole) -> Result<(), StoreError> {
+    mark(layout, role, None, role.stoppable())
+}
+
+/// Story 12.31 (DR-550): [`mark_holder`] for a load or a test of `source`.
+/// `listens`: a SIGTERM with `agentic stop`'s request stops it.
+pub fn mark_source_holder(
+    layout: &RuntimeLayout,
+    role: HolderRole,
+    source: &str,
+    listens: bool,
+) -> Result<(), StoreError> {
+    let source = source.replace(['\n', '\r'], " ");
+    mark(layout, role, Some(source), listens)
+}
+
+fn mark(
+    layout: &RuntimeLayout,
+    role: HolderRole,
+    source: Option<String>,
+    stoppable: bool,
+) -> Result<(), StoreError> {
     let path = layout.lock();
     let refused = |why: String| {
         StoreError::Invalid(format!(
@@ -323,7 +358,8 @@ pub fn mark_holder(layout: &RuntimeLayout, role: HolderRole) -> Result<(), Store
         )));
     }
     holder.role = Some(role.as_str().to_string());
-    holder.stoppable = role.stoppable();
+    holder.source = source;
+    holder.stoppable = stoppable;
     // The same file (its OS lock is on this file), rewritten in place.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -385,12 +421,14 @@ mod tests {
             command: "agentic serve --project /p".into(),
             started_at: "2026-11-20T10:00:00.000Z".into(),
             role: None,
+            source: None,
             stoppable: false,
         };
         assert_eq!(LockHolder::parse(&h.to_text()), Some(h.clone()));
         // Story 3.11 review R2: the marks round-trip too.
         let marked = LockHolder {
-            role: Some("run".into()),
+            role: Some("load".into()),
+            source: Some("listing".into()),
             stoppable: true,
             ..h.clone()
         };
