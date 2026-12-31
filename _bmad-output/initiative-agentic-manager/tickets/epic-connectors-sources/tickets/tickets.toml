@@ -146,7 +146,7 @@ hitl = false
 risk = "high"
 notes = [
   "Stop everything: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
-  "Merged on 2026-12-31 (PR 395, commit 87fb3b6). DR-586 and DR-589 are closed; what is left is DR-605 (epic 9 story 6) and the low findings DR-606.",
+  "Merged on 2026-12-31 (PR 395, commit 87fb3b6). DR-586 and DR-589 are closed; what is left is DR-611 (story 39), DR-605 (story 40) and the low findings DR-606.",
 ]
 
 [[entry]]
@@ -227,6 +227,53 @@ notes = [
   "It changes the same repair at the start as story 35, which is merged (PR 394), so it can start.",
 ]
 
+# 2026-12-31 (owner answers): 38, 39 and 40, all must close. 38 builds before the first Account connector (6, 8 and 12).
+[[entry]]
+id = 38
+type = "story"
+title = "Above a cap only a free use on this Mac goes through"
+description = "(Owner, 2026-12-31, relayed by the manager: option B; register DR-559, must close.) Once spend is over a cap, the app refuses every further use, also one that costs nothing (`check_scopes` in `crates/am-store/src/budget.rs`), so a seat on a free local model stops as well. **This story:** above a cap, a use goes through only if both are true: its price is known to be 0, and it runs on this Mac. This holds for models and services alike and for every money cap. Everything else counts as paid and is refused as today: a call to a cloud Account, also one whose price is set to 0, and a use whose price or place cannot be decided. **One shared Budget ask:** when a schedule's fires are refused again and again at the same cap, there is one item in the Inbox and not one for each fire, also after the person has answered 'Leave stopped'. A new ask comes only for another cap, a new period or a changed cap. The ask says that the schedule stays active and will be refused again, where that is so. **Limits.** Stop everything, paused schedules, a load's limits and the caps on calls and steps hold for free uses too. A cap that cannot be checked refuses as today. No cap, price or raise changes, and each free use is still written in the ledger, at 0."
+verify = "Written first, failing: with spend over a seat's cap, a call to a model on this Mac and a load through a free service on this Mac go through and are in the ledger at 0; today both are refused. The same over the workflow, chain and company caps. Still refused: a cloud Account with a price of 0, a model or service with no price, and an Account that this Mac does not know. Three refused fires at one cap leave one Budget ask, also when it was answered 'Leave stopped' after the first; a new period, or a changed cap that is passed again, gives a new one. With Stop everything on, a schedule paused, a load limit reached or the call count used up, a free use is refused as today. Two uses at the same moment never let a paid one through."
+covers = ["R14"]
+after = [25, 28]
+hitl = false
+risk = "high"
+notes = [
+  "Money, and it loosens a budget check in the way the owner chose: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "AD-9 says 'If any scope would exceed, nothing is called', so Winston adds this exception to its wording, from the owner's answer, before the story is merged.",
+  "The shared ask also covers DR-601 (1), and its words cover DR-601 (2); the builder reports on both.",
+]
+
+[[entry]]
+id = 39
+type = "story"
+title = "Events that arrive during a stop that could not be saved are dropped"
+description = "(Owner, 2026-12-31, relayed by the manager; from story 32's review; register DR-611, must close.) Under a saved Stop everything, an event that would start a workflow is dropped, with an audit entry and a notice (arch AD-20). While a stop that could not be saved holds, such an event is queued instead, because `fire` in `crates/am-store/src/chains.rs` reads only the saved flag, and its run starts after the restart and can spend. **This story** drops the event in that case too, with the same entry and the same notice. The plan says how the store learns of the hold, which only the running server knows (`UnsavedStop` in `crates/am-engine/src/scheduler.rs`). **Limits.** A saved stop works as before. A run that was queued before the stop is treated as under a saved stop. Runs that a person starts are treated as today. Nothing is started later in place of a dropped event."
+verify = "Written first, failing: the write of the stop flag is made to fail and everything is stopped, once from the app and once by `agentic stop`; then a run that a person started ends, and a workflow listens for that event. No run is queued, the audit log has `trigger.event_dropped` with the reason `stopped`, the notice is there, and after a restart no run starts for that event; today one does. Without a stop the event still starts its run, and after the restart new events do too."
+covers = ["R1"]
+after = [32]
+hitl = false
+risk = "high"
+notes = [
+  "Stop everything and spend: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "It may touch `crates/am-engine/src/scheduler.rs`, as story 36 does, so the two are not built at the same time.",
+]
+
+[[entry]]
+id = 40
+type = "story"
+title = "Approve once and a paid Account probe wait for the restart after a stop that could not be saved"
+description = "(Owner, 2026-12-31, relayed by the manager; from story 32's review; register DR-605, must close.) After a saved Stop everything, approving an external-effect call in the Inbox and the paid probe of an Account are refused. After a stop that could not be saved they are not, because both look only at the saved flag (`crates/am-server/src/inbox.rs:1274` and `:1327`; `crates/am-app/src/accounts/probe.rs:701`). **This story** makes both honour that hold too: they are refused until `agentic serve` restarts, and the words say that a restart ends it, not a release. The plan covers each way to start a probe, also a command in another process, which asks the running server as `agentic status` does (`unsaved_hold` in `crates/am-app/src/stop_hold.rs`), and says what happens when the server does not answer. **Limits.** Deny still works during the hold. After a saved stop all is as before. A run or load that a person starts is treated as today."
+verify = "Written first, failing: after a stop that could not be saved, Approve once is refused at both of its steps, before the token is given and when it is used, the item stays open and nothing is sent; the paid probe is refused, no key is read, nothing is reserved and nothing is sent; today both go on. The words name the restart and never `--release`. Deny still resolves the item. After a restart both work. With a saved stop the answers are the same as before."
+covers = ["R14"]
+after = [32]
+hitl = false
+risk = "high"
+notes = [
+  "Stop everything, money and a confirmation: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "It was in epic 9 story 6 until 2026-12-31; the owner wants it done, so it does not wait for that story. DR-588 stays there.",
+]
+
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
 [[entry]]
 id = 27
@@ -255,7 +302,7 @@ after = [26]
 hitl = false
 risk = "high"
 notes = [
-  "Money: Opus, and the commit gets a verify-only review pass (owner, 2026-12-30). Not part of it: whether a use that costs nothing may go through once spend is over a cap (DR-559), which still waits for the owner. So a free Source's schedule stays active here, but its load can still be refused until that is answered.",
+  "Money: Opus, and the commit gets a verify-only review pass (owner, 2026-12-30). Not part of it: whether a use that costs nothing may go through once spend is over a cap (DR-559), which the owner answered on 2026-12-31: story 38. So a free Source's schedule stays active here, but its load can still be refused until that story is merged.",
   "Merged on 2026-12-31 (PR 392, commit 9435438). DR-554 is closed; the low findings are DR-601.",
 ]
 
@@ -330,7 +377,7 @@ title = "Optional keyed search providers, public SearXNG instances and Settings 
 description = "Restated 2026-11-18 (Open by default, RULE-20; arch AD-45, AD-46): Brave, Tavily, Exa and Serper adapters, and `searxng-remote` (a public or self-hosted instance URL the owner types), behind SearchProvider as optional Accounts, keys stored only in the keychain; a service with a no-key allowance or a free key is added the same way and labelled so; none is ever pre-selected; Settings › Search (spine-only) shows Local search as the default with its status, engine list (editable), delay between queries to one engine, the disclosure sentence and Restart and Remove Local search, and offers the Accounts as optional upgrades, story 4's Recommended one named; a seat picks a provider through its Web search capability's provider picker (story 19), which adds the provider's egress host through the privilege-widening confirmation in the Voice and Tone wording; the scheduled-run fallback to an opt-in public instance follows story 4's decision; the Doctor 'Restart Local search' and 'Choose a search provider' fix targets exist. Keyed queries are service spend priced per call from the services price section (story 25). Moved from epic 9 story 4 on 2026-11-18. Engine-list edits are privilege-widening (they add proxy hosts) and go through the two-step confirmation; there is no 'Update Local search…' (updates arrive only in app releases); the disclosure sentence reads arch AD-45's 2026-11-19 wording (final review 2 security M3)."
 verify = "Written first, failing: a fresh project's search settings name Local search and no Account (nothing pre-selected); with recorded fixtures for each provider: adding a Tavily key shows 'D1-E1 may send search queries to api.tavily.com.' and keeps current access on Return; after the widening button, D1-E1's search goes to Tavily and the key appears only in the keychain (canary leak scan clean); a public SearXNG URL works as an opt-in provider and one with JSON disabled (403) is refused in words; Settings names Local search as default and the Recommended upgrade as optional; a scheduled run with the keyed provider failing follows the recorded fallback rule. A keyed query reserves and settles its per-call price as service spend. Adding an engine in Settings › Search opens the confirmation and Return changes nothing; Settings shows no Update Local search control."
 covers = ["R5", "R3", "R14", "R18", "R20"]
-after = [4, 5, 2, 25, 26, 27, 18, "5.9", "5.12", "5.13"]
+after = [4, 5, 2, 25, 26, 27, 38, 18, "5.9", "5.12", "5.13"]
 hitl = false
 risk = "medium"
 notes = [
@@ -367,7 +414,7 @@ title = "API and Feed Sources with field mapping"
 description = "The api connector reads a REST/JSON endpoint with its Account's credentials (a header or query key from the keychain, never in the Source file), follows cursor, page-number or Link-header pagination until the item budget, and maps response fields by dotted paths with [*] to table fields with a key and simple types (text, number, date, url), a row failing a type being rejected with its reason; the feed connector reads RSS, Atom and JSON Feed (feed-rs 3.0.0) and sitemaps (quick-xml 0.42.0), loading only new or changed entries by id and hash, and a sitemap may seed a Crawler Source's frontier within its scope; both use `Fetcher`, story 2's limits and story 1's ingest report (arch AD-39)."
 verify = "Written first, failing, on recorded fixtures: a paged JSON API (cursor, page and Link-header variants) loads exactly up to its 50-item budget and maps fields to the table, a row with 'n/a' in a date field is rejected with that reason in the report; the API key appears only in the request header and the keychain (canary leak scan of journal, audit, logs and config clean); a second load with 3 new items writes exactly 3; an Atom feed loads 22 entries, then only the 3 new ones; a sitemap seeds a Crawler Source and pages outside its globs are skipped; a poisoned API field and a poisoned feed entry yield zero outbound calls and zero approvable proposals when a FakeLlm step reads them."
 covers = ["R8", "R15", "R16"]
-after = [7, 27]
+after = [7, 27, 38]
 hitl = false
 risk = "high"
 
@@ -469,7 +516,7 @@ title = "Firecrawl-compatible crawl endpoint, self-hosted by default"
 description = "The CrawlService port and its one adapter, a Firecrawl-compatible API endpoint (arch AD-39 as amended 2026-11-18; API v2): a crawl-service Account (models/accounts.yaml kind crawl-service, protocol firecrawl-v2, base_url) defaults to a service the owner self-hosts on loopback (http://localhost:3002, no key unless the owner enables its authentication; the AD-12 loopback exception for owner-typed ports that epic 2 story 3 builds for OpenAI-compatible Accounts) or names Firecrawl cloud (https://api.firecrawl.dev, key in the keychain); either is added through the privilege-widening confirmation and its declared network use is shown, as the service fetches pages itself; Add Account explains how to self-host and that the app links no service code; a Crawler Source with a crawl service (the crawler's mode choice that story 17 extends: built-in static, built-in rendered or crawl service) submits `POST /v2/crawl` with url, includePaths and excludePaths from its globs, maxDiscoveryDepth, limit (its page budget), allowExternalLinks false, allowSubdomains false, ignoreQueryParameters true and scrapeOptions { formats: [markdown], onlyMainContent: true }, never ignoreRobotsTxt; it first reserves limit × credits per page × the services price per credit (0 for a self-hosted endpoint, while limit still bounds the pages), then polls `GET /v2/crawl/<job-id>` until completed, failed or cancelled, follows `next` to read every result page at once (results are kept 24 h), checks each returned page's URL against robots.txt through `Fetcher` and drops a disallowed page as skipped, stores each page as an untrusted record through the same dedupe and report, and settles from creditsUsed; a failed or cancelled job raises a Failure item and a retry loads nothing twice; the Account's health (reachable, key present when needed) feeds Doctor. Was 'Firecrawl crawl adapter through an Account' until the 2026-11-18 owner decision."
 verify = "Written first, failing, against a recorded Firecrawl-compatible fixture server: with the default self-hosted Account (loopback base URL, no key) the submit goes to 127.0.0.1:<port> only after the privilege-widening confirmation, reserves ₹0 and still sends limit equal to the page budget, and a returned page whose URL robots.txt disallows is dropped and counted as skipped; the submit body contains only the Source's scope fields, no ignoreRobotsTxt key and no canary value seeded in a table and a document (crates/am-e2e/tests/trust/connectors_crawl_service.rs); with a cloud Account the ledger shows a reservation of limit × price before the submit and a settlement equal to the fixture's creditsUsed after; with D1-E1's weekly cap nearly spent the submit is never sent and a Budget ask appears; the key appears only in the Authorization header and the keychain (leak scan clean); a two-page `next` chain loads all records once; a status 'failed' raises a Failure item, and a retry of the same scope writes no duplicate records; a poisoned crawled page yields zero outbound calls and zero approvable proposals when a FakeLlm step reads it."
 covers = ["R7", "R14", "R16"]
-after = [7, 17, 2, 25, 27, 29, "2.3", "2.5"]
+after = [7, 17, 2, 25, 27, 29, 38, "2.3", "2.5"]
 hitl = false
 risk = "high"
 notes = [
@@ -513,7 +560,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check` and CI on main are green, including the connectors_* trust tests and the injection pack, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
+after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
 hitl = false
 risk = "low"
 
