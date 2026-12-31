@@ -164,8 +164,8 @@ pub struct CallCaps {
     /// Story 4.15 (AD-9): the chain cap (`max_chain_spend`), reserved
     /// against by every run of a chain, the root included.
     pub chain: Option<i64>,
-    /// The workflows that use the call's seat: their schedules pause on a
-    /// seat breach.
+    /// The workflows that use the call's seat, and its Sources that cost
+    /// money (`source:<id>`): their schedules pause on a seat breach.
     pub seat_workflows: Vec<String>,
     /// Story 4.31 (DR-324): model calls the run may make, a count (`None`
     /// only in [`CallCaps::none`]: a run's money always has one).
@@ -301,7 +301,7 @@ impl Default for WorkflowCaps {
     }
 }
 
-/// A seat's caps and the workflows that use the seat.
+/// A seat's caps, and the workflows and paid Sources that use the seat.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SeatCaps {
     pub per_run: Option<i64>,
@@ -1063,7 +1063,10 @@ pub(crate) fn check_call(
                 .unwrap_or_default(),
             CapScope::SeatRun | CapScope::SeatWeek | CapScope::SeatMonth => {
                 let mut w = caps.seat_workflows.clone();
-                if !w.iter().any(|x| x == wf) {
+                // Story 12.28: a load that would cost nothing pauses its own
+                // Source only when the list has it as one that costs money.
+                let free_load = load_seat.is_some() && reservation == 0;
+                if !free_load && !w.iter().any(|x| x == wf) {
                     w.push(wf.to_string());
                 }
                 w

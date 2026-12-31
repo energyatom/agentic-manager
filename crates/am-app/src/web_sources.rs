@@ -10,11 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use am_api::{LastLoadDto, LoadRowsDto, SourceDto, SourceTestDto, SourceTestPageDto};
-use am_config::{ConfigSnapshot, Severity, Source, SourceOutput};
+use am_config::{ConfigSnapshot, Source, SourceOutput};
 use am_connectors::mapping::Mapping;
 use am_connectors::{Hosts, HttpFetcher, HttpReader, HttpSource};
-use am_domain::capability::AccountKind;
-use am_domain::money::ServicePrice;
 use am_domain::rows::{ColumnKind, ColumnSpec};
 use am_domain::{
     BoxFuture, HostPattern, PageConnector, RunDriverError, RunStarted, SourceSpec, StartSkipped,
@@ -45,10 +43,8 @@ pub(crate) struct WebPlan {
 }
 
 /// What a load of `source` pays with (story 12.25; AD-9): `None` when it
-/// reads through no Account. The price is the `services` entry with the
-/// Account's id in the project's price file; a service on this Mac costs
-/// nothing and needs none. `Err`: it cannot be reserved, so nothing may be
-/// asked for.
+/// reads through no Account. The price is `prices::service_price`'s. `Err`:
+/// it cannot be reserved, so nothing may be asked for.
 pub fn paid_service(
     places: &Places,
     snapshot: &ConfigSnapshot,
@@ -57,62 +53,21 @@ pub fn paid_service(
     let Some(account) = &source.account else {
         return Ok(None);
     };
-    let id = &source.id;
     let (loaded, _) = crate::prices::this_macs_accounts(places);
-    if let Some(first) = loaded
-        .findings
-        .iter()
-        .find(|f| f.severity == Severity::Error)
-    {
-        return Err(format!(
-            "Source {id} reads through the Account `{account}`, and this Mac's Accounts file has an error ({}:{}: {}), so whether its pages cost money cannot be decided (AD-9); fix the file (`agentic accounts list` shows its problems)",
-            first.file, first.line, first.message
-        ));
-    }
-    let listed = loaded.accounts.get(account).ok_or_else(|| {
-        format!(
-            "Source {id} reads through the Account `{account}`, which is not one of this Mac's Accounts, so what its pages cost cannot be known (AD-9); add the Account on the Account card in Models & Costs, or change `account` in sources/{id}.yaml"
-        )
-    })?;
-    if listed.kind != AccountKind::CrawlService {
-        return Err(format!(
-            "Source {id} reads through the Account `{account}`, which is no crawl service; change `account` in sources/{id}.yaml"
-        ));
-    }
-    let local = listed
-        .base_url
-        .as_deref()
-        .is_some_and(am_config::service_is_on_this_mac);
-    let priced = snapshot.prices().services.iter().find(|s| &s.id == account);
-    let (unit, micro_usd_per_unit) = match priced {
-        Some(p) => (p.unit.clone(), if local { 0 } else { p.micros_per_unit }),
-        None if local => ("unit".to_string(), 0),
-        None => {
-            return Err(format!(
-                "Source {id} reads through the paid service `{account}`, and models/prices.yaml has no `services` entry for it, so its pages cannot be reserved (AD-9); add one (`id: {account}`, `unit` and `usd_per_unit`, from the service's price page)"
-            ));
-        }
+    let Some((unit, price)) = crate::prices::service_price(snapshot, &loaded, source)? else {
+        return Ok(None);
     };
-    let money = crate::prices::run_money(snapshot, None, "Nothing was asked for")?;
-    let currency = &money.rate.currency;
-    if !local && money.rate.company_micro_per_usd.is_none() {
-        return Err(format!(
-            "the company's currency is {currency}, and models/prices.yaml has no `rates` entry for it, so what Source {id} costs through `{account}` cannot be reserved in {currency} (AD-9); add `rates:` with `- currency: {currency}` and `per_usd:` (how many {currency} one USD buys)"
-        ));
-    }
+    let money = crate::prices::run_money(snapshot, Some(&loaded), None, "Nothing was asked for")?;
     let seat = snapshot.seats().get(&source.owner_seat).ok_or_else(|| {
         format!(
-            "Source {id} names the owner seat `{}`, which the project does not have",
-            source.owner_seat
+            "Source {} names the owner seat `{}`, which the project does not have",
+            source.id, source.owner_seat
         )
     })?;
     Ok(Some(PaidService {
         service_id: account.clone(),
         unit,
-        price: ServicePrice {
-            micro_usd_per_unit,
-            local,
-        },
+        price,
         seat: seat.id.clone(),
         team: seat.team.clone(),
         money,

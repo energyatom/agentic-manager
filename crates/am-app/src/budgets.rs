@@ -53,7 +53,8 @@ pub(crate) fn budgets_of(
         )
     })?;
     Ok((
-        crate::prices::budgets(snapshot),
+        // For the meters, which do not read what a seat's cap pauses.
+        crate::prices::budgets(snapshot, None),
         company.currency.clone(),
         am_domain::week::budget_week(now, &tz, week_start).key(),
         am_domain::week::budget_month(now, &tz),

@@ -22,11 +22,13 @@ mod web;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use am_app::cli::RunContext;
 use am_app::runtime::Opened;
 use am_app::web_sources::{ProjectSources, paid_service};
+use am_config::ModelRef;
 use am_domain::money::service_cost;
 use am_domain::{
-    Actor, BoxFuture, CleanupPolicy, FetchRefused, HumanActor, InboxKind, LoadLimits,
+    Actor, BoxFuture, CleanupPolicy, FetchRefused, HumanActor, InboxKind, LlmProvider, LoadLimits,
     PageConnector, PageRead, PageRows, SourceSpec,
 };
 use am_engine::sources::{StopMark, end_interrupted_loads};
@@ -35,6 +37,7 @@ use am_engine::web_load::{
 };
 use am_server::{SourceDesk, SourceRefusal};
 use am_store::{BudgetLine, CapScope, WriteCommand, raise_once_reach};
+use am_testkit::{FakeClock, FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
 use rusqlite::Connection;
 use web::*;
 
@@ -323,7 +326,7 @@ async fn a_reservation_past_the_seats_week_calls_nothing_and_asks() {
         "EUR 0.01 more",
         "Nothing was called.",
         "a free one is refused only once spend is over the cap",
-        "Sources that read through an Account, free ones too, are paused",
+        SEAT_PAUSED,
     ] {
         assert!(body.contains(words), "{words}: {body}");
     }
@@ -353,13 +356,222 @@ async fn a_reservation_past_the_seats_week_calls_nothing_and_asks() {
     assert_eq!(again.ask.as_ref(), Some(&ask.id));
 }
 
+/// Story 12.28: [`project`] with more Sources of the same seat, each reading
+/// through an Account of its own: `here` on this Mac, `gratis` priced at 0,
+/// `unpriced` with no price, `search` through an Account that is no crawl
+/// service, and `gone` through one this Mac does not have.
+fn with_free_sources(seat_week: Option<&str>, company_week: Option<&str>) -> Web {
+    let w = project("", seat_week, company_week);
+    for id in ["here", "gratis", "unpriced", "search", "gone"] {
+        w.add_source(id, 1, "");
+        edit(&w, &format!("sources/{id}.yaml"), |t| {
+            format!("{t}account: {id}\n")
+        });
+    }
+    std::fs::write(
+        w.env.places.user.accounts_file(),
+        "schema_version: 2\naccounts:\n  - id: crawly\n    provider: firecrawl\n    base_url: https://crawl.example.org\n  - id: here\n    provider: firecrawl\n    base_url: http://localhost:3002\n  - id: gratis\n    provider: firecrawl\n    base_url: https://gratis.example.org\n  - id: unpriced\n    provider: firecrawl\n    base_url: https://unpriced.example.org\n  - id: search\n    provider: searxng-remote\n    base_url: http://127.0.0.1:8888\n",
+    )
+    .unwrap();
+    prices(
+        &w,
+        &format!(
+            "{}  - id: gratis\n    unit: credit\n    usd_per_unit: 0\n",
+            service_price("crawly")
+        ),
+    );
+    w.env.owner_confirms_files();
+    w
+}
+
+/// An active schedule of each of the seat's Sources and of its workflow.
+fn schedules_of_the_seat(opened: &Opened) -> Vec<(&'static str, String)> {
+    [
+        "review",
+        "source:paid",
+        "source:unpriced",
+        "source:search",
+        "source:gone",
+        "source:here",
+        "source:gratis",
+        "source:listing",
+    ]
+    .map(|of| (of, schedule(opened, of)))
+    .to_vec()
+}
+
+/// The seat's workflow, its paid Source and those whose price cannot be
+/// decided are paused; those that cost nothing are not.
+fn assert_only_the_paid_are_paused(w: &Web, schedules: &[(&'static str, String)]) {
+    let free = ["source:here", "source:gratis", "source:listing"];
+    assert_active(w, schedules, &free);
+}
+
+/// `active` are active, and the other schedules paused.
+fn assert_active(w: &Web, schedules: &[(&'static str, String)], active: &[&str]) {
+    for (of, id) in schedules {
+        let expected = if active.contains(of) {
+            "active"
+        } else {
+            "paused:budget"
+        };
+        assert_eq!(state(w, id), expected, "{of}");
+    }
+}
+
+/// Decision 10 (owner, 2026-12-30, DR-554): a seat's cap pauses the seat's
+/// workflows and its paid Sources, and nothing that costs nothing.
+#[tokio::test]
+async fn a_seats_cap_pauses_only_its_paid_sources() {
+    let w = with_free_sources(Some("0.015"), None);
+    let opened = w.env.open();
+    let schedules = schedules_of_the_seat(&opened);
+    let service = Arc::new(Service::of(2, 1, Some("1")));
+    let outcome = load(&w, &opened, &service).await.unwrap();
+    assert_eq!((outcome.status.as_str(), service.asked()), ("failed", 1));
+    let reader = w.env.reader();
+    assert_eq!(
+        reader.budget_breaches(&outcome.run_id).unwrap()[0].scope,
+        "seat_week",
+        "a paid Source counts in its seat's cap"
+    );
+    assert_only_the_paid_are_paused(&w, &schedules);
+    let paused = reader
+        .inbox_items(&outcome.run_id)
+        .unwrap()
+        .remove(0)
+        .body
+        .words()
+        .to_string();
+    assert!(paused.contains(SEAT_PAUSED), "{paused}");
+    assert!(!paused.contains("free ones too"), "{paused}");
+}
+
+/// What the Budget ask of a seat's cap says is paused.
+const SEAT_PAUSED: &str = "The active schedules of the seat's workflows, and of its Sources that cost money or whose price cannot be decided, are paused (budget)";
+
+/// While DR-559 is open, a load that costs nothing is refused once spend is
+/// over the seat's cap. Its schedule stays active.
+#[tokio::test]
+async fn a_free_load_refused_at_the_seats_cap_keeps_its_schedule() {
+    let (w, schedules) = over_the_seats_cap().await;
+    let opened = w.env.open();
+    let snapshot = am_config::load(&w.env.root).unwrap().snapshot.unwrap();
+    let terms = paid_service(&w.env.places, &snapshot, &snapshot.sources()["here"]).unwrap();
+    let here = SourceSpec {
+        id: "here".into(),
+        ..spec()
+    };
+    let store = &opened.store;
+    let service = Arc::new(Service::of(1, 1, Some("1")));
+    let begun = begin_load(store, owner(), &here, StopMark::now(store).unwrap()).unwrap();
+    let outcome = finish_load(
+        store,
+        begun,
+        &here,
+        service.clone(),
+        &target(),
+        terms.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((outcome.status.as_str(), service.asked()), ("failed", 0));
+    assert!(outcome.ask.is_some());
+    assert_only_the_paid_are_paused(&w, &schedules);
+}
+
+/// The same cap met by a step of the seat's workflow, in a run the app
+/// planned: the same schedules pause, and the ask says so.
+#[tokio::test]
+async fn a_seats_cap_met_by_a_step_pauses_only_its_paid_sources() {
+    let (w, schedules) = over_the_seats_cap().await;
+    let body = review_is_refused(&w).await;
+    assert!(body.contains(SEAT_PAUSED), "{body}");
+    assert_only_the_paid_are_paused(&w, &schedules);
+}
+
+/// A doubt never lets a Source run on: with an error in the Accounts file no
+/// service is known to be free; with no rate for the company currency only
+/// one on this Mac is.
+#[tokio::test]
+async fn a_source_whose_price_cannot_be_decided_is_paused() {
+    let (w, schedules) = over_the_seats_cap().await;
+    let accounts = w.env.places.user.accounts_file();
+    let twice = "  - id: here\n    provider: firecrawl\n    base_url: http://localhost:3002\n";
+    let text = std::fs::read_to_string(&accounts).unwrap() + twice;
+    std::fs::write(&accounts, text).unwrap();
+    review_is_refused(&w).await;
+    assert_active(&w, &schedules, &["source:listing"]);
+
+    let (w, schedules) = over_the_seats_cap().await;
+    edit(&w, "models/prices.yaml", |t| {
+        t.replace("rates:\n  - currency: EUR\n    per_usd: 1.0\n", "")
+    });
+    w.env.owner_confirms_files();
+    review_is_refused(&w).await;
+    assert_active(&w, &schedules, &["source:here", "source:listing"]);
+}
+
+/// [`with_free_sources`] with the seat's spend over its cap and no page left
+/// to be refused, and the seat's schedules, all active.
+async fn over_the_seats_cap() -> (Web, Vec<(&'static str, String)>) {
+    let w = with_free_sources(Some("0.04"), None);
+    let opened = w.env.open();
+    let over = Arc::new(Service::of(1, 2, Some("5")));
+    let paid = load(&w, &opened, &over).await.unwrap();
+    assert_eq!(paid.status, "succeeded");
+    let schedules = schedules_of_the_seat(&opened);
+    (w, schedules)
+}
+
+/// Runs the seat's workflow through the app; its step is refused at the cap.
+/// The words of its Budget ask.
+async fn review_is_refused(w: &Web) -> String {
+    let llm = Arc::new(FakeLlm::new(vec![ScriptedTurn::text("Nothing.")]));
+    let served = llm.clone();
+    let providers: am_app::cli::Providers =
+        Arc::new(move |_: &ModelRef| Ok(served.clone() as Arc<dyn LlmProvider>));
+    let ctx = RunContext {
+        places: w.env.places.clone(),
+        identity: Arc::new(FakeProjectIdentity::new(drop_rig::HOST)),
+        terminal: Box::new(FakeTerminal::new()),
+        providers: am_app::cli::fixed(providers),
+        // The loads reserve in the budget week of the real clock.
+        clock: FakeClock::at(&jiff::Timestamp::now().to_string()),
+        limits: am_engine::limits::ExecLimits::new(),
+        raw_stream: None,
+    };
+    let argv = vec![
+        "review".to_string(),
+        "--project".to_string(),
+        w.env.root.to_string_lossy().into_owned(),
+    ];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    am_app::cli::run(&argv, ctx, &mut out, &mut err).await;
+    assert_eq!(llm.calls(), 0, "{}", String::from_utf8_lossy(&err));
+
+    let c = Connection::open(w.env.layout.state_db()).unwrap();
+    let run: String = c
+        .query_row("SELECT id FROM runs WHERE workflow = 'review'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let items = w.env.reader().inbox_items(&run).unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].kind, InboxKind::BudgetAsk);
+    items[0].body.words().to_string()
+}
+
 #[tokio::test]
 async fn the_companys_cap_pauses_every_schedule() {
-    let w = project("", None, Some("0.005"));
+    let w = with_free_sources(None, Some("0.005"));
     let opened = w.env.open();
     let schedules = [
         schedule(&opened, "source:listing"),
         schedule(&opened, "review"),
+        schedule(&opened, "source:paid"),
+        schedule(&opened, "source:unpriced"),
+        schedule(&opened, "source:here"),
     ];
     let service = Arc::new(Service::of(1, 1, None));
     let outcome = load(&w, &opened, &service).await.unwrap();

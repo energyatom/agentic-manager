@@ -1206,7 +1206,12 @@ pub(crate) async fn plan_of(
             steps.extend(built);
         }
     }
-    let money = crate::prices::run_money(snapshot, cloud_seat.as_deref(), not_done)?;
+    let money = crate::prices::run_money(
+        snapshot,
+        Some(&accounts.loaded),
+        cloud_seat.as_deref(),
+        not_done,
+    )?;
     // Owner Q1: am-tools' `table_write`; only a step whose seat is granted
     // it and that declares a table is offered it (the engine's ToolGate).
     let row_tool: Arc<dyn RowTool> = Arc::new(TableWrite::new());

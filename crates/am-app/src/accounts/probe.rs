@@ -813,7 +813,8 @@ fn terms(
             let (why, fix) = crate::prices::no_price(snapshot, provider, &one_line(model));
             NoTerms::Price { why, fix }
         })?;
-    let money = crate::prices::run_money(snapshot, None, not_done).map_err(NoTerms::Money)?;
+    // A probe has no seat, so no seat's Sources are looked at.
+    let money = crate::prices::run_money(snapshot, None, None, not_done).map_err(NoTerms::Money)?;
     if money.rate.company_micro_per_usd.is_none() {
         let currency = money.rate.currency;
         return Err(NoTerms::Rate {
