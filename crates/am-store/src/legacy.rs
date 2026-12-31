@@ -12,9 +12,9 @@
 //! 2. `state.db` is copied with `VACUUM INTO` (through a read-only
 //!    connection) and becomes the runtime store; every other file is
 //!    stream-copied ([`crate::stream_copy`], never `std::fs::copy`) and its
-//!    copy checked against the manifest. `lock`, `.gitignore`,
-//!    `state.db-wal` and `state.db-shm` are not copied; their bytes stay in
-//!    the kept folder. These names count in any letters, as on a Mac's disk
+//!    copy checked against the manifest. `lock`, `.gitignore`, `.DS_Store`
+//!    and `state.db`'s `-wal`, `-shm` and `-journal` are not copied; their
+//!    bytes stay in the kept folder. These names count in any letters, as on a Mac's disk
 //!    (story 5.54). A copy that does not match, or whose name the runtime
 //!    folder already has, refuses the move and leaves the old folder
 //!    untouched (phase `copied` once all match).
@@ -44,7 +44,7 @@
 //! the legacy lock [`fill`] took ([`move_legacy`] at a later start).
 
 use std::fs::{File, TryLockError};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use am_domain::RuntimeLayout;
@@ -78,6 +78,7 @@ fn skipped(path: &str) -> bool {
         || path == ".gitignore"
         || path == format!("{db}-wal")
         || path == format!("{db}-shm")
+        || path == format!("{db}-journal")
 }
 
 /// Not compared after a copy of the kept folder: SQLite may rewrite its
@@ -473,7 +474,7 @@ pub struct Filled {
 /// folder it came from was read and never moved, so nothing is lost.
 pub fn discard_abandoned(layout: &RuntimeLayout, project_root: &Path) -> Result<bool, StoreError> {
     let old = legacy_dir(project_root);
-    let Some(j) = read_journal(layout)? else {
+    let Some(mut j) = read_journal(layout)? else {
         return Ok(false);
     };
     if !matches!(j.phase, Phase::Copying | Phase::Copied)
@@ -484,7 +485,7 @@ pub fn discard_abandoned(layout: &RuntimeLayout, project_root: &Path) -> Result<
     {
         return Ok(false);
     }
-    remove_copied(layout, &j.manifest)?;
+    clear_copies(layout, &mut j)?;
     remove_if_there(&layout.legacy_journal())?;
     Ok(true)
 }
@@ -553,7 +554,7 @@ fn copy(
     if j.phase == Phase::Copied && j.source != old && j.decision.is_none() {
         set_aside(&m.layout, &j.manifest)?;
     }
-    remove_copied(&m.layout, &j.manifest)?;
+    clear_copies(&m.layout, j)?;
     let manifest = manifest_of(old)?;
     // Before the journal lists them as this move's copies.
     refuse_taken(old, &m.layout, &manifest)?;
@@ -562,7 +563,12 @@ fn copy(
     j.phase = Phase::Copying;
     j.decision = decision;
     write_journal(&m.layout, j)?;
-    copy_into_runtime(old, &m.layout, &j.manifest)?;
+    if let Err(e) = copy_into_runtime(old, &m.layout, &j.manifest) {
+        // The person may now put files of their own at these names. A clean-up
+        // that fails leaves the list, for the next try.
+        let _ = clear_copies(&m.layout, j);
+        return Err(e);
+    }
     j.phase = Phase::Copied;
     write_journal(&m.layout, j)?;
     #[cfg(feature = "test-support")]
@@ -574,17 +580,11 @@ fn copy(
 
 /// Moves what an earlier copy made into a kept folder of its own.
 fn set_aside(layout: &RuntimeLayout, manifest: &[ManifestEntry]) -> Result<(), StoreError> {
-    let aside = layout.dir().join(free_name(layout)?);
-    private_dirs(layout.dir(), &aside)?;
     // The store under its own name: the manifest may have it in other letters.
-    let store = layout.state_db();
-    if store.exists() {
-        std::fs::rename(&store, aside.join(database()))
-            .map_err(io(format!("cannot move {}", store.display())))?;
-    }
+    let aside = set_store_aside(layout)?;
     for e in manifest {
         let from = layout.dir().join(&e.path);
-        if skipped(&e.path) || reserved(layout, &e.path) || !from.exists() {
+        if !plainly_copied(layout, &e.path) || !from.exists() {
             continue;
         }
         let to = aside.join(&e.path);
@@ -596,16 +596,57 @@ fn set_aside(layout: &RuntimeLayout, manifest: &[ManifestEntry]) -> Result<(), S
     Ok(())
 }
 
-/// Removes what an earlier copy made: the store, then the files of its
-/// `manifest`. The store's side files go before it: SQLite would read a
-/// left-over WAL into the next copy.
-fn remove_copied(layout: &RuntimeLayout, manifest: &[ManifestEntry]) -> Result<(), StoreError> {
+/// Makes a new kept folder and moves the store into it; the folder.
+fn set_store_aside(layout: &RuntimeLayout) -> Result<PathBuf, StoreError> {
+    let aside = layout.dir().join(free_name(layout)?);
+    private_dirs(layout.dir(), &aside)?;
+    for name in store_files() {
+        let from = layout.dir().join(&name);
+        if from.exists() {
+            std::fs::rename(&from, aside.join(&name))
+                .map_err(io(format!("cannot move {}", from.display())))?;
+        }
+    }
+    Ok(aside)
+}
+
+/// The store's files, its side files first: SQLite would read a left-over
+/// WAL into the next copy.
+fn store_files() -> [String; 4] {
     let db = database();
-    for name in [format!("{db}-wal"), format!("{db}-shm"), db] {
-        remove_if_there(&layout.dir().join(name))?;
+    [
+        format!("{db}-wal"),
+        format!("{db}-shm"),
+        format!("{db}-journal"),
+        db,
+    ]
+}
+
+/// Takes what an earlier copy made out of the runtime folder, and then off
+/// the journal's list: what is at those names later is not this move's.
+fn clear_copies(layout: &RuntimeLayout, j: &mut Journal) -> Result<(), StoreError> {
+    // None was there when the copy was made ([`refuse_taken`]), so this
+    // store came after it, for a decision whose entry is not in it.
+    let made_later = j.phase == Phase::Copied && j.decision.is_some() && !j.had_database();
+    if made_later && layout.state_db().exists() {
+        set_store_aside(layout)?;
+    }
+    remove_copied(layout, &j.manifest)?;
+    j.manifest.clear();
+    j.phase = Phase::Copying;
+    write_journal(layout, j)
+}
+
+/// Removes the files of `manifest`, and the store only when a database is
+/// among them: any other store is not a copy.
+fn remove_copied(layout: &RuntimeLayout, manifest: &[ManifestEntry]) -> Result<(), StoreError> {
+    if manifest.iter().any(|e| is_database(&e.path)) {
+        for name in store_files() {
+            remove_if_there(&layout.dir().join(name))?;
+        }
     }
     for e in manifest {
-        if !skipped(&e.path) && !reserved(layout, &e.path) {
+        if plainly_copied(layout, &e.path) {
             remove_if_there(&layout.dir().join(&e.path))?;
         }
     }
@@ -752,19 +793,80 @@ fn reserved(layout: &RuntimeLayout, path: &str) -> bool {
 }
 
 /// Whether a legacy file is copied under its own name: not one that stays
-/// behind, and not the database in any letters.
+/// behind, not the database in any letters, and not the file the Finder
+/// leaves in every folder it shows.
 fn plainly_copied(layout: &RuntimeLayout, path: &str) -> bool {
-    !skipped(path) && !reserved(layout, path) && !is_database(path)
+    let finders = path.rsplit('/').next() == Some(".DS_Store");
+    !skipped(path) && !reserved(layout, path) && !is_database(path) && !finders
+}
+
+/// Refuses a database that would be read without all of its rows: SQLite
+/// finds its log by the database's exact name, and rolls nothing back in a
+/// file it only reads.
+fn refuse_unread(old: &Path, db: &str, manifest: &[ManifestEntry]) -> Result<(), StoreError> {
+    let refuse = |file: &str, why: &str| {
+        Err(StoreError::Invalid(format!(
+            "the database {db} in the project's old runtime folder {} cannot be moved with all its rows: {file} beside it {why}, then open the project again; the folder is left where it is, untouched",
+            old.display()
+        )))
+    };
+    let log = format!("{db}-wal");
+    let listed = |name: &str| manifest.iter().any(|e| e.path == name);
+    for e in manifest {
+        let file = old.join(&e.path);
+        let cannot_read = || format!("cannot read {}", file.display());
+        let name = folded(&e.path);
+        if name == format!("{}-wal", database()) && e.path != log {
+            let rows = std::fs::metadata(&file).map_err(io(cannot_read()))?.len() > 0;
+            // Where the disk takes the two names for one, SQLite finds it.
+            let found = old.join(&log).exists() && !listed(&log);
+            if rows && !found {
+                return refuse(
+                    &e.path,
+                    &format!(
+                        "holds rows, but SQLite looks for {log}. Rename it to that if it belongs to {db}, or move it out of the folder"
+                    ),
+                );
+            }
+        }
+        if name == format!("{}-journal", database()) {
+            let mut first = [0u8; 1];
+            let read = File::open(&file)
+                .and_then(|mut f| f.read(&mut first))
+                .map_err(io(cannot_read()))?;
+            // SQLite zeroes the header of a journal it is done with.
+            if read > 0 && first[0] != 0 {
+                return refuse(
+                    &e.path,
+                    "says that a write to it was cut short. Open the project once with the older app, which finishes it",
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a move that would copy a file over one the runtime folder already
-/// has, or whose database is not known.
+/// has, any store there included (AD-32), or whose database is not known or
+/// not whole.
 fn refuse_taken(
     old: &Path,
     layout: &RuntimeLayout,
     manifest: &[ManifestEntry],
 ) -> Result<(), StoreError> {
-    database_in(old, manifest)?;
+    for name in store_files() {
+        let there = layout.dir().join(name);
+        if std::fs::symlink_metadata(&there).is_ok() {
+            return Err(StoreError::Invalid(format!(
+                "the project has both an old runtime folder in the project ({}) and runtime state at {}, which this app did not move there; neither is changed. Keep the one you want: move the other out of the way, then open the project again",
+                old.display(),
+                there.display()
+            )));
+        }
+    }
+    if let Some(db) = database_in(old, manifest)? {
+        refuse_unread(old, &db.path, manifest)?;
+    }
     for e in manifest {
         let dst = layout.dir().join(&e.path);
         if plainly_copied(layout, &e.path) && std::fs::symlink_metadata(&dst).is_ok() {
@@ -802,8 +904,19 @@ fn copy_into_runtime(
             private_dirs(layout.dir(), parent)?;
         }
         match fsx::create_private_file(&dst) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(taken(old, &dst));
+            // Nothing was there before the copy: another file of the old
+            // folder has the name on this disk.
+            Err(io) if io.kind() == std::io::ErrorKind::AlreadyExists => {
+                let same =
+                    |o: &&ManifestEntry| o.path != e.path && folded(&o.path) == folded(&e.path);
+                let other = manifest.iter().find(same).map(|o| o.path.as_str());
+                return Err(StoreError::Invalid(format!(
+                    "the project's old runtime folder {} holds both {} and {}, which are one name on the disk of {}; the old folder is left where it is, untouched. Rename one of the two in the old folder, then open the project again",
+                    old.display(),
+                    e.path,
+                    other.unwrap_or("another file"),
+                    layout.dir().display()
+                )));
             }
             made => made.map_err(io(format!("cannot create {}", dst.display())))?,
         };

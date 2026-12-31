@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use am_domain::runtime::{LEGACY_COPY_PREFIX, legacy_dir};
+use am_domain::runtime::{LEGACY_COPY_PREFIX, LEGACY_DIR, legacy_dir};
 use am_domain::{Actor, RuntimeLayout};
 use am_store::legacy::{self, DECISION_ARG, Decision, FailPoint, LegacyMove, Phase};
 use am_store::{SCHEMA_VERSION, StoreError, WriteCommand};
@@ -292,6 +292,8 @@ fn the_lock_and_the_side_files_in_other_letters_stay_behind() {
         ("lock", "loc\u{212a}"),
         ("state.db-wal", "STATE.DB-WAL"),
         ("state.db-shm", "State.Db-Shm"),
+        ("state.db-journal", "state.db-journal"),
+        ("state.db-journal", "STATE.DB-Journal"),
     ] {
         let f = fixture(false);
         let old = legacy_dir(&f.root);
@@ -356,6 +358,157 @@ fn a_file_already_in_the_runtime_folder_is_never_copied_over() {
     std::fs::rename(&own, f.root.join("guide.md")).unwrap();
     let moved = legacy::move_legacy(&request(&f, false)).unwrap();
     assert_eq!(trigger_rows(&f.layout.state_db()), 1);
+    assert_eq!(tree(&moved.kept), before);
+}
+
+/// A store of another project's life, put (back) into the runtime folder.
+fn put_live_store(f: &Fixture) -> Vec<u8> {
+    let db = f.layout.state_db();
+    assert!(!db.exists(), "nothing of the refused move is left");
+    am_store::testing::database_at_version(&db, SCHEMA_VERSION).unwrap();
+    am_store::testing::insert_fixture_trigger(&db, "live").unwrap();
+    std::fs::read(&db).unwrap()
+}
+
+/// Review of #396, M1 (data loss): the person moves the live `state.db`
+/// aside, the move is refused for another file, and they put it back.
+#[test]
+fn a_store_put_back_after_a_refused_move_is_not_removed() {
+    let f = fixture(true);
+    let own = f.layout.knowledge("seat-one").join("guide.md");
+    write(&own, b"the runtime folder's own");
+    legacy::move_legacy(&request(&f, false)).unwrap_err();
+    let live = put_live_store(&f);
+    for _ in 0..2 {
+        let said = legacy::move_legacy(&request(&f, false))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            said.contains("state.db") && said.contains(LEGACY_DIR),
+            "{said}"
+        );
+        assert_eq!(std::fs::read(f.layout.state_db()).unwrap(), live);
+        let _ = std::fs::remove_file(&own);
+    }
+    assert!(legacy_dir(&f.root).join("state.db").exists());
+    // A folder that is dropped, not moved, leaves it too.
+    let f = fixture(true);
+    write(&f.layout.knowledge("seat-one").join("guide.md"), b"own");
+    assert!(legacy::fill(&request(&f, false), decision("one")).is_err());
+    let live = put_live_store(&f);
+    let elsewhere = f.root.with_file_name("elsewhere");
+    assert!(legacy::discard_abandoned(&f.layout, &elsewhere).unwrap());
+    assert_eq!(std::fs::read(f.layout.state_db()).unwrap(), live);
+}
+
+/// The journal forgets the copies it had removed before it refuses, so what
+/// is put at their names later is not taken for them.
+#[test]
+fn a_refused_move_forgets_the_copies_it_removed() {
+    let f = fixture(true);
+    let guide = f.layout.knowledge("seat-one").join("guide.md");
+    // Refused by the check before a second copy.
+    legacy::testing::fail_at(Some(FailPoint::AfterCopy));
+    legacy::move_legacy(&request(&f, false)).unwrap_err();
+    legacy::testing::fail_at(None);
+    write(&legacy_dir(&f.root).join("records/new.txt"), b"new");
+    let own = f.layout.dir().join("records/new.txt");
+    write(&own, b"own");
+    legacy::move_legacy(&request(&f, false)).unwrap_err();
+    let live = put_live_store(&f);
+    write(&guide, b"put back");
+    legacy::move_legacy(&request(&f, false)).unwrap_err();
+    assert_eq!(std::fs::read(f.layout.state_db()).unwrap(), live);
+    assert_eq!(std::fs::read(&guide).unwrap(), b"put back");
+    // Refused in the middle of the copy.
+    let f = fixture(true);
+    legacy::testing::fail_at(Some(FailPoint::CorruptCopy));
+    legacy::move_legacy(&request(&f, false)).unwrap_err();
+    legacy::testing::fail_at(None);
+    let live = put_live_store(&f);
+    legacy::move_legacy(&request(&f, false)).unwrap_err();
+    assert_eq!(std::fs::read(f.layout.state_db()).unwrap(), live);
+}
+
+/// An old folder without a database: the store that was made after its copy
+/// for a decision that has no entry does not stop the next try, and is kept.
+#[test]
+fn a_store_made_after_a_fill_without_a_database_is_set_aside() {
+    let f = fixture(false);
+    drop(legacy::fill(&request(&f, false), decision("one")).unwrap());
+    enter(&f, "another");
+    drop(legacy::fill(&request(&f, false), decision("two")).unwrap());
+    assert!(!f.layout.state_db().exists());
+    assert!(f.layout.legacy_copy(&today(), 1).join("state.db").is_file());
+    assert!(f.layout.knowledge("seat-one").join("guide.md").is_file());
+}
+
+/// Review of #396, M2: a rollback journal is never put beside the new store,
+/// and one that SQLite still has to roll back refuses the move.
+#[test]
+fn a_database_cut_short_in_a_write_is_refused() {
+    for name in ["state.db-journal", "STATE.DB-JOURNAL"] {
+        let f = fixture(true);
+        let journal = legacy_dir(&f.root).join(name);
+        write(&journal, &[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+        let before = tree(&legacy_dir(&f.root));
+        let said = legacy::move_legacy(&request(&f, false))
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains(name), "{said}");
+        assert_eq!(tree(&legacy_dir(&f.root)), before);
+        assert!(!f.layout.state_db().exists());
+        // One that is finished with has its header zeroed.
+        write(&journal, &[0; 512]);
+        legacy::move_legacy(&request(&f, false)).unwrap();
+        assert_eq!(trigger_rows(&f.layout.state_db()), 1);
+        assert!(!names(f.layout.dir()).contains(&name.to_string()));
+    }
+}
+
+/// Review of #396, M3: SQLite finds a database's log by its exact name, so
+/// where the disk keeps the names apart it would be read without its last
+/// rows. A disk that takes a pair for one name finds the log, and the pair
+/// is passed over here.
+#[test]
+fn a_log_that_is_not_the_databases_own_name_is_refused() {
+    for (db, log) in [
+        ("STATE.DB", "state.db-wal"),
+        ("state.db", "STATE.DB-WAL"),
+        ("state.db", "\u{fb06}ate.db-wal"), // The ligature st.
+    ] {
+        let f = fixture(true);
+        let old = legacy_dir(&f.root);
+        std::fs::rename(old.join("state.db"), old.join(db)).unwrap();
+        write(&old.join(log), b"rows");
+        if old.join(format!("{db}-wal")).exists() {
+            continue;
+        }
+        let before = tree(&old);
+        let said = legacy::move_legacy(&request(&f, false))
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains(db) && said.contains(log), "{said}");
+        assert_eq!(tree(&old), before);
+        assert!(!f.layout.state_db().exists());
+        // An empty one holds no rows.
+        write(&old.join(log), b"");
+        legacy::move_legacy(&request(&f, false)).unwrap();
+        assert_eq!(trigger_rows(&f.layout.state_db()), 1);
+    }
+}
+
+/// Review of #396, L1: the Finder's own file, in both folders, is no reason
+/// to refuse; the runtime folder's stays.
+#[test]
+fn the_finders_file_does_not_stop_the_move() {
+    let f = fixture(true);
+    let own = f.layout.knowledge_dir().join(".DS_Store");
+    write(&own, b"own");
+    write(&legacy_dir(&f.root).join("knowledge/.DS_Store"), b"old");
+    let before = tree(&legacy_dir(&f.root));
+    let moved = legacy::move_legacy(&request(&f, false)).unwrap();
+    assert_eq!(std::fs::read(&own).unwrap(), b"own");
     assert_eq!(tree(&moved.kept), before);
 }
 
