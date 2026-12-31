@@ -203,6 +203,44 @@ fn a_legacy_folder_with_only_reference_files_moves_the_same_way() {
     assert!(moved.kept.join("knowledge/seat-one/terms.txt").is_file());
 }
 
+/// Story 5.47: a project folder can come from someone else, so a file in its
+/// old folder never becomes the key of the audit log's keyed hashes.
+#[test]
+fn an_audit_key_in_the_old_folder_is_not_taken() {
+    let f = fixture(false);
+    let name = f.layout.audit_target_key();
+    let name = name.file_name().unwrap();
+    write(&legacy_dir(&f.root).join(name), &[7; 32]);
+    let moved = legacy::move_legacy(&request(&f, false)).unwrap();
+    assert!(!f.layout.audit_target_key().exists());
+    assert!(moved.kept.join(name).is_file(), "kept with the old folder");
+}
+
+/// Verify-only review: a Mac's disk takes `AUDIT-TARGET.KEY` for
+/// `audit-target.key`, so a name the runtime folder keeps for itself is not
+/// taken in other letters either, on any disk.
+#[test]
+fn a_reserved_name_in_other_letters_is_not_taken() {
+    for name in [
+        "AUDIT-TARGET.KEY",
+        "audit-target.\u{212a}ey", // The Kelvin sign, a K to the disk.
+        "ROOT",
+        "Legacy-Move.Journal",
+        "Legacy-Agentic-2026-01-01/a.txt",
+    ] {
+        let f = fixture(false);
+        write(&legacy_dir(&f.root).join(name), &[7; 32]);
+        let moved = legacy::move_legacy(&request(&f, false)).unwrap();
+        assert!(!f.layout.audit_target_key().exists(), "{name}");
+        assert!(moved.kept.join(name).is_file(), "{name} is kept");
+        let first = name.split('/').next().unwrap();
+        let taken = std::fs::read_dir(f.layout.dir())
+            .unwrap()
+            .any(|e| e.unwrap().file_name() == first);
+        assert!(!taken, "{name} is in the runtime folder");
+    }
+}
+
 #[test]
 fn a_taken_name_gets_the_next_number() {
     let f = fixture(false);

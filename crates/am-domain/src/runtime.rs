@@ -285,6 +285,13 @@ impl RuntimeLayout {
         self.dir.join("state.db")
     }
 
+    /// Story 5.47 (owner, 2026-12-31): the random key of the audit log's
+    /// keyed hashes (owner-only, read and written by am-store alone, never
+    /// logged or exported).
+    pub fn audit_target_key(&self) -> PathBuf {
+        self.dir.join("audit-target.key")
+    }
+
     /// Story 3.11 (owner answer 2026-12-02): the stop request `agentic
     /// stop` writes for the process `pid` before its SIGTERM (owner-only,
     /// single-use); the holder takes it to know the signal is the owner's
