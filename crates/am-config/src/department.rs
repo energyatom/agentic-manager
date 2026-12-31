@@ -346,7 +346,9 @@ pub struct ImportPlan {
     /// Story 4.38 (owner, PR 218 Q11): the workflows outside the import
     /// that run what it brings, sorted by workflow; the apply pauses their
     /// active schedules and event triggers too, and the fingerprint covers
-    /// them.
+    /// them. Story 12.27: and the Sources outside the import that have a
+    /// schedule and whose owner seat or table it brings, each as
+    /// `source:<id>`.
     pub outside_paused: Vec<OutsidePause>,
     /// Story 4.40 (owner, PR 220 Q4): the dashboards the import brings and
     /// the outside dashboards that show a table it brings, sorted by
@@ -526,7 +528,7 @@ fn traced(
 /// Story 4.38: a workflow outside the import that runs what the import
 /// brings (it hands off to an imported workflow, directly or through other
 /// outside workflows, or one of its steps runs an imported seat), and why,
-/// in words.
+/// in words. Story 12.27: or a Source outside it, as `source:<id>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutsidePause {
     pub workflow: String,
@@ -716,7 +718,60 @@ fn outside_reach_from(
         .collect()
 }
 
+/// Story 12.27 (DR-564): every Source of the project the import does not
+/// bring that has a schedule and whose owner seat or output table the import
+/// lists, by the workflow its schedule goes by. One without a schedule is
+/// left out, so that gaining one changes the plan's fingerprint.
+fn outside_sources(
+    before: &ConfigSnapshot,
+    imported_seats: &BTreeSet<String>,
+    brought: &Brought,
+) -> Vec<OutsidePause> {
+    before
+        .sources
+        .iter()
+        .filter(|(id, s)| s.trigger.is_some() && !brought.sources.contains(*id))
+        .filter_map(|(id, s)| {
+            let mut why = Vec::new();
+            if imported_seats.contains(&s.owner_seat) {
+                why.push(format!(
+                    "its owner seat is the imported seat {}",
+                    s.owner_seat
+                ));
+            }
+            if let crate::entities::SourceOutput::Table { table, .. } = &s.output
+                && brought.tables.contains(table)
+            {
+                why.push(format!("it loads into the imported table {table}"));
+            }
+            (!why.is_empty()).then(|| OutsidePause {
+                workflow: am_domain::source_workflow(id),
+                why: why.join(" and "),
+            })
+        })
+        .collect()
+}
+
 impl ImportPlan {
+    /// The workflows of [`ImportPlan::outside_paused`].
+    pub fn outside_workflows(&self) -> Vec<&OutsidePause> {
+        self.outside_paused
+            .iter()
+            .filter(|o| am_domain::source_of_workflow(&o.workflow).is_none())
+            .collect()
+    }
+
+    /// Story 12.27: the Sources of [`ImportPlan::outside_paused`], each as
+    /// (the Source's own id, why).
+    pub fn outside_sources(&self) -> Vec<(&str, &str)> {
+        self.outside_paused
+            .iter()
+            .filter_map(|o| {
+                am_domain::source_of_workflow(&o.workflow).map(|id| (id, o.why.as_str()))
+            })
+            .collect()
+    }
+
     /// True when the import adds or changes any instruction text.
     pub fn outside_instructions(&self) -> bool {
         !self.instructions.is_empty()
@@ -1149,7 +1204,10 @@ pub fn plan_import(
     for (seat, what) in trace.seats {
         reached.entry(seat).or_insert(what);
     }
-    let outside_paused = outside_reach_from(&uses, &imported_workflows, &reached, &trace.workflows);
+    let mut outside_paused =
+        outside_reach_from(&uses, &imported_workflows, &reached, &trace.workflows);
+    outside_paused.extend(outside_sources(&before, &stems("seats/", ".md"), &brought));
+    outside_paused.sort_by(|a, b| a.workflow.cmp(&b.workflow));
     Ok(ImportPlan {
         outside_paused,
         dashboards_shown: trace.dashboards,

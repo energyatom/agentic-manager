@@ -16,7 +16,9 @@
 //!    (`paused:owner`, as the person), so an imported schedule never fires
 //!    before a person resumes it; and (story 4.38) so is every active one
 //!    of a workflow outside the import that runs what it brings (the
-//!    plan's `outside_paused`, named in the words and the diff);
+//!    plan's `outside_paused`, named in the words and the diff), and
+//!    (story 12.27) of a Source outside it whose owner seat or table it
+//!    brings (in the same list);
 //! 3. the config writer writes every file as one checked batch, as the
 //!    person, with the consent that taking the confirm token gave;
 //! 4. each seed file is copied into `knowledge/<folder>/<file>` (never the
@@ -365,14 +367,18 @@ pub(crate) fn still_here(
 }
 
 /// Round 1 of PR 220: the workflows of `now` that are not in `shown` (the
-/// list the person confirmed), in `now`'s order.
+/// list the person confirmed), in `now`'s order. Story 12.27: a Source is
+/// named as one, by its own id.
 fn grown(
     shown: &[am_config::department::OutsidePause],
     now: &[am_config::department::OutsidePause],
 ) -> Vec<String> {
     now.iter()
         .filter(|n| !shown.iter().any(|s| s.workflow == n.workflow))
-        .map(|n| n.workflow.clone())
+        .map(|n| match am_domain::source_of_workflow(&n.workflow) {
+            Some(id) => format!("the Source {id}"),
+            None => n.workflow.clone(),
+        })
         .collect()
 }
 
@@ -448,14 +454,21 @@ fn words(plan: &ImportPlan) -> String {
     );
     // Story 4.38: the outside workflows, by their ids in this project (the
     // diff, marked untrusted, says why for each).
-    if !plan.outside_paused.is_empty() {
-        let ids: Vec<&str> = plan
-            .outside_paused
-            .iter()
-            .map(|o| o.workflow.as_str())
-            .collect();
+    let workflows = plan.outside_workflows();
+    if !workflows.is_empty() {
+        let ids: Vec<&str> = workflows.iter().map(|o| o.workflow.as_str()).collect();
         w.push_str(&format!(
             " The same goes for every active schedule and event trigger of {} workflow(s) outside the import that run what it brings: {}; the diff says why for each.",
+            ids.len(),
+            ids.join(", ")
+        ));
+    }
+    // Story 12.27 (DR-564): the outside Sources, by their ids in this project.
+    let sources = plan.outside_sources();
+    if !sources.is_empty() {
+        let ids: Vec<&str> = sources.iter().map(|(id, _)| *id).collect();
+        w.push_str(&format!(
+            " The same goes for the active schedule of {} Source(s) outside the import whose owner seat or table it brings: {}; the diff says why for each.",
             ids.len(),
             ids.join(", ")
         ));
@@ -576,7 +589,7 @@ impl ImportApplier for Applier {
             return Err(refuse(
                 ImportRefusalKind::Changed,
                 format!(
-                    "While the apply ran, {} came to run what the import brings, and it was not in the list you confirmed. Nothing was written. The schedules and event triggers this apply paused stay paused until you resume them; apply the import again to read the new list.",
+                    "While the apply ran, {} came to run or use what the import brings, and it was not in the list you confirmed. Nothing was written. The schedules and event triggers this apply paused stay paused until you resume them; apply the import again to read the new list.",
                     new.join(", ")
                 ),
             ));
@@ -816,6 +829,15 @@ mod reach_tests {
             vec!["c"]
         );
         assert_eq!(grown(&list(&[]), &list(&["z"])), vec!["z"]);
+    }
+
+    /// Story 12.27: a Source that gained a schedule while the apply ran.
+    #[test]
+    fn a_source_reached_after_the_confirm_is_found_and_named_as_one() {
+        assert_eq!(
+            grown(&list(&["a"]), &list(&["a", "source:s"])),
+            vec!["the Source s"]
+        );
     }
 
     #[test]
