@@ -160,6 +160,7 @@ hitl = false
 risk = "medium"
 notes = [
   "It touches a security check at the start, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "Merged on 2026-12-31 (PR 383, commit 9de58ca). DR-587 is closed for files in a source's drop folder; archived files are story 34 (DR-590), and the low findings are DR-591.",
 ]
 
 # 2026-12-31 (from PR 383's build and review): 34 is the archive half of 33, must close.
@@ -221,6 +222,7 @@ hitl = false
 risk = "high"
 notes = [
   "Money: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30). Story 12 waits for it.",
+  "Merged on 2026-12-31 (PR 385, commit fed2446). DR-578 is closed; the low findings are DR-593, whose point 1 is the narrower gap of a workflow's scheduled run.",
 ]
 
 [[entry]]
