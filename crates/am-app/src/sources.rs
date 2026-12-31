@@ -581,7 +581,9 @@ pub(crate) fn files_waiting(
         }
         out.files.push(item.sha256.clone());
         out.retry |= retry;
-        out.untried |= !retry;
+        if !retry {
+            out.untried.push(item.sha256.clone());
+        }
     }
     out.files.sort();
     Ok(out)
@@ -594,9 +596,11 @@ pub(crate) fn files_waiting(
 pub(crate) struct Waiting {
     pub(crate) files: Vec<String>,
     pub(crate) retry: bool,
-    /// Review round 2 (findings 1, 2): one of them was never tried (or a
-    /// load stopped before taking it), so a load may take it now.
-    pub(crate) untried: bool,
+    /// Review round 2 (findings 1, 2): those of them never tried (or a load
+    /// stopped before taking them), so a load may take them now. A file that
+    /// a load could not read before its claim is among them too: only that
+    /// load's outcome names it (story 5.55).
+    pub(crate) untried: Vec<String>,
     pub(crate) too_large: u32,
 }
 

@@ -83,6 +83,10 @@ pub struct LoadOutcome {
     /// Files not claimed now (links, files still being written, past a
     /// limit): left for a later load or for the owner.
     pub left: u32,
+    /// The sha256 of each file counted in `failed` that could not be read
+    /// before its claim, so has none: the drop folder's watch waits before
+    /// it tries them again (story 5.55). Never printed or stored.
+    pub unread: Vec<String>,
 }
 
 pub(crate) fn system() -> Actor {
@@ -661,6 +665,7 @@ pub async fn finish_files(
         skipped: 0,
         failed: 0,
         left: 0,
+        unread: Vec::new(),
     };
     let mut failures: Vec<(String, String)> = Vec::new();
     let connector = deps.connector.clone();
@@ -835,6 +840,7 @@ pub async fn finish_files(
                 out.failed += 1;
                 out.lines.push(format!("{name}: failed: {why}"));
                 failures.push((name.clone(), why));
+                out.unread.push(item.sha256.clone());
                 continue;
             }
         };

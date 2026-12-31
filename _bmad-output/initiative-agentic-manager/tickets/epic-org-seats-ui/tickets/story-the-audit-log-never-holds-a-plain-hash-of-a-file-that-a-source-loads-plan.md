@@ -12,7 +12,7 @@ review: 'separate verify-only security review of the PR'
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/docs/owner-standing-rules.md'
-source_seal: c24a46f7d2883a3cc3f799c37fc3358e281865f957e3e891c59e15c2ed0c47bf
+source_seal: b7590116bf55fe410da9a331a434536125dc5353ea6d0e7be7ba57f0d9de45ff
 ---
 
 <frozen-after-approval reason="human-owned intent — do not modify unless human renegotiates">
@@ -50,10 +50,12 @@ Searched in `crates/`, `xtask/` and `web/src/`: the six action names, and every 
 ### Decisions
 
 - **The hash needs the file's bytes, and the writer has none.** The writer knows a file only by its `sha256`. An HMAC of that hash would be another form than story 53's, and one list would then have two different hashes in the log. So the hash is taken where the bytes are read.
-- **How the key reaches the entries: it does not reach the writer.** As in stories 47 and 53, the caller opens the key (`AuditKey::open`) and hands the writer only the finished hash. The key is in the load's own parts (`LoadDeps`), opened by `deps_of` in am-app, which knows the runtime folder. `Store`, `Writer` and am-connectors never see it.
+- **How the key reaches the entries:** the Store, Writer and connector never receive the key. Its type and its file's reader are in am-store (`audit_key.rs`), as since story 47. As in stories 47 and 53, the caller opens the key (`AuditKey::open`) and hands the writer only the finished hash. The key is in the load's own parts (`LoadDeps`), opened by `deps_of` in am-app, which knows the runtime folder. The connector is given only something to write the bytes to.
 - **The writer cannot be given a plain hash by mistake:** the commands take a `ContentTag`, a type that only the key makes, not a `String`.
 - **The bytes are streamed**, since a file may be large: the connector writes them into the key's hasher (`Connector::read_into`) and refuses when they no longer have the `sha256` that was listed. This is one more read of each file a load claims.
 - **Order:** the hash is taken before the claim. A file that changed or cannot be read by then is not claimed; it stays in the drop folder and is named in the load's Failure item.
+- **A file that failed before its claim is a retry for the watch** (review of PR 402, M1). It leaves no claim, so the watch took it for a file never tried and started a load at every look. The load now names such files in its outcome (`LoadOutcome::unread`, the plain sha256, in memory only), and the watch waits with them as with any file that failed for a cause outside it: 1 minute, doubling up to 1 hour. Nothing is written for the file, so the log has no entry that would need a hash, and a changed file is still not claimed. A file whose content changed has another sha256 at the next look, so it is loaded at once.
+- **Names a listing has and the drop folder's path check refuses** (those starting with `~`) are not treated apart: they fail as before this story, with one Failure item for each try, and now back off as they did then.
 - **A key that cannot be read** (a link, readable by others, not whole): no load starts and no held file is released, and the words name the key's file and what is wrong. Nothing is claimed and no `load.*` entry is written.
 - **`load.held_released`:** a release is by a person, and the load right after it reads the same folder. The hash comes from the file in the drop folder. When the folder no longer lists that file (it is gone, or was written to in the last seconds), there are no bytes to take: the entry says `content_hmac_sha256: null`, never a plain hash. The working table still names the file.
 
@@ -96,8 +98,25 @@ error[E0599]: no method named `content_tagger` found for struct `AuditKey` in th
 error: could not compile `am-store` (test "audit_key") due to 2 previous errors
 ```
 
+### Red run
+
+For the review's M1, on a45341bc, before any further change under `src/`. `cargo nextest run -p am-e2e --test connectors_watch --no-fail-fast`:
+
+```
+        FAIL [   2.282s] ( 2/13) am-e2e::connectors_watch a_file_that_cannot_be_read_back_is_tried_again_with_a_back_off
+    thread 'a_file_that_cannot_be_read_back_is_tried_again_with_a_back_off' (74871702) panicked at crates/am-e2e/tests/trust/connectors_watch.rs:407:5:
+    10 loads: tries back off
+        FAIL [   3.004s] ( 4/13) am-e2e::connectors_watch a_file_that_cannot_be_read_back_starts_no_load_at_every_look
+    assertion `left == right` failed: no load per look
+      left: (16, 16)
+     right: (1, 1)
+     Summary [   7.480s] 13 tests run: 11 passed, 2 failed, 0 skipped
+error: test run failed
+```
+
 ## Plan Change Log
 
+- Reopened for the review of PR 402 (M1): the watch backs off for a file that failed before its claim. That a changed file is not claimed is still held by `a_file_that_changed_since_it_was_listed_is_not_claimed`.
 - After the red run: one more test, `a_file_that_changed_since_it_was_listed_is_not_claimed`, for the new step between the listing and the claim. It uses the new parts of `LoadDeps`, so it was written with the code and has no red run of its own.
 
 ## Verification
@@ -108,3 +127,4 @@ error: could not compile `am-store` (test "audit_key") due to 2 previous errors
 ## Finishes
 
 - finished 2026-12-31T15:24:41Z, source c24a46f7d288
+- finished 2026-12-31T15:47:31Z, source b7590116bf55

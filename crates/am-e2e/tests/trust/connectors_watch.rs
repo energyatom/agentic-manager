@@ -369,6 +369,45 @@ async fn what_no_load_takes_does_not_start_a_load_at_every_rescan() {
     assert_eq!(loads_and_failures(&env, "kept"), (1, 1));
 }
 
+/// Story 5.55 (review of PR 402, M1): a file that is listed and can never be
+/// read back (the lock file an open document leaves, its name starting with
+/// `~`) fails before it is claimed. It starts no load at each look, and a
+/// new file beside it is loaded at once.
+#[tokio::test]
+async fn a_file_that_cannot_be_read_back_starts_no_load_at_every_look() {
+    let env = Env::confirmed();
+    env.put("kept", "~$x.docx", b"who has it open\n");
+    let opened = env.open();
+    let w = watch(&env, &opened, LOOK);
+    until("the first load", || load_count(&env) >= 1).await;
+    tokio::time::sleep(LOOKS).await;
+    assert_eq!(loads_and_failures(&env, "kept"), (1, 1), "no load per look");
+    assert!(env.reader().processed_files("kept").unwrap().is_empty());
+    env.put("kept", "a.txt", b"dropped beside it\n");
+    until("the load of a.txt", || env.records("kept").len() == 1).await;
+    tokio::time::sleep(LOOKS).await;
+    assert_eq!(load_count(&env), 2);
+    w.stop().await;
+}
+
+/// The same file is tried again after the retry wait, each wait twice the
+/// last (here 300 ms, 600 ms, 1.2 s).
+#[tokio::test]
+async fn a_file_that_cannot_be_read_back_is_tried_again_with_a_back_off() {
+    let env = Env::confirmed();
+    env.put("kept", "~$x.docx", b"who has it open\n");
+    let opened = env.open();
+    let extract = Ok(isolated(&env.helper));
+    let retry = Duration::from_millis(300);
+    let w = watch_retrying(&env, &opened, LOOK, extract, retry);
+    until("a second try", || load_count(&env) >= 2).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    w.stop().await;
+    let (loads, failures) = loads_and_failures(&env, "kept");
+    assert!((2..=4).contains(&loads), "{loads} loads: tries back off");
+    assert_eq!(failures, loads, "one Failure item per try");
+}
+
 // ------------------------------------------------------------ 12.30
 
 /// How often the watch looks in the tests below, and a time of many looks.
