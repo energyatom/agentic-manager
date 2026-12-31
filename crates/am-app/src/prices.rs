@@ -28,8 +28,9 @@
 //! No currency, timezone or price is written here: each comes from config.
 
 use am_config::user_accounts::LoadedAccounts;
-use am_config::{ConfigSnapshot, ModelRef, Severity};
-use am_domain::money::{CallPrice, NO_SNAPSHOT, Rate};
+use am_config::{ConfigSnapshot, ModelRef, Severity, Source};
+use am_domain::capability::AccountKind;
+use am_domain::money::{CallPrice, NO_SNAPSHOT, Rate, ServicePrice};
 use am_engine::run::RunMoney;
 use jiff::civil::Weekday;
 
@@ -196,23 +197,17 @@ pub(crate) fn no_price(snapshot: &ConfigSnapshot, provider: &str, model: &str) -
 /// rate, the price file's snapshot id and date, and the company's timezone
 /// and week start. `cloud_seat` is a seat whose calls cost money, if any:
 /// then a company currency with no rate refuses the run.
+/// `accounts`: this Mac's, for [`budgets`].
 pub(crate) fn run_money(
     snapshot: &ConfigSnapshot,
+    accounts: Option<&LoadedAccounts>,
     cloud_seat: Option<&str>,
     not_done: &str,
 ) -> Result<RunMoney, String> {
     let company = snapshot.company();
     let prices = snapshot.prices();
     let currency = company.currency.clone();
-    let per_usd = if currency == USD {
-        Some(ONE_USD)
-    } else {
-        prices
-            .rates
-            .iter()
-            .find(|r| r.currency == currency)
-            .map(|r| r.micros_per_usd)
-    };
+    let per_usd = company_per_usd(snapshot);
     if let (None, Some(seat)) = (per_usd, cloud_seat) {
         return Err(format!(
             "the company's currency is {currency}, and {PRICES_FILE} has no `rates` entry for it, so the cloud calls of the seat `{seat}` cannot be priced in {currency} (AD-9); add `rates:` with `- currency: {currency}` and `per_usd:` (how many {currency} one USD buys, and its date in `updated:`) to {PRICES_FILE}. {not_done}"
@@ -242,8 +237,100 @@ pub(crate) fn run_money(
         },
         timezone,
         week_start,
-        budgets: budgets(snapshot),
+        budgets: budgets(snapshot, accounts),
     })
+}
+
+/// Company micro-units per USD, if the price file has the company
+/// currency's rate (a USD company needs none).
+fn company_per_usd(snapshot: &ConfigSnapshot) -> Option<i64> {
+    let currency = &snapshot.company().currency;
+    if currency == USD {
+        return Some(ONE_USD);
+    }
+    snapshot
+        .prices()
+        .rates
+        .iter()
+        .find(|r| &r.currency == currency)
+        .map(|r| r.micros_per_usd)
+}
+
+/// The unit and price of the service `source` reads through (story 12.25;
+/// AD-9): `None` when it reads through no Account. The price is the
+/// `services` entry with the Account's id in the project's price file; a
+/// service on this Mac costs nothing and needs none. `Err`: it cannot be
+/// decided, so nothing may be asked for.
+pub(crate) fn service_price(
+    snapshot: &ConfigSnapshot,
+    loaded: &LoadedAccounts,
+    source: &Source,
+) -> Result<Option<(String, ServicePrice)>, String> {
+    let Some(account) = &source.account else {
+        return Ok(None);
+    };
+    let id = &source.id;
+    if let Some(first) = loaded
+        .findings
+        .iter()
+        .find(|f| f.severity == Severity::Error)
+    {
+        return Err(format!(
+            "Source {id} reads through the Account `{account}`, and this Mac's Accounts file has an error ({}:{}: {}), so whether its pages cost money cannot be decided (AD-9); fix the file (`agentic accounts list` shows its problems)",
+            first.file, first.line, first.message
+        ));
+    }
+    let listed = loaded.accounts.get(account).ok_or_else(|| {
+        format!(
+            "Source {id} reads through the Account `{account}`, which is not one of this Mac's Accounts, so what its pages cost cannot be known (AD-9); add the Account on the Account card in Models & Costs, or change `account` in sources/{id}.yaml"
+        )
+    })?;
+    if listed.kind != AccountKind::CrawlService {
+        return Err(format!(
+            "Source {id} reads through the Account `{account}`, which is no crawl service; change `account` in sources/{id}.yaml"
+        ));
+    }
+    let local = listed
+        .base_url
+        .as_deref()
+        .is_some_and(am_config::service_is_on_this_mac);
+    let priced = snapshot.prices().services.iter().find(|s| &s.id == account);
+    let (unit, micro_usd_per_unit) = match priced {
+        Some(p) => (p.unit.clone(), if local { 0 } else { p.micros_per_unit }),
+        None if local => ("unit".to_string(), 0),
+        None => {
+            return Err(format!(
+                "Source {id} reads through the paid service `{account}`, and models/prices.yaml has no `services` entry for it, so its pages cannot be reserved (AD-9); add one (`id: {account}`, `unit` and `usd_per_unit`, from the service's price page)"
+            ));
+        }
+    };
+    if !local && company_per_usd(snapshot).is_none() {
+        let currency = &snapshot.company().currency;
+        return Err(format!(
+            "the company's currency is {currency}, and models/prices.yaml has no `rates` entry for it, so what Source {id} costs through `{account}` cannot be reserved in {currency} (AD-9); add `rates:` with `- currency: {currency}` and `per_usd:` (how many {currency} one USD buys)"
+        ));
+    }
+    Ok(Some((
+        unit,
+        ServicePrice {
+            micro_usd_per_unit,
+            local,
+        },
+    )))
+}
+
+/// Story 12.28 (owner, 2026-12-30, DR-554): whether `source` costs money, as
+/// its loads are priced. One whose price cannot be decided does, and so does
+/// every one that reads through an Account when `accounts` was not read.
+fn is_paid(snapshot: &ConfigSnapshot, accounts: Option<&LoadedAccounts>, source: &Source) -> bool {
+    let Some(accounts) = accounts else {
+        return source.account.is_some();
+    };
+    match service_price(snapshot, accounts, source) {
+        Ok(None) => false,
+        Ok(Some((_, price))) => price.micro_usd_per_unit != 0,
+        Err(_) => true,
+    }
 }
 
 /// The seats a step runs: its `seat`, a fan-out's `seats`, a hand-off
@@ -260,8 +347,12 @@ pub(crate) fn step_seats(step: &am_config::Step) -> impl Iterator<Item = &String
 /// week, each workflow's `caps:` and each seat's `budget:` with the
 /// workflows that use the seat ([`step_seats`]). Story 12.25: a Source is
 /// the workflow `source:<id>`, whose run cap is its `max_spend_per_load`;
-/// one that reads through an Account is among its owner seat's.
-pub(crate) fn budgets(snapshot: &ConfigSnapshot) -> am_store::Budgets {
+/// one that costs money ([`is_paid`]) is among its owner seat's, so the
+/// seat's cap pauses its schedule (story 12.28).
+pub(crate) fn budgets(
+    snapshot: &ConfigSnapshot,
+    accounts: Option<&LoadedAccounts>,
+) -> am_store::Budgets {
     let mut uses: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
     for (id, wf) in snapshot.workflows() {
         for step in &wf.steps {
@@ -273,7 +364,8 @@ pub(crate) fn budgets(snapshot: &ConfigSnapshot) -> am_store::Budgets {
             }
         }
     }
-    for s in snapshot.sources().values().filter(|s| s.account.is_some()) {
+    let paid = |s: &&Source| is_paid(snapshot, accounts, s);
+    for s in snapshot.sources().values().filter(paid) {
         uses.entry(s.owner_seat.as_str())
             .or_default()
             .push(format!("source:{}", s.id));
@@ -366,7 +458,7 @@ pub(crate) fn chain_cap_warning(
     snapshot: &ConfigSnapshot,
     accounts: Option<&LoadedAccounts>,
 ) -> Option<String> {
-    if budgets(snapshot).chain.is_some() {
+    if chain_cap(snapshot).is_some() {
         return None;
     }
     let workflows = snapshot.workflows();
@@ -503,7 +595,6 @@ pub(crate) fn weekday(word: &str) -> Option<Weekday> {
 mod tests {
     use super::*;
     use am_config::Account;
-    use am_domain::capability::AccountKind;
 
     fn account(id: &str, provider: &str, base_url: Option<&str>) -> Account {
         Account {

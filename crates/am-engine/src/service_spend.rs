@@ -127,6 +127,10 @@ impl Load<'_> {
     }
 }
 
+/// What a seat's cap pauses (story 12.28), in a load's Budget ask and in a
+/// step's.
+pub(crate) const SEAT_PAUSED: &str = "The active schedules of the seat's workflows, and of its Sources that cost money or whose price cannot be decided, are paused (budget)";
+
 /// The Budget ask's words, as a step's has them.
 fn ask_words(source: &str, breach: &CapBreach, failed: (usize, usize)) -> String {
     let cur = &breach.currency;
@@ -152,14 +156,14 @@ fn ask_words(source: &str, breach: &CapBreach, failed: (usize, usize)) -> String
         ));
     }
     body.push_str(" Nothing was called. A cap of 0 refuses a paid page; a free one is refused only once spend is over the cap.");
-    body.push_str(match breach.scope {
+    body.push_str(&match breach.scope {
         CapScope::CompanyWeek => {
-            " Every active schedule is paused (budget) until you resume it."
+            " Every active schedule is paused (budget) until you resume it.".to_string()
         }
         CapScope::SeatRun | CapScope::SeatWeek | CapScope::SeatMonth => {
-            " The active schedules of the seat's workflows, and of its Sources that read through an Account, free ones too, are paused (budget) until you resume them."
+            format!(" {SEAT_PAUSED} until you resume them.")
         }
-        _ => " This Source's active schedule is paused (budget) until you resume it.",
+        _ => " This Source's active schedule is paused (budget) until you resume it.".to_string(),
     });
     body.push_str(" The load has ended; the pages it had stored stay, and the next load goes on with the pages it had not asked for.");
     let (reported, missing) = failed;

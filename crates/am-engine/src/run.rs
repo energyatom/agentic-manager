@@ -5926,10 +5926,15 @@ impl Run<'_> {
         if !count {
             body.push_str(" A cap of 0 refuses paid calls and allows free ones.");
         }
-        body.push_str(if breach.scope == am_store::CapScope::CompanyWeek {
-            " Every active schedule is paused (budget) until you decide."
-        } else {
-            " The active schedules of the workflows this cap covers are paused (budget) until you decide."
+        use am_store::CapScope as Scope;
+        body.push_str(&match breach.scope {
+            Scope::CompanyWeek => {
+                " Every active schedule is paused (budget) until you decide.".to_string()
+            }
+            Scope::SeatRun | Scope::SeatWeek | Scope::SeatMonth => {
+                format!(" {} until you decide.", crate::service_spend::SEAT_PAUSED)
+            }
+            _ => " The active schedules of the workflows this cap covers are paused (budget) until you decide.".to_string(),
         });
         if carry.is_tainted() {
             body.push_str(if at_start {
