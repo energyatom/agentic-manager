@@ -472,14 +472,25 @@ pub(crate) fn print_plan(out: &mut dyn Write, plan: &ImportPlan) {
     section(out, "Review gates", &plan.review_gates);
     // Story 4.38: what the apply also pauses outside the import.
     let outside: Vec<String> = plan
-        .outside_paused
-        .iter()
+        .outside_workflows()
+        .into_iter()
         .map(|o| format!("{}: {}", o.workflow, o.why))
         .collect();
     section(
         out,
         "Workflows outside the import that run what it brings (their active schedules and event triggers are paused too, until you resume them)",
         &outside,
+    );
+    // Story 12.27 (DR-564): and the Sources outside it.
+    let sources: Vec<String> = plan
+        .outside_sources()
+        .into_iter()
+        .map(|(id, why)| format!("{id}: {why}"))
+        .collect();
+    section(
+        out,
+        "Sources outside the import whose owner seat or table it brings (their active schedules are paused too, until you resume them)",
+        &sources,
     );
     // Story 4.40: the dashboards listed; nothing is paused for them.
     let dashboards: Vec<String> = plan

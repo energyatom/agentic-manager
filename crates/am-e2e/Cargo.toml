@@ -1219,6 +1219,12 @@ path = "tests/trust/connectors_schedule.rs"
 name = "connectors_schedule_import"
 path = "tests/trust/connectors_schedule_import.rs"
 
+# Story 12.27 (DR-564): an import that replaces the owner seat or the table of
+# a Source it does not bring names it and pauses its schedule.
+[[test]]
+name = "connectors_schedule_import_outside"
+path = "tests/trust/connectors_schedule_import_outside.rs"
+
 [[test]]
 name = "rule_11_service_spend"
 path = "tests/trust/rule_11_service_spend.rs"

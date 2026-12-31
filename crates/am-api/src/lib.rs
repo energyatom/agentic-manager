@@ -860,9 +860,10 @@ pub struct ImportAppliedDto {
     pub history_ids: Vec<String>,
     pub seed_files: Vec<String>,
     /// Story 4.38: every schedule and event trigger of the imported and
-    /// the outside workflows the apply names that is `paused:owner` once
-    /// it ran: those this apply paused and any paused before it (by an
-    /// earlier attempt, by the owner, or new and not resumed yet).
+    /// the outside workflows and Sources the apply names that is
+    /// `paused:owner` once it ran: those this apply paused and any paused
+    /// before it (by an earlier attempt, by the owner, or new and not
+    /// resumed yet).
     pub paused_schedules: Vec<String>,
 }
 
