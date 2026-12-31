@@ -210,10 +210,19 @@ impl LocalRepository {
     /// its hidden `.loaded-<sha256>` name is removed. That is done only when
     /// the file belongs to `owner`, has exactly two names and has the other
     /// one directly in this Source's archive or drop folder, so its bytes
-    /// stay there. Anything else is left as it is: a name that cannot be
+    /// stay there; both names are looked at again immediately before the
+    /// removal (story 12.35). Anything else is left as it is: a name that cannot be
     /// removed too, and every name in a folder that is a link or that others
     /// can enter. Call it only while no load can run.
     pub fn finish_moves(&self, owner: u32) {
+        self.finish_moves_after(owner, &|_| {});
+    }
+
+    /// [`LocalRepository::finish_moves`], calling `found` with a file's
+    /// other name after it was found and before the hidden name is looked at
+    /// again and removed (story 12.35: a test changes the folder there).
+    #[doc(hidden)]
+    pub fn finish_moves_after(&self, owner: u32, found: &dyn Fn(&Path)) {
         let private = |dir: &Path| {
             fs::symlink_metadata(dir)
                 .is_ok_and(|m| m.file_type().is_dir() && m.permissions().mode() & 0o077 == 0)
@@ -234,15 +243,26 @@ impl LocalRepository {
             if !meta.file_type().is_file() || meta.nlink() != 2 || meta.uid() != owner {
                 continue;
             }
-            let has_other_name = folders
+            let same = |m: &Metadata| (m.dev(), m.ino()) == (meta.dev(), meta.ino());
+            let other = folders
                 .iter()
                 .filter_map(|dir| fs::read_dir(dir).ok())
                 .flatten()
                 .flatten()
-                .filter(|entry| entry.path() != aside)
-                .filter_map(|entry| fs::symlink_metadata(entry.path()).ok())
-                .any(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()));
-            if has_other_name {
+                .map(|entry| entry.path())
+                .find(|path| *path != aside && fs::symlink_metadata(path).is_ok_and(|m| same(&m)));
+            let Some(other) = other else {
+                continue;
+            };
+            found(&other);
+            // Story 12.35 (DR-597): both names again. The other one last,
+            // with nothing between that look and the removal: were it gone,
+            // the hidden name would be the last copy, so it stays.
+            let still = |path: &Path| {
+                fs::symlink_metadata(path)
+                    .is_ok_and(|m| m.file_type().is_file() && same(&m) && m.nlink() == 2)
+            };
+            if still(&aside) && still(&other) {
                 let _ = fs::remove_file(&aside);
             }
         }
