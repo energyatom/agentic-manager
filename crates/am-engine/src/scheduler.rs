@@ -717,12 +717,15 @@ pub struct ScheduleEntry {
 pub const HELD_WORDS: &str =
     "held: Stop everything holds it, so it does not fire until `agentic stop --release`";
 
-/// The fire of `row` due at `at`, started at `now`. Its day is a calendar
+/// The fire of `row` due at `at`, started at `now`, the next one being at
+/// `next`; `missed` when it makes up for missed ones. Its day is a calendar
 /// day of the schedule's zone, so one of 23 hours holds a daily fire too.
 fn fire_of(
     row: &ScheduleRow,
     at: Timestamp,
     now: Timestamp,
+    next: Timestamp,
+    missed: Option<MissedFires>,
 ) -> Result<am_domain::Fire, ScheduleError> {
     let day_from = now
         .in_tz(&row.tz)
@@ -732,7 +735,16 @@ fn fire_of(
     Ok(am_domain::Fire {
         scheduled_for: ts(at),
         day_from: ts(day_from.timestamp()),
+        next_fire: ts(next),
+        missed,
     })
+}
+
+/// Story 12.29 (DR-578): whether what `row` starts records the fire itself,
+/// in the write that starts it: a Source's load does, so nothing between
+/// two writes can start it twice. The loop records a workflow's.
+fn records_its_fire(row: &ScheduleRow) -> bool {
+    am_domain::source_of_workflow(&row.workflow).is_some()
 }
 
 /// The catch-up policy `row` goes by. Story 12.26: a load reads what is
@@ -1562,6 +1574,24 @@ impl ScheduleLoop {
         Ok(now.is_some_and(|t| t.state == ACTIVE && t.next_fire == row.next_fire))
     }
 
+    /// The next fire that skipping a fire of `row` leaves: `new_next`, or the
+    /// one that a person's resume (or release) set since the tick began,
+    /// which leaves out the time before it.
+    fn next_after_skip(
+        &self,
+        row: &ScheduleRow,
+        new_next: Timestamp,
+    ) -> Result<String, ScheduleError> {
+        let set = self
+            .parts
+            .store
+            .reader()?
+            .trigger(&row.id)?
+            .and_then(|t| t.next_fire)
+            .filter(|n| Some(n) != row.next_fire.as_ref());
+        Ok(set.unwrap_or_else(|| ts(new_next)))
+    }
+
     /// Fires every due active schedule (AD-18's catch-up policy); while
     /// held, a due fire is skipped and never caught up.
     async fn fire(&mut self, now: Timestamp) -> Result<(), ScheduleError> {
@@ -1619,12 +1649,15 @@ impl ScheduleLoop {
                     .start(RunStartRequest::Scheduled {
                         workflow: row.workflow.clone(),
                         trigger_id: row.id.clone(),
-                        fire: fire_of(&row, at, now)?,
+                        fire: fire_of(&row, at, now, new_next, None)?,
                     })
                     .await;
                 match started {
                     Ok(RunStarted::Started { run_id } | RunStarted::Queued { run_id }) => {
                         tracing::info!(trigger = %row.id, run = %run_id, "a schedule fired a run");
+                        if records_its_fire(&row) {
+                            continue;
+                        }
                         self.exec(WriteCommand::RecordFire {
                             trigger_id: row.id.clone(),
                             scheduled_for: ts(at),
@@ -1696,11 +1729,14 @@ impl ScheduleLoop {
             let request = RunStartRequest::CatchUp {
                 workflow: row.workflow.clone(),
                 trigger_id: row.id.clone(),
-                fire: fire_of(row, first_at, now)?,
+                fire: fire_of(row, first_at, now, new_next, Some(missed.fires()))?,
             };
             match self.start(request).await {
                 Ok(RunStarted::Started { run_id } | RunStarted::Queued { run_id }) => {
                     tracing::info!(trigger = %row.id, run = %run_id, "a missed schedule fire started a catch-up run");
+                    if records_its_fire(row) {
+                        return Ok(());
+                    }
                     let queued = times
                         .iter()
                         .skip(1)
@@ -1781,7 +1817,7 @@ impl ScheduleLoop {
             reason: reason.into(),
             blocking_run,
             error,
-            next_fire: ts(new_next),
+            next_fire: self.next_after_skip(row, new_next)?,
         })?;
         Ok(())
     }
@@ -1806,7 +1842,7 @@ impl ScheduleLoop {
         self.exec(WriteCommand::SkipFire {
             trigger_id: row.id.clone(),
             scheduled_for: ts(at),
-            next_fire: ts(new_next),
+            next_fire: self.next_after_skip(row, new_next)?,
             blocking_run: blocking_run.map(str::to_string),
             reason: reason.into(),
         })?;

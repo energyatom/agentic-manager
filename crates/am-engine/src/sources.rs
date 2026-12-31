@@ -395,20 +395,16 @@ fn end_left(store: &Store, id: &str) -> Result<(), String> {
 pub enum LoadStart {
     /// A person, or the app for a file that waits.
     By(Actor),
-    /// The Source's schedule (story 12.26, AD-18): a fire on time, or a
-    /// missed one (`catch_up`).
-    Schedule { catch_up: bool, fire: Fire },
+    /// The Source's schedule (story 12.26, AD-18), whose fire is recorded
+    /// with the load's start (story 12.29).
+    Schedule(Fire),
 }
 
 impl LoadStart {
-    pub fn by_schedule(catch_up: bool, fire: Fire) -> LoadStart {
-        LoadStart::Schedule { catch_up, fire }
-    }
-
     fn actor(&self) -> Actor {
         match self {
             LoadStart::By(actor) => actor.clone(),
-            LoadStart::Schedule { .. } => Actor::System {
+            LoadStart::Schedule(_) => Actor::System {
                 component: "scheduler".into(),
             },
         }
@@ -421,7 +417,7 @@ impl LoadStart {
                 let since = am_store::now() - jiff::SignedDuration::from_hours(24);
                 reader.loads_since(id, &am_store::ts(since))
             }
-            LoadStart::Schedule { fire, .. } => reader.loads_since_by_fire(id, &fire.day_from),
+            LoadStart::Schedule(fire) => reader.loads_since_by_fire(id, &fire.day_from),
         }
     }
 
@@ -436,12 +432,11 @@ impl LoadStart {
                     _ => "trigger".into(),
                 },
             },
-            LoadStart::Schedule { catch_up, fire } => LoadCommand::BeginScheduled {
+            LoadStart::Schedule(fire) => LoadCommand::BeginScheduled {
                 run_id,
                 step_run_id,
                 source_id,
-                catch_up: *catch_up,
-                scheduled_for: fire.scheduled_for.clone(),
+                fire: fire.clone(),
             },
         }
     }
@@ -507,9 +502,9 @@ fn refused_because(store: &Store, id: &str, start: &LoadStart) -> NotStartedCaus
     if !a_persons && matches!(reader.global_stop(), Ok(Some(_))) {
         return NotStartedCause::Stopped;
     }
-    let workflow = am_domain::source_workflow(id);
-    if matches!(start, LoadStart::Schedule { .. })
-        && matches!(reader.has_active_schedule(&workflow), Ok(false))
+    // One paused, and also resumed since: then the fire is behind its next.
+    if let LoadStart::Schedule(fire) = start
+        && matches!(reader.fire_is_due(id, &fire.scheduled_for), Ok(false))
     {
         return NotStartedCause::NotActive;
     }

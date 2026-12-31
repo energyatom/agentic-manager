@@ -7,7 +7,7 @@
 //! [`am_domain::UntrustedData`] labelled `notice:<id>`, read for a person
 //! only through [`crate::person_words`], never an instruction.
 
-use am_domain::{Actor, UntrustedContent, UntrustedData};
+use am_domain::{Actor, MissedFires, UntrustedContent, UntrustedData};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde_json::json;
 
@@ -30,16 +30,6 @@ pub const NOTICE_FIRE_SKIPPED: &str = "fire_skipped";
 /// Story 4.18c (ticket 18; AD-16): the project is held, so nothing starts
 /// until a person confirms the Reload; the hold's words are its detail.
 pub const NOTICE_CONFIG_HELD: &str = "config_held";
-
-/// The fires a schedule missed: how many (a lower bound when `at_least`,
-/// the walk having stopped there) and the first and last of them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissedFires {
-    pub count: u32,
-    pub at_least: bool,
-    pub first: String,
-    pub last: String,
-}
 
 /// Story 12.26: why a Source's fire past its daily limit starts no load.
 pub(crate) const DAILY_LIMIT_WORDS: &str = "the Source has started as many loads in the last 24 hours as `max_loads_per_day` in its file allows";

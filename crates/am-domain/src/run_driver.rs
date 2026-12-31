@@ -12,6 +12,21 @@ pub struct Fire {
     pub scheduled_for: String,
     /// One calendar day before the loop's now, in the schedule's time zone.
     pub day_from: String,
+    /// Story 12.29: the schedule's fire after this one. A Source's load is
+    /// written together with its fire, so its start needs it.
+    pub next_fire: String,
+    /// All the fires this one makes up for; `None` for one on time.
+    pub missed: Option<MissedFires>,
+}
+
+/// The fires a schedule missed: how many (a lower bound when `at_least`,
+/// the walk having stopped there) and the first and last of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissedFires {
+    pub count: u32,
+    pub at_least: bool,
+    pub first: String,
+    pub last: String,
 }
 
 /// What to start.
@@ -45,7 +60,9 @@ pub enum RunStartRequest {
 /// How a start ended once its run row committed (or was refused).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunStarted {
-    /// The run was created and is being driven.
+    /// The run was created and is being driven. A Source's load is written
+    /// with its fire (story 12.29); a workflow's fire is still to be
+    /// recorded.
     Started { run_id: String },
     /// The run was queued behind the workflow's active run (AD-19).
     Queued { run_id: String },
