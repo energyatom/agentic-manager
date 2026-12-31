@@ -161,6 +161,22 @@ notes = [
   "It touches a security check at the start, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
 ]
 
+# 2026-12-31 (from PR 383's build and review): 34 is the archive half of 33, must close.
+[[entry]]
+id = 34
+type = "story"
+title = "A loaded file is archived readable by its owner only"
+description = "(From story 33's build and review, 2026-12-31; register DR-590, must close.) Story 33 repairs a file that lies in a drop folder when the app starts. A file of mode 644 that is loaded while the app runs is moved to `drop-archive/<source>/` by a rename and a hard link and keeps its mode (`cleanup` in `crates/am-connectors/src/local_repository.rs`), so the next `agentic serve` still refuses to start. Archiving is the default cleanup, so this is the normal path. **This story:** the load takes the rights of the group and of others away from the file before it archives it. It does so through an open file that it has checked to be the very file it loaded, never by path alone, and after the check of the file's stamp, because the change moves the file's ctime. **Files archived as 644 before this story** need an answer too: the plan chooses one and says why. The likely one is that the start repairs them by the same narrow rule as story 33 (a regular file directly in `drop-archive/<source>/`, one name, the same owner). **Also here, both low:** a file that `put_back` returns to the drop folder, and a crash between the hard link and the removal, which leaves the file under two names; the next start then deals with it and loses no bytes. **Limits.** The check at the start is not loosened: after the start nothing in the runtime folder is readable by others, and links, folders with a wrong mode and files of another owner are refused as today. A file's bytes, name and modification time stay. If this cannot be done without loosening the check, the story stops and asks the owner."
+verify = "Written first, failing: a file of mode 644 is loaded while `agentic serve` runs, with the default cleanup; it lies in the archive with mode 600, the same bytes and the same modification time, and the next `agentic serve` starts; today that start is refused. Also: a file already archived as 644 no longer blocks the start, by the way the plan chose; a file put back in the drop folder does not block it; after a crash between the hard link and the removal the next start works and one whole copy is left; a file swapped in after the load never has its mode changed or gets archived; a mode that cannot be changed is reported in words and the file is not lost; a symbolic link, a hard link that the app did not make and a file of another owner are refused as today."
+covers = ["R1", "R13"]
+after = [33]
+hitl = false
+risk = "medium"
+notes = [
+  "It touches a security check at the start and moves a person's files, so tests come first and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "Not part of it: a loose file directly in `drop/`, such as the `.DS_Store` that Finder writes, is still refused at the start (DR-591, point 1). It fails closed and the message gives the `chmod`. This story does not widen the rule for it.",
+]
+
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
 [[entry]]
 id = 27
@@ -444,7 +460,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check` and CI on main are green, including the connectors_* trust tests and the injection pack, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
+after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
 hitl = false
 risk = "low"
 
