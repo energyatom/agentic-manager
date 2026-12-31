@@ -226,6 +226,159 @@ fn a_clean_nested_tree_and_missing_folders_start() {
     owner_only_at_start(&places, Some(&missing)).unwrap();
 }
 
+// ------------------------------------------------ story 12.33 (DR-587)
+
+fn mode(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+/// The drop folder of a Source in `e`'s runtime folder, owner-only.
+fn drop_folder(e: &Env) -> std::path::PathBuf {
+    private_dirs(e.runtime.dir(), "drop/source-1");
+    e.runtime.drop("source-1")
+}
+
+/// Story 12.33: a person's own files in a drop folder are made owner-only at
+/// the start, which then goes on. Rights are only taken away, and the bytes,
+/// the name and the time stay.
+#[test]
+fn a_loose_file_in_a_drop_folder_is_made_owner_only_and_starts() {
+    let e = env();
+    let folder = drop_folder(&e);
+    let rows = [
+        ("copied.txt", 0o644, 0o600),
+        ("shared.txt", 0o666, 0o600),
+        ("read-only.txt", 0o444, 0o400),
+        ("program", 0o755, 0o700),
+        (".hidden", 0o644, 0o600),
+        ("private.txt", 0o600, 0o600),
+    ];
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for (name, loose, _) in rows {
+        let path = folder.join(name);
+        std::fs::write(&path, name).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(old).unwrap();
+        chmod(&path, loose);
+    }
+    let modified = |name: &str| {
+        std::fs::metadata(folder.join(name))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    let before = rows.map(|(name, ..)| modified(name));
+
+    owner_only_at_start(&e.places, Some(&e.runtime)).unwrap();
+
+    for ((name, loose, want), before) in rows.into_iter().zip(before) {
+        let path = folder.join(name);
+        assert_eq!(mode(&path), want, "{name} was {loose:o}");
+        assert_eq!(std::fs::read(&path).unwrap(), name.as_bytes());
+        assert_eq!(modified(name), before, "{name}");
+    }
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), rows.len());
+}
+
+/// Story 12.33: only files directly in a Source's drop folder are changed.
+/// A loose file beside the drop folders, in the archive, in a folder inside
+/// a drop folder (a load never enters one), or under a `drop` folder that is
+/// not the runtime folder's own is refused as before, and left as it is.
+#[test]
+fn a_loose_file_beside_a_drop_folder_still_refuses_the_start() {
+    for place in [
+        "drop",
+        "drop/source-1/inner",
+        "drop-archive/source-1",
+        "records/source-1",
+        "one/drop/source-1",
+    ] {
+        let e = env();
+        drop_folder(&e);
+        let file = private_dirs(e.runtime.dir(), place).join("copied.txt");
+        file_at(&file, 0o644);
+        refused(&e, &file, "chmod 600");
+        assert_eq!(mode(&file), 0o644, "{place}");
+    }
+    // The app data dir has no drop folders.
+    let e = env();
+    let file = private_dirs(&e.places.app_data, "drop/source-1").join("copied.txt");
+    file_at(&file, 0o644);
+    refused(&e, &file, "chmod 600");
+    assert_eq!(mode(&file), 0o644);
+}
+
+/// Story 12.33: a loose drop folder is refused as before.
+#[test]
+fn a_loose_drop_folder_still_refuses_the_start() {
+    let e = env();
+    let folder = drop_folder(&e);
+    let file = folder.join("copied.txt");
+    file_at(&file, 0o644);
+    chmod(&folder, 0o755);
+    refused(&e, &folder, "chmod 700");
+    assert_eq!(mode(&folder), 0o755);
+    assert_eq!(mode(&file), 0o644);
+}
+
+/// Story 12.33: a symbolic link in a drop folder is refused as before, and
+/// the file it points at keeps its mode.
+#[test]
+fn a_symlink_in_a_drop_folder_still_refuses_the_start() {
+    let e = env();
+    let target = e.dir.path().join("elsewhere");
+    file_at(&target, 0o644);
+    let link = drop_folder(&e).join("link.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    refused(&e, &link, "rm");
+    assert_eq!(mode(&target), 0o644);
+}
+
+/// Story 12.33: a file with a second name shares its mode with that name,
+/// which can lie outside the runtime folder, so it is refused as before.
+#[test]
+fn a_loose_hard_link_in_a_drop_folder_still_refuses_the_start() {
+    let e = env();
+    let other = e.dir.path().join("elsewhere");
+    file_at(&other, 0o644);
+    let linked = drop_folder(&e).join("linked.txt");
+    std::fs::hard_link(&other, &linked).unwrap();
+    refused(&e, &linked, "chmod 600");
+    assert_eq!(mode(&other), 0o644);
+}
+
+/// Story 12.33: a file whose mode cannot be changed (locked in the Finder)
+/// is refused in words that say so.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_whose_mode_cannot_be_changed_still_refuses_the_start() {
+    let e = env();
+    let file = drop_folder(&e).join("locked.txt");
+    file_at(&file, 0o644);
+    let chflags = |flag: &str| {
+        let ran = std::process::Command::new("/usr/bin/chflags")
+            .arg(flag)
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(ran.success(), "chflags {flag}");
+    };
+    chflags("uchg");
+    let result = owner_only_at_start(&e.places, Some(&e.runtime));
+    chflags("nouchg");
+    let err = result.expect_err("the server must not start").to_string();
+    assert!(
+        err.contains(&format!("chmod 600 {}", file.display())),
+        "{err}"
+    );
+    assert!(err.contains("could not change that"), "{err}");
+    assert_eq!(mode(&file), 0o644);
+}
+
 /// P1: a metadata error other than "not found" is refused, not taken for a
 /// missing folder: the app data dir cannot be looked at because its parent
 /// denies search.

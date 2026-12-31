@@ -961,7 +961,6 @@ fn a_stop_that_could_not_be_saved_holds_the_drop_folders_until_a_restart() {
         let path = layout.drop(SOURCE).join(name);
         // Not a kind that needs the parser.
         std::fs::write(&path, format!("\u{89}PNG {name}")).unwrap();
-        // A start refuses a runtime folder with a file others can read.
         std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
         let file = std::fs::File::options().write(true).open(&path).unwrap();
         file.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
@@ -1023,6 +1022,74 @@ fn a_stop_that_could_not_be_saved_holds_the_drop_folders_until_a_restart() {
     let mut serve = e.serve(&root, &[]);
     serve.wait_serving();
     until("the load after a restart", &|| loads() == 2);
+    serve.stop(&root);
+}
+
+/// Story 12.33 (DR-587, AD-13): a file copied into a drop folder while the
+/// app is closed is usually readable by other users (0644). The next start
+/// makes it owner-only itself, with its bytes and its time as they were, and
+/// loads it.
+#[test]
+fn a_copied_file_in_a_drop_folder_is_made_owner_only_and_loaded() {
+    use am_store::{GrantApproval, GrantReason, Reader};
+    const SOURCE: &str = "kept";
+    let e = Env::new();
+    let root = e.dir.path().join("projects/p");
+    am_testkit::copy_tree(&am_testkit::fixture("projects/drop-folder"), &root);
+    let root = root.canonicalize().unwrap();
+    let layout = e.base().project(&e.open_once(&root));
+    let (store, _) = am_store::open_runtime(&layout, "seed".into()).unwrap();
+    let confirmed = GrantApproval {
+        reason: GrantReason::FirstLoad,
+        files: am_config::grant_files(&root),
+        outside_edits: Vec::new(),
+        widened: Vec::new(),
+    };
+    let owner = am_domain::HumanActor::new("owner", "Owner");
+    store
+        .writer()
+        .approve_grant_set(owner.into(), confirmed)
+        .unwrap();
+    drop(store);
+
+    let folder = layout.drop(SOURCE);
+    for dir in [layout.drops(), folder.clone()] {
+        if !dir.exists() {
+            std::fs::create_dir(&dir).unwrap();
+        }
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).unwrap();
+    }
+    let path = folder.join("copied.png");
+    // Not a kind that needs the parser.
+    let bytes = "\u{89}PNG copied";
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    drop(file);
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+    let mut serve = e.serve(&root, &[]);
+    serve.wait_serving();
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes.as_bytes());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        modified
+    );
+    let deadline = Instant::now() + WAIT;
+    let loads = || {
+        Reader::open(&layout.state_db())
+            .unwrap()
+            .load_runs(SOURCE)
+            .unwrap()
+            .len()
+    };
+    while loads() == 0 {
+        assert!(Instant::now() < deadline, "the copied file was not loaded");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     serve.stop(&root);
 }
 

@@ -583,7 +583,8 @@ pub async fn serve(args: &[String], parts: ServeParts) -> i32 {
     }
     // Owner-only at start (story 3.2, AD-13): the app data dir, its
     // `serving` folder and the open project's runtime folder are 0700 and
-    // every file in them 0600, or the server does not start.
+    // every file in them 0600, or the server does not start. The person's
+    // own files in a drop folder are made owner-only on the way (12.33).
     let owner_only = crate::serving::owner_only_at_start(&places, layout);
     match &served {
         Some((Served::Project(o), p)) => {
