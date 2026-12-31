@@ -504,6 +504,7 @@ notes = [
   "Security: Opus, tests first, and the commit gets a verify-only review pass (owner, 2026-12-30) by a separate reviewer, not the agent that merges.",
   "**Owner decision (2026-12-31, relayed by the manager): no unsalted hash of the target in the audit log.** An entry carries `target_hmac_sha256`: HMAC-SHA256 under a random key of the project. The key is `audit-target.key` in the project's runtime folder, mode 600, outside the audit log and never logged. Entries from before this story stay as they are. This part gets its own verify-only review before the merge.",
   "The entry's hash of the file's content stays unsalted in this story (owner, 2026-12-31); story 53 keys it.",
+  "Merged on 2026-12-31 (PR 377, commit ae93a37). DR-574 is closed; the low findings are DR-600.",
 ]
 
 # 2026-12-31 (owner, DR-598 and DR-599, both from story 47's review): must close, next in the queue after 47.
@@ -535,6 +536,37 @@ notes = [
   "Data loss: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-31).",
 ]
 
+# 2026-12-31 (manager, DR-603, from story 53's build): the same rule for the entries of a Source's load, must close.
+[[entry]]
+id = 55
+type = "story"
+title = "The audit log never holds a plain hash of a file that a Source loads"
+description = "(Manager, 2026-12-31, from the owner's own rule in DR-598, and reported to the owner; register DR-603, must close.) A list of pasted links lies in a Source's drop folder. When the Source loads it, the audit entries hold the plain `sha256` of the whole file, which is the very value that story 53 takes out of the paste's own entry. A list can hold tokens in its URLs, so whoever can read the log can still test a guess. Six entries do this, all in `crates/am-store/src/sources.rs`: `load.claimed`, `load.record_stored`, `load.claim_failed`, `load.start_failed`, `load.cleanup_ran` and `load.held_released`. **First step, before any change:** the plan lists everything that reads the hash from these entries, as in story 53. **This story** writes the hash keyed in all six, for every loaded file: HMAC-SHA256 under the project's key (`audit-target.key`), with the name and in the form that story 53 is merged with, and no plain hash beside it. The plan decides how the key reaches the writer in am-store, which writes these entries itself, and what happens when the key cannot be read. **Limits.** The working tables (`processed_files`, `source_records`, `pending_cleanups` and the others that a load compares) keep the plain hash, so what counts as already loaded does not change. Entries from before this story stay as they are and still verify. The key is never logged or exported. No new dependency. If a reader needs the plain hash from the log, the story stops and asks the owner."
+verify = "Written first, failing: a list of links is pasted and its Source loads it; the plain `sha256` of the list is nowhere in the audit log's export, while today it is. The same for a load that fails, a parser that does not start, the cleanup after a load, and a held file that a person releases, so that each of the six entries is written at least once. Also: each entry holds the keyed hash, the same one for the same content in one project and another one in another project; the same file is still not loaded twice; a key that cannot be read gives the outcome that the plan chose, in words, and never an entry with a plain hash; the audit chain verifies with old and new entries together."
+covers = ["R21"]
+after = [53]
+hitl = false
+risk = "high"
+notes = [
+  "Security: Opus, tests first, and the commit gets a verify-only security review by a separate reviewer, not the agent that merges.",
+  "Not part of it: the other audit entries with a plain hash. They are listed in DR-604 for the owner.",
+]
+
+# 2026-12-31 (manager, DR-609): must be merged before the weekly run of Monday 2027-01-04, 03:00 UTC.
+[[entry]]
+id = 56
+type = "story"
+title = "The weekly coverage job frees disk and shares its profile files"
+description = "(Manager, 2026-12-31; from PR 397's review; register DR-609, must close.) **Must be merged before the next weekly run, due on Monday 2027-01-04 at 03:00 UTC.** The coverage job of `ci.yml` filled its runner's disk twice on PR 395, and PR 397 (commit 03b19a1) fixed it there. `.github/workflows/coverage-weekly.yml` runs the same command with the old settings, so it will probably fill its disk too. **This story** gives the weekly job the same two changes: its step 'Free runner disk space' removes the same further folders and docker images, and its gate step sets `LLVM_PROFILE_FILE_NAME: agentic-manager-%4m.profraw`. **Limits.** The threshold of 80%, the ignore regex, the time limit, the schedule, the permissions and the pinned actions stay as they are, and `ci.yml` does not change."
+verify = "Written first, failing: the test in `crates/am-e2e/tests/trust/rule_golden_local.rs` that PR 397 added also reads `coverage-weekly.yml` and asks for the same removals and the same profile file name. No other assertion on either workflow is loosened. After the merge, one run of the weekly workflow started by hand on main is green, before Monday 2027-01-04 at 03:00 UTC; its free disk space and its coverage are noted in the pull request."
+covers = []
+after = []
+hitl = false
+risk = "low"
+notes = [
+  "It changes a CI workflow, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (the owner's standing rule).",
+]
+
 # 2026-12-30 (owner, DR-577): a small fix in a confirmation flow, must close.
 [[entry]]
 id = 48
@@ -548,7 +580,7 @@ hitl = false
 risk = "high"
 notes = [
   "It touches a confirmation flow: Opus, tests first, and a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
-  "The wording of AD-38 is on main (PR 372, commit c6a4356), so the story can start once story 47 is merged (owner, 2026-12-31, relayed by the manager).",
+  "The wording of AD-38 is on main (PR 372, commit c6a4356), and so is story 47 (PR 377, commit ae93a37), so the story can start.",
   "This story's gated commit also fixes `START-HERE.md` line 16, which still says that skills never widen a seat (owner, 2026-12-30, relayed by the manager). New words: 'AD-38: skills are reviewed instructions; only attaching a seat's first skill widens it, because the seat then gets the tool that reads skill files, so it needs the two-step confirmation'.",
 ]
 
@@ -693,7 +725,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, the web lint and unit tests and Playwright on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54]
+after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56]
 hitl = false
 risk = "low"
 

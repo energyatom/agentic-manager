@@ -146,6 +146,7 @@ hitl = false
 risk = "high"
 notes = [
   "Stop everything: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
+  "Merged on 2026-12-31 (PR 395, commit 87fb3b6). DR-586 and DR-589 are closed; what is left is DR-605 (epic 9 story 6) and the low findings DR-606.",
 ]
 
 [[entry]]
@@ -193,6 +194,7 @@ hitl = false
 risk = "medium"
 notes = [
   "It protects a person's file, so the test comes first and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-31).",
+  "Merged on 2026-12-31 (PR 394, commit 1ba9f79). DR-597 is closed; the low findings, with the moment that is left, are DR-607.",
 ]
 
 [[entry]]
@@ -207,7 +209,7 @@ hitl = false
 risk = "high"
 notes = [
   "Money: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (the owner's standing rule).",
-  "It shares `crates/am-engine/src/scheduler.rs` with story 32, so the two are not built at the same time.",
+  "It shares `crates/am-engine/src/scheduler.rs` with story 32, which is merged (PR 395), so it can start.",
 ]
 
 [[entry]]
@@ -222,7 +224,7 @@ hitl = false
 risk = "medium"
 notes = [
   "It touches a security check at the start, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
-  "It changes the same repair at the start as story 35, so the two are not built at the same time.",
+  "It changes the same repair at the start as story 35, which is merged (PR 394), so it can start.",
 ]
 
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
@@ -238,6 +240,7 @@ hitl = false
 risk = "high"
 notes = [
   "It changes what a confirmation shows, so its commits get a verify-only review pass (the owner's standing rule).",
+  "Merged on 2026-12-31 (PR 391, commit d638319). DR-564 is closed; the low findings are DR-602.",
 ]
 
 # 2026-12-30 (owner, DR-554): a small fix, must close; it can build beside 27.
@@ -253,6 +256,7 @@ hitl = false
 risk = "high"
 notes = [
   "Money: Opus, and the commit gets a verify-only review pass (owner, 2026-12-30). Not part of it: whether a use that costs nothing may go through once spend is over a cap (DR-559), which still waits for the owner. So a free Source's schedule stays active here, but its load can still be refused until that is answered.",
+  "Merged on 2026-12-31 (PR 392, commit 9435438). DR-554 is closed; the low findings are DR-601.",
 ]
 
 # 2026-12-30 (owner, DR-578): money, must close before 12, the first paid connector.
