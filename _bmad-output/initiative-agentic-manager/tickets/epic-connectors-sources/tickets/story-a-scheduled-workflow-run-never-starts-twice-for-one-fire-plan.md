@@ -83,6 +83,7 @@ error: could not compile `am-store` (test "start_for_fire") due to 6 previous er
 - A test added after the code: the unsaved stop (story 39) on the new command, because its first test uses `RecordCatchUp`, which the app does not send any more. It passed at once.
 - `rule_11_no_engine_raise_or_resume` refused the first version of the new read of a schedule: it bound `ACTIVE` as a query parameter, which that check takes for a write that resumes one. The read now takes the state and compares it, as the one for a Source does. The check is unchanged; its list of known commands gained `StartForFire`.
 - The tests' own run driver (`support/schedule.rs`) starts runs with `run_plan_as` and the fire, as the app does.
+- After the first push, tests only: the Linux coverage job failed once in `a_fire_whose_run_began_before_a_kill_starts_no_second_run`, because the test could stop the run before its model call, so the ledger was empty. It now waits until the call is journaled as sent. No source change.
 
 ## Review Triage Log
 

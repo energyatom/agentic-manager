@@ -598,9 +598,24 @@ impl Project1 {
         }
         drop(l);
         if stopped {
+            self.sent().await;
             inner.cancel_all();
         }
         self.settled(&inner).await;
+    }
+
+    /// Waits until a run's model call is journaled as sent. A start answers
+    /// once the run's row is there, before its first call: a stop then would
+    /// end a run that spent nothing.
+    async fn sent(&self) {
+        for _ in 0..1000 {
+            let audit = journal(&self.db).audit;
+            if audit.iter().any(|e| e["action"] == "model_call.sent") {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("no model call was sent");
     }
 
     /// Waits until `driver` drives nothing.
