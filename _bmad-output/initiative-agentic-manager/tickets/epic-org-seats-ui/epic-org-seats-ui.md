@@ -210,3 +210,4 @@ The owner sets up and steers his AI company from an org chart in under 10 minute
 - Decision: Stories 48, 55 and 56 are merged (PRs 406, 402 and 400; commits 60ab9c7, 3946629 and 0a2f8fb; 2027-01-01). DR-577, DR-603 and DR-609 are closed. The low findings are DR-615 and DR-618.
 - Decision: The flake 'Could not reach the local server' (DR-526) moves up, right after the must-close stories that are open now (owner, 2027-01-01, relayed by the manager). The owner named story 14, but 14 is the refactor sweep and waits for all other stories, so the flake is new story 58; 14 keeps its place and its other rows.
 - Decision: New small story 57 gives the card's Skills section the caption that EXPERIENCE.md has since PR 407 (DR-612; owner, 2027-01-01, relayed by the manager).
+- Decision: Stories 53 and 54 are merged (PRs 398 and 396; commits eff4817 and 17688e7; 2026-12-31). DR-598 and DR-599 are closed. The low findings are DR-604 and DR-608.

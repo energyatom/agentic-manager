@@ -520,6 +520,7 @@ hitl = false
 risk = "high"
 notes = [
   "Security: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-31).",
+  "Merged on 2026-12-31 (PR 398, commit eff4817). DR-598 is closed; the low finding is DR-604.",
 ]
 
 [[entry]]
@@ -534,6 +535,7 @@ hitl = false
 risk = "high"
 notes = [
   "Data loss: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-31).",
+  "Merged on 2026-12-31 (PR 396, commit 17688e7). DR-599 is closed; the low findings are DR-608.",
 ]
 
 # 2026-12-31 (manager, DR-603, from story 53's build): the same rule for the entries of a Source's load, must close.
