@@ -8,6 +8,7 @@
 //!   that was saved (that one is released, and the words say what still
 //!   holds).
 //! - A stop that was saved, and its release, say nothing of it.
+//! - Story 39 (DR-611): an event that arrives while it holds queues no run.
 //!
 //! On 3.2's server rig with the project's writer (no run driver). No network
 //! beyond 127.0.0.1.
@@ -19,6 +20,7 @@ mod server;
 #[path = "support/inbox.rs"]
 mod inbox;
 
+use am_store::WriteCommand;
 use inbox::with_project_writer;
 use serde_json::Value;
 use server::{Resp, Rig, Session, TOKEN_HEADER, any_envelope};
@@ -116,6 +118,100 @@ async fn a_stop_that_could_not_be_saved_says_so_and_no_release_ends_it() {
     assert!(!is_saved(&rig));
     assert_eq!(holds(&rig).await, (false.into(), true.into()));
     assert_eq!(post(&rig, &s, RELEASE).await.status, 409);
+}
+
+/// The runs of `workflow`.
+fn runs_of(rig: &Rig, workflow: &str) -> Vec<am_store::RunRow> {
+    let reader = rig.store.as_ref().unwrap().reader().unwrap();
+    let mut runs = reader.runs().unwrap();
+    runs.retain(|r| r.workflow == workflow);
+    runs
+}
+
+/// A run of `wf-first`, a person's, from its start to its end.
+fn run_first_to_its_end(rig: &Rig) {
+    let run_id = rig.create_run_of("wf-first", &["work"]);
+    let reader = rig.store.as_ref().unwrap().reader().unwrap();
+    let step_run_id = reader.steps(&run_id).unwrap()[0].id.clone();
+    rig.exec(WriteCommand::StartStep {
+        step_run_id: step_run_id.clone(),
+    });
+    let status = "succeeded".to_string();
+    rig.exec(WriteCommand::FinishStep {
+        step_run_id,
+        status: status.clone(),
+        output: Some("done".into()),
+    });
+    rig.exec(WriteCommand::FinishRun { run_id, status });
+}
+
+fn dropped(rig: &Rig) -> Vec<Value> {
+    let mut out = Vec::new();
+    let reader = rig.store.as_ref().unwrap().reader().unwrap();
+    reader.export_audit_jsonl(&mut out).unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["action"] == "trigger.event_dropped")
+        .collect()
+}
+
+/// Story 39 (DR-611): an event that arrives after a Stop all in the app that
+/// could not be saved starts nothing and queues nothing, also once a later
+/// stop is saved and released and a person resumed the trigger. Without a
+/// stop, and after a restart, it queues its run.
+#[tokio::test]
+async fn an_event_after_a_stop_that_could_not_be_saved_queues_nothing() {
+    let mut rig = with_project_writer().await;
+    let s = rig.sign_in().await;
+    let id = am_store::new_id();
+    rig.exec(WriteCommand::SyncEventTrigger {
+        trigger_id: id.clone(),
+        workflow: "wf-next".into(),
+        index: 0,
+        on: "workflow_completed:wf-first".into(),
+        only_if: "succeeded".into(),
+        cross_team: false,
+        max_chain_depth: 3,
+    });
+    let resume = |rig: &Rig| {
+        let person = am_domain::HumanActor::new("owner", "Owner");
+        let resume = WriteCommand::ResumeEventTrigger {
+            trigger_id: id.clone(),
+            confirmed: false,
+        };
+        let writer = rig.store.as_ref().unwrap().writer();
+        writer.exec(person.into(), resume).unwrap();
+    };
+    resume(&rig);
+
+    break_the_flag(&rig);
+    assert_eq!(post(&rig, &s, STOP).await.status, 500);
+    run_first_to_its_end(&rig);
+    let queued = runs_of(&rig, "wf-next");
+    assert!(queued.is_empty(), "the event queued a run: {queued:#?}");
+    let entries = dropped(&rig);
+    assert_eq!(entries.len(), 1, "{entries:#?}");
+    assert_eq!(entries[0]["args"]["reason"], "stopped", "{}", entries[0]);
+
+    // A saved stop on top, released, and the trigger resumed by the person.
+    sql(&rig, "DROP TRIGGER no_stop");
+    assert_eq!(post(&rig, &s, STOP).await.status, 200);
+    assert_eq!(post(&rig, &s, RELEASE).await.status, 200);
+    resume(&rig);
+    run_first_to_its_end(&rig);
+    assert!(runs_of(&rig, "wf-next").is_empty(), "the release let it go");
+    assert_eq!(dropped(&rig).len(), 2);
+
+    // The restart opens the store anew.
+    let db = rig.runtime.as_ref().unwrap().state_db();
+    rig.store = Some(am_store::Store::open(&db).unwrap());
+    assert!(runs_of(&rig, "wf-next").is_empty());
+    run_first_to_its_end(&rig);
+    let queued = runs_of(&rig, "wf-next");
+    assert_eq!(queued.len(), 1, "a new event queues its run: {queued:#?}");
+    assert_eq!(queued[0].status, "queued");
 }
 
 #[tokio::test]

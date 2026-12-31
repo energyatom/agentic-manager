@@ -14,6 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use am_app::runtime::Marker;
@@ -1242,11 +1243,262 @@ fn a_stop_all_in_the_app_that_could_not_be_saved_holds_until_a_restart() {
 /// one that is let go on asks no Keychain and sends nothing.
 #[tokio::test]
 async fn a_paid_test_in_the_app_is_refused_after_a_stop_that_was_not_saved() {
+    let e = Env::new();
+    let root = project_with_a_paid_account(&e).await;
+    let mut serve = e.serve(&root, &[]);
+    let port = serve.wait_serving();
+    let (cookie, csrf) = signed_in(&mut serve, port);
+    let origin = format!("http://127.0.0.1:{port}");
+    let person = [
+        ("Cookie", cookie.as_str()),
+        ("X-AM-CSRF", csrf.as_str()),
+        ("Origin", origin.as_str()),
+    ];
+    let cost = shown_cost(&test_the_model(port, &person, ""));
+    let before = test_the_model(port, &person, &cost);
+    assert!(before.contains("is not probed"), "{before}");
+    assert!(!before.contains("could not be saved"), "{before}");
+
+    break_the_stop_flag(&e, &root);
+    let (code, _, said) = ask(port, ("POST", "/api/v1/stop"), &person, "{}");
+    assert_eq!(code, 500, "{said}");
+    refused_until_a_restart(&test_the_model(port, &person, &cost));
+    serve.stop(&root);
+}
+
+/// The lines the server in this process prints, and its project's writer.
+static PRINTED: Mutex<String> = Mutex::new(String::new());
+static WRITER: Mutex<Option<am_store::Writer>> = Mutex::new(None);
+
+fn printed() -> String {
+    PRINTED.lock().unwrap().clone()
+}
+
+fn print(text: &str) {
+    PRINTED.lock().unwrap().push_str(text);
+}
+
+struct Printing;
+
+impl Write for Printing {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        print(&String::from_utf8_lossy(buf));
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `agentic serve` itself ([`am_app::serve`]) on `root`, in this process and
+/// on a thread of its own, so that the test gets the project's writer.
+fn serve_in_this_process(e: &Env, root: &Path) -> std::thread::JoinHandle<i32> {
+    use am_testkit::{FakeEgress, FakeProjectIdentity, FakeSecretStore, FakeTerminal};
+    let places = places_of(e);
+    let args = ["--no-browser", "--port", "0", "--project"].map(String::from);
+    let args = [&args[..], &[root.to_str().unwrap().to_string()]].concat();
+    std::thread::spawn(move || {
+        let parts = am_app::serve::ServeParts {
+            owner: am_app::cli::OwnerSide {
+                places,
+                identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+                terminal: Box::new(FakeTerminal::new()),
+            },
+            secrets: FakeSecretStore::new(),
+            egress: Arc::new(|_, _, _| FakeEgress::new()),
+            output: am_app::serve::ServeOutput {
+                say: |line| print(&format!("{line}\n")),
+                warn: |line| print(&format!("{line}\n")),
+                stdout: || Box::new(Printing),
+            },
+            extend: |builder, _, _, store| {
+                *WRITER.lock().unwrap() = Some(store.writer());
+                builder
+            },
+            locale: Default::default,
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(am_app::serve::serve(&args, parts))
+    })
+}
+
+/// A call of an external-effect tool that waits for a person: its item.
+fn a_held_call(e: &Env, root: &Path, writer: &am_store::Writer) -> String {
+    use am_store::{WriteCommand, new_id};
+    let engine = || am_domain::Actor::System {
+        component: "engine".into(),
+    };
+    let run_id = new_id();
+    let create = WriteCommand::CreateRun {
+        run_id: run_id.clone(),
+        workflow: "gated".into(),
+        origin: "manual".into(),
+        steps: vec!["draft".into()],
+        config_hash: None,
+        accounts_sha256: None,
+        destinations: vec![],
+        branches: vec![],
+        hand_offs: vec![],
+    };
+    writer.exec(engine(), create).unwrap();
+    let reader = am_store::Reader::open(&e.layout(root).state_db()).unwrap();
+    let step_run_id = reader.steps(&run_id).unwrap()[0].id.clone();
+    let start = WriteCommand::StartAttempt {
+        step_run_id: step_run_id.clone(),
+        inputs: vec![],
+        taint: am_domain::Taint::Clean,
+        prompt: vec![],
+        writes: am_store::AttemptWrites {
+            seat: "scout".into(),
+            table: None,
+            document: None,
+        },
+        started_at: am_store::now(),
+    };
+    writer.exec(engine(), start).unwrap();
+    let item = new_id();
+    let hold = WriteCommand::HoldExternalCall {
+        step_run_id,
+        call: am_store::HeldCall {
+            tool_call_id: new_id(),
+            call_seq: 1,
+            model_call_id: "call-1".into(),
+            tool: "fixture_send".into(),
+            host: Some("effect.invalid".into()),
+            arguments_json: "{\"n\":1}".into(),
+        },
+        item: am_store::NewInboxItem {
+            id: item.clone(),
+            kind: am_domain::InboxKind::Approval,
+            payload: None,
+            taint: am_domain::Taint::Clean,
+            title: "Approve the call?".into(),
+            body: "Nothing was run.".into(),
+            max_returns: None,
+        },
+    };
+    writer.exec(engine(), hold).unwrap();
+    item
+}
+
+/// Story 12.39 (DR-611; owner, 2027-01-01): the hold that the project's
+/// writer sets is the one that Approve once and a paid test ask, through
+/// `serve`'s own wiring. Only the writer is told of the stop here: no route
+/// and no loop is, which would set the app's hold themselves and hide a
+/// second one.
+#[tokio::test]
+async fn a_hold_the_writer_sets_refuses_approve_once_and_a_paid_test() {
+    let e = Env::new();
+    let root = project_with_a_paid_account(&e).await;
+    let server = serve_in_this_process(&e, &root);
+    let deadline = Instant::now() + WAIT;
+    let pairing = |text: &str| {
+        let line = text.lines().find(|l| l.contains("pairing code"))?;
+        base32_words(line).into_iter().next()
+    };
+    let code = loop {
+        if let Some(code) = pairing(&printed()) {
+            break code;
+        }
+        assert!(
+            Instant::now() < deadline && !server.is_finished(),
+            "{}",
+            printed()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let text = printed();
+    let port = text.split_once("serving on http://127.0.0.1:").unwrap().1;
+    let port: u16 = port.lines().next().unwrap().parse().unwrap();
+    let (cookie, csrf) = paired(port, &code);
+    let origin = format!("http://127.0.0.1:{port}");
+    let person = [
+        ("Cookie", cookie.as_str()),
+        ("X-AM-CSRF", csrf.as_str()),
+        ("Origin", origin.as_str()),
+    ];
+    let writer = WRITER.lock().unwrap().take().unwrap();
+    let item = a_held_call(&e, &root, &writer);
+    let approve = || {
+        let path = format!("/api/v1/inbox/{item}/resolve");
+        let body = "{\"decision\":\"approve_once\"}";
+        let (code, _, said) = ask(port, ("POST", &path), &person, body);
+        (code, said)
+    };
+
+    // Before the stop both are refused for other reasons (no such tool in
+    // this server; a project never approved), so neither sends anything.
+    let (_, said) = approve();
+    assert!(said.contains("This call cannot be approved"), "{said}");
+    let cost = shown_cost(&test_the_model(port, &person, ""));
+    let before = test_the_model(port, &person, &cost);
+    assert!(before.contains("is not probed"), "{before}");
+    assert!(!before.contains("could not be saved"), "{before}");
+
+    break_the_stop_flag(&e, &root);
+    let owner = am_domain::HumanActor::new("owner", "Owner");
+    let stop = am_store::WriteCommand::SetGlobalStop { nonce: None };
+    writer.exec(owner.into(), stop).unwrap_err();
+
+    // Both are asked before either is judged, so a failure names both.
+    let (code, approved) = approve();
+    let tested = test_the_model(port, &person, &cost);
+    let holds = |said: &str| said.contains("could not be saved");
+    assert_eq!(
+        (code, holds(&approved), holds(&tested)),
+        (409, true, true),
+        "Approve once: {approved}\nthe paid test: {tested}"
+    );
+    assert!(approved.contains("stop-holds"), "{approved}");
+    refused_until_a_restart(&tested);
+
+    // The server gives up the store only when no writer is left.
+    drop(writer);
+    kill(std::process::id(), "-TERM");
+    assert_eq!(server.join().unwrap(), 0, "{}", printed());
+}
+
+fn places_of(e: &Env) -> am_app::runtime::Places {
+    am_app::runtime::Places::under(e.base().dir().parent().unwrap(), &e.home())
+}
+
+/// From here on the flag of a Stop everything cannot be written.
+fn break_the_stop_flag(e: &Env, root: &Path) {
+    let db = rusqlite::Connection::open(e.layout(root).state_db()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+    )
+    .unwrap();
+}
+
+/// "Test this model" on the paid Account, with the cost the person was shown.
+fn test_the_model(port: u16, person: &[(&str, &str)], cost: &str) -> String {
+    let body = serde_json::json!({"account": "router", "model": "router-model", "cost": cost});
+    let route = ("POST", "/api/v1/seats/scout/test-model");
+    ask(port, route, person, &body.to_string()).2
+}
+
+fn shown_cost(said: &str) -> String {
+    said.split_once("was shown: ")
+        .and_then(|(_, rest)| rest.split_once(". Nothing was sent"))
+        .unwrap_or_else(|| panic!("{said}"))
+        .0
+        .to_string()
+}
+
+fn refused_until_a_restart(held: &str) {
+    assert!(held.contains("could not be saved"), "{held}");
+    assert!(held.contains("restart `agentic serve`"), "{held}");
+    assert!(!held.contains("--release"), "{held}");
+}
+
+/// A project, never approved, with a seat and a priced model on the Account
+/// `router`, which is off this Mac.
+async fn project_with_a_paid_account(e: &Env) -> PathBuf {
     use am_domain::net::EgressDirectory;
     use am_domain::{AuditSink, EgressClient};
     use am_testkit::{FakeEgress, FakeProjectIdentity, FakeSecretStore, FakeTerminal};
-    use std::sync::Arc;
-    let e = Env::new();
     let root = e.project(
         "p",
         "schema_version: 2\nname: Example\ntimezone: UTC\ncurrency: USD\nteams:\n  - id: core\n    name: Core team\n",
@@ -1270,7 +1522,7 @@ async fn a_paid_test_in_the_app_is_refused_after_a_stop_that_was_not_saved() {
         term.line(line);
     }
     let ctx = am_app::cli::AccountsContext {
-        places: am_app::runtime::Places::under(e.base().dir().parent().unwrap(), &e.home()),
+        places: places_of(e),
         identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
         terminal: Box::new(term.clone()),
         secrets: FakeSecretStore::new(),
@@ -1290,46 +1542,7 @@ async fn a_paid_test_in_the_app_is_refused_after_a_stop_that_was_not_saved() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = account_desk::accounts(&add, ctx, &mut out, &mut err).await;
     assert_eq!(code, 0, "setup: {}", String::from_utf8_lossy(&err));
-
-    let mut serve = e.serve(&root, &[]);
-    let port = serve.wait_serving();
-    let (cookie, csrf) = signed_in(&mut serve, port);
-    let origin = format!("http://127.0.0.1:{port}");
-    let person = [
-        ("Cookie", cookie.as_str()),
-        ("X-AM-CSRF", csrf.as_str()),
-        ("Origin", origin.as_str()),
-    ];
-    let test = |cost: &str| {
-        let body = serde_json::json!({"account": "router", "model": "router-model", "cost": cost});
-        let route = ("POST", "/api/v1/seats/scout/test-model");
-        let (_, _, said) = ask(port, route, &person, &body.to_string());
-        said
-    };
-    let said = test("");
-    let cost = said
-        .split_once("was shown: ")
-        .and_then(|(_, rest)| rest.split_once(". Nothing was sent"))
-        .unwrap_or_else(|| panic!("{said}"))
-        .0
-        .to_string();
-    let before = test(&cost);
-    assert!(before.contains("is not probed"), "{before}");
-    assert!(!before.contains("could not be saved"), "{before}");
-
-    let db = rusqlite::Connection::open(e.layout(&root).state_db()).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
-         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
-    )
-    .unwrap();
-    let (code, _, said) = ask(port, ("POST", "/api/v1/stop"), &person, "{}");
-    assert_eq!(code, 500, "{said}");
-    let held = test(&cost);
-    assert!(held.contains("could not be saved"), "{held}");
-    assert!(held.contains("restart `agentic serve`"), "{held}");
-    assert!(!held.contains("--release"), "{held}");
-    serve.stop(&root);
+    root
 }
 
 /// Pairs a browser with `serve`'s printed code: its cookie and CSRF value.
@@ -1337,11 +1550,16 @@ fn signed_in(serve: &mut Serve, port: u16) -> (String, String) {
     let line = serve.wait_line("pairing code", |l| {
         l.contains("pairing code") && !base32_words(l).is_empty()
     });
+    paired(port, &base32_words(&line)[0])
+}
+
+/// Pairs a browser with the server on `port`: its cookie and CSRF value.
+fn paired(port: u16, code: &str) -> (String, String) {
     let (code, head, said) = ask(
         port,
         ("POST", "/api/v1/pair"),
         &[("Origin", &format!("http://127.0.0.1:{port}"))],
-        &format!("{{\"code\":\"{}\"}}", base32_words(&line)[0]),
+        &format!("{{\"code\":\"{code}\"}}"),
     );
     assert_eq!(code, 200, "{said}");
     let cookie = head

@@ -9,12 +9,12 @@
 //!   them ([`on_commit`]): a run reaching its end (`workflow_completed`), a
 //!   step outside a fan-out reaching its end (`step_completed`) and a
 //!   document version becoming current (`document_updated`). For each
-//!   matching trigger: not active or Stop everything holds → dropped,
-//!   audited; `only_if: succeeded` and another outcome → nothing; the
-//!   target already in the source's chain, or one level past the chain's
-//!   depth limit → refused, one Failure item on the source run and one
-//!   `trigger.refused`; a triggered run of the target already queued →
-//!   coalesced; else one run queued with origin `triggered` and its chain
+//!   matching trigger: not active or Stop everything holds (saved or not,
+//!   story 12.39) → dropped, audited; `only_if: succeeded` and another
+//!   outcome → nothing; the target already in the source's chain, or one
+//!   level past the chain's depth limit → refused, one Failure item on the
+//!   source run and one `trigger.refused`; a triggered run of the target
+//!   already queued → coalesced; else one run queued with origin `triggered` and its chain
 //!   row. The scheduler loop's queued-run phase starts it (AD-19).
 //! - A chain row is written for every run a trigger or a hand-off starts
 //!   (and lazily for its root); rows are never deleted or rewritten, and
@@ -25,7 +25,7 @@ use am_domain::{Actor, Taint};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
-use crate::{Entry, Reader, StoreError, flag, new_id, taint_of};
+use crate::{Entry, Reader, StoreError, UnsavedStop, flag, new_id, taint_of};
 
 /// The origin of a run an event trigger started.
 pub const ORIGIN_TRIGGERED: &str = "triggered";
@@ -543,11 +543,12 @@ fn events_of(tx: &Transaction, entries: &[Entry]) -> Result<Vec<Event>, StoreErr
 pub(crate) fn on_commit(
     tx: &Transaction,
     entries: &[Entry],
+    unsaved: &UnsavedStop,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
     let mut out = Vec::new();
     for event in events_of(tx, entries)? {
-        out.extend(fire(tx, &event, now)?);
+        out.extend(fire(tx, &event, unsaved, now)?);
     }
     Ok(out)
 }
@@ -560,7 +561,12 @@ struct Listener {
     max_depth: i64,
 }
 
-fn fire(tx: &Transaction, event: &Event, now: &str) -> Result<Vec<Entry>, StoreError> {
+fn fire(
+    tx: &Transaction,
+    event: &Event,
+    unsaved: &UnsavedStop,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
     let on = event.on();
     let listeners: Vec<Listener> = {
         let mut st = tx.prepare(
@@ -580,7 +586,9 @@ fn fire(tx: &Transaction, event: &Event, now: &str) -> Result<Vec<Entry>, StoreE
     if listeners.is_empty() {
         return Ok(Vec::new());
     }
-    let stopped = crate::stop_flag::holds(tx)?;
+    // Story 12.39 (DR-611): a stop that could not be saved drops them too.
+    let saved = crate::stop_flag::holds(tx)?;
+    let stopped = saved || unsaved.holds();
     let mut entries = Vec::new();
     for t in listeners {
         if t.only_if == "succeeded" && event.outcome != "succeeded" {
@@ -600,7 +608,11 @@ fn fire(tx: &Transaction, event: &Event, now: &str) -> Result<Vec<Entry>, StoreE
                 })),
             ));
             // Owner answer (b) to PR 159: never log-only.
-            let reason = if stopped { "stopped" } else { "paused" };
+            let reason = match (stopped, saved) {
+                (true, true) => "stopped",
+                (true, false) => "stopped_unsaved",
+                (false, _) => "paused",
+            };
             entries.extend(crate::notice::event_skipped(
                 tx,
                 &t.workflow,

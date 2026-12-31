@@ -25,9 +25,9 @@ mod schedule;
 #[path = "support/trigger.rs"]
 mod trigger;
 
-use am_domain::{Clock, InboxKind};
-use am_engine::scheduler::EventSpec;
-use am_store::{Reader, WriteCommand};
+use am_domain::{Clock, InboxKind, RuntimeLayout};
+use am_engine::scheduler::{EventSpec, StopWatch};
+use am_store::{Reader, StopRequest, WriteCommand};
 use am_testkit::FakeClock;
 use schedule::*;
 use serde_json::Value;
@@ -337,6 +337,11 @@ async fn while_stop_holds_an_event_is_dropped_and_only_a_persons_resume_lets_a_n
         "{:#?}",
         notices[0]
     );
+    assert!(
+        !notices[0].body.contains("could not be saved"),
+        "a saved stop: {:#?}",
+        notices[0]
+    );
 
     s.store
         .writer()
@@ -382,6 +387,176 @@ async fn while_stop_holds_an_event_is_dropped_and_only_a_persons_resume_lets_a_n
     let b = runs_of(&s.db, "wf-b");
     assert_eq!(b.len(), 1, "{b:#?}");
     assert_eq!(origin_of(&s.db, &b[0].id), "triggered");
+}
+
+/// The serve holder's start time in its lock record.
+const STARTED: &str = "2026-12-14T11:00:00.000Z";
+
+/// Leaves an `agentic stop` request for this process, whose flag cannot be
+/// written while `db` holds the fault; the loop's next tick takes it.
+fn ask_a_stop_that_cannot_be_saved(db: &std::path::Path, layout: &RuntimeLayout) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+             BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+        )
+        .unwrap();
+    let request = StopRequest {
+        pid: std::process::id(),
+        started_at: STARTED.into(),
+        runs: vec![],
+        nonce: "nonce-test-1".into(),
+    };
+    am_store::write_stop_request(layout, &request).unwrap();
+}
+
+/// The loop of `agentic serve`, watching for a stop request in `layout`.
+fn serving_loop(
+    store: &std::sync::Arc<am_store::Store>,
+    clock: &std::sync::Arc<FakeClock>,
+    driver: std::sync::Arc<FakeDriver>,
+    config: &Config,
+    layout: &RuntimeLayout,
+) -> am_engine::scheduler::ScheduleLoop {
+    let watch = StopWatch {
+        layout: layout.clone(),
+        pid: std::process::id(),
+        started_at: STARTED.into(),
+        owner: owner(),
+    };
+    watched_loop(store, clock, driver, config, watch)
+}
+
+fn stop_folder(dir: &std::path::Path) -> RuntimeLayout {
+    let rt = dir.join("rt");
+    std::fs::create_dir_all(&rt).unwrap();
+    let layout = RuntimeLayout::at(rt);
+    std::fs::write(layout.lock(), b"").unwrap();
+    layout
+}
+
+/// Epic connectors-sources story 39 (DR-611; AD-20): `agentic stop` whose
+/// flag cannot be written. An event that arrives while it holds is dropped
+/// as under a saved stop: nothing is queued, one audit entry and one notice,
+/// which says that the stop was not saved. After the restart no run starts
+/// for it, and a new event starts its run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_during_a_stop_that_was_not_saved_is_dropped_and_never_starts_a_run() {
+    let s = shared();
+    let layout = stop_folder(s.dir.path());
+    let clock = FakeClock::at(MONDAY);
+    let driver = FakeDriver::new(&s.db).with(plan_of("wf-b", "B."));
+    let config = triggers(vec![event("wf-b", &completed("wf-a"))], 3);
+    let mut l = serving_loop(&s.store, &clock, driver.clone(), &config, &layout);
+    tick(&mut l).await;
+    resume_all(&s.store, &s.db);
+
+    ask_a_stop_that_cannot_be_saved(&s.db, &layout);
+    tick(&mut l).await;
+    assert!(l.unsaved_stop().holds());
+    let saved = Reader::open(&s.db).unwrap().global_stop().unwrap();
+    assert_eq!(saved, None, "it was saved");
+    assert_eq!(event_entry(&s.db, "wf-b").state, "active");
+
+    // Two runs that a person starts during the hold.
+    for text in ["A during the stop.", "A again."] {
+        run_manual(&s.store, &plan_of("wf-a", text)).await;
+        tick(&mut l).await;
+    }
+    let b = runs_of(&s.db, "wf-b");
+    assert!(b.is_empty(), "nothing starts or queues: {b:#?}");
+    let dropped = entries_of(&s.db, "trigger.event_dropped");
+    assert_eq!(dropped.len(), 2, "each is audited: {dropped:#?}");
+    assert_eq!(dropped[0]["args"]["reason"], "stopped", "{}", dropped[0]);
+    let notices = event_notices(&s.db, "wf-b");
+    assert_eq!(notices.len(), 1, "{notices:#?}");
+    let notice = &notices[0];
+    assert!(notice.title.contains("Stop everything"), "{notice:#?}");
+    for words in [
+        "does not run later",
+        "in force now",
+        "could not be saved",
+        "will not hold after a restart",
+    ] {
+        assert!(notice.body.contains(words), "`{words}` in: {notice:#?}");
+    }
+
+    // The restart: every handle on the store goes, and with it the hold.
+    drop(l);
+    drop(s.store);
+    let store = arc(am_store::Store::open(&s.db).unwrap());
+    let mut l = serving_loop(&store, &clock, driver.clone(), &config, &layout);
+    assert!(!l.unsaved_stop().holds());
+    for _ in 0..3 {
+        tick(&mut l).await;
+    }
+    assert!(
+        runs_of(&s.db, "wf-b").is_empty(),
+        "a dropped event started a run after the restart"
+    );
+    run_manual(&store, &plan_of("wf-a", "A after the restart.")).await;
+    tick(&mut l).await;
+    driver.settle();
+    let b = runs_of(&s.db, "wf-b");
+    assert_eq!(b.len(), 1, "{b:#?}");
+    assert_eq!(chain_of(&s.db, &b[0].id).depth, 2);
+    assert_eq!(driver.calls(), ["cancel_all", "queued:wf-b"]);
+}
+
+/// Story 39's limit: a run that an event queued before such a stop is
+/// cancelled, as a saved stop cancels it; one that a person queued stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_an_event_queued_before_a_stop_that_was_not_saved_is_cancelled() {
+    let s = shared();
+    let layout = stop_folder(s.dir.path());
+    let clock = FakeClock::at(MONDAY);
+    let driver = FakeDriver::new(&s.db).with(plan_of("wf-c", "C."));
+    let config = triggers(vec![event("wf-b", &completed("wf-a"))], 3);
+    let mut l = serving_loop(&s.store, &clock, driver.clone(), &config, &layout);
+    tick(&mut l).await;
+    resume_all(&s.store, &s.db);
+    run_manual(&s.store, &plan_of("wf-a", "A before the stop.")).await;
+    let queued = runs_of(&s.db, "wf-b");
+    assert_eq!(queued.len(), 1, "{queued:#?}");
+    assert_eq!(queued[0].status, "queued");
+    let mine = am_store::new_id();
+    let queue = WriteCommand::QueueRun {
+        run_id: mine.clone(),
+        workflow: "wf-c".into(),
+        origin: "manual".into(),
+    };
+    s.store.writer().exec(owner(), queue).unwrap();
+
+    // At first the cancel cannot be written either: it is tried again after
+    // the next command.
+    let fault = rusqlite::Connection::open(&s.db).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TRIGGER no_cancel BEFORE UPDATE ON runs WHEN NEW.status = 'cancelled'
+             BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+        )
+        .unwrap();
+    ask_a_stop_that_cannot_be_saved(&s.db, &layout);
+    tick(&mut l).await;
+    assert!(l.unsaved_stop().holds());
+    assert_eq!(runs_of(&s.db, "wf-b")[0].status, "queued");
+    fault.execute_batch("DROP TRIGGER no_cancel").unwrap();
+    run_manual(&s.store, &plan_of("wf-a", "A during the stop.")).await;
+    drop(l);
+    // The writer thread ends its work before the last handle is gone.
+    drop(s.store);
+
+    let r = Reader::open(&s.db).unwrap();
+    assert_eq!(r.run(&queued[0].id).unwrap().unwrap().status, "cancelled");
+    assert_eq!(r.run(&mine).unwrap().unwrap().status, "queued");
+    let ended: Vec<Value> = entries_of(&s.db, "run.finished")
+        .into_iter()
+        .filter(|e| e["target"] == queued[0].id.as_str())
+        .collect();
+    assert_eq!(ended.len(), 1, "{ended:#?}");
+    assert_eq!(ended[0]["args"]["reason"], "stopped", "{}", ended[0]);
+    assert_eq!(ended[0]["actor"], serde_json::to_value(owner()).unwrap());
 }
 
 /// Verify: adding a cross-department event trigger without the confirm

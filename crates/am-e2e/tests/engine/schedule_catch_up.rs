@@ -620,6 +620,62 @@ async fn fires_not_queued_because_the_schedule_was_paused_are_said_in_a_notice()
     one_notice(&r.s, "2 missed; ran 1; skipped 1.");
 }
 
+/// Epic connectors-sources story 39 (DR-611; AD-20): a stop that could not be
+/// saved lands after the first catch-up run started and before the loop
+/// records it: the others are not queued, so none starts after the restart.
+#[tokio::test]
+async fn fires_are_not_queued_once_a_stop_that_was_not_saved_holds() {
+    let r = rig(policy(DAILY_8, CatchUp::All), texts(&[])).await;
+    rusqlite::Connection::open(&r.s.db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+             BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+        )
+        .unwrap();
+    let writer = r.s.store.writer();
+    writer
+        .exec(
+            owner(),
+            am_store::WriteCommand::SetGlobalStop { nonce: None },
+        )
+        .unwrap_err();
+    let at = |day: u32| am_store::CatchUpRun {
+        run_id: am_store::new_id(),
+        scheduled_for: format!("2026-12-{day}T08:00:00.000Z"),
+    };
+    let queued = vec![at(16), at(17)];
+    let record = am_store::WriteCommand::RecordCatchUp {
+        trigger_id: r.id.clone(),
+        first: at(15),
+        queued: queued.clone(),
+        dropped: None,
+        missed: am_store::MissedFires {
+            count: 3,
+            at_least: false,
+            first: "2026-12-15T08:00:00.000Z".into(),
+            last: "2026-12-17T08:00:00.000Z".into(),
+        },
+        next_fire: "2026-12-18T08:00:00.000Z".into(),
+    };
+    writer.exec(scheduler(), record).unwrap();
+
+    let reader = am_store::Reader::open(&r.s.db).unwrap();
+    for run in &queued {
+        let row = reader.run(&run.run_id).unwrap();
+        assert!(row.is_none(), "it was queued: {row:#?}");
+    }
+    let skipped: Vec<serde_json::Value> = skips(&r.s.db)
+        .iter()
+        .map(|e| e["args"]["scheduled_for"].clone())
+        .collect();
+    assert_eq!(
+        skipped,
+        ["2026-12-16T08:00:00.000Z", "2026-12-17T08:00:00.000Z"]
+    );
+    one_notice(&r.s, "3 missed; ran 1; skipped 2.");
+}
+
 /// Only three missed times past the 10,000 counted: the newest ten still
 /// run, seven of them from among the counted ones.
 #[tokio::test]

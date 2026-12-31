@@ -239,8 +239,10 @@ impl Host {
         let (make, keychain) = (self.egress.clone(), self.secrets.clone());
         // Story 12.32 (DR-586): one hold for a stop that could not be saved,
         // whoever took it, asked by all that starts work by itself and (story
-        // 12.40) by the Inbox's Approve once and a paid test of a model.
-        let unsaved = am_engine::scheduler::UnsavedStop::default();
+        // 12.40) by the Inbox's Approve once and a paid test of a model. It is
+        // the store's, whose writer sets it too and drops events while it
+        // holds (story 12.39): never one made here.
+        let unsaved = o.store.unsaved_stop();
         let builder = builder
             .accounts_desk(self.accounts(Some(self.project_reads(o, &root))))
             .config_editor(editor.clone())

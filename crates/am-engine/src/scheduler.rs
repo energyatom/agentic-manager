@@ -12,7 +12,6 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use am_domain::{
@@ -656,25 +655,9 @@ pub struct StopWatch {
     pub owner: Actor,
 }
 
-/// Stories 12.30 and 12.32 (DR-579, DR-586, AD-20): whether this process took
-/// a Stop everything (`agentic stop`, or Stop all in the app) whose flag could
-/// not be written. The store says nothing of it, so whatever starts work by
-/// itself in this process asks here too. Nothing clears it: it holds until the
-/// server restarts, whatever is saved or released meanwhile.
-#[derive(Debug, Clone, Default)]
-pub struct UnsavedStop(Arc<AtomicBool>);
-
-impl UnsavedStop {
-    pub fn holds(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
-
-    /// Set before the running work is told to stop: a start that did not see
-    /// this then sees that.
-    pub fn hold(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
+/// The hold after a stop that could not be saved; the store's since story
+/// 12.39, whose writer asks it too.
+pub use am_store::UnsavedStop;
 
 /// What the loop is built from.
 pub struct LoopParts {
@@ -1113,9 +1096,9 @@ pub const LOOP_TICK: Duration = Duration::from_secs(1);
 impl ScheduleLoop {
     pub fn new(parts: LoopParts) -> ScheduleLoop {
         ScheduleLoop {
+            unpersisted: parts.store.unsaved_stop(),
             parts,
             held: false,
-            unpersisted: UnsavedStop::default(),
             stopping: Vec::new(),
             waiting_owed: false,
             looked: false,

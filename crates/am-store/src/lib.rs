@@ -207,7 +207,7 @@ pub use sources::{
     START_FAILURES_MAX, SourceRecordRow, StoreSourceState, TraceSeeds,
 };
 pub use stop::{StopBy, StopCall};
-pub use stop_flag::{GlobalStop, HeldFire, PAUSED_STOP};
+pub use stop_flag::{GlobalStop, HeldFire, PAUSED_STOP, UnsavedStop};
 pub use stop_request::{
     StopRequest, take_serve_stop_request, take_stop_request, write_stop_request,
 };
@@ -1943,6 +1943,7 @@ pub(crate) fn execute_config_intent(
     tx: &rusqlite::Transaction,
     actor: &Actor,
     cmd: &ConfigIntent,
+    unsaved: &UnsavedStop,
 ) -> Result<(), StoreError> {
     let now = now_ts();
     let (entry, notes) = match cmd {
@@ -1961,7 +1962,7 @@ pub(crate) fn execute_config_intent(
         }
     };
     let mut entries = vec![entry];
-    let fired = chains::on_commit(tx, &entries, &now)?;
+    let fired = chains::on_commit(tx, &entries, unsaved, &now)?;
     entries.extend(fired);
     for (action, target, args) in &entries {
         audit::append(tx, actor, action, target, "ok", args.as_ref(), &now)?;
@@ -2496,6 +2497,7 @@ impl Writer {
 pub struct Store {
     path: PathBuf,
     writer: Writer,
+    unsaved: UnsavedStop,
 }
 
 fn configure(conn: &Connection) -> Result<(), StoreError> {
@@ -2542,13 +2544,30 @@ impl Store {
         configure(&conn)?;
         let report = migrations::migrate(&mut conn, backups)?;
         let (tx, rx) = mpsc::channel::<Job>();
+        let unsaved = UnsavedStop::default();
+        let hold = unsaved.clone();
         let handle = thread::Builder::new()
             .name("am-store-writer".into())
             .spawn(move || {
                 let mut conn = conn;
+                // Story 12.39: the person whose unsaved stop still owes the
+                // queued runs their cancel.
+                let mut owed: Option<Actor> = None;
                 while let Ok((actor, cmd, reply)) = rx.recv() {
                     let r = match &cmd {
-                        Command::Write(cmd) => apply(&mut conn, &actor, cmd),
+                        Command::Write(cmd) => {
+                            let r = apply(&mut conn, &actor, cmd, &hold);
+                            // Held before the next command, so that no event
+                            // is committed between the stop and its hold.
+                            if r.is_err()
+                                && matches!(**cmd, WriteCommand::SetGlobalStop { .. })
+                                && matches!(actor, Actor::Human { .. })
+                            {
+                                hold.hold();
+                                owed = Some(actor.clone());
+                            }
+                            r
+                        }
                         Command::Resolve(resolve) => apply_resolve(&mut conn, &actor, resolve),
                         Command::Row(write) => rows::apply_row_write(&mut conn, &actor, write),
                         Command::RowImport(import) => {
@@ -2576,12 +2595,19 @@ impl Store {
                             let tx = conn.transaction_with_behavior(
                                 rusqlite::TransactionBehavior::Immediate,
                             )?;
-                            execute_config_intent(&tx, &actor, c)?;
+                            execute_config_intent(&tx, &actor, c, &hold)?;
                             tx.commit()?;
                             Ok(())
                         })(),
                     };
                     let _ = reply.send(r);
+                    // After the answer: what runs is told to stop first. One
+                    // that fails is tried again after the next command.
+                    if let Some(by) = &owed
+                        && stop_flag::cancel_queued(&mut conn, by).is_ok()
+                    {
+                        owed = None;
+                    }
                 }
                 // The connection closes first, then the project lock goes.
                 drop(conn);
@@ -2597,6 +2623,7 @@ impl Store {
                         handle: Some(handle),
                     }),
                 },
+                unsaved,
             },
             report,
         ))
@@ -2614,7 +2641,15 @@ impl Store {
         Store {
             path: self.path.clone(),
             writer: self.writer.clone(),
+            unsaved: self.unsaved.clone(),
         }
+    }
+
+    /// Story 12.39: this store's one hold after a stop that could not be
+    /// saved, shared by every handle. The writer sets it when a person's stop
+    /// fails, and drops events while it holds, whoever set it.
+    pub fn unsaved_stop(&self) -> UnsavedStop {
+        self.unsaved.clone()
     }
 
     /// A new read-only connection.
@@ -2693,9 +2728,14 @@ fn is_sha256_hex(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn apply(conn: &mut Connection, actor: &Actor, cmd: &WriteCommand) -> Result<(), StoreError> {
+fn apply(
+    conn: &mut Connection,
+    actor: &Actor,
+    cmd: &WriteCommand,
+    unsaved: &UnsavedStop,
+) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    execute(&tx, actor, cmd)?;
+    execute(&tx, actor, cmd, unsaved)?;
     tx.commit()?;
     Ok(())
 }
@@ -2762,14 +2802,17 @@ const OUTCOME_NO_CHANGE: &str = "no change";
 /// and appends its audit entries in the caller's transaction. The project
 /// store's writer thread and the user store's guard ([`user::UserStore`])
 /// both call it, so the two stores record intents, History and audit alike.
+/// `unsaved`: the store's hold after a stop that could not be saved, which
+/// the events a commit makes and a recorded catch-up ask here (story 12.39).
 pub(crate) fn execute(
     tx: &rusqlite::Transaction,
     actor: &Actor,
     cmd: &WriteCommand,
+    unsaved: &UnsavedStop,
 ) -> Result<(), StoreError> {
     if let WriteCommand::StartEstimated { start, estimate } = cmd {
         let run_id = estimates::run_started(start)?;
-        execute(tx, actor, start)?;
+        execute(tx, actor, start, unsaved)?;
         return estimates::insert(tx, run_id, estimate, &now_ts());
     }
     if let WriteCommand::ClaimRunStartKey { start, .. } = cmd {
@@ -2783,7 +2826,7 @@ pub(crate) fn execute(
                 "refused key: only a run's start carries one; nothing was written".into(),
             ));
         }
-        execute(tx, actor, start)?;
+        execute(tx, actor, start, unsaved)?;
     }
     // A `config.*` entry comes only with a config intent (its History
     // entry and the notes it carried, in one transaction): a free audit
@@ -3985,7 +4028,16 @@ pub(crate) fn execute(
             next_fire,
         } => {
             built = Some(schedule::record_catch_up(
-                tx, actor, trigger_id, first, queued, dropped, missed, next_fire, &now,
+                tx,
+                actor,
+                trigger_id,
+                first,
+                queued,
+                dropped,
+                missed,
+                next_fire,
+                unsaved.holds(),
+                &now,
             )?);
         }
         WriteCommand::SkipCatchUp {
@@ -4216,7 +4268,7 @@ pub(crate) fn execute(
         cmd,
         WriteCommand::Audit { .. } | WriteCommand::RecordRefusal { .. }
     ) {
-        let fired = chains::on_commit(tx, &entries, &now)?;
+        let fired = chains::on_commit(tx, &entries, unsaved, &now)?;
         entries.extend(fired);
     }
     if entries.is_empty() {

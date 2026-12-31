@@ -100,7 +100,8 @@ pub(crate) fn fire_skipped(
 /// Story 4.15 (owner answer (b) to PR 159, 2026-12-13): an event an event
 /// trigger heard that started no run of its own: `folded` into the run of
 /// its workflow already queued by a trigger, or dropped while Stop
-/// everything held (`stopped`) or the trigger was paused (`paused`). One
+/// everything held (`stopped`; `stopped_unsaved` when only a stop that could
+/// not be saved did) or the trigger was paused (`paused`). One
 /// open notice per workflow and reason (as [`fire_skipped`]): its body
 /// says later ones are folded into it while it is open; the audit log
 /// keeps each event. `on` (config words) goes only into the untrusted
@@ -119,12 +120,17 @@ pub(crate) fn event_skipped(
                 "An event that starts `{workflow}` found a run of it already queued by a trigger, so it started no run of its own: the queued run reads the latest state when it starts, and at most one such run waits per workflow. Further events folded into that queued run while this notice is open raise no new notice; each is in the audit log (`trigger.coalesced`). `agentic schedules list` shows the trigger."
             ),
         ),
-        "stopped" => (
+        "stopped" | "stopped_unsaved" => (
             format!(
                 "A workflow-trigger event started no run (Stop everything): workflow `{workflow}`"
             ),
             format!(
-                "An event that starts `{workflow}` came while Stop everything held, so it started and queued nothing, and it does not run later. Further events dropped for the same reason while this notice is open raise no new notice; each is in the audit log (`trigger.event_dropped`)."
+                "An event that starts `{workflow}` came while Stop everything held, so it started and queued nothing, and it does not run later.{} Further events dropped for the same reason while this notice is open raise no new notice; each is in the audit log (`trigger.event_dropped`).",
+                if reason == "stopped_unsaved" {
+                    " The stop is in force now, but it could not be saved, so it will not hold after a restart of `agentic serve`; this event starts nothing then either."
+                } else {
+                    ""
+                }
             ),
         ),
         "paused" => (
