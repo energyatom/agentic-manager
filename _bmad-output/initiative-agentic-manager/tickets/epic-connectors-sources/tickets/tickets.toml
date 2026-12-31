@@ -180,7 +180,7 @@ notes = [
   "Merged on 2026-12-31 (PR 388, commit 972a145). DR-590 is closed, and with it all of DR-587; the low findings are DR-594.",
 ]
 
-# 2026-12-31 (owner: triage of the postponed lows): 35, 36 and 37 are promoted lows. 37 waits for one answer, so it is hitl.
+# 2026-12-31 (owner: triage of the postponed lows): 35, 36 and 37 are promoted lows. The owner has answered 37, so all three can build.
 [[entry]]
 id = 35
 type = "story"
@@ -214,14 +214,15 @@ notes = [
 id = 37
 type = "story"
 title = "A Finder file in the drop folder does not keep the app from starting"
-description = "(Owner, 2026-12-31, relayed by the manager; from story 33's review; register DR-596.) A loose file directly in `drop/`, such as the `.DS_Store` that Finder writes when a person opens the folder, makes the next `agentic serve` refuse to start. The message gives the `chmod`, but Finder can write the file again. **Waits for one answer of the owner, because it touches the security check at the start; no code before it.** **Question:** may the start also take the other users' rights away from a file directly in `drop/`, by the same narrow rule as for the Sources' folders (story 33: a regular file, one name, the same owner)? **Recommended: yes.** The check itself stays: after the start nothing in the runtime folder is readable by others. The other way is to do this for a file named `.DS_Store` only. **Limits.** The file is never read, loaded or deleted, and links, hard links, folders with a wrong mode and files of another owner are refused as today."
-verify = "Written first, failing, after the owner's answer: with a `.DS_Store` of mode 644 directly in `drop/`, `agentic serve` starts and the file has mode 600 and the same bytes; today the start is refused. Also: a loose file anywhere else in the runtime folder, a symbolic link, a hard link and a file of another owner in `drop/` are refused as today; no load reads the file."
+description = "(Owner, 2026-12-31, relayed by the manager; from story 33's review; register DR-596.) A loose file directly in `drop/`, such as the `.DS_Store` that Finder writes when a person opens the folder, makes the next `agentic serve` refuse to start. The message gives the `chmod`, but Finder can write the file again. **This story (approved by the owner, 2026-12-31, relayed by the manager):** the start also takes the other users' rights away from a file directly in `drop/`, whatever its name, by the same narrow rule as for the Sources' folders (story 33: a regular file, one name, the same owner). The check itself stays: after the start nothing in the runtime folder is readable by others. **Limits.** The file is never read, loaded or deleted, and links, hard links, folders with a wrong mode and files of another owner are refused as today."
+verify = "Written first, failing: with a `.DS_Store` of mode 644 directly in `drop/`, `agentic serve` starts and the file has mode 600 and the same bytes; today the start is refused. Also: a loose file anywhere else in the runtime folder, a symbolic link, a hard link and a file of another owner in `drop/` are refused as today; no load reads the file."
 covers = ["R1", "R13"]
 after = [34]
-hitl = true
+hitl = false
 risk = "medium"
 notes = [
   "It touches a security check at the start, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "It changes the same repair at the start as story 35, so the two are not built at the same time.",
 ]
 
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).

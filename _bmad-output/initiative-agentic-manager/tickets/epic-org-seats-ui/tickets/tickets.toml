@@ -502,6 +502,37 @@ hitl = false
 risk = "high"
 notes = [
   "Security: Opus, tests first, and the commit gets a verify-only review pass (owner, 2026-12-30) by a separate reviewer, not the agent that merges.",
+  "**Owner decision (2026-12-31, relayed by the manager): no unsalted hash of the target in the audit log.** An entry carries `target_hmac_sha256`: HMAC-SHA256 under a random key of the project. The key is `audit-target.key` in the project's runtime folder, mode 600, outside the audit log and never logged. Entries from before this story stay as they are. This part gets its own verify-only review before the merge.",
+  "The entry's hash of the file's content stays unsalted in this story (owner, 2026-12-31); story 53 keys it.",
+]
+
+# 2026-12-31 (owner, DR-598 and DR-599, both from story 47's review): must close, next in the queue after 47.
+[[entry]]
+id = 53
+type = "story"
+title = "The audit log never holds a plain hash of a kept file's content"
+description = "(Owner, 2026-12-31, relayed by the manager; from story 47's review; register DR-598, must close.) The audit entries for a kept reference file and for a list of pasted links hold the plain `sha256` of the content. A pasted list can hold tokens in its URLs, and whoever can read the log can test a guess against a plain hash. **First step, before any change:** the plan lists everything that reads this hash: the check of the audit chain, exports, verification, the lookup that decides whether an entry exists (`has_audit_entry` in `crates/am-store/src/audit.rs`), the API and the screens, and the entries from before this story. For each it says what happens when the hash is keyed. **This story** then writes the content's hash as HMAC-SHA256 under the project's key from story 47 (`audit-target.key`), under a name of its own, and no plain hash of the content in a new entry. **Limits.** Entries from before this story stay as they are, still verify and still count in the lookup, so a retry adds no second entry. The key is never logged or exported. No new dependency. Other audit entries that hold a plain hash are listed in the plan and reported to the manager, not changed here. If a reader needs the plain hash, the story stops and asks the owner."
+verify = "Written first, failing: after a reference file is added and after a list of links is pasted, the new entries hold the keyed hash, and the plain `sha256` of the content is nowhere in the audit log, an export of it or the app's log, while today it is. Also: adding the same file or list again adds no second entry, also when its entry is from before this story; other content under the same name is not taken for the same; another project's key gives another hash; the audit chain verifies with old and new entries together; every reader named in the plan has a test."
+covers = ["R21"]
+after = [47]
+hitl = false
+risk = "high"
+notes = [
+  "Security: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-31).",
+]
+
+[[entry]]
+id = 54
+type = "story"
+title = "A legacy file in other letter case never replaces the project's database"
+description = "(Owner, 2026-12-31, relayed by the manager; from story 47's review; register DR-599, must close.) When the app moves a legacy folder into the runtime folder, it compares names letter by letter (`skipped` and the test for `database()` in `crates/am-store/src/legacy.rs`). The usual Mac disk takes `STATE.DB` and `state.db` for the same name. So a legacy `STATE.DB` is not recognised as the database and can be copied over `state.db`, which loses data; a `.GITIGNORE`, the lock and the database's side files are not recognised either. **This story** compares these names as the disk does, by the rule that story 47 uses for the names the runtime folder keeps for itself, and never copies a legacy file over a file that is already in the runtime folder. The plan lists every comparison of a name in that file and says for each what it does with other letter case. **Limits.** The legacy folder is kept whole, as today, and a move with the usual names gives the same result as before."
+verify = "Written first, failing: a legacy folder holds a file `STATE.DB` in the place of the database, and one holds it beside other files that the move copies; after the move `state.db` is a whole database with the legacy rows, and no file was copied over it. The same check for `.GITIGNORE`, the lock and the side files in other letter case: they are not copied. On a disk that keeps `STATE.DB` and `state.db` apart, with both present, the database is `state.db`, and the other file overwrites nothing or the move is refused in words. The kept folder has the same bytes as before."
+covers = ["R21"]
+after = [47]
+hitl = false
+risk = "high"
+notes = [
+  "Data loss: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-31).",
 ]
 
 # 2026-12-30 (owner, DR-577): a small fix in a confirmation flow, must close.
@@ -512,12 +543,12 @@ title = "Undo after detaching a seat's only skill opens the two-step confirmatio
 description = "(Owner, 2026-12-30, relayed by the manager; register DR-577, must close; the same rule as story 10's Q2.) A seat's first skill gives it the tool `read_skill_file`, so attaching it is confirmed in two steps (AD-38). Detaching the only skill takes the tool away in one step. Undo then gives it back, which widens the seat, so **Undo opens the two-step confirmation; it is not refused, and it is not written without the confirmation**. Story 10 built a confirmed Undo (`plan_undo` and `undo_confirmed` in `crates/am-app/src/config_edit.rs`), but no test shows what it does for a skill. **This story** first tests the real behaviour, through the API and in the browser, and writes the result in the plan. Where the app refuses, or writes without asking, it is changed to confirm, through story 10's path and no second one. If every test passes on the old code, the story adds only the tests, and the plan and DR-577 say so. **Limits.** `is_widening` is not loosened; Undo of detaching one of several skills stays one step; a Restore that widens is still refused, as today."
 verify = "Written first and run on the unchanged code, with the output in the plan, failing where the app does not confirm: with a seat that has one skill, detach it and press Undo; the confirmation opens and names the skill file tool that the seat gets back, with 'Keep current access' as the default. Without the confirm token the call is refused and the seat file is byte-identical; Return keeps the current access, writes nothing and leaves that edit as the next one to undo; the named button puts the skill back with one History entry and one audit entry. A used, expired or foreign token writes nothing. Redo then detaches it again in one step. With two skills on the seat, detaching one and Undo need no confirmation. The API cases are Rust tests, and a Playwright test covers ⌘Z and the toast's Undo."
 covers = ["R21"]
-after = [17]
+after = [17, 47]
 hitl = false
 risk = "high"
 notes = [
   "It touches a confirmation flow: Opus, tests first, and a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
-  "The wording of AD-38 is on main (PR 372, commit c6a4356), so the story can start.",
+  "The wording of AD-38 is on main (PR 372, commit c6a4356), so the story can start once story 47 is merged (owner, 2026-12-31, relayed by the manager).",
   "This story's gated commit also fixes `START-HERE.md` line 16, which still says that skills never widen a seat (owner, 2026-12-30, relayed by the manager). New words: 'AD-38: skills are reviewed instructions; only attaching a seat's first skill widens it, because the seat then gets the tool that reads skill files, so it needs the two-step confirmation'.",
 ]
 
@@ -662,7 +693,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, the web lint and unit tests and Playwright on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52]
+after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54]
 hitl = false
 risk = "low"
 
