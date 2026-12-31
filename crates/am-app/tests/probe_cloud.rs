@@ -523,7 +523,111 @@ async fn a_cloud_probe_is_refused_while_stop_everything_holds() {
     let (ran, keys) = env.probe(&root, &fake).await;
 
     refused_with_nothing(&env, &root, &ran, &fake, &keys);
-    assert!(ran.all().contains("Stop everything"), "{}", ran.all());
+    // Story 12.40: a saved stop is answered in the words it always was.
+    assert!(
+        ran.all().contains(
+            "the Account 'anthropic' is not probed: Stop everything holds; release it with `agentic stop --release`. No key was read, nothing was sent and nothing was stored"
+        ),
+        "{}",
+        ran.all()
+    );
+}
+
+/// Story 12.40: the project held as `agentic serve` holds it, in this
+/// process, and a server on its recorded port that answers `GET
+/// /api/v1/stop` with `state` (`None`: it closes the connection unanswered).
+fn served(env: &Env, root: &Path, state: Option<&'static str>) -> am_app::runtime::Opened {
+    use std::io::{Read as _, Write as _};
+    let req = OpenRequest {
+        root: root.to_path_buf(),
+        confirm_move: false,
+        take_over: false,
+    };
+    let identity = FakeProjectIdentity::new("Test Mac");
+    let opened = open_project(&env.places, &identity, &req, &mut No).expect("the copy opens");
+    am_store::mark_holder(&opened.layout, am_store::HolderRole::Serve).unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    am_app::runtime::record_serving(&env.places.app_data, port).unwrap();
+    std::fs::write(
+        env.places.user.cli_token(std::process::id()),
+        "00".repeat(32),
+    )
+    .unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut asked = [0u8; 4096];
+            let n = stream.read(&mut asked).unwrap_or(0);
+            let Some(state) = state else { continue };
+            assert!(asked[..n].starts_with(b"GET /api/v1/stop "));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{state}",
+                state.len()
+            );
+        }
+    });
+    opened
+}
+
+/// Story 12.40: the running server holds after a stop that could not be
+/// saved, so the command is refused naming the restart that ends it, with
+/// nothing read, reserved or sent. Once that server is gone it works.
+#[tokio::test]
+async fn a_cloud_probe_is_refused_while_the_server_holds_an_unsaved_stop() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("unsaved", true, "");
+    env.approve(&root, vec![anthropic_at_443()]);
+    let server = served(
+        &env,
+        &root,
+        Some(r#"{"held":false,"heldUntilRestart":true}"#),
+    );
+    let fake = replaying();
+
+    let (ran, keys) = env.probe(&root, &fake).await;
+
+    refused_with_nothing(&env, &root, &ran, &fake, &keys);
+    for words in [
+        "in force now",
+        "could not be saved",
+        "will not hold after a restart",
+        "restart `agentic serve`",
+    ] {
+        assert!(ran.all().contains(words), "`{words}`: {}", ran.all());
+    }
+    assert!(!ran.all().contains("--release"), "{}", ran.all());
+
+    drop(server);
+    let (ran, _keys) = env.probe(&root, &fake).await;
+    assert_eq!(fake.requests().len(), 2, "{}", ran.all());
+}
+
+/// Story 12.40: a server that holds nothing, or does not answer, still has
+/// the project open, so the command is refused as before and sends nothing.
+#[tokio::test]
+async fn a_cloud_probe_is_refused_while_a_server_has_the_project_open() {
+    for (name, state) in [
+        (
+            "not-held",
+            Some(r#"{"held":false,"heldUntilRestart":false}"#),
+        ),
+        ("silent", None),
+    ] {
+        let env = env();
+        env.add_anthropic().await;
+        let root = env.project(name, true, "");
+        env.approve(&root, vec![anthropic_at_443()]);
+        let _server = served(&env, &root, state);
+        let fake = replaying();
+
+        let (ran, keys) = env.probe(&root, &fake).await;
+
+        refused_with_nothing(&env, &root, &ran, &fake, &keys);
+        assert!(ran.all().contains("already open"), "{name}: {}", ran.all());
+    }
 }
 
 /// Review round 1 (low 6): a call the provider refuses has no usage, so it

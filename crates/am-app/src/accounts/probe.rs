@@ -39,6 +39,7 @@ use am_domain::net::{LOCAL_LMSTUDIO, LOCAL_OLLAMA, reserved_local_account};
 use am_domain::routing::ModelChoice;
 use am_domain::{AuditEvent, AuditSink, EgressDirectory, LlmProvider, ProviderError};
 use am_engine::probe::{Part, ProbeOutcome};
+use am_engine::scheduler::UnsavedStop;
 use am_providers::{OllamaNativeProvider, OpenAiCompatProvider};
 
 use super::{
@@ -87,6 +88,9 @@ fn part_lines(outcome: &ProbeOutcome) -> Vec<String> {
 
 const NOT_DONE: &str = "Nothing was sent and nothing was stored";
 
+/// [`NOT_DONE`] for a cloud Account, refused before its key is read.
+const CLOUD_NOT_DONE: &str = "No key was read, nothing was sent and nothing was stored";
+
 /// What a probe calls, once [`target`]'s checks passed.
 struct Target {
     id: String,
@@ -106,6 +110,8 @@ pub(crate) struct Over<'a> {
     pub(crate) store: &'a am_store::Store,
     pub(crate) root: &'a Path,
     pub(crate) snapshot: &'a am_config::ConfigSnapshot,
+    /// This process's hold after a stop that could not be saved.
+    pub(crate) unsaved: &'a UnsavedStop,
 }
 
 /// A judged probe, stored. No text of the model's is in it.
@@ -174,6 +180,19 @@ pub(super) async fn probe(
         .unwrap_or_else(|_| project.to_path_buf());
     let snapshot = crate::run::snapshot_of(places, &root, project, NOT_DONE)
         .map_err(|e| Stop(crate::cli::EXIT_ERRORS, e))?;
+    // Story 12.40: only the server that has the project open knows of its
+    // stop that could not be saved. One that does not answer still holds the
+    // project, so it is not opened below and nothing is sent.
+    if target.cloud
+        && let Ok(Some(layout)) =
+            crate::runtime::recorded_runtime(places, ctx.identity.as_ref(), &root)
+        && crate::stop_hold::unsaved_hold(places, &layout) == Ok(true)
+    {
+        return refuse(format!(
+            "the Account '{id}' is not probed: {}. {CLOUD_NOT_DONE}",
+            crate::stop_hold::UNSAVED_HOLDS
+        ));
+    }
     // The project's database holds the result (AD-35): opened as `agentic
     // stop` opens it, before anything is sent.
     let req = OpenRequest {
@@ -203,6 +222,8 @@ pub(super) async fn probe(
         store: &opened.store,
         root: &root,
         snapshot: &snapshot,
+        // No server has the project open, so none holds.
+        unsaved: &UnsavedStop::default(),
     };
     let ran = run(&over, target).await;
     for said in &ran.said {
@@ -656,6 +677,9 @@ struct ProbeLedger {
     /// Story 4.49: the plain sentence of a call the provider refused for
     /// the key, the model or the credit.
     refused: std::sync::OnceLock<String>,
+    /// Story 12.40: asked before each call is reserved and again before it is
+    /// sent; the writer knows of a saved stop only.
+    unsaved: UnsavedStop,
 }
 
 impl ProbeLedger {
@@ -694,18 +718,26 @@ fn cloud_ledger(
         ..
     } = over;
     let id = confirmed.account.id.as_str();
-    let not_done = "No key was read, nothing was sent and nothing was stored";
+    let not_done = CLOUD_NOT_DONE;
     let stop = |words: String| Stop(crate::cli::EXIT_ERRORS, words);
     // Review round 1 (low 3; AD-20): no paid probe while Stop everything
-    // holds (the writer refuses its reservation too).
+    // holds (the writer refuses its reservation too). Story 12.40: nor while
+    // a stop that could not be saved does.
     let stopped = store.reader().and_then(|r| r.global_stop()).map_err(|e| {
         stop(format!(
             "the Stop everything flag cannot be read ({e}). {not_done}"
         ))
     })?;
-    if stopped.is_some() {
+    let release = "Stop everything holds; release it with `agentic stop --release`";
+    let held = match (stopped.is_some(), over.unsaved.holds()) {
+        (false, false) => None,
+        (true, false) => Some(release.to_string()),
+        (false, true) => Some(crate::stop_hold::UNSAVED_HOLDS.to_string()),
+        (true, true) => Some(format!("{release}; {}", crate::stop_hold::UNSAVED_TOO)),
+    };
+    if let Some(held) = held {
         return Err(stop(format!(
-            "the Account '{id}' is not probed: Stop everything holds; release it with `agentic stop --release`. {not_done}"
+            "the Account '{id}' is not probed: {held}. {not_done}"
         )));
     }
     crate::grant_hold::check_all(store, places, root, snapshot, not_done)
@@ -775,6 +807,7 @@ fn cloud_ledger(
         settle_errors: std::sync::Mutex::new(Vec::new()),
         provider: provider.to_string(),
         refused: std::sync::OnceLock::new(),
+        unsaved: over.unsaved.clone(),
     })
 }
 
@@ -883,7 +916,8 @@ fn same_destination(
 /// Story 4.18d: a cloud probe's provider. Each call is reserved in
 /// `probe_spend` by the owner before it is sent (refused over the company
 /// week, with nothing sent) and settled after from the reply's usage, or
-/// at the reservation when there is none (a failed call counts in full).
+/// at the reservation when there is none (a failed call counts in full; one
+/// that a stop kept from being sent counts nothing).
 /// It reports every model off this Mac.
 struct Ledgered {
     inner: Arc<dyn LlmProvider>,
@@ -912,6 +946,12 @@ impl LlmProvider for Ledgered {
         let inner = self.inner.clone();
         let ledger = self.ledger.clone();
         Box::pin(async move {
+            if ledger.unsaved.holds() {
+                return Err(ProviderError::Egress(format!(
+                    "the probe's call was not reserved, so nothing was sent: {}",
+                    crate::stop_hold::UNSAVED_HOLDS
+                )));
+            }
             let call_id = am_store::new_id();
             let at = jiff::Timestamp::now();
             let week = am_domain::week::budget_week(at, &ledger.timezone, ledger.week_start).key();
@@ -938,7 +978,17 @@ impl LlmProvider for Ledgered {
                         "the probe's call was not reserved, so nothing was sent: {e}"
                     ))
                 })?;
-            let outcome = inner.stream(request, cancel, sink).await;
+            // The reservation may have waited behind a stop whose write
+            // failed, so the hold is asked again before the call is sent.
+            let unsent = ledger.unsaved.holds();
+            let outcome = if unsent {
+                Err(ProviderError::Egress(format!(
+                    "the probe's call was not sent: {}",
+                    crate::stop_hold::UNSAVED_HOLDS
+                )))
+            } else {
+                inner.stream(request, cancel, sink).await
+            };
             if let Err(e) = &outcome
                 && let Some(words) = super::error_words::known_words(
                     &ledger.provider,
@@ -950,7 +1000,15 @@ impl LlmProvider for Ledgered {
                 // The first is kept; a later call says the same.
                 let _ = ledger.refused.set(words);
             }
-            let usage = outcome.as_ref().ok().and_then(|o| o.usage);
+            // A call that was not sent cost nothing.
+            let usage = if unsent {
+                Some(am_domain::Usage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                })
+            } else {
+                outcome.as_ref().ok().and_then(|o| o.usage)
+            };
             // Review round 1 (low 1): a settle the store refuses leaves the
             // reservation counted in full; it is said, and the call's
             // outcome is kept.

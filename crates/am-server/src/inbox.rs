@@ -51,6 +51,7 @@ use am_api::{
     ReproposedDto, ResolutionDto, ResolveBody, ReviewNoteDto, UntrustedTextDto,
 };
 use am_domain::{Decision, HumanActor, InboxKind, QuestionChoice, REVIEWER_HAT, StepStatus};
+use am_engine::scheduler::UnsavedStop;
 use am_store::{InboxItemRow, Reader, StoreError};
 use axum::Extension;
 use axum::body::Bytes;
@@ -1161,13 +1162,38 @@ fn budget_unapplied(recorded: &Mutex<Option<ResolutionDto>>) -> Response {
     }
 }
 
-fn stop_holds() -> Response {
-    envelope::error(
+/// The words of a stop that could not be saved (story 12.32's hold), for an
+/// approval or an approved call it refuses.
+const UNSAVED_STOP_HOLDS: &str = "Stop everything is in force now, but it could not be saved, so it will not hold after a restart. Until `agentic serve` is restarted, no external-effect call is approved or run.";
+
+/// The refusal of an approval while Stop everything holds, if it does: after
+/// a saved stop until its release, after one that could not be saved until
+/// the server restarts (story 12.40).
+fn stop_holds(reader: &Reader, unsaved: &UnsavedStop) -> Result<Option<Response>, StoreError> {
+    let (message, fix) = match (reader.global_stop()?.is_some(), unsaved.holds()) {
+        (false, false) => return Ok(None),
+        (true, false) => (
+            "Stop everything holds, so no external-effect call is approved or run until it is released. Nothing was written.".to_string(),
+            "Release Stop everything in the app, then approve the call again.",
+        ),
+        (false, true) => (
+            format!("{UNSAVED_STOP_HOLDS} Nothing was written."),
+            "Restart `agentic serve`, then approve the call again.",
+        ),
+        (true, true) => (
+            format!(
+                "Stop everything holds, so no external-effect call is approved or run until it is released.{} Nothing was written.",
+                crate::stop::earlier(unsaved)
+            ),
+            "Release Stop everything in the app and restart `agentic serve`, then approve the call again.",
+        ),
+    };
+    Ok(Some(envelope::error(
         StatusCode::CONFLICT,
         "stop-holds",
-        "Stop everything holds, so no external-effect call is approved or run until it is released. Nothing was written.",
-        Some("Release Stop everything in the app, then approve the call again."),
-    )
+        &message,
+        Some(fix),
+    )))
 }
 
 /// Story 4.8: what an Approval decision's blocking part comes to.
@@ -1237,6 +1263,7 @@ async fn resolve_approval(
     let blocking = {
         let (db, writer, id) = (db.clone(), writer.clone(), id.clone());
         let (tools, pin) = (state.approval_tools(), state.pin_check());
+        let unsaved = state.unsaved_stop();
         tokio::task::spawn_blocking(move || -> Result<ApprovalChecked, StoreError> {
             let reader = Reader::open(&db)?;
             let Some(item) = reader.inbox_item(&id)? else {
@@ -1271,8 +1298,8 @@ async fn resolve_approval(
                     "This Approval holds no call. Nothing was written.",
                 )));
             };
-            if approve && reader.global_stop()?.is_some() {
-                return Ok(ApprovalChecked::Refused(stop_holds()));
+            if approve && let Some(refusal) = stop_holds(&reader, &unsaved)? {
+                return Ok(ApprovalChecked::Refused(refusal));
             }
             // Review round 1 (M2, L1; AD-11, AD-16): Approve once only for a
             // call this server runs exactly as it was held and shown, on the
@@ -1321,14 +1348,19 @@ async fn resolve_approval(
                 Ok(()) => Ok(ApprovalChecked::Recorded),
                 Err(e) => {
                     let now = reader.inbox_item(&id)?;
-                    Ok(ApprovalChecked::Refused(match (now, e) {
-                        (Some(now), _) if now.closed.is_some() => envelope::run_cancelled(),
-                        (Some(now), _) if now.status == "resolved" => envelope::item_resolved(),
-                        (_, _) if approve && reader.global_stop()?.is_some() => stop_holds(),
-                        (_, StoreError::Invalid(words)) => {
+                    let stopped = if approve {
+                        stop_holds(&reader, &unsaved)?
+                    } else {
+                        None
+                    };
+                    Ok(ApprovalChecked::Refused(match (now, stopped, e) {
+                        (Some(now), _, _) if now.closed.is_some() => envelope::run_cancelled(),
+                        (Some(now), _, _) if now.status == "resolved" => envelope::item_resolved(),
+                        (_, Some(refusal), _) => refusal,
+                        (_, _, StoreError::Invalid(words)) => {
                             envelope::bad_request(&redacted::text(&words))
                         }
-                        (_, e) => return Err(e),
+                        (_, _, e) => return Err(e),
                     }))
                 }
             }
@@ -1364,10 +1396,21 @@ async fn resolve_approval(
                 state.approvals_running().push(running.clone());
                 let pin = state.pin_check();
                 let pin_db = db.clone();
+                let unsaved = state.unsaved_stop();
                 let tools = state.approval_tools().with_run_check(Arc::new(
                     move |run: &am_store::RunRow| {
                         let reader = Reader::open(&pin_db).map_err(|e| e.to_string())?;
                         match still_pinned(&reader, run, pin.as_deref()) {
+                            // Story 12.40: the store refuses to begin the call
+                            // after a saved stop; one that could not be saved
+                            // is asked here. The app's Stop all holds before
+                            // it cancels the running calls, and this one is
+                            // among them, so it meets the hold or the cancel.
+                            // An `agentic stop` the server takes holds too,
+                            // but cancels only the driver's runs: a call past
+                            // this check runs on (to close before the first
+                            // external-effect tool: story 9.6, DR-588).
+                            Ok(Ok(())) if unsaved.holds() => Err(UNSAVED_STOP_HOLDS.into()),
                             Ok(Ok(())) => Ok(()),
                             Ok(Err(refusal)) => Err(refusal.words()),
                             Err(e) => Err(e.to_string()),
