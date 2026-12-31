@@ -240,7 +240,8 @@ hitl = false
 risk = "high"
 notes = [
   "Money, and it loosens a budget check in the way the owner chose: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
-  "AD-9 says 'If any scope would exceed, nothing is called', so Winston adds this exception to its wording, from the owner's answer, before the story is merged.",
+  "Decided (owner, 2026-12-31, relayed by the manager): a cloud Account whose price is 0 is still refused; after 'Leave stopped' the same cap is not asked about again until a new period or a changed cap; the caps on single calls and steps still apply to free uses.",
+  "AD-9 has the exception since PR 404 (commit b0fd48b), in the owner's narrow words: 'a use with a known price of 0 on this Mac may proceed above a cap; every other use is refused as before'. So the wording no longer holds up the merge.",
   "The shared ask also covers DR-601 (1), and its words cover DR-601 (2); the builder reports on both.",
 ]
 
@@ -257,6 +258,7 @@ risk = "high"
 notes = [
   "Stop everything and spend: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
   "It may touch `crates/am-engine/src/scheduler.rs`, as story 36 does, so the two are not built at the same time.",
+  "Merged on 2027-01-01 (PR 405, commit 3837d68). The hold is the store's now, one for each open project. DR-611 is closed; the low findings are DR-616 and DR-617.",
 ]
 
 [[entry]]
@@ -272,6 +274,22 @@ risk = "high"
 notes = [
   "Stop everything, money and a confirmation: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
   "It was in epic 9 story 6 until 2026-12-31; the owner wants it done, so it does not wait for that story. DR-588 stays there.",
+  "Merged on 2027-01-01 (PR 403, commit 25ae6aa). DR-605 is closed; the low findings are DR-614, and what an `agentic stop` does to an approved call is DR-588 (epic 9 story 6).",
+]
+
+# 2027-01-01 (owner): a small tightening after 39 and 40.
+[[entry]]
+id = 41
+type = "story"
+title = "Nothing in the server can hold a stop of its own"
+description = "(Owner, 2027-01-01, relayed by the manager; from story 39's review; register DR-613.) A stop that could not be saved is held by one object, `UnsavedStop`, which belongs to the project's store. `ServeDriver::new` (`crates/am-app/src/serve_driver.rs:79-80`) makes a private one instead, and a driver built with it would go on starting work during such a stop. The app does not use it; only tests do (`golden_chain.rs`, `rule_15_run_start.rs`, `support/grant.rs` and `schedule_fire.rs` in `crates/am-e2e/tests`). **This story** removes `ServeDriver::new`, and those tests give the driver their store's hold. The plan lists every part of `agentic serve` that asks the hold (the run driver, the scheduler, the Sources, the drop folders, Approve once, the model test and the app's state, whose default in `crates/am-server/src/state.rs:481` is also a private one) and shows that each has the store's. **Limits.** A tightening: nothing that is held today is let go, and no behaviour of the shipped app changes."
+verify = "Written first, failing: a test through the wiring of `agentic serve` that sets the hold through the project's writer alone and finds every part in the plan's list holding. Today's test covers Approve once and the model test only. Because the wiring is right today, the new cases are shown to fail on trial changes that give one part an `UnsavedStop::default()` of its own, at least the run driver and the Sources; the output is in the plan and no trial is committed. `ServeDriver::new` is gone, and the tests that used it pass with their assertions unchanged."
+covers = ["R1"]
+after = [39, 40]
+hitl = false
+risk = "medium"
+notes = [
+  "Stop everything: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2027-01-01).",
 ]
 
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
@@ -560,7 +578,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check` and CI on main are green, including the connectors_* trust tests and the injection pack, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
+after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
 hitl = false
 risk = "low"
 
