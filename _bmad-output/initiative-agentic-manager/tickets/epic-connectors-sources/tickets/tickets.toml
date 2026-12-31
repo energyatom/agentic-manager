@@ -133,16 +133,16 @@ notes = [
   "Merged on 2026-12-31 (PR 382, commit 46ff867). Both parts are built: on macOS `agentic stop` also stops the load. DR-550 is closed; its review's low findings are DR-592.",
 ]
 
-# 2026-12-31 (from PR 380's review): 32 waits for the owner's answer (DR-586), so it is hitl; 33 can build.
+# 2026-12-31 (from PR 380's review): 32 is approved by the owner (DR-586, 2026-12-31) and can build.
 [[entry]]
 id = 32
 type = "story"
 title = "A Stop all in the app that could not be saved says and does the same thing"
-description = "(From story 30's review, 2026-12-31; register DR-586, must close.) **Waits for the owner's answer; no code before it.** When Stop all in the app cannot be saved, it ends what is running, but then neither the scheduler nor the drop folders hold (`stop` in `crates/am-server/src/stop.rs`), so a schedule or a waiting file can start a new load and spend. Its message, 'it does not hold across a restart', reads as if they held until then. **Question:** should it hold until the server restarts, as an `agentic stop` that was not saved does? **Recommended: yes,** by the same shared hold (`UnsavedStop` in `crates/am-engine/src/scheduler.rs`), because a person who presses Stop all expects that nothing starts. The cost: the app's release cannot end that hold, only a restart can, so the app has to say that. If the answer is no, only the message changes and says plainly that new work can still start. **In both cases** the story also covers this: after a stop that was not saved, a later stop that is saved and then released says 'released' while the scheduler and the drop folders still hold. The app, its release and `agentic status` then say that the hold is still there and that a restart ends it. The log line that names `agentic stop --release` for such a hold is corrected too (DR-589). **Limits.** A stop that was saved and its release work as before, and a load or run that a person starts is treated as today."
-verify = "Written first, failing, after the owner's answer: the write of the stop flag is made to fail and Stop all is pressed in the app. If the answer is yes: no schedule fires and no file in a drop folder starts a load until the server restarts, and the message says so. If it is no: the message says that schedules and drop folders can still start work. In both cases: after an unsaved `agentic stop`, a saved stop and its release, the app and `agentic status` say that the hold is still there and what ends it, and the release does not say 'released' alone; no log line names `--release` for a hold that it cannot end."
+description = "(From story 30's review, 2026-12-31; register DR-586, must close.) **The owner has answered: yes, as recommended (2026-12-31, relayed by the manager).** When Stop all in the app cannot be saved, it ends what is running, but then neither the scheduler nor the drop folders hold (`stop` in `crates/am-server/src/stop.rs`), so a schedule or a waiting file can start a new load and spend. Its message, 'it does not hold across a restart', reads as if they held until then. **This story:** such a stop holds the scheduler and the drop folders until the server restarts, as an `agentic stop` that was not saved does, by the same shared hold (`UnsavedStop` in `crates/am-engine/src/scheduler.rs`). The app says plainly that the stop is in force now, but could not be saved and will not hold after a restart. The app's release cannot end that hold, only a restart can, and the app says that too. **Also here:** after a stop that was not saved, a later stop that is saved and then released says 'released' while the scheduler and the drop folders still hold. The app, its release and `agentic status` then say that the hold is still there and that a restart ends it. The log line that names `agentic stop --release` for such a hold is corrected too (DR-589). **Limits.** A stop that was saved and its release work as before, and a load or run that a person starts is treated as today."
+verify = "Written first, failing: the write of the stop flag is made to fail and Stop all is pressed in the app. No schedule fires and no file in a drop folder starts a load until the server restarts, while today both can. The message says that the stop is in force now, that it could not be saved and that it will not hold after a restart. Also: after an unsaved stop, from the app or by `agentic stop`, a saved stop and its release, the app and `agentic status` say that the hold is still there and what ends it, and the release does not say 'released' alone; no log line names `--release` for a hold that it cannot end."
 covers = ["R1", "R13"]
 after = [30]
-hitl = true
+hitl = false
 risk = "high"
 notes = [
   "Stop everything: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-30).",
@@ -178,6 +178,50 @@ notes = [
   "It touches a security check at the start and moves a person's files, so tests come first and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
   "Not part of it: a loose file directly in `drop/`, such as the `.DS_Store` that Finder writes, is still refused at the start (DR-591, point 1). It fails closed and the message gives the `chmod`. This story does not widen the rule for it.",
   "Merged on 2026-12-31 (PR 388, commit 972a145). DR-590 is closed, and with it all of DR-587; the low findings are DR-594.",
+]
+
+# 2026-12-31 (owner: triage of the postponed lows): 35, 36 and 37 are promoted lows. 37 waits for one answer, so it is hitl.
+[[entry]]
+id = 35
+type = "story"
+title = "The start never removes the last copy of a loaded file"
+description = "(Owner, 2026-12-31, relayed by the manager; from story 34's review; register DR-597, must close.) At the start, the app finishes a move that a crash cut in half: it looks for the file's other name in the Source's archive or drop folder and then removes the hidden `.loaded-<sha256>` name (`finish_moves` in `crates/am-connectors/src/local_repository.rs`). If the same user deletes the other name between the two steps, the hidden name was the last copy and the file is lost. **This story:** immediately before it removes the name, the start checks again that another copy still exists, and otherwise keeps the file. The plan says how small the moment between that check and the removal is, and whether a way exists that leaves none, such as moving the name instead of removing it. **Limits.** What the start repairs and what it refuses stay as they are. A file that is kept keeps its bytes and is judged by the check at the start like any other."
+verify = "Written first, failing: a file has the hidden name and one other name; the other name is deleted after the start has found it and before the removal; the hidden name is still there with the same bytes, while today it is removed. Also: with both names in place the start still removes the hidden one and starts, as today."
+covers = ["R1", "R13"]
+after = [34]
+hitl = false
+risk = "medium"
+notes = [
+  "It protects a person's file, so the test comes first and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2026-12-31).",
+]
+
+[[entry]]
+id = 36
+type = "story"
+title = "A scheduled workflow run never starts twice for one fire"
+description = "(Owner, 2026-12-31, relayed by the manager; from story 29's review; register DR-595, must close.) Story 29 closed this gap for a Source's load; a workflow's scheduled run has a narrower form of it. The run is started in one write and its fire is recorded in a second one. If the app is killed between the two, a second run for the same fire is refused only while the first is unfinished (`no_unfinished_run` in `crates/am-store/src/schedule.rs`). If that run has ended before the scheduler looks again, for example because a person stopped or resumed it before `agentic serve` started, the same fire starts a second run and the person can pay twice, within the caps. **This story** makes one fire start at most one run, however the app ends. The likely way is story 29's: the write that starts the run also records its fire. **Limits.** No cap, reservation or ledger rule changes; if one has to, the story stops and asks the owner. Runs that a person or an event starts are treated as today."
+verify = "Written first, failing: a workflow has a due fire; the app is stopped on purpose after the run has begun and before the fire is recorded; the run then ends; after the restart no second run starts for that fire, the ledger holds one run's spend, and the next fire is the following one. The same for a caught-up fire. A fire whose run never began follows the catch-up rule, as today. Two fires that are really due still start two runs."
+covers = ["R1", "R14"]
+after = [29]
+hitl = false
+risk = "high"
+notes = [
+  "Money: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (the owner's standing rule).",
+  "It shares `crates/am-engine/src/scheduler.rs` with story 32, so the two are not built at the same time.",
+]
+
+[[entry]]
+id = 37
+type = "story"
+title = "A Finder file in the drop folder does not keep the app from starting"
+description = "(Owner, 2026-12-31, relayed by the manager; from story 33's review; register DR-596.) A loose file directly in `drop/`, such as the `.DS_Store` that Finder writes when a person opens the folder, makes the next `agentic serve` refuse to start. The message gives the `chmod`, but Finder can write the file again. **Waits for one answer of the owner, because it touches the security check at the start; no code before it.** **Question:** may the start also take the other users' rights away from a file directly in `drop/`, by the same narrow rule as for the Sources' folders (story 33: a regular file, one name, the same owner)? **Recommended: yes.** The check itself stays: after the start nothing in the runtime folder is readable by others. The other way is to do this for a file named `.DS_Store` only. **Limits.** The file is never read, loaded or deleted, and links, hard links, folders with a wrong mode and files of another owner are refused as today."
+verify = "Written first, failing, after the owner's answer: with a `.DS_Store` of mode 644 directly in `drop/`, `agentic serve` starts and the file has mode 600 and the same bytes; today the start is refused. Also: a loose file anywhere else in the runtime folder, a symbolic link, a hard link and a file of another owner in `drop/` are refused as today; no load reads the file."
+covers = ["R1", "R13"]
+after = [34]
+hitl = true
+risk = "medium"
+notes = [
+  "It touches a security check at the start, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
 ]
 
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
@@ -464,7 +508,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check` and CI on main are green, including the connectors_* trust tests and the injection pack, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
+after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
 hitl = false
 risk = "low"
 
