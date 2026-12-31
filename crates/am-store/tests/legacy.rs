@@ -241,6 +241,168 @@ fn a_reserved_name_in_other_letters_is_not_taken() {
     }
 }
 
+// ------------------------------------------- names in other letters (5.54)
+
+/// Whether the disk under `dir` keeps `STATE.DB` and `state.db` apart (a
+/// Mac's usual disk does not, Linux does).
+fn tells_letters_apart(dir: &Path) -> bool {
+    let probe = dir.join("probe");
+    std::fs::write(&probe, "").unwrap();
+    let apart = !dir.join("PROBE").exists();
+    std::fs::remove_file(probe).unwrap();
+    apart
+}
+
+/// The names at the top of `dir`, spelled as the disk has them.
+fn names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Story 5.54 (data loss): the old folder's database is the store whatever
+/// letters its name has, and its file is never copied to where `state.db` is.
+#[test]
+fn a_database_in_other_letters_becomes_the_store() {
+    // The long s is an s to a Mac's disk, and sorts after `state.db`.
+    for name in ["STATE.DB", "State.Db", "\u{17f}tate.db"] {
+        let f = fixture(true);
+        let old = legacy_dir(&f.root);
+        std::fs::rename(old.join("state.db"), old.join(name)).unwrap();
+        let before = tree(&old);
+        assert!(before.iter().any(|(path, _)| path == name), "{before:?}");
+        let moved = legacy::move_legacy(&request(&f, false)).unwrap();
+        assert!(moved.had_database, "{name}");
+        let there = names(f.layout.dir());
+        assert!(there.contains(&"state.db".to_string()), "{name}: {there:?}");
+        assert!(!there.contains(&name.to_string()), "{name}: {there:?}");
+        assert_eq!(trigger_rows(&f.layout.state_db()), 1, "{name}");
+        let guide = f.layout.knowledge("seat-one").join("guide.md");
+        assert!(guide.is_file(), "{name}: the other files are copied");
+        assert_eq!(tree(&moved.kept), before, "{name} is kept as it was");
+    }
+}
+
+#[test]
+fn the_lock_and_the_side_files_in_other_letters_stay_behind() {
+    for (usual, name) in [
+        (".gitignore", ".GITIGNORE"),
+        ("lock", "LOCK"),
+        ("lock", "loc\u{212a}"),
+        ("state.db-wal", "STATE.DB-WAL"),
+        ("state.db-shm", "State.Db-Shm"),
+    ] {
+        let f = fixture(false);
+        let old = legacy_dir(&f.root);
+        if old.join(usual).exists() {
+            std::fs::remove_file(old.join(usual)).unwrap();
+        }
+        write(&old.join(name), b"of the old folder");
+        let before = tree(&old);
+        let moved = legacy::move_legacy(&request(&f, false)).unwrap();
+        let there = names(f.layout.dir());
+        assert!(!there.contains(&name.to_string()), "{name}: {there:?}");
+        assert_eq!(tree(&moved.kept), before, "{name} is kept");
+    }
+}
+
+/// Only on a disk that keeps the names apart, so not on a usual Mac.
+#[test]
+fn beside_the_database_its_name_in_other_letters_is_kept_and_not_copied() {
+    let f = fixture(true);
+    let old = legacy_dir(&f.root);
+    if !tells_letters_apart(&old) {
+        return;
+    }
+    write(&old.join("STATE.DB"), b"not the database");
+    let before = tree(&old);
+    let moved = legacy::move_legacy(&request(&f, false)).unwrap();
+    assert_eq!(trigger_rows(&f.layout.state_db()), 1);
+    let there = names(f.layout.dir());
+    assert!(!there.contains(&"STATE.DB".to_string()), "{there:?}");
+    assert_eq!(tree(&moved.kept), before);
+
+    // Two, and neither is `state.db`: the app does not choose.
+    let f = fixture(true);
+    let old = legacy_dir(&f.root);
+    std::fs::rename(old.join("state.db"), old.join("STATE.DB")).unwrap();
+    write(&old.join("State.db"), b"another");
+    let before = tree(&old);
+    let err = legacy::move_legacy(&request(&f, false)).unwrap_err();
+    let said = err.to_string();
+    assert!(
+        said.contains("STATE.DB") && said.contains("State.db"),
+        "{said}"
+    );
+    assert_eq!(tree(&old), before, "the old folder untouched");
+    assert!(!f.layout.state_db().exists());
+}
+
+/// A file the runtime folder already has is not written over, nor removed as
+/// if an earlier copy had made it, however often the move is tried.
+#[test]
+fn a_file_already_in_the_runtime_folder_is_never_copied_over() {
+    let f = fixture(true);
+    let own = f.layout.knowledge("seat-one").join("guide.md");
+    write(&own, b"the runtime folder's own");
+    let before = tree(&legacy_dir(&f.root));
+    for _ in 0..2 {
+        let err = legacy::move_legacy(&request(&f, false)).unwrap_err();
+        assert!(err.to_string().contains("guide.md"), "{err}");
+        assert_eq!(std::fs::read(&own).unwrap(), b"the runtime folder's own");
+        assert_eq!(tree(&legacy_dir(&f.root)), before);
+    }
+    std::fs::rename(&own, f.root.join("guide.md")).unwrap();
+    let moved = legacy::move_legacy(&request(&f, false)).unwrap();
+    assert_eq!(trigger_rows(&f.layout.state_db()), 1);
+    assert_eq!(tree(&moved.kept), before);
+}
+
+/// A copy set aside has its database under the store's own name.
+#[test]
+fn a_database_in_other_letters_is_set_aside_with_its_copy() {
+    let f = fixture(true);
+    let old = legacy_dir(&f.root);
+    std::fs::rename(old.join("state.db"), old.join("STATE.DB")).unwrap();
+    legacy::testing::fail_at(Some(FailPoint::AfterCopy));
+    assert!(legacy::move_legacy(&request(&f, false)).is_err());
+    legacy::testing::fail_at(None);
+    let other = f.root.with_file_name("other");
+    write(&legacy_dir(&other).join("knowledge/x.md"), b"of the other");
+    let mut m = request(&f, false);
+    m.project_root = other;
+    legacy::fill(&m, decision("one")).unwrap();
+    let aside = f.layout.legacy_copy(&today(), 1);
+    assert!(names(&aside).contains(&"state.db".to_string()));
+    assert_eq!(trigger_rows(&aside.join("state.db")), 1);
+    assert!(!f.layout.state_db().exists());
+}
+
+/// Where the kept folder's disk takes two of the old folder's names for one,
+/// the second copy lands on the first: the old folder must then stay. Two
+/// names of one file stand in for such a disk.
+#[test]
+fn the_old_folder_stays_when_two_of_its_files_are_one_in_the_kept_folder() {
+    let f = fixture(true);
+    let before = tree(&legacy_dir(&f.root));
+    drop(legacy::fill(&request(&f, true), decision("one")).unwrap());
+    enter(&f, "one");
+    legacy::settle(&f.layout).unwrap();
+    let j = legacy::read_journal(&f.layout).unwrap().unwrap();
+    let kept = f.layout.dir().join(j.kept.unwrap());
+    let seat = kept.join("knowledge/seat-one");
+    write(&seat.join("guide.md"), b"");
+    std::fs::hard_link(seat.join("guide.md"), seat.join("terms.txt")).unwrap();
+    let err = legacy::move_legacy(&request(&f, true)).unwrap_err();
+    assert!(err.to_string().contains("guide.md"), "{err}");
+    assert_eq!(tree(&legacy_dir(&f.root)), before, "nothing is removed");
+    std::fs::remove_file(seat.join("terms.txt")).unwrap();
+    let moved = legacy::move_legacy(&request(&f, true)).unwrap();
+    assert_eq!(tree(&moved.kept), before);
+    assert!(!legacy_dir(&f.root).exists());
+}
+
 #[test]
 fn a_taken_name_gets_the_next_number() {
     let f = fixture(false);
