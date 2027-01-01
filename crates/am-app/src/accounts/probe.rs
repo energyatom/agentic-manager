@@ -44,8 +44,8 @@ use am_engine::scheduler::UnsavedStop;
 use am_providers::{OllamaNativeProvider, OpenAiCompatProvider};
 
 use super::{
-    Blocks, LOCAL_TEST_TOKENS, Stop, checked, local_not_answering, local_server, network_error,
-    one_line, probe_prompts, refuse,
+    Blocks, LOCAL_TEST_TOKENS, Stop, checked, key_as_model, local_not_answering, local_server,
+    network_error, one_line, probe_prompts, refuse,
 };
 use crate::runtime::{OpenRequest, owner};
 
@@ -273,6 +273,9 @@ fn target(
     model: &str,
     project: &Path,
 ) -> Result<Target, Stop> {
+    if let Some(words) = key_as_model(model) {
+        return refuse(words);
+    }
     let (loaded, _) = crate::prices::this_macs_accounts(places);
     let reserved = reserved_local_account(id);
     // Story 4.18d (PR 219 question 1 (a); DR-276, DR-285): a cloud or keyed

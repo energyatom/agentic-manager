@@ -316,6 +316,18 @@ fn no_such_account(did_not: &str) -> String {
     )
 }
 
+/// Why `model`, as a person typed it, is not called when it is shaped as a
+/// key (story 12.48, DR-634): a probe stores a model's name and a provider's
+/// server logs it, and a key stands only in the Keychain. Asked before
+/// anything is opened, sent or stored; the words do not repeat it.
+pub(crate) fn key_as_model(model: &str) -> Option<String> {
+    am_domain::redaction::key_shaped_model(model).then(|| {
+        format!(
+            "the model's name looks like a key: it has the form of a provider's key, or 16 or more letters, digits, `+` or `=` in a row with a digit among them. It is not repeated here. Nothing was sent and nothing was stored. A key belongs on {CARD}. If this was one, replace it at its provider: it may still stand where it was typed, such as a terminal's history or a seat's file"
+        )
+    })
+}
+
 impl Stop {
     /// Story 4.49: `model` as typed is not repeated in a refusal, the
     /// provider's own words included, when it is shaped as a key. Any other
@@ -1238,6 +1250,9 @@ async fn test(
     out: &mut dyn Write,
 ) -> Result<(), Stop> {
     let places = &ctx.places;
+    if let Some(words) = model.as_deref().and_then(key_as_model) {
+        return refuse(words);
+    }
     // Story 2.4 (owner Q3): a reserved local Account is called with no key,
     // no key-use check (AD-15) and no Keychain call.
     if let Some(endpoint) = reserved_local_account(id) {

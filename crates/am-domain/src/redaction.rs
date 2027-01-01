@@ -186,6 +186,22 @@ pub fn key_shaped_name(name: &str) -> bool {
         || name.split('/').any(|part| redact_base64_runs(part) != part)
 }
 
+/// True when `name`, typed where a model's name belongs, is refused as a key
+/// before it is sent or stored (story 12.48; owner, 2027-01-01). As
+/// [`key_shaped_name`], but a run of 16 or more letters, digits, `+` or `=`
+/// counts only with a digit in it, as a real provider's name is such a run
+/// of letters (`togethercomputer`). It misses a key with no known prefix
+/// that is shorter, has no digit, or is broken by other characters.
+pub fn key_shaped_model(name: &str) -> bool {
+    let in_run = |c: char| c.is_ascii_alphanumeric() || c == '+' || c == '=';
+    masked::has_prefix(name)
+        || !key_spans(name).is_empty()
+        || !masked_spans(name, &[]).is_empty()
+        || name
+            .split(|c: char| !in_run(c))
+            .any(|run| run.len() >= PIECE && run.contains(|c: char| c.is_ascii_digit()))
+}
+
 /// The byte ranges of the whole key-shaped tokens in `text`, in order: a
 /// token from its prefix to its last key character, and a PEM private-key
 /// block from its `-----BEGIN` line through its `-----END … PRIVATE

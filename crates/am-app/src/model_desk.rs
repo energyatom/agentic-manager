@@ -43,8 +43,8 @@ use am_store::{FileProbeRow, ProbeRow, Store};
 
 use crate::accounts::probe::{Found, Over, chip_names, display_zone, probe_open};
 use crate::accounts::{
-    Blocks, EgressFactory, OLLAMA_PROVIDER, OPENAI_COMPATIBLE_PROVIDER, local_server, one_line,
-    probe,
+    Blocks, EgressFactory, OLLAMA_PROVIDER, OPENAI_COMPATIBLE_PROVIDER, key_as_model, local_server,
+    one_line, probe,
 };
 use crate::config_edit::Editor;
 use crate::run::PinnedAccounts;
@@ -240,6 +240,10 @@ impl Desk {
     async fn test(self: Arc<Self>, by: Actor, ask: TestModelAsk) -> Tested {
         if !matches!(by, Actor::Human { .. }) {
             return Err(refused("Only a person tests a model. Nothing was sent."));
+        }
+        // Before the cost: a refusal there names the model.
+        if let Some(words) = key_as_model(&ask.model) {
+            return Err(refused(&words));
         }
         let Some(_turn) = Turn::take(&self) else {
             return Err(TestRefusal {

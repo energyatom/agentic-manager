@@ -510,18 +510,24 @@ async fn the_command_for_an_ollama_account_takes_the_models_name_as_one_argument
         assert_suggests_value(ran.err.trim_end_matches('\n'), &before, name);
     }
 
-    // A key typed as the model stays hidden, also when a command would quote
-    // it or the words would escape it.
-    for typed in [
-        "sk-Q7zcanary",
-        "sk-Q7zcanary'x y",
-        "sk-Q7zcanary\nx",
-        "sk-Q7zcanary'\u{1b}x",
+    // A name that may be a key stays hidden, also when a command would quote
+    // it or the words would escape it. Story 12.48: one that the narrower
+    // rule takes for a key gets the refusal of a key instead.
+    for (typed, says) in [
+        ("QzwPlainCanaryNoDigits", "<model>"),
+        ("QzwPlainCanaryNoDigits'x y", "<model>"),
+        ("QzwPlainCanaryNoDigits\nx", "<model>"),
+        ("QzwPlainCanaryNoDigits'\u{1b}x", "<model>"),
+        ("sk-Q7zcanary", "looks like a key"),
+        ("sk-Q7zcanary'x y", "looks like a key"),
+        ("sk-Q7zcanary\nx", "looks like a key"),
+        ("sk-Q7zcanary'\u{1b}x", "looks like a key"),
     ] {
         let args = ["probe", "olla", typed];
         let ran = on_wire(&home, &keychain, &wire, &args).await;
         assert_eq!(ran.code, 1, "{}", ran.all());
-        assert!(ran.err.contains("<model>"), "{}", ran.err);
+        assert!(ran.err.contains(says), "{}", ran.err);
         assert!(!ran.all().contains("Q7zcanary"), "{}", ran.all());
+        assert!(!ran.all().contains("QzwPlain"), "{}", ran.all());
     }
 }
