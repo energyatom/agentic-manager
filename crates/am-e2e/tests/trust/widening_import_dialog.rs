@@ -35,15 +35,17 @@ mod import;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use am_api::{ConfirmIssuedDto, ImportAppliedDto, ImportReviewDto, ImportSectionDto};
 use am_app::extract::{IsolatedCommand, PAUSED};
+use am_app::logging::{LOG_FILE, Logger};
 use am_domain::Clock;
 use am_server::{AppState, FixtureRoute, bind, router_with_fixture, serve_router};
 use am_store::{Reader, Store};
 use am_testkit::FakeClock;
+use am_testkit::leak_scan::{Needle, Scanner};
 use import::*;
 use serde_json::json;
 use server::{Resp, Rig, Session, TOKEN_HEADER, any_envelope, envelope, private_dir};
@@ -584,6 +586,270 @@ async fn a_key_shaped_value_is_never_shown_or_recorded() {
     assert_eq!(review.id, None);
     assert!(!review.errors.is_empty());
     assert_eq!(proposals(&p), 0);
+}
+
+// ---------------------------------- story 5.73 (DR-649): a key in a path
+
+/// Imports that are good but for one path, which holds the canary: a file
+/// written, one seeded, one in a seeded folder of that name, and one that
+/// the review would only name as not imported.
+fn keyed_imports() -> Vec<(&'static str, Files)> {
+    let with = |path: String, text: &str| {
+        let mut all = files(&[("seats/plain.md", &seat("Plain", "core", "", "Say hello."))]);
+        all.insert(path, text.as_bytes().to_vec());
+        all
+    };
+    vec![
+        (
+            "a seat file",
+            with(
+                format!("seats/{KEY}.md"),
+                &seat("Helper", "core", "", "Say hello."),
+            ),
+        ),
+        (
+            "a seed file",
+            with(
+                format!("runtime-seed/knowledge/team/{KEY}.md"),
+                "A guide.\n",
+            ),
+        ),
+        (
+            "a folder name",
+            with(
+                format!("runtime-seed/knowledge/{KEY}/guide.md"),
+                "A guide.\n",
+            ),
+        ),
+        (
+            "a file not taken",
+            with(format!("notes/{KEY}.txt"), "A note.\n"),
+        ),
+    ]
+}
+
+/// What is wrong with `words` as the refusal of one file's name.
+fn wrong_words(case: &str, words: &str) -> Vec<String> {
+    let mut wrong = Vec::new();
+    if !(words.contains("1 file ") && words.contains("looks like a key")) {
+        wrong.push(format!("{case}: not said"));
+    }
+    if words.contains("canary0") {
+        wrong.push(format!("{case}: the name is shown"));
+    }
+    wrong
+}
+
+/// The project as it was before an import that must leave no trace.
+struct Before {
+    root: PathBuf,
+    tree: BTreeMap<String, Option<Vec<u8>>>,
+    history: usize,
+    audit: usize,
+}
+
+fn audit_export(cli: &Cli, root: &Path) -> Vec<serde_json::Value> {
+    support::audit(&Reader::open(&cli.db(root)).unwrap())
+}
+
+fn history(cli: &Cli, root: &Path) -> usize {
+    Reader::open(&cli.db(root))
+        .unwrap()
+        .config_history(None)
+        .unwrap()
+        .len()
+}
+
+impl Before {
+    fn of(cli: &Cli, root: &Path) -> Before {
+        Before {
+            root: root.to_path_buf(),
+            tree: project_tree(root),
+            history: history(cli, root),
+            audit: audit_export(cli, root).len(),
+        }
+    }
+
+    /// The traces left since: a record, a History or audit entry, a change
+    /// of the project, or the canary in any file of the project or of its
+    /// runtime folder (the log, `state.db` and its write-ahead log, raw).
+    fn traces(&self, cli: &Cli, case: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let records = Reader::open(&cli.db(&self.root))
+            .unwrap()
+            .import_proposals()
+            .unwrap()
+            .len();
+        if records != 0 {
+            found.push(format!("{case}: recorded"));
+        }
+        if history(cli, &self.root) != self.history {
+            found.push(format!("{case}: in History"));
+        }
+        let audit = audit_export(cli, &self.root);
+        if audit.len() != self.audit || format!("{audit:?}").contains("canary0") {
+            found.push(format!("{case}: in the audit log"));
+        }
+        if project_tree(&self.root) != self.tree {
+            found.push(format!("{case}: the project changed"));
+        }
+        let layout = cli.layout(&self.root).unwrap();
+        let report = Scanner::new(vec![Needle::new(KEY)])
+            .scan_paths(&[layout.dir().to_path_buf(), self.root.clone()])
+            .unwrap();
+        let log = layout.logs().join(LOG_FILE);
+        assert!(
+            std::fs::metadata(&log).unwrap().len() > 0,
+            "a line is logged"
+        );
+        for read in [layout.state_db(), log] {
+            assert!(report.files.contains(&read), "{} is read", read.display());
+        }
+        found.extend(report.findings.iter().map(|f| format!("{case}: {f}")));
+        found
+    }
+}
+
+/// The process's logger (every thread's, as the import is planned on
+/// another one), now on this project's log file, so that it is scanned.
+fn log_to(cli: &Cli, root: &Path) {
+    static LOGGER: OnceLock<Logger> = OnceLock::new();
+    let logger = LOGGER.get_or_init(|| {
+        let logger = Logger::new(Box::new(std::io::sink()));
+        tracing::subscriber::set_global_default(logger.clone()).unwrap();
+        logger
+    });
+    logger.open_file(&cli.layout(root).unwrap()).unwrap();
+    std::thread::spawn(|| tracing::info!("an import starts"))
+        .join()
+        .unwrap();
+}
+
+/// Rows "Seat file", "Seed file", "Folder name" and "Not taken", as a zip
+/// opened in the app.
+#[tokio::test]
+async fn a_zip_with_a_key_in_a_path_is_refused_and_leaves_no_trace() {
+    let mut wrong = Vec::new();
+    for (case, all) in keyed_imports() {
+        let cli = support::cli();
+        let root = project(&cli);
+        log_to(&cli, &root);
+        let p = served_desk(&cli, &root).await;
+        let s = p.rig.sign_in().await;
+        let before = Before::of(&cli, &root);
+
+        let r = upload(&p, &s, "department.zip", &zip(&all)).await;
+
+        if r.status != 422 {
+            wrong.push(format!("{case}: answered {}", r.status));
+        }
+        no_command(&r);
+        wrong.extend(wrong_words(case, &r.text()));
+        // The store is open, so its write-ahead log is there to be read.
+        assert!(p.db.with_extension("db-wal").exists());
+        wrong.extend(before.traces(&cli, case));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same rows, as a zip and as a folder in the terminal.
+#[tokio::test]
+async fn the_terminal_refuses_a_key_in_a_path_and_leaves_no_trace() {
+    let mut wrong = Vec::new();
+    for (case, all) in keyed_imports() {
+        for as_zip in [true, false] {
+            let case = format!("{case}, {}", if as_zip { "zip" } else { "folder" });
+            let cli = support::cli();
+            let root = project(&cli);
+            log_to(&cli, &root);
+            let before = Before::of(&cli, &root);
+            let source = source_of(&cli, "department", &all, as_zip);
+
+            let ran = import_cli_with(&cli, &source, &root, parser()).await;
+
+            if ran.code != 1 {
+                wrong.push(format!("{case}: exit {}", ran.code));
+            }
+            wrong.extend(wrong_words(&case, &ran.all()));
+            wrong.extend(before.traces(&cli, &case));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `all` outside the project, as the zip `<name>.zip` or the folder `name`.
+fn source_of(cli: &Cli, name: &str, all: &Files, as_zip: bool) -> PathBuf {
+    let out = cli.dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let out = out.canonicalize().unwrap();
+    if as_zip {
+        let at = out.join(format!("{name}.zip"));
+        std::fs::write(&at, zip(all)).unwrap();
+        return at;
+    }
+    let at = out.join(name);
+    for (path, bytes) in all {
+        let file = at.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, bytes).unwrap();
+    }
+    at
+}
+
+/// Row "The import's own name, in the terminal": recorded as the app
+/// records a zip's name, with the key redacted.
+#[tokio::test]
+async fn the_terminal_records_a_source_named_as_a_key_without_the_key() {
+    let all = files(&[("seats/plain.md", &seat("Plain", "core", "", "Say hello."))]);
+    for as_zip in [true, false] {
+        let cli = support::cli();
+        let root = project(&cli);
+        let source = source_of(&cli, &format!("team-{KEY}"), &all, as_zip);
+
+        let ran = import_cli_with(&cli, &source, &root, parser()).await;
+
+        assert_eq!(ran.code, 0, "the import itself is good");
+        assert!(!ran.all().contains("canary0"), "the key is shown");
+        let kept = recorded(&cli, &root).source;
+        assert!(!kept.contains("canary0"), "the key is recorded");
+        assert!(kept.starts_with("team-"), "{kept}");
+        let layout = cli.layout(&root).unwrap();
+        let report = Scanner::new(vec![Needle::new(KEY)])
+            .scan_paths(&[layout.dir().to_path_buf(), root.clone()])
+            .unwrap();
+        assert!(report.findings.is_empty(), "{:#?}", report.findings);
+    }
+}
+
+/// Row "Recorded before this story": such an import is neither shown nor
+/// applied.
+#[tokio::test]
+async fn an_import_recorded_with_a_key_in_a_path_is_not_applied() {
+    let cli = support::cli();
+    let root = project(&cli);
+    let p = served_desk(&cli, &root).await;
+    let s = p.rig.sign_in().await;
+    let before = project_tree(&root);
+    let (_, all) = keyed_imports().remove(0);
+    let new = am_store::NewImportProposal {
+        source: "department.zip".into(),
+        files: all,
+    };
+    let id = p
+        .store
+        .writer()
+        .propose_import(support::owner(), new)
+        .unwrap();
+
+    let read = p.rig.get(&review_path(&id), &session_headers(&p, &s)).await;
+    let applied = p.apply(&s, &id, "{}").await;
+
+    for (case, r) in [("the review", read), ("the apply", applied)] {
+        assert_eq!(r.status, 422, "{case}");
+        let wrong = wrong_words(case, &r.text());
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+    assert_eq!(project_tree(&root), before);
 }
 
 /// Row "Import with errors": the review lists them, has no id to apply, and
