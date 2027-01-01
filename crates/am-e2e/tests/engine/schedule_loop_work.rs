@@ -17,7 +17,8 @@
 //! - Stop: a stop request for this process (the serve holder) is taken by
 //!   the loop, which cancels every run it drives and from then on starts
 //!   nothing until a restart: a due fire is skipped (audited, advanced,
-//!   never caught up) and a queued run stays queued.
+//!   never caught up) and a person's queued run stays queued. One that a
+//!   hand-off made is cancelled (epic connectors-sources story 46).
 //!
 //! API pinned in `support/schedule.rs`. FakeClock and FakeLlm only.
 //! Written before the loop exists (tester, 2026-12-12).
@@ -904,4 +905,243 @@ async fn a_stop_request_cancels_the_driven_run_and_holds_the_loop_until_release(
     driver2.settle();
     assert!(!fresh.held());
     assert_eq!(driver2.calls(), vec![format!("queued:{WF}")]);
+}
+
+// ------------------------------------------------------------ story 46
+
+/// Epic connectors-sources story 46's rig: `agentic serve`'s loop, and in the
+/// queue of the receiving workflow, behind a run of it that goes on, one run
+/// that a hand-off made and then one that a person queued.
+struct HandedOff {
+    s: Shared,
+    layout: RuntimeLayout,
+    clock: Arc<FakeClock>,
+    driver: Arc<FakeDriver>,
+    l: am_engine::scheduler::ScheduleLoop,
+    sender: String,
+    handed: String,
+    mine: String,
+    ahead: tokio::task::JoinHandle<()>,
+    end_ahead: tokio_util::sync::CancellationToken,
+}
+
+fn serving(
+    store: &Arc<am_store::Store>,
+    clock: &Arc<FakeClock>,
+    driver: &Arc<FakeDriver>,
+    layout: &RuntimeLayout,
+) -> am_engine::scheduler::ScheduleLoop {
+    let watch = StopWatch {
+        layout: layout.clone(),
+        pid: std::process::id(),
+        started_at: STARTED.into(),
+        owner: owner(),
+    };
+    watched_loop(store, clock, driver.clone(), &no_schedules(), watch)
+}
+
+async fn a_hand_offs_run_behind_another() -> HandedOff {
+    let s = shared();
+    let layout = runtime(s.dir.path());
+    let clock = FakeClock::at(MONDAY);
+    let end_ahead = tokio_util::sync::CancellationToken::new();
+    let ahead = {
+        let (db, cancel) = (s.db.clone(), end_ahead.clone());
+        let plan = receiving(vec![step(TAKER, hanging())]);
+        tokio::spawn(async move {
+            let store = am_store::Store::open(&db).unwrap();
+            am_engine::run::run_plan(&store, owner(), "manual", &plan, cancel)
+                .await
+                .unwrap();
+        })
+    };
+    while receiver_runs(&s.db).is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let sent = handoff::drive(
+        &s.store,
+        &sending_to_workflow(step(SENDER, texts(&["sent"])), None, HandOffPayload::Output),
+    )
+    .await;
+    let handed = receiver_runs(&s.db)
+        .into_iter()
+        .find(|r| r.status == "queued")
+        .expect("the hand-off queued its run")
+        .id;
+    let mine = am_store::new_id();
+    let queue = WriteCommand::QueueRun {
+        run_id: mine.clone(),
+        workflow: RECV_WF.into(),
+        origin: "manual".into(),
+    };
+    s.store.writer().exec(owner(), queue).unwrap();
+    let driver = receiver_driver(&s.db);
+    let mut l = serving(&s.store, &clock, &driver, &layout);
+    tick(&mut l).await;
+    assert!(driver.calls().is_empty(), "both wait behind the first run");
+    HandedOff {
+        s,
+        layout,
+        clock,
+        driver,
+        l,
+        sender: sent.run_id,
+        handed,
+        mine,
+        ahead,
+        end_ahead,
+    }
+}
+
+impl HandedOff {
+    fn sql(&self, text: &str) {
+        let db = rusqlite::Connection::open(&self.s.db).unwrap();
+        db.execute_batch(text).unwrap();
+    }
+
+    fn status(&self, run: &str) -> String {
+        let r = Reader::open(&self.s.db).unwrap();
+        r.run(run).unwrap().unwrap().status
+    }
+
+    /// `agentic stop`, which the loop takes at this tick.
+    async fn stop(&mut self) {
+        let request = StopRequest {
+            pid: std::process::id(),
+            started_at: STARTED.into(),
+            runs: vec![],
+            nonce: "nonce-test-46".into(),
+        };
+        am_store::write_stop_request(&self.layout, &request).unwrap();
+        tick(&mut self.l).await;
+        assert!(self.l.held());
+    }
+
+    /// The same, with neither its flag nor any cancel written.
+    async fn stop_unsaved(&mut self) {
+        self.sql(
+            "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+             BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;
+             CREATE TRIGGER no_cancel BEFORE UPDATE ON runs WHEN NEW.status = 'cancelled'
+             BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+        );
+        self.stop().await;
+        assert!(self.l.unsaved_stop().holds());
+        assert_eq!(self.status(&self.handed), "queued");
+    }
+
+    fn writes_work_again(&self) {
+        self.sql("DROP TRIGGER no_cancel; DROP TRIGGER no_stop");
+    }
+
+    async fn seconds(&mut self, n: u32) {
+        for _ in 0..n {
+            self.clock.advance(jiff::SignedDuration::from_secs(1));
+            tick(&mut self.l).await;
+        }
+    }
+
+    /// The run ahead ends, so that the queue of its workflow moves on.
+    async fn the_run_ahead_ends(&mut self) {
+        self.end_ahead.cancel();
+        (&mut self.ahead).await.unwrap();
+    }
+
+    /// Cancelled once, by the person; never started; its delivery and its
+    /// payload are as they were, and made no other run.
+    fn is_cancelled_by_the_person(&self, delivery: &am_store::DeliveryRow) {
+        assert_eq!(self.status(&self.handed), "cancelled");
+        let mut ended = journal(&self.s.db).entries("run.finished");
+        ended.retain(|e| e["target"] == self.handed.as_str());
+        assert_eq!(ended.len(), 1, "{ended:#?}");
+        assert_eq!(ended[0]["args"]["reason"], "stopped", "{}", ended[0]);
+        assert_eq!(ended[0]["actor"], serde_json::to_value(owner()).unwrap());
+        let r = Reader::open(&self.s.db).unwrap();
+        assert!(r.steps(&self.handed).unwrap().is_empty());
+        assert_eq!(self.delivery(), *delivery);
+        assert_eq!(receiver_runs(&self.s.db).len(), 3);
+    }
+
+    fn delivery(&self) -> am_store::DeliveryRow {
+        handoff::delivery_from(&self.s.db, &self.sender, SENDER)
+    }
+}
+
+/// Story 46 (DR-628; AD-20; owner, 2027-01-01): a run that a hand-off made
+/// waits in the queue behind another one. Stop everything cancels it with its
+/// audit entry, and it does not start after the release; the run that a
+/// person queued does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_hand_off_run_is_cancelled_by_a_stop_and_does_not_start_after_the_release() {
+    let mut h = a_hand_offs_run_behind_another().await;
+    let delivery = h.delivery();
+
+    h.stop().await;
+    h.the_run_ahead_ends().await;
+    h.seconds(3).await;
+    assert_eq!(h.driver.calls(), ["cancel_all"], "nothing starts in it");
+    am_engine::scheduler::release_stop(&h.s.store, owner(), h.clock.now()).unwrap();
+    for _ in 0..3 {
+        h.seconds(1).await;
+        h.driver.settle();
+    }
+
+    let started = Reader::open(&h.s.db).unwrap().steps(&h.handed).unwrap();
+    assert!(
+        started.is_empty(),
+        "the hand-off's run started after the release: {started:#?}"
+    );
+    h.is_cancelled_by_the_person(&delivery);
+    assert_eq!(h.status(&h.mine), "succeeded");
+    assert_eq!(h.driver.calls(), ["cancel_all", "queued:wf-recv"]);
+}
+
+/// Story 46 with a stop that cannot be saved: the cancel is owed, tried again
+/// while the server runs, and made once writes work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cancel_of_a_hand_off_run_is_owed_by_an_unsaved_stop_until_writes_work() {
+    let mut h = a_hand_offs_run_behind_another().await;
+    let delivery = h.delivery();
+    h.stop_unsaved().await;
+    h.seconds(12).await;
+    assert_eq!(h.status(&h.handed), "queued", "no write can cancel it yet");
+    assert!(h.l.unsaved_stop().owes_cancel(), "its cancel is not owed");
+
+    h.writes_work_again();
+    h.seconds(5).await;
+
+    h.is_cancelled_by_the_person(&delivery);
+    assert!(!h.l.unsaved_stop().owes_cancel());
+    assert_eq!(h.status(&h.mine), "queued", "a person's run is left alone");
+    h.the_run_ahead_ends().await;
+}
+
+/// Story 46: the server ends with that cancel still owed, and writes work
+/// again: the run does not start after the restart; the person's does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_off_run_queued_before_an_unsaved_stop_does_not_start_after_the_restart() {
+    let mut h = a_hand_offs_run_behind_another().await;
+    let delivery = h.delivery();
+    h.stop_unsaved().await;
+    h.writes_work_again();
+    h.the_run_ahead_ends().await;
+
+    // The restart: every handle on the store goes, then it is opened anew.
+    drop(h.l);
+    drop(h.s.store);
+    h.s.store = Arc::new(am_store::Store::open(&h.s.db).unwrap());
+    h.l = serving(&h.s.store, &h.clock, &h.driver, &h.layout);
+    assert!(!h.l.held());
+    for _ in 0..3 {
+        h.seconds(1).await;
+        h.driver.settle();
+    }
+
+    let started = Reader::open(&h.s.db).unwrap().steps(&h.handed).unwrap();
+    assert!(
+        started.is_empty(),
+        "the hand-off's run started after the restart: {started:#?}"
+    );
+    h.is_cancelled_by_the_person(&delivery);
+    assert_eq!(h.status(&h.mine), "succeeded");
 }

@@ -6,10 +6,11 @@
 //!   only). A run begun after that first look is a person's own and stays.
 //! - A cancel that fails is tried a limited number of times, and not at all
 //!   after a release.
-//! - What a stop leaves alone is pinned, not changed: a queued run no paused
-//!   schedule owns stays queued while the stop holds and is asked to start
-//!   after the release; a run a dead server left interrupted is not touched
-//!   by the stop or the release.
+//! - What a stop leaves alone is pinned, not changed: a queued run that no
+//!   paused schedule owns and no hand-off made (epic connectors-sources story
+//!   46: that one is cancelled, see `schedule_loop_work.rs`) stays queued
+//!   while the stop holds and is asked to start after the release; a run a
+//!   dead server left interrupted is not touched by the stop or the release.
 //!
 //! FakeClock and a counting driver only. Written before the change.
 #![forbid(unsafe_code)]
@@ -217,8 +218,8 @@ async fn a_cancel_that_fails_is_not_tried_after_a_release() {
 }
 
 /// What a stop leaves alone, pinned: a queued run that no paused schedule
-/// owns stays queued while the stop holds, is not started by the loop, and
-/// is asked to start after the release like any queued run.
+/// owns and no hand-off made stays queued while the stop holds, is not
+/// started by the loop, and is asked to start after the release.
 #[tokio::test]
 async fn a_queued_run_stays_queued_in_the_stop_and_starts_after_the_release() {
     let r = rig();

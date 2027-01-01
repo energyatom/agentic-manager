@@ -11,6 +11,7 @@
 //! - Story 39 (DR-611): an event that arrives while it holds queues no run.
 //! - Story 42 (DR-621): while the runs queued before it are not cancelled, the
 //!   words say that they can start after a restart.
+//! - Story 46 (DR-628): a queued run that a hand-off made is one of them.
 //!
 //! On 3.2's server rig with the project's writer (no run driver). No network
 //! beyond 127.0.0.1.
@@ -280,6 +281,128 @@ async fn the_words_say_that_queued_runs_can_start_until_they_are_cancelled() {
     let r = post(&rig, &s, RELEASE).await;
     assert_eq!(r.status, 409, "{}", r.text());
     assert!(!r.body.contains(CAN_START), "{}", r.body);
+}
+
+/// A run of `wf-to`, queued by the hand-off of a run of `wf-from` that ended.
+fn hand_off_a_run(rig: &Rig) -> String {
+    let store = rig.store.as_ref().unwrap();
+    let engine = am_domain::Actor::System {
+        component: "engine".into(),
+    };
+    let exec = |cmd| store.writer().exec(engine.clone(), cmd).unwrap();
+    let from = am_store::new_id();
+    exec(WriteCommand::CreateRun {
+        run_id: from.clone(),
+        workflow: "wf-from".into(),
+        origin: "manual".into(),
+        steps: vec!["send".into()],
+        config_hash: None,
+        accounts_sha256: None,
+        destinations: vec![],
+        branches: vec![],
+        hand_offs: vec![am_store::NewHandOff {
+            from_step: "send".into(),
+            from_team: "team-a".into(),
+            to_teams: vec!["team-b".into()],
+            to_workflow: "wf-to".into(),
+            to_step: None,
+            payload: am_store::HandOffPayload::Output,
+            review: None,
+        }],
+    });
+    let step_run_id = store.reader().unwrap().steps(&from).unwrap()[0].id.clone();
+    exec(WriteCommand::StartAttempt {
+        step_run_id: step_run_id.clone(),
+        inputs: vec![],
+        taint: am_domain::Taint::Clean,
+        prompt: vec![],
+        writes: am_store::AttemptWrites {
+            seat: "seat-a".into(),
+            table: None,
+            document: None,
+        },
+        started_at: am_store::now(),
+    });
+    let status = "succeeded".to_string();
+    exec(WriteCommand::FinishStep {
+        step_run_id,
+        status: status.clone(),
+        output: Some("done".into()),
+    });
+    exec(WriteCommand::FinishRun {
+        run_id: from.clone(),
+        status,
+    });
+    let delivery = store.reader().unwrap().deliveries_of_run(&from).unwrap()[0]
+        .id
+        .clone();
+    let run_id = am_store::new_id();
+    exec(WriteCommand::DeliverHandOff {
+        delivery_id: delivery,
+        run_id: run_id.clone(),
+    });
+    assert_eq!(runs_of(rig, "wf-to")[0].status, "queued");
+    run_id
+}
+
+/// `activeSchedules` and `queuedRuns` as the app reads them.
+async fn counts(rig: &Rig) -> (Value, Value) {
+    let r = rig.get(STOP, &[(TOKEN_HEADER, rig.token())]).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let state = json(&r);
+    (
+        state["activeSchedules"].clone(),
+        state["queuedRuns"].clone(),
+    )
+}
+
+/// Story 46 (DR-628): the app counts a queued run that a hand-off made, with
+/// no schedule at all, and Stop all cancels it.
+#[tokio::test]
+async fn a_queued_run_that_a_hand_off_made_is_counted_and_cancelled() {
+    let rig = with_project_writer().await;
+    let s = rig.sign_in().await;
+    hand_off_a_run(&rig);
+    assert_eq!(counts(&rig).await, (0.into(), 1.into()));
+
+    assert_eq!(post(&rig, &s, STOP).await.status, 200);
+
+    assert_eq!(runs_of(&rig, "wf-to")[0].status, "cancelled");
+    assert_eq!(counts(&rig).await, (0.into(), 0.into()));
+}
+
+/// Story 46: while the cancel of such a run is owed, the app counts it and
+/// every answer says that it can start after a restart.
+#[tokio::test]
+async fn the_words_count_a_hand_offs_run_until_it_is_cancelled() {
+    let rig = with_project_writer().await;
+    let s = rig.sign_in().await;
+    hand_off_a_run(&rig);
+    break_the_flag(&rig);
+    sql(
+        &rig,
+        "CREATE TRIGGER no_cancel BEFORE UPDATE ON runs WHEN NEW.status = 'cancelled'
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+    );
+
+    let r = post(&rig, &s, STOP).await;
+    assert_eq!(r.status, 500, "{}", r.text());
+    assert!(r.body.contains(CAN_START), "{}", r.body);
+    assert_eq!(owes(&rig).await, true);
+    assert_eq!(counts(&rig).await, (0.into(), 1.into()));
+    let r = post(&rig, &s, RELEASE).await;
+    assert!(r.body.contains(CAN_START), "{}", r.body);
+
+    // Writes work again: the next command brings the cancel with it.
+    sql(&rig, "DROP TRIGGER no_cancel");
+    rig.create_run_of("wf-other", &["work"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while owes(&rig).await != false {
+        assert!(std::time::Instant::now() < deadline, "it is still owed");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(runs_of(&rig, "wf-to")[0].status, "cancelled");
+    assert_eq!(counts(&rig).await, (0.into(), 0.into()));
 }
 
 #[tokio::test]

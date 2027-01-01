@@ -1129,6 +1129,39 @@ pub(crate) fn stop(tx: &Transaction, run_id: &str, now: &str) -> Result<Vec<Entr
     Ok(entries)
 }
 
+/// Epic connectors-sources story 46 (DR-628): every run that a hand-off made
+/// and that still waits in the queue, with its delivery.
+pub(crate) fn queued_runs(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<(String, String)>, StoreError> {
+    let mut st = conn.prepare(
+        "SELECT id, handoff_id FROM runs WHERE origin = 'handoff' AND status = 'queued' ORDER BY created_at, id",
+    )?;
+    let rows = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// Story 46 (AD-20; owner, 2027-01-01): Stop everything cancels
+/// [`queued_runs`] (never started, nothing spent). Each delivery stays
+/// `delivered`, with its payload, so nothing is delivered again.
+pub(crate) fn cancel_queued(tx: &Transaction, now: &str) -> Result<Vec<Entry>, StoreError> {
+    let mut entries = Vec::new();
+    for (run, delivery) in queued_runs(tx)? {
+        tx.execute(
+            "UPDATE runs SET status = 'cancelled', updated_at = ?2, finished_at = ?2 WHERE id = ?1 AND status = 'queued'",
+            params![run, now],
+        )?;
+        entries.push((
+            "run.finished".into(),
+            run,
+            Some(json!({"handoff": delivery, "reason": "stopped", "status": "cancelled"})),
+        ));
+    }
+    Ok(entries)
+}
+
 pub(crate) const DELIVERY_COLUMNS: &str = "id, from_run, from_step_run, from_step, from_workflow, from_team, COALESCE(from_seat, ''), payload_kind, payload_step_run, payload_document_version, payload_document, payload_table, snapshot_seq, payload_version, label, taint, to_teams, to_workflow, to_step, to_run, status, created_at, review";
 
 pub(crate) fn delivery_row(r: &rusqlite::Row) -> rusqlite::Result<DeliveryRow> {

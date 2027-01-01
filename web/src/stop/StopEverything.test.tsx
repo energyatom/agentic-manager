@@ -109,12 +109,12 @@ describe("what will stop, in words", () => {
       "Stops 1 running workflow, cancels 2 runs that wait for you (their Inbox items close as run cancelled) and pauses 1 schedule. Nothing is deleted; you resume each schedule yourself.",
     );
   });
-  it("names an approved action that runs now, and the queued runs of the schedules", () => {
+  it("names an approved action that runs now, and the queued runs it cancels, with a schedule or without (DR-628)", () => {
     expect(words({ approvedCalls: 1 })).toBe("Interrupts 1 approved action. Nothing is deleted.");
     expect(words({ activeSchedules: 2, queuedRuns: 3 })).toBe(
-      "Pauses 2 schedules (their 3 queued runs are cancelled). Nothing is deleted; you resume each schedule yourself.",
+      "Cancels 3 queued runs and pauses 2 schedules. Nothing is deleted; you resume each schedule yourself.",
     );
-    expect(words({ activeSchedules: 1, queuedRuns: 1 })).toContain("Pauses 1 schedule (its 1 queued run is cancelled).");
+    expect(words({ queuedRuns: 1 })).toBe("Cancels 1 queued run. Nothing is deleted.");
   });
   it("with nothing running, says what it holds back; unread, claims no count", () => {
     expect(words({})).toBe("Nothing is running now. Nothing starts on its own until you release it.");

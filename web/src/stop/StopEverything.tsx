@@ -47,12 +47,9 @@ export function willStop(state: StopStateDto | null): string {
   if (waitingRuns > 1) {
     parts.push(`cancels ${waitingRuns} runs that wait for you (their Inbox items close as run cancelled)`);
   }
-  if (activeSchedules > 0) {
-    const whose = activeSchedules === 1 ? "its" : "their";
-    const queued =
-      queuedRuns === 0 ? "" : ` (${whose} ${count(queuedRuns, "queued run")} ${queuedRuns === 1 ? "is" : "are"} cancelled)`;
-    parts.push(`pauses ${count(activeSchedules, "schedule")}${queued}`);
-  }
+  // Story 12.46 (DR-628): a hand-off's queued run too, which no schedule owns.
+  if (queuedRuns > 0) parts.push(`cancels ${count(queuedRuns, "queued run")}`);
+  if (activeSchedules > 0) parts.push(`pauses ${count(activeSchedules, "schedule")}`);
   const last = parts.pop();
   if (last === undefined) {
     const restart = state.heldUntilRestart ? " and the server restarts" : "";

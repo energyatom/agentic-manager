@@ -7,6 +7,9 @@
 //!   row is written (kept when it holds already: its first time stays),
 //!   every `active` schedule moves to `paused:stop` (audited
 //!   `trigger.paused` with reason stop) and the set is audited `stop.set`.
+//!   Their queued runs are cancelled, and so is every queued run that a
+//!   hand-off made (epic connectors-sources story 46, DR-628); one that a
+//!   person queued stays.
 //! - [`release`] is `WriteCommand::ReleaseGlobalStop`: a person's alone,
 //!   refused while nothing holds. Each fire that fell due during the hold
 //!   (the engine names them, with their next fire computed from now) is
@@ -134,10 +137,13 @@ pub(crate) fn cancel_owed(conn: &mut Connection, unsaved: &UnsavedStop) -> Resul
 fn cancel_queued(conn: &mut Connection, actor: &Actor) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = crate::now_ts();
+    let mut entries: Vec<Entry> = Vec::new();
     for id in active(&tx)? {
-        for (action, target, args) in crate::schedule::cancel_queued(&tx, &id, "stopped", &now)? {
-            crate::audit::append(&tx, actor, &action, &target, "ok", args.as_ref(), &now)?;
-        }
+        entries.extend(crate::schedule::cancel_queued(&tx, &id, "stopped", &now)?);
+    }
+    entries.extend(crate::handoff::cancel_queued(&tx, &now)?);
+    for (action, target, args) in &entries {
+        crate::audit::append(&tx, actor, action, target, "ok", args.as_ref(), &now)?;
     }
     tx.commit()?;
     Ok(())
@@ -221,6 +227,7 @@ pub(crate) fn set(
         // Story 4.5: a paused schedule never catches up.
         entries.extend(crate::schedule::drop_queued(tx, id, now)?);
     }
+    entries.extend(crate::handoff::cancel_queued(tx, now)?);
     let paused = i64::try_from(active.len()).unwrap_or(i64::MAX);
     tx.execute(
         "INSERT INTO global_stop (id, set_at, set_by, nonce, paused) VALUES (1, ?1, ?2, ?3, ?4)
@@ -330,14 +337,15 @@ impl Reader {
         Ok(u32::try_from(n).unwrap_or(u32::MAX))
     }
 
-    /// Story 5.6: how many queued runs the pause of every active schedule
-    /// and trigger would cancel (`schedule::drop_queued`'s own choice).
-    pub fn queued_by_active_triggers(&self) -> Result<u32, StoreError> {
+    /// Story 5.6: how many queued runs a stop would cancel: those of every
+    /// active schedule and trigger (`schedule::drop_queued`'s own choice) and
+    /// (story 12.46) those that a hand-off made.
+    pub fn queued_that_a_stop_cancels(&self) -> Result<u32, StoreError> {
         let mut st = self
             .conn
             .prepare("SELECT id FROM triggers WHERE state = 'active'")?;
         let active: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        let mut queued = 0;
+        let mut queued = crate::handoff::queued_runs(&self.conn)?.len();
         for id in active {
             queued += crate::schedule::queued_of(&self.conn, &id)?.len();
         }
