@@ -464,6 +464,184 @@ fn links_and_loose_folders_directly_in_drop_still_refuse_the_start() {
     assert_eq!(mode(&file), 0o644);
 }
 
+// ------------------------------------------------ story 12.44 (DR-623)
+
+/// The file that Finder writes into a folder a person opens.
+const FINDER: &str = ".DS_Store";
+
+/// The two places of story 12.44, owner-only: `drop-archive/` and the
+/// runtime folder itself.
+fn finder_places(e: &Env) -> [std::path::PathBuf; 2] {
+    private_dirs(e.runtime.dir(), "drop-archive");
+    [e.runtime.drop_archives(), e.runtime.dir().to_path_buf()]
+}
+
+/// Story 12.44: a loose `.DS_Store` directly in `drop-archive/` or in the
+/// runtime folder is made owner-only at the start, which then goes on.
+/// Rights are only taken away, and the bytes and the time stay.
+#[test]
+fn a_loose_finder_file_in_the_archive_or_runtime_folder_is_made_owner_only_and_starts() {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for place in 0..2 {
+        for (loose, want) in [
+            (0o644, 0o600),
+            (0o640, 0o600),
+            (0o602, 0o600),
+            (0o666, 0o600),
+            (0o444, 0o400),
+        ] {
+            let e = env();
+            let folder = &finder_places(&e)[place];
+            let before = std::fs::read_dir(folder).unwrap().count();
+            let path = folder.join(FINDER);
+            std::fs::write(&path, "finder").unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(old).unwrap();
+            chmod(&path, loose);
+
+            owner_only_at_start(&e.places, Some(&e.runtime)).unwrap();
+
+            let row = format!("{} was {loose:o}", path.display());
+            assert_eq!(mode(&path), want, "{row}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"finder", "{row}");
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            assert_eq!(modified, old, "{row}");
+            assert_eq!(std::fs::read_dir(folder).unwrap().count(), before + 1);
+        }
+    }
+}
+
+/// Story 12.44: in the same two places a loose file with any other name is
+/// refused as before and left as it is: the runtime folder also holds the
+/// database and the audit key. A Finder file beside it changes nothing.
+#[test]
+fn a_loose_file_with_any_other_name_there_still_refuses_the_start() {
+    let layout = RuntimeLayout::at("rt".into());
+    let named = |path: std::path::PathBuf| path.file_name().unwrap().to_str().unwrap().to_string();
+    let names = [
+        named(layout.state_db()),
+        named(layout.audit_target_key()),
+        "state.db-wal".into(),
+        "copied.txt".into(),
+        ".ds_store".into(),
+        ".DS_STORE".into(),
+        "DS_Store".into(),
+        "._.DS_Store".into(),
+        ".DS_Store ".into(),
+        ".DS_Store.txt".into(),
+    ];
+    for name in names {
+        for place in 0..2 {
+            let e = env();
+            let path = finder_places(&e)[place].join(&name);
+            file_at(&path, 0o644);
+            let words = owner_only_at_start(&e.places, Some(&e.runtime))
+                .expect_err("the server must not start")
+                .to_string();
+            assert_suggests(&words, &["chmod", "600"], &path, &[]);
+            assert_eq!(mode(&path), 0o644, "{}", path.display());
+        }
+    }
+    let e = env();
+    finder_places(&e);
+    file_at(&e.runtime.dir().join(FINDER), 0o644);
+    file_at(&e.runtime.state_db(), 0o644);
+    refused(&e, &e.runtime.state_db(), "chmod 600");
+    assert_eq!(mode(&e.runtime.state_db()), 0o644);
+}
+
+/// Story 12.44: a loose `.DS_Store` anywhere else is refused as before, and
+/// left as it is. The app data folder has none of these places.
+#[test]
+fn a_loose_finder_file_in_any_other_folder_still_refuses_the_start() {
+    for place in [
+        "records",
+        "records/source-1",
+        "logs",
+        "backups/daily",
+        "one/drop-archive",
+        "drop/source-1/inner",
+        "drop-archive/source-1/inner",
+    ] {
+        let e = env();
+        let file = private_dirs(e.runtime.dir(), place).join(FINDER);
+        file_at(&file, 0o644);
+        refused(&e, &file, "chmod 600");
+        assert_eq!(mode(&file), 0o644, "{place}");
+    }
+    for place in ["", "serving", "drop-archive"] {
+        let e = env();
+        let folder = match place {
+            "" => e.places.app_data.clone(),
+            place => private_dirs(&e.places.app_data, place),
+        };
+        let file = folder.join(FINDER);
+        file_at(&file, 0o644);
+        refused(&e, &file, "chmod 600");
+        assert_eq!(mode(&file), 0o644, "app data, {place}");
+    }
+}
+
+/// Story 12.44: under the name `.DS_Store`, a symbolic link, a loose hard
+/// link to a file elsewhere, a loose folder and a FIFO are refused as before
+/// in the two places, and nothing's mode changes.
+#[test]
+fn a_finder_name_that_is_not_one_plain_file_still_refuses_the_start() {
+    for place in 0..2 {
+        let e = env();
+        let folder = &finder_places(&e)[place];
+        let path = folder.join(FINDER);
+        let target = e.dir.path().join("elsewhere");
+        file_at(&target, 0o644);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        refused(&e, &path, "rm");
+        assert_eq!(mode(&target), 0o644);
+        std::fs::remove_file(&path).unwrap();
+
+        std::fs::hard_link(&target, &path).unwrap();
+        refused(&e, &path, "chmod 600");
+        assert_eq!(mode(&target), 0o644);
+        std::fs::remove_file(&path).unwrap();
+
+        std::fs::create_dir(&path).unwrap();
+        chmod(&path, 0o755);
+        refused(&e, &path, "chmod 700");
+        assert_eq!(mode(&path), 0o755);
+        // Inside a folder of that name it is another place. (Any folder in
+        // `drop-archive/` is a Source's, whose files story 12.34 repairs.)
+        if folder == e.runtime.dir() {
+            chmod(&path, 0o700);
+            let inner = path.join(FINDER);
+            file_at(&inner, 0o644);
+            refused(&e, &inner, "chmod 600");
+            assert_eq!(mode(&inner), 0o644);
+        }
+        std::fs::remove_dir_all(&path).unwrap();
+
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        chmod(&path, 0o644);
+        refused(&e, &path, "chmod 600");
+        assert_eq!(mode(&path), 0o644);
+    }
+}
+
+/// Story 12.44: when one of the two folders is itself loose, the start is
+/// refused for the folder, and the Finder file in it stays as it is.
+#[test]
+fn a_finder_file_in_a_loose_folder_is_not_changed() {
+    for place in 0..2 {
+        let e = env();
+        let folder = &finder_places(&e)[place];
+        let file = folder.join(FINDER);
+        file_at(&file, 0o644);
+        chmod(folder, 0o755);
+        refused(&e, folder, "chmod 700");
+        assert_eq!(mode(folder), 0o755);
+        assert_eq!(mode(&file), 0o644);
+    }
+}
+
 // ------------------------------------------------ story 12.34 (DR-590)
 
 /// The archive folder of the Source of [`drop_folder`], owner-only.
