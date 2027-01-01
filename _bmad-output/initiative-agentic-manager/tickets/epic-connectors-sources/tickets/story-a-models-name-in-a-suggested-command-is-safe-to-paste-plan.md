@@ -13,7 +13,7 @@ review_source: pinned
 lenses_ran: []
 review_loop_iteration: 0
 context: []
-source_seal: d72d51cf822643833a20d715843785df656a999ac1e63cc36265cffd047acae5
+source_seal: 063d8fb64117e7e54895589a4eb77b3d927174c9f3ed3a2fbc2f781a57425f0b
 ---
 
 <intent-contract>
@@ -32,7 +32,7 @@ source_seal: d72d51cf822643833a20d715843785df656a999ac1e63cc36265cffd047acae5
 
 - `am_domain::shell::shell_value` shares the quoting and the refusal of unsafe characters with `shell_path`. It adds no `./`: a leading dash gives `None`.
 - The two messages use it. An ordinary name reads as before, byte for byte.
-- `Stop::without_key_as_model` hides a model that is shaped as a key by replacing the typed text. A quoted or escaped name is no longer that text, so it now replaces those two forms too. Without this, a key with a quote or a line break in it would have become visible.
+- `Stop::without_key_as_model` hides a model that is shaped as a key by replacing the typed text. A quoted or escaped name is no longer that text, so it now replaces those two forms too, and the form `one_line` writes (the review's fix). Without this, a key with a quote or a line break in it would have become visible.
 - "Test this model" in the app refuses an added Ollama Account earlier, in words with no command (`test_cost` in `model_desk.rs`), so the second command is reached only from `agentic accounts probe`. There a name with a leading dash is taken for an option and refused as usage; the unit test of `shell_value` covers it.
 
 ### Every message that puts a value into a command
@@ -83,15 +83,26 @@ Summary [   6.750s] 53 tests run: 50 passed, 3 failed, 0 skipped
 
 `an_ordinary_models_name_reads_as_before` passes before and after: it pins today's words. An earlier run also failed for a reason of the test's own (it asked the app's model test, which refuses earlier); the test was corrected before this run.
 
+For the review's fix, on the source of de403a6, before the second `src/` edit. `cargo nextest run -p am-app --test accounts_errors --no-fail-fast`:
+
+```
+FAIL [   0.087s] (2/9) am-app::accounts_errors a_key_typed_as_the_model_is_hidden_with_a_control_character_in_it
+"sk-Q7zcanary\nx": agentic: OpenAI has no model 'sk-Q7zcanary\u{000A}x' for the Account 'oa' (HTTP 404): it does not exist any more, or this Account has no access to it. Name another model
+Summary [   0.395s] 9 tests run: 8 passed, 1 failed, 0 skipped
+```
+
 ## Review Triage Log
 
-The builder read the diff again and found nothing to change. The separate verify-only review the ticket asks for has not run yet; it follows on the PR.
+- The builder read the diff again and found nothing to change.
+- The separate security review on PR #419 found nothing high or medium, and asked for one fix: `without_key_as_model` missed the form `one_line` writes (`\u{000A}`), so a key with a control character in it was shown by refusals that use that form. An older gap, but the comment claimed more than the code did. Fixed here, test first. Its other findings are registered as lows outside this story.
 
 ## Verification
 
 - `cargo nextest run -p am-domain -p am-app --no-fail-fast`, after the change: 1520 tests run, 1520 passed, 1 skipped.
-- `just check` runs in git's pre-commit, on the commit of this story.
+- After the review's fix, `accounts_errors`, `accounts_ollama`, `accounts_probe` and `model_desk`: 77 tests run, 77 passed.
+- `just check` runs in git's pre-commit, on each commit of this story.
 
 ## Finishes
 
 - finished 2027-01-01T08:40:02Z, source d72d51cf8226
+- finished 2027-01-01T09:03:31Z, source 063d8fb64117

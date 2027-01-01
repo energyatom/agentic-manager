@@ -320,7 +320,9 @@ impl Stop {
     /// Story 4.49: `model` as typed is not repeated in a refusal, the
     /// provider's own words included, when it is shaped as a key. Any other
     /// is shown (owner, 2026-12-22): a model's name is no secret. Story
-    /// 12.45: nor as a command quotes it, or with its characters escaped.
+    /// 12.45: four forms of it are replaced, in this refusal's words only:
+    /// as typed, as `shell_value` quotes it, and as `shown` and [`one_line`]
+    /// escape it.
     fn without_key_as_model(self, model: Option<&str>) -> Stop {
         use am_domain::shell::{shell_value, shown};
         let Some(model) = model.filter(|m| am_domain::redaction::key_shaped_name(m)) else {
@@ -330,6 +332,7 @@ impl Stop {
             shell_value(model),
             Some(model.to_string()),
             Some(shown(model)),
+            Some(one_line(model)),
         ];
         let words = forms
             .iter()
