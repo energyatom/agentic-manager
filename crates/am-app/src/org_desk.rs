@@ -21,6 +21,7 @@ use am_config::{
     ConfigCreate, ConfigEdit, ConfigSnapshot, EditOp, ModelRef, NewSeat, NewSeatModel, Seat,
     WriteError, role_templates, sha256_hex,
 };
+use am_domain::redaction::shown_model;
 use am_domain::widening::{Widening, WideningConsent};
 use am_domain::{Actor, HistoryEntry};
 use am_server::{EditRefusal, EditRefusalKind, OrgDesk, OrgPlan};
@@ -257,10 +258,16 @@ impl Desk {
                     Some(_) if template.role == HUMAN_ROLE => {
                         return Err(invalid("A person's seat has no model."));
                     }
-                    Some(m) => NewSeatModel::Pick(ModelRef {
-                        account: m.account.clone(),
-                        model: m.model.clone(),
-                    }),
+                    Some(m) => {
+                        // Story 12.67: the marker the dialog was given.
+                        if let Some(words) = crate::accounts::hidden_model(&m.model) {
+                            return Err(invalid(&format!("{words}.")));
+                        }
+                        NewSeatModel::Pick(ModelRef {
+                            account: m.account.clone(),
+                            model: m.model.clone(),
+                        })
+                    }
                     None if snapshot.company().default_model.is_some() => {
                         NewSeatModel::CompanyDefault
                     }
@@ -540,7 +547,10 @@ impl OrgDesk for Desk {
             let human = seat.role == HUMAN_ROLE;
             let (model, model_from) = match (default, seat.model) {
                 _ if human => (None, None),
-                (Some(d), _) => (Some(d.model.clone()), Some("company default".to_string())),
+                (Some(d), _) => (
+                    Some(shown_model(&d.model)),
+                    Some("company default".to_string()),
+                ),
                 (None, own) => {
                     let from = own
                         .as_ref()

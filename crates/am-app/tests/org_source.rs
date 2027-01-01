@@ -65,6 +65,29 @@ fn the_org_names_each_seat_with_its_model_and_its_steps() {
     assert_eq!(org.seats[0].name, "Alpha");
 }
 
+/// Story 12.67 (4): a key typed as a seat's model is not in the org's answer.
+#[test]
+fn the_org_does_not_show_a_key_shaped_model() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("seats")).unwrap();
+    for (file, text) in [
+        (
+            "company.yaml",
+            "schema_version: 2\nname: Example\ntimezone: UTC\ncurrency: EUR\nteams:\n  - id: core\n    name: Core team\n",
+        ),
+        (
+            "seats/scout.md",
+            "---\nschema_version: 2\nname: Scout\nrole: Analyst\nteam: core\nmodel:\n  account: local-ollama\n  model: sk-Q7zcanary9\n---\nDo the work.\n",
+        ),
+    ] {
+        std::fs::write(dir.path().join(file), text).unwrap();
+    }
+    let org = project_org(dir.path()).unwrap();
+    assert_eq!(org.seats[0].model.as_deref(), Some("[redacted]"));
+    let json = serde_json::to_string(&org).unwrap();
+    assert!(!json.contains("Q7z"), "{json}");
+}
+
 #[test]
 fn a_human_seat_has_no_model_and_is_marked_human() {
     let org = project_org(&repo_root().join("fixtures/projects/hand-offs")).unwrap();

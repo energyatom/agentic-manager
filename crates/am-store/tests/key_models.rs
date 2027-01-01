@@ -386,6 +386,24 @@ fn a_key_as_a_field_under_a_model_is_refused() {
     }
 }
 
+/// Story 12.67 (1): to take a real model's entry away stays possible, by its
+/// place and by a field's name.
+#[test]
+fn a_proposal_that_removes_a_real_models_entry_is_accepted() {
+    for (file, path) in [
+        ("seats/b.md", json!(["fallback"])),
+        ("seats/b.md", json!(["fallback", "0"])),
+        ("seats/b.md", json!(["model"])),
+        ("seats/b.md", json!(["model", "model"])),
+        ("models/prices.yaml", json!(["models", "0"])),
+    ] {
+        let args = json!({"patches": [
+            {"file": file, "ops": [{"op": "remove", "path": path}]},
+        ], "summary": "s"});
+        am_store::parse_proposal_args(&args.to_string()).unwrap();
+    }
+}
+
 /// One name that begins another leaves no tail of it, and a bare beginning
 /// does not take letters out of other words.
 #[test]

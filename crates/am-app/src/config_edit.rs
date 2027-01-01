@@ -654,6 +654,12 @@ impl Editor {
     /// The edit a pick makes in `file`: its model, or its first fallback
     /// (the others stay; no choice removes it).
     fn model_edit(&self, file: String, ask: &SetModelAsk) -> Result<ConfigEdit, EditRefusal> {
+        // Story 12.67: a name the page was not shown cannot be picked by its
+        // marker. A key typed here is the writer's to refuse.
+        let hidden = |c: &am_api::ModelRefDto| crate::accounts::hidden_model(&c.model);
+        if let Some(words) = ask.choice.as_ref().and_then(hidden) {
+            return Err(invalid(&format!("{words}.")));
+        }
         let value = ask
             .choice
             .as_ref()

@@ -208,6 +208,123 @@ async fn a_resume_after_the_apply_calls_the_fallback_once() {
     );
 }
 
+const HIDDEN: [&str; 3] = [
+    "sk-Q7zcanary9",
+    "vendor/sk-Q7zcanary9",
+    "Q7z4canary8Kd02w9KxTm31PbV5canar",
+];
+
+/// Every model but `HIDDEN[1]` has a large window.
+struct HiddenWindows;
+
+impl ContextWindows for HiddenWindows {
+    fn window(&self, _account: String, model: String) -> BoxFuture<WindowRead> {
+        let read = known(if model == HIDDEN[1] { 8192 } else { 65536 });
+        Box::pin(async move { read })
+    }
+}
+
+fn link(model: &str, provider: Arc<dyn am_domain::LlmProvider>) -> ModelLink {
+    ModelLink {
+        account: "brain".into(),
+        model: model.into(),
+        display: String::new(),
+        provider,
+        price: CallPrice::local(),
+    }
+}
+
+/// Story 12.67 (2) and (5): three hidden models of one Account. Link 0
+/// failed, link 1 did not fit, the answer was Use fallback, and the process
+/// died. The overflow's row holds its link, so the resume goes on with link
+/// 2, also when it died once more in that link's call. An older row holds the
+/// name itself: the new audit entry has the marker, and nothing else in the
+/// database holds the name.
+#[tokio::test]
+async fn an_answered_overflow_of_a_hidden_model_goes_on_with_the_next_link() {
+    for died_in_its_call in [false, true] {
+        an_answered_overflow_goes_on(died_in_its_call).await;
+    }
+}
+
+async fn an_answered_overflow_goes_on(died_in_its_call: bool) {
+    let p = project();
+    let zero = Brain::new().account("brain").fail_at(1, 401).arc();
+    let one = Brain::new().account("brain").arc();
+    let mut two = Brain::new().account("brain");
+    if died_in_its_call {
+        two = two.hang_before(1);
+    }
+    let two = two.arc();
+    let mut s = step("check", zero.clone());
+    s.model = HIDDEN[0].into();
+    s.inputs = vec![big()];
+    s.fallbacks = vec![link(HIDDEN[1], one.clone()), link(HIDDEN[2], two.clone())];
+    let plan = RunPlan {
+        windows: Some(Arc::new(HiddenWindows) as Arc<dyn ContextWindows>),
+        ..plan(vec![s])
+    };
+    let run = paused(&p, &plan).await;
+    assert_eq!((zero.calls(), one.calls(), two.calls()), (1, 0, 0));
+    let item = the_question(&p.db);
+    answer(&p.db, &item, None);
+    am_engine::gate::apply_resolution(&p.store.writer(), &Reader::open(&p.db).unwrap(), &item)
+        .unwrap();
+    let older = rusqlite::Connection::open(&p.db).unwrap();
+    drop_triggers(&older, "context_overflows");
+    let n = older
+        .execute("UPDATE context_overflows SET model = ?1", [HIDDEN[1]])
+        .unwrap();
+    assert_eq!(n, 1);
+    drop(older);
+    let before = journal(&p.db).entries(am_engine::run::FALLBACK_USED).len();
+
+    if died_in_its_call {
+        kill_resume_in_call(&p.db, &run, &plan, &two, None, Duration::ZERO).await;
+    }
+    let resumed = resumed(&p.db, &run, &plan).await;
+
+    assert_eq!(
+        status_of(&resumed.outcome),
+        "succeeded",
+        "{:?}",
+        resumed.outcome
+    );
+    let calls = if died_in_its_call { 2 } else { 1 };
+    assert_eq!((zero.calls(), one.calls(), two.calls()), (1, 0, calls));
+    let j = journal(&p.db);
+    let entries = j.entries(am_engine::run::FALLBACK_USED);
+    assert_eq!(entries.len(), before + 1, "{entries:#?}");
+    assert!(
+        entries[before].to_string().contains("[redacted]"),
+        "{entries:#?}"
+    );
+    let all: String = j.audit.iter().map(|e| e.to_string()).collect();
+    assert!(!all.contains("Q7z"), "{all}");
+    // The raw bytes, once the one row that the test wrote is gone.
+    let own = rusqlite::Connection::open(&p.db).unwrap();
+    let held = own
+        .execute(
+            "UPDATE context_overflows SET model = 'm' WHERE model = ?1",
+            [HIDDEN[1]],
+        )
+        .unwrap();
+    assert_eq!(held, 1, "the old row is as it was");
+    own.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    for file in std::fs::read_dir(p.db.parent().unwrap()).unwrap() {
+        let path = file.unwrap().path();
+        if path.is_file() {
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                !bytes.windows(3).any(|w| w == b"Q7z"),
+                "a canary in {}",
+                path.display()
+            );
+        }
+    }
+}
+
 /// Row 22: died during the fallback call: the call is marked lost and
 /// re-sent once on link 1 (not link 0), the note once in each request.
 #[tokio::test]

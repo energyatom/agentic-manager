@@ -644,7 +644,7 @@ fn project_models(snapshot: Option<&ConfigSnapshot>) -> BTreeMap<String, BTreeSe
         models
             .entry(named.account.clone())
             .or_default()
-            .insert(named.model.clone());
+            .insert(shown_model(&named.model));
     }
     models
 }

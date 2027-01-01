@@ -260,6 +260,28 @@ describe("the Brain section", () => {
     await waitFor(() => expect(screen.queryByText(/The config cannot be read\./)).toBeNull());
   });
 
+  // Story 12.67: the server gives the marker for a name shaped as a key.
+  it("shows a hidden model as the current one, and sends nothing when it is chosen again", async () => {
+    const hidden = row("local-lmstudio", "[redacted]");
+    const group = { account: "local-lmstudio", label: "LM Studio", onThisMac: true, words: null, typed: false };
+    const { posts } = rig({
+      read: () =>
+        ok(
+          picker({
+            current: hidden,
+            currentLabel: "LM Studio › [redacted]",
+            groups: [{ ...group, rows: [SMALL, hidden] }],
+          }),
+        ),
+    });
+    fireEvent.click(within(await brain()).getByRole("button", { name: "Model: LM Studio › [redacted]" }));
+    const option = screen.getByRole("option", { name: /\[redacted\].*✓ current/ });
+    expect(option.getAttribute("aria-selected")).toBe("true");
+    fireEvent.click(option);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose a model" })).toBeNull());
+    expect(posts).toEqual([]);
+  });
+
   it("keeps the focus on the test's button while the test runs", async () => {
     rig({ post: () => new Promise(() => {}) });
     const button = within(await brain()).getByRole("button", { name: "Test this model" }) as HTMLButtonElement;

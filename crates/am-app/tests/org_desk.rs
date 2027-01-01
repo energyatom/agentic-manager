@@ -288,6 +288,28 @@ fn with_no_company_default_the_templates_local_model_stays() {
     assert_eq!(roles[5].model_from.as_deref(), Some("company default"));
 }
 
+/// Story 12.67 (4): a company default that is shaped as a key is shown as the
+/// marker in the new-seat dialog and on the org page, and a new seat cannot
+/// take the marker as its model.
+#[test]
+fn a_key_shaped_default_is_not_shown_and_the_marker_is_not_picked() {
+    let r = rig(DEFAULT);
+    // A project that holds such a default does not open: edited afterwards.
+    let held = company(&DEFAULT.replace("qwen3.5:4b", "sk-Q7zcanary9"));
+    std::fs::write(r.root.join("company.yaml"), held).unwrap();
+    let roles = r.desk.roles().unwrap();
+    let json = serde_json::to_string(&roles).unwrap();
+    assert!(!json.contains("Q7z"), "{json}");
+    assert_eq!(roles.roles[5].model.as_deref(), Some("[redacted]"));
+
+    let r = rig(DEFAULT);
+    let pick = create("Wren", "writer", Some(("local-ollama", "[redacted]")));
+    let e = r.refused(&pick);
+    assert_eq!(e.kind, EditRefusalKind::Invalid, "{}", e.words);
+    assert!(e.words.contains("looks like a key"), "{}", e.words);
+    assert!(!r.has("seats/wren.md"));
+}
+
 /// Matrix 2: a picked local model asks nothing; a cloud Account asks.
 #[test]
 fn a_picked_cloud_account_needs_the_confirmation() {
