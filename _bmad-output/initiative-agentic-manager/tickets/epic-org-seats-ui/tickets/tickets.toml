@@ -919,6 +919,7 @@ notes = [
   "It changes what is checked after a confirmation: a verify-only review pass by a separate reviewer, not the agent that merges.",
   "No AD changes: the code is brought to AD-15.",
   "The builder sets the status with `tickets.py mark`, never by hand (owner, 2027-01-01, relayed by the manager).",
+  "Merged on 2027-01-02 (PR 430, commit 3c7a5ff). DR-437 is closed; the low findings are DR-655.",
 ]
 
 # 2027-01-01 (r47): 73 to 75 are from the review of story 11 (PR 428, merged as d1dfbb3). 73 is security and must close; 74 and 75 join the cleanup queue.
@@ -932,7 +933,10 @@ covers = []
 after = [11]
 hitl = false
 risk = "high"
-notes = ["Security: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges."]
+notes = [
+  "Security: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "Merged on 2027-01-02 (PR 432, commit 05f9679). DR-649 is closed; imports recorded earlier are DR-657, and the low findings are DR-658.",
+]
 
 [[entry]]
 id = 74
@@ -983,7 +987,7 @@ after = [72, 77]
 hitl = false
 risk = "low"
 
-# 2027-01-02 (r50): 78 and 79 are from the review of story 73 (PR 432, not merged yet). 78 is security and must close; 79 joins the cleanup queue.
+# 2027-01-02 (r50): 78 and 79 are from the review of story 73 (PR 432, merged as 05f9679). 78 is security and must close; 79 joins the cleanup queue.
 [[entry]]
 id = 78
 type = "story"

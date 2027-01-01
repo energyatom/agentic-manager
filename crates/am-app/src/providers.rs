@@ -43,6 +43,7 @@ use std::time::Duration;
 use am_config::{Capabilities, KeyState, ModelRef};
 use am_domain::local::{ContextWindows, WindowRead};
 use am_domain::net::{EgressDirectory, LOCAL_LMSTUDIO, LOCAL_OLLAMA, reserved_local_account};
+use am_domain::redaction::shown_model;
 use am_domain::{
     AuditSink, BoxFuture, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EgressError,
     EventSink, LlmProvider, ModelCapabilities, OutputLimitField, ProviderError, RawStreamSink,
@@ -472,21 +473,19 @@ pub(crate) fn not_callable_words(
     not_done: &str,
 ) -> String {
     let account = &model.account;
+    let model = shown_model(&model.model);
     let body = match why {
         NotCallable::Unrecorded(now) => format!(
-            "{what} runs on the Account `{account}` (model {}), whose calls go to {}; a person has not approved that destination for this project, so no key was read and nothing was sent. Review it in the app (Reload), which records where this project's Accounts send their calls",
-            model.model,
+            "{what} runs on the Account `{account}` (model {model}), whose calls go to {}; a person has not approved that destination for this project, so no key was read and nothing was sent. Review it in the app (Reload), which records where this project's Accounts send their calls",
             shown_destination(now)
         ),
         NotCallable::Moved { was, now } => format!(
-            "{what} runs on the Account `{account}` (model {}), whose calls now go to {}, not to {} where a person approved them for this project, so no key was read and nothing was sent. Review it in the app (Reload) before anything runs",
-            model.model,
+            "{what} runs on the Account `{account}` (model {model}), whose calls now go to {}, not to {} where a person approved them for this project, so no key was read and nothing was sent. Review it in the app (Reload) before anything runs",
             shown_destination(now),
             shown_destination(was)
         ),
         NotCallable::Untrusted(e) => format!(
-            "{what} runs on the Account `{account}` (model {}), and the record of where this project's Accounts send their calls cannot be trusted ({e}), so no key was read and nothing was sent. Review it in the app (Reload) before anything runs",
-            model.model
+            "{what} runs on the Account `{account}` (model {model}), and the record of where this project's Accounts send their calls cannot be trusted ({e}), so no key was read and nothing was sent. Review it in the app (Reload) before anything runs"
         ),
     };
     if not_done.is_empty() {
@@ -841,7 +840,7 @@ impl OffThisMac {
             message: format!(
                 "{} is not sent to the model {} off this Mac: a file goes to a cloud model only after the two-step folder-link confirmation, which arrives with epic 12; nothing was sent",
                 named.join(", "),
-                request.model
+                shown_model(&request.model)
             ),
         })
     }

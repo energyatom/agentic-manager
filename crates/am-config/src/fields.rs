@@ -63,9 +63,11 @@ impl<'n> Fields<'n> {
                 ),
                 None => format!("remove it; keys allowed here: {}", allowed.join(", ")),
             };
+            // Story 12.49: a secret key typed as a field's name is not shown.
+            let shown = am_domain::redaction::shown_model(&key.name);
             rep.error(
                 key.line,
-                format!("unknown key '{}' in {}", key.name, self.what),
+                format!("unknown key '{shown}' in {}", self.what),
                 fix,
             );
         }

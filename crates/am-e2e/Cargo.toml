@@ -1303,6 +1303,12 @@ path = "tests/trust/widening_reload_hold.rs"
 name = "widening_reload_first_load"
 path = "tests/trust/widening_reload_first_load.rs"
 
+# Story 12.49 (DR-635, DR-653): a key typed as a model's name is not
+# approved, imported, proposed or stored.
+[[test]]
+name = "rule_12_model_name_keys"
+path = "tests/trust/rule_12_model_name_keys.rs"
+
 # Story 4.11b: the import Proposal applies only from the UI class with the
 # confirm token, recomputed from its stored bytes.
 [[test]]

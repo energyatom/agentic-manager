@@ -71,6 +71,7 @@ mod finding;
 mod hand_offs;
 mod hats;
 mod ignore;
+mod key_models;
 mod kinds;
 mod linediff;
 mod migrate;
@@ -107,6 +108,7 @@ pub use checks::SCHEMA_VERSION;
 pub use entities::*;
 pub use finding::{Finding, Severity};
 pub use ignore::{add_ignore_line, lacks_ignore_line};
+pub use key_models::{KeyModel, key_models};
 pub use migrate::{
     BlockedFile, BlockedWhy, MigrationListing, MigrationNote, MigrationOffer, NoPathFile,
     accept_migrations, migration_listing, migration_offers, updates,

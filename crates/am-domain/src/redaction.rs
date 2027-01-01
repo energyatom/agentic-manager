@@ -190,16 +190,29 @@ pub fn key_shaped_name(name: &str) -> bool {
 /// before it is sent or stored (story 12.48; owner, 2027-01-01). As
 /// [`key_shaped_name`], but a run of 16 or more letters, digits, `+` or `=`
 /// counts only with a digit in it, as a real provider's name is such a run
-/// of letters (`togethercomputer`). It misses a key with no known prefix
-/// that is shorter, has no digit, or is broken by other characters.
+/// of letters (`togethercomputer`). Story 12.49 (owner, 2027-01-01): a known
+/// beginning counts after leading spaces and after each `/`, `:` and space
+/// too. It misses a key with no known prefix that is shorter, has no digit,
+/// or is broken by other characters.
 pub fn key_shaped_model(name: &str) -> bool {
     let in_run = |c: char| c.is_ascii_alphanumeric() || c == '+' || c == '=';
-    masked::has_prefix(name)
+    let parts = |c: char| c == '/' || c == ':' || c.is_whitespace();
+    name.split(parts).any(masked::has_prefix)
         || !key_spans(name).is_empty()
         || !masked_spans(name, &[]).is_empty()
         || name
             .split(|c: char| !in_run(c))
             .any(|run| run.len() >= PIECE && run.contains(|c: char| c.is_ascii_digit()))
+}
+
+/// `name`, a model's name, as it is stored and said: [`MARKER`] when it is
+/// shaped as a key ([`key_shaped_model`]), else as it is (story 12.49).
+pub fn shown_model(name: &str) -> String {
+    if key_shaped_model(name) {
+        MARKER.to_string()
+    } else {
+        name.to_string()
+    }
 }
 
 /// The byte ranges of the whole key-shaped tokens in `text`, in order: a

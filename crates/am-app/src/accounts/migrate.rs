@@ -40,7 +40,9 @@
 //!
 //! **A rollback** re-creates the file byte for byte from the latest backup (a
 //! `create` in the project's History), and leaves the renames, this Mac's
-//! list, the user store and the Keychain as they are.
+//! list, its records and the Keychain as they are. It too is planned again
+//! under `user.lock`, and any change refuses; the lock goes before the
+//! project's writer is waited for.
 //!
 //! The running project takes in what either wrote (`after_migrate`).
 
@@ -782,11 +784,13 @@ pub(super) fn migrate(
 ) -> Result<AccountDoneDto, AccountRefusal> {
     person_only(by)?;
     let project = site.open()?;
-    let done = if ask.rollback {
-        roll_back(site, project, ask, binding)
-    } else {
-        card::telling(|told| move_accounts(site, project, &ask.renames, binding, told))
-    };
+    let done = card::telling(|told| {
+        if ask.rollback {
+            roll_back(site, project, ask, binding, told)
+        } else {
+            move_accounts(site, project, &ask.renames, binding, told)
+        }
+    });
     (project.after_migrate)();
     done
 }
@@ -1221,12 +1225,11 @@ fn still_as_shown(
     if read_legacy(root, NOT_MOVED)?.as_deref() != Some(then.bytes.as_slice()) {
         changed(&format!("the project's {LEGACY_ACCOUNTS_FILE}"))?;
     }
-    for e in &then.entries {
-        for id in [&e.id, &e.target] {
-            if !then.standing.still(&now, id, then.standing.file.has(id)) {
-                changed(&format!("this Mac's {USER_ACCOUNTS_FILE}"))?;
-            }
-        }
+    // The whole file, so the app's own write of another Account since then
+    // refuses too (AD-15; story 5.77). An unreadable file has no hash, as no
+    // file has.
+    if now.file.problem.is_some() || now.file.sha256 != then.standing.file.sha256 {
+        changed(&format!("this Mac's {USER_ACCOUNTS_FILE}"))?;
     }
     let legacy = am_config::legacy_accounts(&then.bytes);
     let guard = locked.history.clone();
@@ -1690,12 +1693,13 @@ fn plan_rollback(
     })
 }
 
-fn roll_back(
+/// The rollback planned again, refused unless it is the one confirmed.
+fn rollback_as_shown(
     site: &Site<'_>,
     project: &ProjectReads,
     ask: &MigrateAsk,
     binding: &str,
-) -> Result<AccountDoneDto, AccountRefusal> {
+) -> Result<Back, AccountRefusal> {
     let back = plan_rollback(site, project, ask).map_err(add::again)?;
     if back.binding != binding {
         return Err(no(
@@ -1705,7 +1709,27 @@ fn roll_back(
             ),
         ));
     }
-    let entry = project_writer(project, NOT_ROLLED_BACK)?
+    Ok(back)
+}
+
+fn roll_back(
+    site: &Site<'_>,
+    project: &ProjectReads,
+    ask: &MigrateAsk,
+    binding: &str,
+    told: &mut String,
+) -> Result<AccountDoneDto, AccountRefusal> {
+    rollback_as_shown(site, project, ask, binding)?;
+    // Before the lock, as in a move.
+    let writer = project_writer(project, NOT_ROLLED_BACK)?;
+    // Under `user.lock`: everything again. The lock goes before the restore,
+    // which waits for the project's writer (AD-15).
+    let (back, settled) = {
+        let locked = card::lock(site.places, NOT_ROLLED_BACK, told)?;
+        let back = rollback_as_shown(site, project, ask, binding)?;
+        (back, card::settled(&locked))
+    };
+    let entry = writer
         .restore_legacy_accounts(owner(), back.backup.bytes)
         .map_err(|e| {
             no(
@@ -1713,10 +1737,16 @@ fn roll_back(
                 format!("{}. {NOT_ROLLED_BACK}", write_words(&e)),
             )
         })?;
+    // A write the lock settled may have changed them.
+    let this_mac = if settled.is_empty() {
+        " This Mac's Accounts are unchanged.".to_string()
+    } else {
+        settled
+    };
     Ok(AccountDoneDto {
         id: project.project_id.to_string(),
         words: format!(
-            "Put {LEGACY_ACCOUNTS_FILE} back in {} from {} (History entry {}). This Mac's Accounts are unchanged.",
+            "Put {LEGACY_ACCOUNTS_FILE} back in {} from {} (History entry {}).{this_mac}",
             shown(&project.root.display().to_string()),
             shown(&back.backup.path.display().to_string()),
             entry.id

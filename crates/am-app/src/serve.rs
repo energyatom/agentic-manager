@@ -348,6 +348,8 @@ impl Host {
             crate::grant_hold::reloader(places, project, Arc::new(o.store.handle()), &o.project_id);
         // Story 4.18c: the Inbox says why too (one open notice).
         crate::grant_hold::announce_hold(reloader.as_ref(), &o.store, &mut |line| say(line));
+        // Story 12.49: how many stored model names are shaped as a key.
+        crate::stored_keys::announce(&o.store, &mut |line| say(line));
         // Story 12.1 (AD-39): the loads a process that is gone left running
         // end here, before the drop folders' watch, a schedule or a person
         // can start one.

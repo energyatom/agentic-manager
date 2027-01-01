@@ -123,6 +123,7 @@ mod ledger;
 pub mod legacy;
 mod lineage;
 mod migrations;
+mod model_names;
 mod notice;
 mod overflow;
 mod pages;
@@ -2837,6 +2838,10 @@ pub(crate) fn execute(
     cmd: &WriteCommand,
     unsaved: &UnsavedStop,
 ) -> Result<(), StoreError> {
+    // Story 12.49: a model's name that is shaped as a key is written as the
+    // marker, in the rows and the audit entry alike.
+    let marked = model_names::marked(cmd);
+    let cmd = marked.as_ref().unwrap_or(cmd);
     if let WriteCommand::StartEstimated { start, estimate } = cmd {
         let run_id = estimates::run_started(start)?;
         execute(tx, actor, start, unsaved)?;

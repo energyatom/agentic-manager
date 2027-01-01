@@ -71,6 +71,8 @@ use std::time::Duration;
 
 #[path = "support/account_desk.rs"]
 mod account_desk;
+#[path = "support/user_lock_wait.rs"]
+mod user_lock_wait;
 use account_desk::accounts;
 use am_app::cli::AccountsContext;
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
@@ -2047,6 +2049,158 @@ async fn a_change_on_the_user_list_since_the_sentence_refuses() {
     );
     assert!(s.env.backup_files(&s.root).is_empty(), "no backup");
     assert_eq!(s.env.project_history(&s.root).len(), state.project_history);
+}
+
+/// Story 5.77 (DR-656; AD-15 (3)): a migrate or a rollback during which
+/// another Account is saved, after its first look and before it gets
+/// `user.lock`. It is refused as changed, makes no Keychain call and leaves
+/// this Mac, the project and the backups as that save left them.
+fn refused_by_another_save(s: &Setup, typed: &[&str], extra: &[&str], not_done: &str) {
+    let project = snapshot(&s.root);
+    let ((ran, kit), left) = user_lock_wait::other_save_before_the_lock(
+        &s.env.places,
+        || migrate(&s.env, &s.keychain, &s.root, typed, extra),
+        || State::of(&s.env, &s.root),
+    );
+    assert_ne!(ran.code, 0, "{}", ran.all());
+    for words in ["changed since you were shown this", not_done, "start again"] {
+        assert!(ran.err.contains(words), "{words}: {}", ran.err);
+    }
+    assert_eq!(kit.calls(), 0, "no Keychain call");
+    assert_eq!(
+        State::of(&s.env, &s.root),
+        left,
+        "as the other save left it"
+    );
+    assert_eq!(snapshot(&s.root), project, "every project file unchanged");
+    other_save_kept(s);
+    assert_no_key_leaked(&s.env, &[&ran]);
+}
+
+/// The other process's Account is in the file, and the audit chain verifies.
+fn other_save_kept(s: &Setup) {
+    let file = am_config::accounts_file(s.env.places.user.dir());
+    assert!(file.has(user_lock_wait::OTHER_ID));
+    let reader = UserReader::open(&s.env.places.user).unwrap();
+    assert_eq!(reader.verify_audit_chain().unwrap(), None);
+}
+
+/// Story 5.77, MIGRATE: a first migration of two new Accounts.
+#[tokio::test]
+async fn another_account_saved_before_the_lock_refuses_the_migrate() {
+    refused_then_migrated(false).await;
+}
+
+/// Story 5.77, MIGRATE_CUT: a migration cut off after it added the first.
+#[tokio::test]
+async fn another_account_saved_before_the_lock_refuses_a_cut_off_migrate() {
+    refused_then_migrated(true).await;
+}
+
+/// A migration refused by another save, then started again; `cut`: it was
+/// cut off after its first Account before all this.
+async fn refused_then_migrated(cut: bool) {
+    let s = setup(false, false).await;
+    let mut typed = vec!["cloud", "spare"];
+    if cut {
+        let user = s.env.places.user.dir();
+        let point = am_config::FailPoint::AfterRename;
+        am_app::runtime::testing::fail_writer_at(user, Some(point));
+        let (ran, _) = migrate(&s.env, &s.keychain, &s.root, &typed, &[]).await;
+        am_app::runtime::testing::fail_writer_at(user, None);
+        assert_ne!(ran.code, 0, "{}", ran.all());
+        let file = am_config::accounts_file(user);
+        assert!(file.has("cloud") && !file.has("spare"), "the first only");
+        typed.remove(0);
+    }
+
+    refused_by_another_save(&s, &typed, &[], "No Account was moved");
+    let file = am_config::accounts_file(s.env.places.user.dir());
+    assert_eq!((file.has("cloud"), file.has("spare")), (cut, false));
+    assert_eq!(std::fs::read(s.root.join(LEGACY_FILE)).unwrap(), s.legacy);
+    assert!(s.env.backup_files(&s.root).is_empty(), "no backup");
+
+    // Started again: what is still new is added in one go.
+    let (ran, kit) = migrate(&s.env, &s.keychain, &s.root, &typed, &[]).await;
+    assert_eq!(ran.code, 0, "cut {cut}: {}", ran.all());
+    assert_eq!(kit.term.reads(), typed.len());
+    assert_eq!(kit.calls(), 0);
+    let audit = s.env.audit();
+    assert_eq!(records_of(&audit, "account_added", "cloud").len(), 1);
+    assert_eq!(records_of(&audit, "account_listed", "spare").len(), 1);
+    let cloud = lines_naming(&ran.shown, "cloud").to_lowercase();
+    let outcome = if cut { "present" } else { "carried over" };
+    assert!(cloud.contains(outcome), "{}", ran.all());
+    assert!(!s.root.join(LEGACY_FILE).exists(), "removed now");
+    assert_eq!(
+        s.env.backup_files(&s.root).len(),
+        2,
+        "one with its manifest"
+    );
+    other_save_kept(&s);
+    assert_no_key_leaked(&s.env, &[&ran]);
+}
+
+/// Story 5.77, ROLLBACK: it reads this Mac's Accounts again under
+/// `user.lock` too.
+#[tokio::test]
+async fn another_account_saved_before_the_lock_refuses_the_rollback() {
+    let (s, ran, _) = migrated_without_clash().await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+
+    let back = (&[ROLLBACK_WORD], &["--rollback"]);
+    refused_by_another_save(&s, back.0, back.1, "Nothing was restored");
+    assert!(!s.root.join(LEGACY_FILE).exists(), "still absent");
+
+    let (ran, kit) = migrate(&s.env, &s.keychain, &s.root, back.0, back.1).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(kit.calls(), 0);
+    assert_eq!(
+        std::fs::read(s.root.join(LEGACY_FILE)).unwrap(),
+        s.legacy,
+        "byte for byte"
+    );
+    other_save_kept(&s);
+    assert_no_key_leaked(&s.env, &[&ran]);
+}
+
+/// Story 5.77 (review): a rollback whose lock settles another command's
+/// cut-off write of this Mac's Accounts tells of it, and does not say that
+/// they are unchanged.
+#[tokio::test]
+async fn a_rollback_that_settles_a_cut_off_write_does_not_say_unchanged() {
+    let (s, ran, _) = migrated_without_clash().await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let user = s.env.places.user.dir();
+    let before = s.env.history().len();
+
+    let kit = Kit::new(FakeTerminal::new(), &s.keychain);
+    kit.term.line("late");
+    kit.term.line(CANARY);
+    let point = am_config::FailPoint::AfterRename;
+    am_app::runtime::testing::fail_writer_at(user, Some(point));
+    let cut = kit
+        .run(&s.env, &["add", "late", "--provider", "anthropic"])
+        .await;
+    am_app::runtime::testing::fail_writer_at(user, None);
+    assert_ne!(cut.code, 0, "{}", cut.all());
+    assert!(am_config::accounts_file(user).has("late"), "written");
+    assert_eq!(s.env.history().len(), before, "its entry is pending");
+
+    let back = (&[ROLLBACK_WORD], &["--rollback"]);
+    let (ran, kit) = migrate(&s.env, &s.keychain, &s.root, back.0, back.1).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(kit.calls(), 0, "no Keychain call");
+    assert_eq!(std::fs::read(s.root.join(LEGACY_FILE)).unwrap(), s.legacy);
+    assert_eq!(s.env.history().len(), before + 1, "settled");
+    let told = "completed the interrupted write of accounts.yaml";
+    assert!(ran.out.contains(told), "{}", ran.all());
+    assert!(
+        !ran.out.contains("This Mac's Accounts are unchanged"),
+        "{}",
+        ran.all()
+    );
+    assert_no_key_leaked(&s.env, &[&cut, &ran]);
 }
 
 /// No key anywhere: with the canary in this Mac's Keychain for `cloud`,

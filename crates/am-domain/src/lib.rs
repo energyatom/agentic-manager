@@ -49,6 +49,7 @@ pub mod inbox;
 pub mod llm;
 pub mod local;
 pub mod mcp;
+pub mod model_keys;
 pub mod money;
 pub mod net;
 pub mod proposal;

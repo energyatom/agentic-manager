@@ -422,7 +422,9 @@ impl fmt::Display for Joined<'_> {
 
 /// The lines of `bytes` (the config file `file` as it is now) that hold a
 /// secret-looking value, as the validator detects one: a key-shaped text on
-/// any line, or a secret-named key holding a value.
+/// any line, or a secret-named key holding a value. Story 12.49: a model's
+/// name that is shaped as a key is one too. The validator does not say so,
+/// as a project approved with such a name goes on.
 pub(crate) fn secret_lines(file: &str, bytes: &[u8]) -> Vec<u32> {
     secret_lines_of(canon::kind_of(file), file, bytes)
 }
@@ -432,6 +434,7 @@ fn secret_lines_of(kind: Option<FileKind>, file: &str, bytes: &[u8]) -> Vec<u32>
     let text = String::from_utf8_lossy(bytes);
     let mut rep = Report::new(file);
     checks::text_secrets(&mut rep, &text, 1);
+    let mut models = Vec::new();
     if let Some(kind) = kind
         && let Ok(doc) = canon::parse(kind, &text)
     {
@@ -444,8 +447,10 @@ fn secret_lines_of(kind: Option<FileKind>, file: &str, bytes: &[u8]) -> Vec<u32>
                 f.line += offset;
                 f
             }));
+        models = crate::key_models::in_tree(kind, file, &doc.tree);
     }
     let mut lines: Vec<u32> = rep.findings.iter().map(|f| f.line).collect();
+    lines.extend(models.iter().map(|m| m.line));
     lines.sort_unstable();
     lines.dedup();
     lines
@@ -2690,13 +2695,17 @@ impl ConfigWriter {
     /// [`ConfigWriter::step`]'s checks of a change from `before` to `after`.
     fn step_checks(&self, file: &str, before: &[u8], after: &[u8]) -> Result<(), WriteError> {
         // No key may reach History, an intent or a diff through the bytes
-        // the file holds now: the owner removes it by hand first.
-        let lines = secret_lines_of(self.kind_of(file), file, before);
-        if !lines.is_empty() {
-            return Err(WriteError::Secret {
-                file: file.to_string(),
-                lines,
-            });
+        // the file holds now: the owner removes it by hand first. Story
+        // 12.49: nor through the bytes to write, where the validator below
+        // does not see a key that is a model's name.
+        for bytes in [before, after] {
+            let lines = secret_lines_of(self.kind_of(file), file, bytes);
+            if !lines.is_empty() {
+                return Err(WriteError::Secret {
+                    file: file.to_string(),
+                    lines,
+                });
+            }
         }
         // Owner decision (2026-11-21): refused only when the change adds an
         // error the project does not already have (errors after ⊆ errors
@@ -2979,9 +2988,12 @@ impl ConfigWriter {
         self.tracked_hash_of(&self.scan())
     }
 
-    /// [`ConfigWriter::tracked_hash`] of files already read.
+    /// [`ConfigWriter::tracked_hash`] of files already read. Story 12.49:
+    /// none while a file holds a model's name that is shaped as a key, as
+    /// the store would copy every file, and the name with them, into the
+    /// next approved set.
     fn tracked_hash_of(&self, files: &BTreeMap<String, Vec<u8>>) -> Option<String> {
-        (!self.user).then(|| crate::hash_grant_files(files))
+        (!self.user && crate::key_models(files).is_empty()).then(|| crate::hash_grant_files(files))
     }
 
     /// The options of a new temp file: owner-only (0600) in user mode.
@@ -3360,6 +3372,12 @@ fn set_models(
             "{} has been opened already; a seat model is set this way only before the first open",
             root.display()
         ));
+    }
+    if am_domain::redaction::key_shaped_model(model) {
+        return Err(
+            "the model name given looks like a key, so it was not written; keys live in the Keychain"
+                .into(),
+        );
     }
     let account = yaml_scalar(account, "Account")?;
     let model = yaml_scalar(model, "model")?;

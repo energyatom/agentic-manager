@@ -17,6 +17,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use am_api::{AccountCardDto, AccountDoneDto, AccountUseDto, AccountsDto};
 use am_config::{Account, ConfigSnapshot};
+use am_domain::redaction::shown_model;
 use am_domain::{Actor, BoxFuture, RuntimeLayout};
 use am_server::{
     AccountRefusal, AccountRefusalKind as Kind, AccountsDesk, AddAsk, AddPlanned, ChangeAsk,
@@ -516,7 +517,7 @@ fn read_page(desk: &Desk) -> AccountsDto {
                     .find(|c| c.id == *id)
                     .map_or_else(|| id.clone(), |c| c.name.clone()),
             };
-            crate::user::shown(&format!("{name} › {}", model.model))
+            crate::user::shown(&format!("{name} › {}", shown_model(&model.model)))
         }),
         prices_updated: snapshot.as_ref().and_then(|s| s.prices().updated.clone()),
         cards,

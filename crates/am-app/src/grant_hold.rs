@@ -593,6 +593,27 @@ fn failed(what: impl std::fmt::Display) -> ReloadRefusal {
     )
 }
 
+/// What a History entry holds for a deleted file's content that held a
+/// secret-looking value (story 12.49).
+const WITHHELD: &str =
+    "# The content of this file is not kept here: it held a secret-looking value.\n";
+
+/// Story 12.49 (DR-653): why `files` are not approved when a model's name in
+/// them is shaped as a key: an approval stores a copy of each. It names the
+/// file and the field, never the value; `None` when there is none.
+fn key_model_words(files: &BTreeMap<String, Vec<u8>>) -> Option<String> {
+    let named: Vec<String> = am_config::key_models(files)
+        .iter()
+        .map(|k| format!("{} ({}, line {})", k.file, k.field, k.line))
+        .collect();
+    (!named.is_empty()).then(|| {
+        format!(
+            "a model's name looks like a key in {}; keys live in the Keychain, so put the model's own name there by hand, and if it is a key, replace the key at its provider",
+            named.join(", ")
+        )
+    })
+}
+
 /// What one look at the files found.
 struct Looked {
     /// What is loaded and compared: never the old Accounts file (story 5.5b).
@@ -884,6 +905,12 @@ impl View<'_> {
                 ),
             ));
         }
+        if let Some(words) = key_model_words(&looked.on_disk) {
+            return Err(refuse(
+                ReloadRefusalKind::Invalid,
+                format!("Refused: {words}. Nothing was written."),
+            ));
+        }
         if let Err(errors) = &looked.snapshot {
             return Err(refuse(
                 ReloadRefusalKind::Invalid,
@@ -953,14 +980,25 @@ impl Reloader {
             if before == after {
                 continue;
             }
-            let diff = am_config::file_changes(
+            let changes = am_config::file_changes(
                 &BTreeMap::from([(file.clone(), before.clone())]),
                 &BTreeMap::from([(file.clone(), after.clone())]),
-            )
-            .into_iter()
-            .map(|c| c.diff)
-            .collect::<Vec<_>>()
-            .join("\n");
+            );
+            // Story 12.49: the History already holds the old content once; a
+            // secret-looking value in it is not stored a second time. An
+            // Undo of this entry is refused either way: it starts from no
+            // file, or it ends with none (then a note stands for the old
+            // content, as an entry has to change something).
+            let before = match changes.iter().any(|c| c.before_secret) {
+                true if after.is_empty() => WITHHELD.as_bytes().to_vec(),
+                true => Vec::new(),
+                false => before,
+            };
+            let diff = changes
+                .into_iter()
+                .map(|c| c.diff)
+                .collect::<Vec<_>>()
+                .join("\n");
             out.push(NewIntent {
                 file: file.clone(),
                 kind: HistoryKind::OutsideEdit,
@@ -1354,13 +1392,17 @@ pub(crate) fn baseline_created(
 /// approved grant set, reason `create`, the files as the copy and its edits
 /// left them, before anything runs.
 pub(crate) fn created_baseline(store: &Store, root: &Path) -> Result<u32, String> {
+    let files = am_config::grant_files(root);
+    if let Some(words) = key_model_words(&files) {
+        return Err(words);
+    }
     store
         .writer()
         .approve_grant_set(
             crate::runtime::owner(),
             GrantApproval {
                 reason: GrantReason::Create,
-                files: am_config::grant_files(root),
+                files,
                 outside_edits: Vec::new(),
                 widened: Vec::new(),
             },

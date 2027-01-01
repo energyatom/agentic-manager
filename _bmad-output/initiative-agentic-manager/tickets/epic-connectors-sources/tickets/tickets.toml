@@ -621,6 +621,45 @@ notes = [
   "The store must tell a run that began before the stop from one that a person started during the hold. If that needs a migration or a change of AD-20, the builder stops and reports.",
 ]
 
+# 2027-01-02 (r51): 66 and 67 are what story 49 (PR 433, not merged yet) leaves open: security, must close. 68 joins the cleanup queue.
+[[entry]]
+id = 66
+type = "story"
+title = "An import shows no key that was typed as a model's name"
+description = "(Manager, 2027-01-02; register DR-659, must close.) Story 49 refuses an import with a key-shaped model's name, but the screen still shows the name in two places, both in `crates/am-config/src/department.rs`. (1) A refused import shows it in the list 'Accounts named' (`Lists::of`). (2) The diff of an import shows such a name when the import takes it out of the project's file. Nothing is stored. **This story** puts the marker in the name's place in both, by story 49's rule and with its function, so the web page, the terminal and the API all get it. The plan looks through the import's other lists and words for the same name and mends those it finds in that file. The trust test of story 49 (`rule_12_model_name_keys.rs`) leaves the list out today; that exception goes. **Limits.** Source changes in `department.rs` only. What is refused stays the same. A diff that hides a name says so, and every other line of it stays. A real model's name is shown as today."
+verify = "Written first, failing, with canary values only: the trust test without its exception; an import refused for a canary as a seat's model, as its fallback and as the company default, and an import that takes a canary out of a file of the project. The answer of the route, the terminal's output and the log hold no canary, and the marker stands in its place. Every real model's name on story 48's list is still shown. The tests `department_import` and `widening_import_dialog` pass unchanged."
+covers = ["R1"]
+after = [49]
+hitl = false
+risk = "high"
+notes = [
+  "Model: Opus. Security: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "Never built beside epic 5 stories 74 and 79, which change the same file.",
+]
+
+[[entry]]
+id = 67
+type = "story"
+title = "The last gaps through which a key typed as a model's name is stored or shown"
+description = "(Sofia, 2027-01-02, by the owner's rule that security findings become stories at once; register DR-660, must close.) Five gaps that story 49 leaves. (1) A Proposal that only removes something is looked at too: one with a key-shaped name under `model` in its path is refused whole, and nothing of it is stored, also not in the journaled call (`crates/am-store/src/model_names.rs`). (2) When a run is resumed, the name from an older overflow row goes into new audit words only as the marker (`crates/am-engine/src/resume.rs`). (3) A key typed as a field's name under `model:` is found, and the words of the refusal do not show it (`crates/am-config/src/key_models.rs`). (4) The pickers of a model get the marker for a configured key-shaped name; the plan says how the page then shows the value in use, and if that needs new words, they go to Sally through Sofia. (5) The plan says what a resume does when two models of one Account have the same stored name; it must not go on with another model than the run had, and asks the person if it cannot tell. **Limits.** The rule itself is story 49's and does not change. No migration, and no stored row is rewritten or deleted. If (5) needs a stored field or changes what is charged, the builder leaves it out and reports it."
+verify = "Written first, failing, with canary values only: one test for each point. For (1), (2) and (3) the raw bytes of `state.db` and its write-ahead log, the audit export, the log and every answer hold no canary beyond the rows that the test put there itself. A Proposal that removes a real model's entry still works. For (4) the answers that feed the pickers hold no canary, and a save of the card without a change of the model changes nothing. For (5) a run with two such models does not resume on the other one."
+covers = ["R1"]
+after = [49]
+hitl = false
+risk = "high"
+notes = ["Model: Opus. Security: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges."]
+
+[[entry]]
+id = 68
+type = "story"
+title = "Cleanup: the test of an outside edit does not depend on a fast machine"
+description = "(Manager, 2027-01-02: cleanup queue; register DR-661.) The test `config_reload_outside_edit_waits_for_reload_on_a_real_store` (`crates/am-e2e/tests/config_reload.rs:108`) waits 10 s for the event of an outside save. It got none in the commit gate of the chat trial and passed alone. The plan finds the cause first: a busy machine, an event that macOS sends late, or a save that the watcher misses. Only then is the test mended, with a forced order or a sign that the watcher is ready. **Limits.** Tests only. A longer limit or a retry alone is not a fix, and no assertion gets weaker. If the app can miss an outside save, the builder stops: that is a fault in the app and goes to Sofia as a story of its own."
+verify = "The plan names the cause with its evidence, or what was tried. The cause is forced and the test as it is today fails every time; with the mend it passes under the same force, 50 times in a row alone and 20 times under load. A trial change that stops the watcher makes it fail."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
 [[entry]]
 id = 27
@@ -908,7 +947,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check` and CI on main are green, including the connectors_* trust tests and the injection pack, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
+after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
 hitl = false
 risk = "low"
 

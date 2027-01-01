@@ -2893,6 +2893,23 @@ fn status_redacted(
     for n in &notices {
         let _ = writeln!(out, "agentic: notice {}: {}", n.id, n.title);
     }
+    // Story 12.49: how many stored model names are shaped as a key.
+    let stored_keys = crate::runtime::find_runtime(places, &project)
+        .map_err(|e| e.to_string())
+        .and_then(|layout| am_store::Reader::open(&layout.state_db()).map_err(|e| e.to_string()))
+        .and_then(|reader| crate::stored_keys::line(&reader).map_err(|e| e.to_string()));
+    match stored_keys {
+        Ok(Some(line)) => {
+            let _ = writeln!(out, "{line}");
+        }
+        Ok(None) => {}
+        Err(why) => {
+            let _ = writeln!(
+                err,
+                "agentic: the stored model names could not be checked for keys: {why}"
+            );
+        }
+    }
     if runs.is_empty() {
         let _ = writeln!(out, "agentic: no runs in {} yet", project.display());
         cap_section(places, &project, out, err);

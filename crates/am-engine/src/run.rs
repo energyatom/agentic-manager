@@ -151,8 +151,10 @@ use std::time::Duration;
 
 use am_domain::documents::DocumentTool;
 use am_domain::local::{ContextWindows, KnownWindow, WindowRead, WindowSource, thousands};
+use am_domain::model_keys::without_names;
 use am_domain::money::{CallPrice, Rate};
 use am_domain::net::KEYCHAIN_REFUSED;
+use am_domain::redaction::{key_shaped_model, shown_model};
 use am_domain::rows::{DeclaredTable, RowInput, RowTool};
 use am_domain::today::today_line;
 use am_domain::{
@@ -5190,9 +5192,13 @@ impl Run<'_> {
                         // Owner, 2026-12-08 (DR-131 narrowed): a
                         // `local-ollama` stream error also says what Ollama
                         // said, for a person only; the audit keeps the
-                        // fixed words.
+                        // fixed words. Story 12.49: not for a model's name
+                        // shaped as a key, which Ollama may say in part.
                         let mut verb = failed.verb;
-                        if let Some(said) = e.ollama_words(&link.account) {
+                        if let Some(said) = e
+                            .ollama_words(&link.account)
+                            .filter(|_| !key_shaped_model(&link.model))
+                        {
                             verb = format!(
                                 "failed (its stream reported an error; Ollama said: \"{said}\")"
                             );
@@ -5261,6 +5267,14 @@ impl Run<'_> {
         progress: &mut Progress,
     ) -> Result<Next, StoreError> {
         let from = &chain.links[*at];
+        // Story 12.49: a server may say the model's name back, and the words
+        // are kept; one shaped as a key is not.
+        let mut leaving = leaving;
+        if key_shaped_model(&from.model) {
+            let name = BTreeSet::from([from.model.clone()]);
+            leaving.verb = without_names(&leaving.verb, &name);
+            leaving.audit = without_names(&leaving.audit, &name);
+        }
         chain.trail.push(Trail {
             display: from.display.clone(),
             happened: leaving.verb.clone(),
@@ -6440,7 +6454,7 @@ impl Failed {
 /// reserved as free (AD-9).
 pub(crate) fn links_of(step: &StepPlan) -> Result<Vec<ModelLink>, StoreError> {
     let display = if step.display.is_empty() {
-        step.model.clone()
+        shown_model(&step.model)
     } else {
         step.display.clone()
     };

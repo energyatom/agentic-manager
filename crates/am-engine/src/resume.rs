@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use am_domain::redaction::shown_model;
 use am_domain::{
     Actor, InboxKind, Message, Part, QuestionChoice, Role, StepStatus, Taint, ToolCall, ToolRunner,
     TrustedInput, UntrustedData,
@@ -573,13 +574,18 @@ fn calls_in(json: &str) -> Option<Vec<ToolCall>> {
         .collect()
 }
 
-/// The index of the link a try was made on (0 when none matches).
+/// The index of the link a try was made on (0 when none matches). Story
+/// 12.49: the journal holds the marker for a model's name that is shaped as
+/// a key, and an older row may hold the name itself.
 fn link_of(links: &[ModelLink], call: &CallRow) -> usize {
     links
         .iter()
         .position(|l| {
             Some(l.account.as_str()) == call.account.as_deref()
-                && Some(l.model.as_str()) == call.model.as_deref()
+                && call
+                    .model
+                    .as_deref()
+                    .is_some_and(|m| m == l.model || m == shown_model(&l.model))
         })
         .unwrap_or(0)
 }
@@ -1018,7 +1024,9 @@ impl Run<'_> {
                     .fallbacks_since(&step.seat, &o.account, &since)?
                     == 0
                 {
-                    let from_display = links.get(from).map_or(o.model.as_str(), |l| &l.display);
+                    let from_display = links
+                        .get(from)
+                        .map_or_else(|| shown_model(&o.model), |l| l.display.clone());
                     self.exec(
                         engine(),
                         WriteCommand::Audit {

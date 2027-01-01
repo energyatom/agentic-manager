@@ -17,6 +17,7 @@ use am_config::{EditOp, Folder, Seat};
 use am_domain::capability::{BUILTIN_PROVIDER, Capability, FOLDER_WRITE_TOOL, SKILL_TOOL};
 use am_domain::config_names::is_config_id;
 use am_domain::net::Endpoint;
+use am_domain::redaction::shown_model;
 use am_domain::widening::WideningKind;
 use am_domain::{Access, FileKind, HostPattern, ModelCapabilities, RuntimeLayout};
 use am_server::EditRefusal;
@@ -315,7 +316,7 @@ fn badge(
             match view.model(seat) {
                 Some(m) => format!(
                     "{who}'s model {} cannot read {which}. {fix}",
-                    one_line(&m.model)
+                    one_line(&shown_model(&m.model))
                 ),
                 None => format!("{who} has no model yet, so nothing reads {which}."),
             }
