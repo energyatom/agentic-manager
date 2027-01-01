@@ -12,6 +12,8 @@
 //! - Story 42 (DR-621): while the runs queued before it are not cancelled, the
 //!   words say that they can start after a restart.
 //! - Story 46 (DR-628): a queued run that a hand-off made is one of them.
+//! - Story 65 (DR-648): so is a hand-off that made no run yet, and (option B)
+//!   an interrupted run whose hand-off is held for an AI review.
 //!
 //! On 3.2's server rig with the project's writer (no run driver). No network
 //! beyond 127.0.0.1.
@@ -149,6 +151,11 @@ fn run_first_to_its_end(rig: &Rig) {
 }
 
 fn dropped(rig: &Rig) -> Vec<Value> {
+    entries(rig, "trigger.event_dropped")
+}
+
+/// The audit entries of `action`.
+fn entries(rig: &Rig, action: &str) -> Vec<Value> {
     let mut out = Vec::new();
     let reader = rig.store.as_ref().unwrap().reader().unwrap();
     reader.export_audit_jsonl(&mut out).unwrap();
@@ -156,7 +163,7 @@ fn dropped(rig: &Rig) -> Vec<Value> {
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .filter(|e| e["action"] == "trigger.event_dropped")
+        .filter(|e| e["action"] == action)
         .collect()
 }
 
@@ -283,17 +290,26 @@ async fn the_words_say_that_queued_runs_can_start_until_they_are_cancelled() {
     assert!(!r.body.contains(CAN_START), "{}", r.body);
 }
 
-/// A run of `wf-to`, queued by the hand-off of a run of `wf-from` that ended.
-fn hand_off_a_run(rig: &Rig) -> String {
-    let store = rig.store.as_ref().unwrap();
+/// As the engine.
+fn engine(rig: &Rig, cmd: WriteCommand) {
     let engine = am_domain::Actor::System {
         component: "engine".into(),
     };
-    let exec = |cmd| store.writer().exec(engine.clone(), cmd).unwrap();
+    let store = rig.store.as_ref().unwrap();
+    store.writer().exec(engine, cmd).unwrap();
+}
+
+/// A person's run of `workflow`, at work on the step whose output it hands to
+/// `wf-to`, past `review` when given: the run and the step.
+fn a_sender_at_work(
+    rig: &Rig,
+    workflow: &str,
+    review: Option<am_store::NewReview>,
+) -> (String, String) {
     let from = am_store::new_id();
-    exec(WriteCommand::CreateRun {
+    let create = WriteCommand::CreateRun {
         run_id: from.clone(),
-        workflow: "wf-from".into(),
+        workflow: workflow.into(),
         origin: "manual".into(),
         steps: vec!["send".into()],
         config_hash: None,
@@ -307,11 +323,13 @@ fn hand_off_a_run(rig: &Rig) -> String {
             to_workflow: "wf-to".into(),
             to_step: None,
             payload: am_store::HandOffPayload::Output,
-            review: None,
+            review,
         }],
-    });
-    let step_run_id = store.reader().unwrap().steps(&from).unwrap()[0].id.clone();
-    exec(WriteCommand::StartAttempt {
+    };
+    engine(rig, create);
+    let reader = rig.store.as_ref().unwrap().reader().unwrap();
+    let step_run_id = reader.steps(&from).unwrap()[0].id.clone();
+    let start = WriteCommand::StartAttempt {
         step_run_id: step_run_id.clone(),
         inputs: vec![],
         taint: am_domain::Taint::Clean,
@@ -322,27 +340,76 @@ fn hand_off_a_run(rig: &Rig) -> String {
             document: None,
         },
         started_at: am_store::now(),
-    });
-    let status = "succeeded".to_string();
-    exec(WriteCommand::FinishStep {
-        step_run_id,
-        status: status.clone(),
+    };
+    engine(rig, start);
+    (from, step_run_id)
+}
+
+/// The step of `sender` succeeds, and that commit sends its hand-off.
+fn it_sends((run_id, step_run_id): &(String, String), rig: &Rig) -> am_store::DeliveryRow {
+    let done = WriteCommand::FinishStep {
+        step_run_id: step_run_id.clone(),
+        status: "succeeded".into(),
         output: Some("done".into()),
-    });
-    exec(WriteCommand::FinishRun {
-        run_id: from.clone(),
-        status,
-    });
-    let delivery = store.reader().unwrap().deliveries_of_run(&from).unwrap()[0]
-        .id
-        .clone();
+    };
+    engine(rig, done);
+    let reader = rig.store.as_ref().unwrap().reader().unwrap();
+    let mut sent = reader.deliveries_of_run(run_id).unwrap();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    sent.remove(0)
+}
+
+/// A hand-off of a run of `wf-from` that ended, not delivered yet.
+fn a_pending_hand_off(rig: &Rig) -> am_store::DeliveryRow {
+    let sender = a_sender_at_work(rig, "wf-from", None);
+    let sent = it_sends(&sender, rig);
+    assert_eq!(sent.status, "pending");
+    let status = "succeeded".to_string();
+    let run_id = sender.0;
+    engine(rig, WriteCommand::FinishRun { run_id, status });
+    sent
+}
+
+/// A run of `wf-to`, queued by the hand-off of a run of `wf-from` that ended.
+fn hand_off_a_run(rig: &Rig) -> String {
     let run_id = am_store::new_id();
-    exec(WriteCommand::DeliverHandOff {
-        delivery_id: delivery,
+    let deliver = WriteCommand::DeliverHandOff {
+        delivery_id: a_pending_hand_off(rig).id,
         run_id: run_id.clone(),
-    });
-    assert_eq!(runs_of(rig, "wf-to")[0].status, "queued");
+    };
+    engine(rig, deliver);
+    let runs = runs_of(rig, "wf-to");
+    assert_eq!(
+        runs.iter().find(|r| r.id == run_id).unwrap().status,
+        "queued"
+    );
     run_id
+}
+
+fn delivery(rig: &Rig, id: &str) -> am_store::DeliveryRow {
+    let reader = rig.store.as_ref().unwrap().reader().unwrap();
+    reader.delivery(id).unwrap().unwrap()
+}
+
+/// `was` is cancelled once, by the person, and its payload kept.
+fn is_cancelled(rig: &Rig, was: &am_store::DeliveryRow) {
+    let want = am_store::DeliveryRow {
+        status: "cancelled".into(),
+        ..was.clone()
+    };
+    assert_eq!(delivery(rig, &was.id), want);
+    let mut cancelled = entries(rig, "handoff.cancelled");
+    cancelled.retain(|e| e["target"] == was.id.as_str());
+    assert_eq!(cancelled.len(), 1, "{cancelled:#?}");
+    let entry = &cancelled[0];
+    assert_eq!(entry["args"]["run_id"], was.from_run.as_str(), "{entry}");
+    assert_eq!(entry["args"]["reason"], "stopped", "{entry}");
+}
+
+/// What the loop and `agentic resume` do with the hand-offs not delivered yet:
+/// the runs that they made.
+fn delivered(rig: &Rig) -> Vec<String> {
+    am_engine::handoff::deliver_pending(rig.store.as_ref().unwrap()).unwrap()
 }
 
 /// `activeSchedules` and `queuedRuns` as the app reads them.
@@ -403,6 +470,177 @@ async fn the_words_count_a_hand_offs_run_until_it_is_cancelled() {
     }
     assert_eq!(runs_of(&rig, "wf-to")[0].status, "cancelled");
     assert_eq!(counts(&rig).await, (0.into(), 0.into()));
+}
+
+/// Story 65 (DR-648): the app counts a hand-off that made no run yet, and
+/// Stop all cancels it in the stop's own transaction; nothing comes of it
+/// after the release.
+#[tokio::test]
+async fn a_hand_off_that_is_not_delivered_is_counted_and_cancelled() {
+    let rig = with_project_writer().await;
+    let s = rig.sign_in().await;
+    let sent = a_pending_hand_off(&rig);
+    assert_eq!(counts(&rig).await, (0.into(), 1.into()));
+
+    assert_eq!(post(&rig, &s, STOP).await.status, 200);
+
+    is_cancelled(&rig, &sent);
+    let by = entries(&rig, "handoff.cancelled")[0]["actor"]["kind"].clone();
+    assert_eq!(by, "human");
+    assert_eq!(counts(&rig).await, (0.into(), 0.into()));
+    assert_eq!(post(&rig, &s, RELEASE).await.status, 200);
+    assert!(delivered(&rig).is_empty());
+    assert!(runs_of(&rig, "wf-to").is_empty());
+}
+
+/// Story 65: a run that began before the stop sends its hand-off after it, in
+/// the hold or once it is released: cancelled by the commit that sends it. One
+/// that a person started in the hold is left, and its run comes.
+#[tokio::test]
+async fn a_hand_off_sent_after_the_stop_is_cancelled_unless_its_run_began_after_it() {
+    let rig = with_project_writer().await;
+    let s = rig.sign_in().await;
+    let ending = a_sender_at_work(&rig, "wf-ending", None);
+    let slow = a_sender_at_work(&rig, "wf-slow", None);
+    assert_eq!(post(&rig, &s, STOP).await.status, 200);
+
+    let sent = it_sends(&ending, &rig);
+    assert_eq!(sent.status, "cancelled", "{sent:#?}");
+    is_cancelled(&rig, &sent);
+    let mine = it_sends(&a_sender_at_work(&rig, "wf-mine", None), &rig);
+    assert_eq!(mine.status, "pending", "a person started it in the hold");
+
+    assert_eq!(post(&rig, &s, RELEASE).await.status, 200);
+    let late = it_sends(&slow, &rig);
+    is_cancelled(&rig, &late);
+    assert_eq!(delivered(&rig).len(), 1);
+    assert_eq!(delivery(&rig, &mine.id).status, "delivered");
+    let after = it_sends(&a_sender_at_work(&rig, "wf-after", None), &rig);
+    assert_eq!(after.status, "pending", "begun after the release");
+}
+
+/// Story 65 with a stop that could not be saved: counted and said while its
+/// cancel is owed, cancelled once writes work. A run from before the stop
+/// that sends later has its hand-off cancelled then too; what a run that a
+/// person started in the hold sent is left, delivered or not.
+#[tokio::test]
+async fn the_words_count_a_hand_off_that_is_not_delivered_until_it_is_cancelled() {
+    let rig = with_project_writer().await;
+    let s = rig.sign_in().await;
+    let sent = a_pending_hand_off(&rig);
+    let slow = a_sender_at_work(&rig, "wf-slow", None);
+    break_the_flag(&rig);
+    sql(
+        &rig,
+        "CREATE TRIGGER no_drop BEFORE UPDATE ON handoff_deliveries WHEN NEW.status = 'cancelled'
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+    );
+
+    let r = post(&rig, &s, STOP).await;
+    assert_eq!(r.status, 500, "{}", r.text());
+    assert!(r.body.contains(CAN_START), "{}", r.body);
+    assert_eq!(owes(&rig).await, true);
+    assert_eq!(counts(&rig).await, (0.into(), 1.into()));
+    let mine = it_sends(&a_sender_at_work(&rig, "wf-mine", None), &rig);
+    let my_run = hand_off_a_run(&rig);
+
+    // Writes work again: the next command brings the cancel with it.
+    sql(&rig, "DROP TRIGGER no_drop");
+    rig.create_run_of("wf-other", &["work"]);
+    until_nothing_is_owed(&rig).await;
+    is_cancelled(&rig, &sent);
+    is_cancelled(&rig, &it_sends(&slow, &rig));
+    assert_eq!(delivery(&rig, &mine.id).status, "pending");
+    let run = runs_of(&rig, "wf-to");
+    assert_eq!(run.len(), 1, "{run:#?}");
+    assert_eq!((&run[0].id, run[0].status.as_str()), (&my_run, "queued"));
+}
+
+async fn until_nothing_is_owed(rig: &Rig) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while owes(rig).await != false {
+        assert!(std::time::Instant::now() < deadline, "it is still owed");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// An interrupted run whose hand-off an AI seat is to review.
+fn held_for_an_ai(rig: &Rig) -> am_store::DeliveryRow {
+    let review = am_store::NewReview {
+        seat: "seat-b".into(),
+        team: "team-b".into(),
+        person: false,
+        max_returns: 1,
+        timeout_ms: None,
+    };
+    let held = it_sends(&a_sender_at_work(rig, "wf-from", Some(review)), rig);
+    assert_eq!(held.review.as_deref(), Some("held"));
+    held
+}
+
+fn run_status(rig: &Rig, id: &str) -> String {
+    let reader = rig.store.as_ref().unwrap().reader().unwrap();
+    reader.run(id).unwrap().unwrap().status
+}
+
+/// `interruptedRuns` as the app reads it.
+async fn interrupted(rig: &Rig) -> Value {
+    let r = rig.get(STOP, &[(TOKEN_HEADER, rig.token())]).await;
+    json(&r)["interruptedRuns"].clone()
+}
+
+/// Story 65, option B (owner, 2027-01-02): Stop all cancels an interrupted run
+/// whose hand-off is held for an AI review, and says so.
+#[tokio::test]
+async fn an_interrupted_run_held_for_an_ai_review_is_counted_and_cancelled() {
+    let rig = with_project_writer().await;
+    let s = rig.sign_in().await;
+    let held = held_for_an_ai(&rig);
+    assert_eq!(interrupted(&rig).await, 1);
+    assert_eq!(counts(&rig).await, (0.into(), 0.into()));
+
+    let r = post(&rig, &s, STOP).await;
+
+    assert_eq!(r.status, 200, "{}", r.text());
+    let said = json(&r);
+    assert_eq!(said["interruptedRuns"], 1, "{said}");
+    let words = said["words"].as_str().unwrap();
+    assert!(words.contains("cancelled 1 interrupted run"), "{words}");
+    assert_eq!(run_status(&rig, &held.from_run), "cancelled");
+    assert_eq!(delivery(&rig, &held.id).status, "cancelled");
+    assert_eq!(interrupted(&rig).await, 0);
+    assert_eq!(post(&rig, &s, RELEASE).await.status, 200);
+    assert!(delivered(&rig).is_empty());
+}
+
+/// Option B with a stop that could not be saved, nor the run's cancel: the
+/// words name `agentic resume`, not an Inbox item; the cancel is owed, and
+/// done once writes work.
+#[tokio::test]
+async fn the_cancel_of_a_run_held_for_an_ai_review_is_said_to_be_owed() {
+    let rig = with_project_writer().await;
+    let s = rig.sign_in().await;
+    let held = held_for_an_ai(&rig);
+    break_the_flag(&rig);
+    sql(
+        &rig,
+        "CREATE TRIGGER no_cancel BEFORE UPDATE ON runs WHEN NEW.status = 'cancelled'
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+    );
+
+    let r = post(&rig, &s, STOP).await;
+    assert_eq!(r.status, 500, "{}", r.text());
+    assert!(r.body.contains("`agentic resume`"), "{}", r.body);
+    assert!(!r.body.contains("Inbox item"), "{}", r.body);
+    assert_eq!(owes(&rig).await, true);
+    assert_eq!(interrupted(&rig).await, 1);
+
+    sql(&rig, "DROP TRIGGER no_cancel");
+    rig.create_run_of("wf-other", &["work"]);
+    until_nothing_is_owed(&rig).await;
+    assert_eq!(run_status(&rig, &held.from_run), "cancelled");
+    assert_eq!(delivery(&rig, &held.id).status, "cancelled");
+    assert_eq!(interrupted(&rig).await, 0);
 }
 
 #[tokio::test]

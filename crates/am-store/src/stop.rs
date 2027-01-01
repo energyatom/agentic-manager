@@ -324,6 +324,35 @@ impl Reader {
         }
         Ok(waiting)
     }
+
+    /// Epic connectors-sources story 65 (owner, 2027-01-02): the ids of the
+    /// unfinished runs whose hand-off is held for an AI review and that wait
+    /// for no person, oldest first. One that a process drives is among them.
+    pub fn runs_held_for_an_ai(&self) -> Result<Vec<String>, StoreError> {
+        let mut held = Vec::new();
+        for run in self.unfinished_runs()? {
+            if held_for_an_ai(&self.conn, &run.id)? {
+                held.push(run.id);
+            }
+        }
+        Ok(held)
+    }
+}
+
+/// Story 65: whether `run_id` is unfinished, waits for no person and has a
+/// hand-off held for an AI review. One that the review passed on to a person
+/// has an Inbox item, and is that person's.
+pub(crate) fn held_for_an_ai(conn: &Connection, run_id: &str) -> Result<bool, StoreError> {
+    let held: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM handoff_deliveries d JOIN runs r ON r.id = d.from_run
+          WHERE r.id = ?1 AND d.review = 'held' AND r.finished_at IS NULL
+            AND r.status NOT IN ('queued', 'succeeded', 'failed', 'cancelled'))
+         AND NOT EXISTS (SELECT 1 FROM handoff_deliveries d JOIN inbox_items i ON i.review_delivery = d.id
+          WHERE d.from_run = ?1 AND d.review = 'held')",
+        params![run_id],
+        |r| r.get(0),
+    )?;
+    Ok(held && !waits(conn, run_id)?)
 }
 
 /// Story 3.14 (D14): a fan-in Question a person answered and the engine
