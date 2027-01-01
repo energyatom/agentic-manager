@@ -3100,20 +3100,31 @@ pub fn stop(args: &[String], ctx: StopContext, out: &mut dyn Write, err: &mut dy
 }
 
 /// Story 4.4: the words of what Stop everything stopped (R6: "it reports
-/// what it stopped in words").
+/// what it stopped in words"). Only for a stop that is saved (story 12.47).
 pub(crate) fn everything_stopped_words(runs: usize, schedules: u32) -> String {
-    let plural = |n: usize, one: &str| {
-        if n == 1 {
-            format!("1 {one}")
-        } else {
-            format!("{n} {one}s")
-        }
-    };
     format!(
         "agentic: Stopped {} and paused {}; nothing starts on its own until `agentic stop --release` (a run you start yourself runs, only that run)",
         plural(runs, "running workflow"),
         plural(usize::try_from(schedules).unwrap_or(usize::MAX), "schedule")
     )
+}
+
+/// Story 12.47 (DR-629): the same for a stop that could not be saved, with no
+/// server running: nothing holds once the command has ended.
+fn not_saved_words(runs: usize, queued: usize) -> String {
+    format!(
+        "agentic: Stopped {} and cancelled {}, but this stop is not saved: active schedules and any run still in the queue start again with the next `agentic serve`. Run `agentic stop` again before that",
+        plural(runs, "running workflow"),
+        plural(queued, "queued run")
+    )
+}
+
+fn plural(n: usize, one: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {one}s")
+    }
 }
 
 /// What asking the live holder came to.
@@ -3673,14 +3684,62 @@ fn stop_directly(
         }
     };
     let unsaved = opened.store.unsaved_stop();
-    let code = stop_opened(&opened, project, before, out, err);
+    let state_db = opened.layout.state_db();
+    let mut did = stop_opened(&opened, project, before, out, err);
     // Story 12.42: the writer tries the queued runs' cancel once more as the
     // project closes.
     drop(opened);
+    // Story 12.47: so what became of a run is read only now.
+    for (id, why) in &did.refused {
+        if am_store::Reader::open(&state_db)
+            .and_then(|r| r.run(id))
+            .is_ok_and(|r| r.is_some_and(|r| r.status == CANCELLED))
+        {
+            let _ = writeln!(out, "run {id} cancelled");
+            did.queued += 1;
+        } else {
+            let _ = writeln!(err, "agentic: run {id} was not cancelled: {why}");
+            did.code = EXIT_ERRORS;
+        }
+    }
     if unsaved.owes_cancel() {
         let _ = writeln!(err, "agentic: {}", crate::stop_hold::QUEUED_LEFT);
     }
-    code
+    match did.flag {
+        Flag::Saved(paused) if did.read => {
+            let _ = writeln!(out, "{}", everything_stopped_words(did.stopped, paused));
+        }
+        Flag::Saved(_) | Flag::Uncounted => {}
+        Flag::NotSaved => {
+            let _ = writeln!(out, "{}", not_saved_words(did.stopped, did.queued));
+        }
+    }
+    did.code
+}
+
+/// Story 12.47: what became of the flag of a stop with no server.
+#[derive(Clone, Copy)]
+enum Flag {
+    /// Saved, with so many schedules paused.
+    Saved(u32),
+    /// Saved, and how many it paused could not be read (said already).
+    Uncounted,
+    NotSaved,
+}
+
+/// What [`stop_opened`] did, for the words said once the project is closed.
+struct Did {
+    code: i32,
+    flag: Flag,
+    /// The project's runs could be read.
+    read: bool,
+    /// The runs cancelled, but for the queued ones.
+    stopped: usize,
+    /// The queued runs cancelled.
+    queued: usize,
+    /// The queued runs whose cancel was refused, and why. The writer may have
+    /// cancelled one before it was asked, or may still do it.
+    refused: Vec<(String, String)>,
 }
 
 /// [`stop_directly`], on the project it opened.
@@ -3690,11 +3749,18 @@ fn stop_opened(
     before: Before,
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> i32 {
+) -> Did {
     // Story 4.4 (R6, AD-20): Stop everything is persisted first, as the
     // owner, so nothing starts on its own from here on, a restart included:
     // the flag set and every active schedule paused with reason stop.
-    let mut code = EXIT_OK;
+    let mut did = Did {
+        code: EXIT_OK,
+        flag: Flag::NotSaved,
+        read: true,
+        stopped: before.stopped,
+        queued: 0,
+        refused: Vec::new(),
+    };
     // Story 4.5: pausing a schedule cancels its queued catch-up runs in the
     // stop's own transaction; the queued runs read before it name them.
     let waiting: Vec<String> = opened
@@ -3706,36 +3772,44 @@ fn stop_opened(
         .filter(|r| r.status == QUEUED)
         .map(|r| r.id)
         .collect();
-    let paused = match opened
-        .store
-        .writer()
-        .exec(
-            owner(),
-            am_store::WriteCommand::SetGlobalStop {
-                nonce: before.nonce,
-            },
-        )
-        .and_then(|()| opened.store.reader()?.global_stop())
-    {
-        Ok(flag) => flag.map_or(0, |f| f.paused),
+    match opened.store.writer().exec(
+        owner(),
+        am_store::WriteCommand::SetGlobalStop {
+            nonce: before.nonce,
+        },
+    ) {
+        Ok(()) => match opened.store.reader().and_then(|r| r.global_stop()) {
+            Ok(flag) => did.flag = Flag::Saved(flag.map_or(0, |f| f.paused)),
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "agentic: Stop everything is saved, but how many schedules it paused cannot be read ({e}); nothing starts on its own until `agentic stop --release`"
+                );
+                did.flag = Flag::Uncounted;
+                did.code = EXIT_ERRORS;
+            }
+        },
         Err(e) => {
             let _ = writeln!(
                 err,
                 "agentic: Stop everything could not be persisted ({e}); the runs are still stopped below"
             );
-            code = EXIT_ERRORS;
-            0
+            did.code = EXIT_ERRORS;
         }
-    };
+    }
     let runs = match opened.store.reader().and_then(|r| r.unfinished_runs()) {
         Ok(runs) => runs,
         Err(e) => {
             let _ = writeln!(err, "agentic: cannot read the project's runs: {e}");
-            return EXIT_ERRORS;
+            did.code = EXIT_ERRORS;
+            did.read = false;
+            return did;
         }
     };
+    // One that the writer cancels only now is asked for, and named, below.
     let with_schedules: Vec<&String> = waiting
         .iter()
+        .filter(|id| runs.iter().all(|r| r.id != **id))
         .filter(|id| {
             opened
                 .store
@@ -3747,19 +3821,13 @@ fn stop_opened(
     for id in &with_schedules {
         let _ = writeln!(out, "run {id} cancelled");
     }
-    if runs.is_empty() {
-        // Review R9: never said after a run (or a load) was stopped.
-        if before.stopped == 0 && !before.a_load && with_schedules.is_empty() {
-            let _ = writeln!(out, "{}", nothing_running(project));
-        }
-        if code == EXIT_OK {
-            let _ = writeln!(out, "{}", everything_stopped_words(before.stopped, paused));
-        }
-        return code;
+    did.queued = with_schedules.len();
+    // Review R9: never said after a run (or a load) was stopped.
+    if runs.is_empty() && before.stopped == 0 && !before.a_load && did.queued == 0 {
+        let _ = writeln!(out, "{}", nothing_running(project));
     }
     let (queued, stopping): (Vec<RunRow>, Vec<RunRow>) =
         runs.into_iter().partition(|r| r.status == QUEUED);
-    let mut cancelled = before.stopped;
     // Interrupted (a dead holder's, Q1) and waiting runs: one person's stop
     // each, nothing sent.
     for run in &stopping {
@@ -3774,7 +3842,7 @@ fn stop_opened(
         ) {
             Ok(()) => {
                 let _ = writeln!(out, "run {} cancelled", run.id);
-                cancelled += 1;
+                did.stopped += 1;
                 let closed = opened
                     .store
                     .reader()
@@ -3787,7 +3855,7 @@ fn stop_opened(
             }
             Err(e) => {
                 let _ = writeln!(err, "agentic: run {} was not cancelled: {e}", run.id);
-                code = EXIT_ERRORS;
+                did.code = EXIT_ERRORS;
             }
         }
     }
@@ -3800,15 +3868,12 @@ fn stop_opened(
         ) {
             Ok(()) => {
                 let _ = writeln!(out, "run {} cancelled", run.id);
+                did.queued += 1;
             }
-            Err(e) => {
-                let _ = writeln!(err, "agentic: run {} was not cancelled: {e}", run.id);
-                code = EXIT_ERRORS;
-            }
+            Err(e) => did.refused.push((run.id.clone(), e.to_string())),
         }
     }
-    let _ = writeln!(out, "{}", everything_stopped_words(cancelled, paused));
-    code
+    did
 }
 
 #[cfg(test)]
