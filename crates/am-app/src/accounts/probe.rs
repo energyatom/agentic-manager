@@ -37,6 +37,7 @@ use am_domain::chips::{FileChip, FileProbeFact, ProbeFact, chips as chips_of, fi
 use am_domain::local::ContextWindows;
 use am_domain::net::{LOCAL_LMSTUDIO, LOCAL_OLLAMA, reserved_local_account};
 use am_domain::routing::ModelChoice;
+use am_domain::shell;
 use am_domain::{AuditEvent, AuditSink, EgressDirectory, LlmProvider, ProviderError};
 use am_engine::probe::{Part, ProbeOutcome};
 use am_engine::scheduler::UnsavedStop;
@@ -293,8 +294,19 @@ fn target(
             .get(id)
             .is_some_and(|a| a.provider == crate::accounts::OLLAMA_PROVIDER)
     {
+        // The id is a listed Account's, so a config id; the model is any text.
+        let instead = match shell::shell_value(model) {
+            Some(model) => {
+                format!("`agentic accounts test {id} --model {model}` calls it once")
+            }
+            None => format!(
+                "a test call is possible, but {}; check the name {}",
+                shell::NO_MODEL_COMMAND,
+                shell::shown(model)
+            ),
+        };
         return refuse(format!(
-            "the Account '{id}' is an Ollama Account added on this Mac, and such an Account is not probed in this version; `agentic accounts test {id} --model {model}` calls it once. {not_done}"
+            "the Account '{id}' is an Ollama Account added on this Mac, and such an Account is not probed in this version; {instead}. {not_done}"
         ));
     }
     // AD-15 Key use for a listed Account (the app's own ports are refused

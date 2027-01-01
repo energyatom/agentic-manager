@@ -64,12 +64,42 @@ pub fn commands(message: &str) -> Vec<Result<Vec<String>, String>> {
         .match_indices('`')
         .map(|(at, _)| &message[at + 1..])
         .filter(|rest| {
-            ["agentic ", "chmod ", "rm "]
+            ["agentic ", "chmod ", "rm ", "ollama "]
                 .iter()
                 .any(|p| rest.starts_with(p))
         })
         .map(|rest| split(rest, '`'))
         .collect()
+}
+
+/// Story 12.45 (DR-627): `message` suggests exactly the command `before`
+/// `value`, with `value` (a model's name, no path) as one plain argument.
+/// When `value` starts with a dash or holds a control character it suggests
+/// no command, and shows `value` with that character escaped.
+pub fn assert_suggests_value(message: &str, before: &[&str], value: &str) {
+    assert!(
+        !message.chars().any(char::is_control),
+        "a raw control character: {message:?}"
+    );
+    let found = commands(message);
+    if value.starts_with('-') || value.chars().any(char::is_control) {
+        assert!(found.is_empty(), "a command: {found:?} in: {message:?}");
+        let escaped: String = value
+            .chars()
+            .map(|c| match c.is_control() {
+                true => c.escape_default().to_string(),
+                false => c.to_string(),
+            })
+            .collect();
+        assert!(message.contains(&escaped), "no {escaped}: {message:?}");
+        return;
+    }
+    let want: Vec<String> = before
+        .iter()
+        .chain([&value])
+        .map(|w| w.to_string())
+        .collect();
+    assert_eq!(found, [Ok(want)], "in: {message}");
 }
 
 fn has_control(path: &Path) -> bool {

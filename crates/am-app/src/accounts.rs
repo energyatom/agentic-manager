@@ -319,12 +319,23 @@ fn no_such_account(did_not: &str) -> String {
 impl Stop {
     /// Story 4.49: `model` as typed is not repeated in a refusal, the
     /// provider's own words included, when it is shaped as a key. Any other
-    /// is shown (owner, 2026-12-22): a model's name is no secret.
+    /// is shown (owner, 2026-12-22): a model's name is no secret. Story
+    /// 12.45: nor as a command quotes it, or with its characters escaped.
     fn without_key_as_model(self, model: Option<&str>) -> Stop {
-        match model.filter(|m| am_domain::redaction::key_shaped_name(m)) {
-            Some(model) => Stop(self.0, self.1.replace(model, "<model>")),
-            None => self,
-        }
+        use am_domain::shell::{shell_value, shown};
+        let Some(model) = model.filter(|m| am_domain::redaction::key_shaped_name(m)) else {
+            return self;
+        };
+        let forms = [
+            shell_value(model),
+            Some(model.to_string()),
+            Some(shown(model)),
+        ];
+        let words = forms
+            .iter()
+            .flatten()
+            .fold(self.1, |words, form| words.replace(form, "<model>"));
+        Stop(self.0, words)
     }
 }
 

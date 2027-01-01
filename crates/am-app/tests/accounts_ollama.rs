@@ -34,6 +34,11 @@ use local_servers::account_desk;
 
 use local_servers::*;
 
+#[path = "support/pasted.rs"]
+mod pasted;
+
+use pasted::{CONTROL_NAMES, ODD, ODD_NAMES, assert_suggests_value};
+
 /// The user-added Ollama server's port on this Mac.
 const BASE: &str = "http://127.0.0.1:11500";
 const TAGS: &str = "http://127.0.0.1:11500/api/tags";
@@ -482,4 +487,41 @@ async fn probe_of_a_listed_ollama_account_is_refused() {
     assert!(ran.err.contains("not probed"), "{}", ran.err);
     assert!(ran.hops.is_empty(), "nothing sent: {:?}", ran.urls());
     assert!(!project.exists(), "nothing created");
+}
+
+/// Story 12.45 (DR-627): the command that refusal suggests takes the model's
+/// name as one plain argument, or is not given.
+#[tokio::test]
+async fn the_command_for_an_ollama_account_takes_the_models_name_as_one_argument() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let (code, all) = add_ollama(&home, &keychain, BASE).await;
+    assert_eq!(code, 0, "setup: {all}");
+    let wire = ollama_on_11500();
+    // A name with a leading dash is no model to the command line.
+    let names = ODD_NAMES.into_iter().filter(|n| !n.starts_with('-'));
+    for name in names
+        .chain([ODD.trim_start_matches('-')])
+        .chain(CONTROL_NAMES)
+    {
+        let ran = on_wire(&home, &keychain, &wire, &["probe", "olla", name]).await;
+        assert_eq!(ran.code, 1, "{}", ran.all());
+        let before = ["agentic", "accounts", "test", "olla", "--model"];
+        assert_suggests_value(ran.err.trim_end_matches('\n'), &before, name);
+    }
+
+    // A key typed as the model stays hidden, also when a command would quote
+    // it or the words would escape it.
+    for typed in [
+        "sk-Q7zcanary",
+        "sk-Q7zcanary'x y",
+        "sk-Q7zcanary\nx",
+        "sk-Q7zcanary'\u{1b}x",
+    ] {
+        let args = ["probe", "olla", typed];
+        let ran = on_wire(&home, &keychain, &wire, &args).await;
+        assert_eq!(ran.code, 1, "{}", ran.all());
+        assert!(ran.err.contains("<model>"), "{}", ran.err);
+        assert!(!ran.all().contains("Q7zcanary"), "{}", ran.all());
+    }
 }
