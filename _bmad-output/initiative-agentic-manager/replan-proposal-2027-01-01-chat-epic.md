@@ -62,7 +62,7 @@ Slices 1, 2, 3 and 6 touch user data, money, Stop everything or a private channe
 - **Trial 5.71:** the owner's "go". Its answers (a) to (e) settle how a chat is charged, where its text lives and what erasing can reach.
 - **Epic 4:** the Assistant's spend path (4.2) and the private channel (4.3).
 - **Epic 5:** the whole epic closed, with 5.13 built to leave room for chat.
-- **Question 1 below**, before tickets are written.
+- **Question 1 below** is decided (2027-01-01): an ordinary seat from the Specialist template.
 - **Later, not now:** Sally's sidebar and home screen, from the owner's mock-up. Winston's AD changes, from the trial report.
 
 ## Changes proposed, not applied
@@ -126,7 +126,7 @@ That proposal moves dashboards, the Developer hat, dry-run and Ask a seat to v1.
 
 ## Questions for the owner
 
-**1. Is there a Personal assistant seat for everyday questions?** Needed before tickets are written.
+**1. Is there a Personal assistant seat for everyday questions?** **Decided on 2027-01-01: A.** The owner left this one to the manager, who chose A. Questions 2 and 3 stay open.
 - A. Yes, as an ordinary seat made from the existing Specialist template, with a local model where there is one. **Recommended:** no new concept and no new kind of permission.
 - B. Yes, as a new built-in kind of seat. This adds a template and needs changes to the PRD and the architecture.
 - C. No. The owner chats only with the seats of the organization.
