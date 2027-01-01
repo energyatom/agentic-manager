@@ -863,7 +863,7 @@ notes = ["It touches a project's database: a verify-only review pass by a separa
 id = 66
 type = "story"
 title = "Cleanup: browser tests hold on every engine"
-description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-552 and DR-632.) Files: `web/e2e/` only. `lost-request.spec.ts:62-68` is run on WebKit and Firefox, and asks for what each engine really does. The end of the page fixture asks the page nothing after a timeout (`server.ts`, about `:704-712`). For the drag of a tool on WebKit the plan reads the runs since PR 364: if it has not failed again, DR-552 is closed with that evidence; if it has, its message names the cause to fix. **Limits.** No retry, no added wait, no skipped test."
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-552, DR-632 and DR-647.) Files: `web/e2e/` only. `lost-request.spec.ts:62-68` is run on WebKit and Firefox, and asks for what each engine really does. The end of the page fixture asks the page nothing after a timeout (`server.ts`, about `:704-712`). For the drag of a tool on WebKit the plan reads the runs since PR 364: if it has not failed again, DR-552 is closed with that evidence; if it has, its message names the cause to fix. The plan also reads the log of PR 410's web job that was cancelled at 45 minutes and says whether a test hung or the whole run was slow; a hanging test is mended. **Limits.** No retry, no added wait, no skipped test, and no change to the CI workflow or its limit."
 verify = "Written first, failing where a fault is shown. Each changed test passes 50 times in a row on each of the four browsers and 20 times under load."
 covers = []
 after = []
@@ -909,16 +909,53 @@ notes = ["Security: a verify-only review pass by a separate reviewer, not the ag
 id = 72
 type = "story"
 title = "Two Accounts added at the same moment are both added"
-description = "(Manager, 2027-01-01; register DR-437, must close.) The test `two_adds_at_once_take_turns_and_the_chain_verifies` (`crates/am-app/tests/user_accounts.rs:892`) fails by chance and stops merges: it failed on macOS CI on PRs that do not touch it (PR 419's first run, PR 421; run 53137212096, job 164558751400) and passed when run again. The second add was refused with 'Something this was built on changed since you were shown it'. **Probable cause** (Sofia, from reading the code, not proven): a fault in the app, not only in the test. The look under `user.lock` lets another Account's write come between (`Reads::still`, `crates/am-app/src/accounts/add.rs:61`). The look before it does not: the confirmation is bound to the hash of the whole Accounts file (`Reads::digest`, `:50`, used at `:265` and compared at `:412`). So an add is refused when another one is saved between its question and its answer. It fails safe: no Account is added and no key is stored. **This story** first proves the cause and the plan says which it is, the app or the test. Then it makes the smallest change: if it is the app, both looks allow the same thing, a write by the app of another Account, and nothing else. If AD-15 or AD-17 asks for the binding as it is, or the change would let anything more through, the builder stops and it goes to the owner through Sofia. **Limits.** A change to this Account, to its key, to what names it or to what cannot be reached is still refused, and so is a change of the file from outside the app. No retry, no wait and no weaker assertion in the test."
-verify = "Written first, failing every time and not by chance: a test holds the first add between its question and its answer, lets the second one finish, and then lets the first go on; both succeed, both are in the file, and the audit chain verifies. With the same hold, each of these is still refused, with no Account added and no key stored: the same id added by another process, the file changed by hand, a new project that names the id, and a key for the id that appeared in the Keychain. The test that failed by chance passes 200 times in a row alone and 50 times under load, with its assertions unchanged."
+description = "(Manager, 2027-01-01; register DR-437, must close.) The test `two_adds_at_once_take_turns_and_the_chain_verifies` (`crates/am-app/tests/user_accounts.rs:892`) fails by chance and stops merges: it failed on macOS CI on PRs that do not touch it (PR 419's first run, PR 421; run 53137212096, job 164558751400) and passed when run again. The second add was refused with 'Something this was built on changed since you were shown it'. **Cause** (proven by the builder with a forced order, 20 of 20): the two looks at the Accounts file differ. The confirmation is bound to the hash of the whole file (`Reads::digest`, `crates/am-app/src/accounts/add.rs:50`, used at `:265` and compared at `:412`), so an add is refused when another one is saved between its question and its answer. AD-15 asks for exactly that. The later look, under `user.lock` (`Reads::still`, `:61`), lets another Account's write through, which AD-15 does not allow. The test expects both adds to succeed, and that depends on the order. **Decided** (owner, 2027-01-01, relayed by the manager): option B. AD-15 stays as written. **This story** makes the look under the lock as strict as the first one: any change of the file's bytes since the question refuses the add, also one that the app made for another Account. Nothing is added and no key is stored, and the person is told to start again. The test gets a forced order and expects what AD-15 says. **Limits.** `change_card.rs`, `replace_key.rs`, `remove.rs` and `migrate.rs` keep their binding to the whole file and are not changed. Nothing that is refused today is let through. No retry and no wait in the app or the test. (The title is older than the decision and stays, because the plan file carries it.)"
+verify = "Written first, failing every time and not by chance: another Account is added after the first look and before the lock is taken, in `accounts_card.rs` during the key check; the add is refused, no Account is added, no key is stored, and the audit chain verifies; today it goes on. With a forced order in `user_accounts.rs`, an add that waits between its question and its answer while another one finishes is refused in the same words, and it succeeds when it is started again; then both are in the file, with one `account_added` entry each. `an_add_planned_on_an_older_state_is_refused` passes unchanged. The test that failed by chance, with its forced order, passes 200 times in a row alone and 50 times under load."
 covers = []
 after = []
 hitl = false
 risk = "high"
 notes = [
-  "It may change what a confirmation is bound to: a verify-only review pass by a separate reviewer, not the agent that merges.",
-  "The same binding may stand in `change_card.rs`, `replace_key.rs` and `remove.rs`. The plan says whether it does; this story changes only the add.",
+  "It changes what is checked after a confirmation: a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "No AD changes: the code is brought to AD-15.",
+  "The builder sets the status with `tickets.py mark`, never by hand (owner, 2027-01-01, relayed by the manager).",
 ]
+
+# 2027-01-01 (r47): 73 to 75 are from the review of story 11 (PR 428, not merged yet). 73 is security and must close; 74 and 75 join the cleanup queue.
+[[entry]]
+id = 73
+type = "story"
+title = "An import never stores a key that stands in a file's name"
+description = "(Sofia, 2027-01-01, by the owner's rule that no key stands outside the Keychain; from story 11's review; register DR-649, must close.) Before an import is planned, the app looks for keys in the content of each file that it would write or seed, but not in the file's path (`crates/am-config/src/department.rs:1132-1150`). A zip with a file whose name holds a key would carry it into the import's record in the project database, into History and into the project folder. **This story** looks at every path in the import by the same rule as at the content, also at the paths of files that are not taken but are named in the review. Such an import is refused before anything is recorded. The refusal says that a file's name looks like a key and how many there are; it does not show the name. It holds for a zip, for a folder and for the import from the terminal. **Limits.** No file is renamed or left out to let the import through. What is found in the content stays as it is."
+verify = "Written first, failing, with canary values only: an import whose seat file, seed file, folder name and not-taken file each hold a canary in the path, as a zip through the route, and as a zip and a folder in the terminal. Each is refused; no import record, History entry, audit export, log line or answer holds the canary, nor do the raw bytes of `state.db` and its write-ahead log, and the project folder is unchanged. The Company A sample and every template still import."
+covers = []
+after = [11]
+hitl = false
+risk = "high"
+notes = ["Security: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges."]
+
+[[entry]]
+id = 74
+type = "story"
+title = "Cleanup: the import's review shows everything before the confirmation"
+description = "(Sofia, 2027-01-01: cleanup queue; register DR-650.) Files: the import dialog in `web/src/`, its routes in `crates/am-server/` and the plan in `crates/am-config/src/department.rs`. The review that is read again after a change also lists the files that an import never takes. The content of a seed file is shown as that of other new files is. A seat with no model of its own gets a line that names the company's default Account. An import that sets a Source to `cleanup: delete` is refused when the zip is opened, not after the confirmation. Words that quote a refused zip stand in the marked block for outside text. If EXPERIENCE.md has no words for a point, that point goes to Sally through Sofia. **Limits.** What is refused and what is confirmed stay the same; a refusal may only come earlier."
+verify = "Written first, failing: one test for each of the five points. The tests of story 11 pass with their assertions unchanged."
+covers = []
+after = [11, 73]
+hitl = false
+risk = "medium"
+notes = ["It changes what a person sees before a confirmation: a verify-only review pass by a separate reviewer, not the agent that merges."]
+
+[[entry]]
+id = 75
+type = "story"
+title = "Cleanup: opened zips cost a bounded amount of memory"
+description = "(Sofia, 2027-01-01: cleanup queue; register DR-651.) Files: the import's routes and records, and the import's tests. Only a small, fixed number of zips is opened at the same time; one more is refused in words that say to try again. The plan measures the memory for a zip near the limit of 64 MB and says whether that is acceptable. `GET /api/v1/imports` reads a page of records and not all of them. The browser test's name says that the parser is sandboxed only where it is, and the plan names the test that proves the sandbox on macOS. **Limits.** Import records are never deleted or rewritten. The limits of a zip stay. No sandbox is loosened."
+verify = "Written first, failing: with the fixed number of zips held open, the next one is refused, and after one ends it is accepted; with more records than one page, the list gives a page and the way to the next. The plan holds the measured memory."
+covers = []
+after = [74]
+hitl = false
+risk = "low"
 
 [[entry]]
 id = 14
@@ -927,7 +964,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, the web lint and unit tests and Playwright on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 72]
+after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 72, 73, 74, 75]
 hitl = false
 risk = "low"
 
