@@ -134,11 +134,21 @@ impl Ran {
 /// `agentic import <source> --project <root>` with an interactive
 /// terminal (what a pty gives), in process.
 pub async fn import_cli(cli: &Cli, source: &Path, root: &Path) -> Ran {
+    import_cli_with(cli, source, root, Err("no zip in this test".into())).await
+}
+
+/// [`import_cli`] with the zip's reader `extract`.
+pub async fn import_cli_with(
+    cli: &Cli,
+    source: &Path,
+    root: &Path,
+    extract: Result<am_app::extract::IsolatedCommand, String>,
+) -> Ran {
     let ctx = DepartmentContext {
         places: cli.places.clone(),
         identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
         terminal: Box::new(FakeTerminal::new()),
-        extract: Err("no zip in this test".into()),
+        extract,
         caps: am_extract::ExtractCaps::default(),
     };
     let argv = vec![

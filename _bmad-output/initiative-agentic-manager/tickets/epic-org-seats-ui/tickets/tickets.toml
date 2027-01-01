@@ -908,9 +908,9 @@ notes = ["Security: a verify-only review pass by a separate reviewer, not the ag
 [[entry]]
 id = 72
 type = "story"
-title = "Two Accounts added at the same moment are both added"
-description = "(Manager, 2027-01-01; register DR-437, must close.) The test `two_adds_at_once_take_turns_and_the_chain_verifies` (`crates/am-app/tests/user_accounts.rs:892`) fails by chance and stops merges: it failed on macOS CI on PRs that do not touch it (PR 419's first run, PR 421; run 53137212096, job 164558751400) and passed when run again. The second add was refused with 'Something this was built on changed since you were shown it'. **Cause** (proven by the builder with a forced order, 20 of 20): the two looks at the Accounts file differ. The confirmation is bound to the hash of the whole file (`Reads::digest`, `crates/am-app/src/accounts/add.rs:50`, used at `:265` and compared at `:412`), so an add is refused when another one is saved between its question and its answer. AD-15 asks for exactly that. The later look, under `user.lock` (`Reads::still`, `:61`), lets another Account's write through, which AD-15 does not allow. The test expects both adds to succeed, and that depends on the order. **Decided** (owner, 2027-01-01, relayed by the manager): option B. AD-15 stays as written. **This story** makes the look under the lock as strict as the first one: any change of the file's bytes since the question refuses the add, also one that the app made for another Account. Nothing is added and no key is stored, and the person is told to start again. The test gets a forced order and expects what AD-15 says. **Limits.** `change_card.rs`, `replace_key.rs`, `remove.rs` and `migrate.rs` keep their binding to the whole file and are not changed. Nothing that is refused today is let through. No retry and no wait in the app or the test. (The title is older than the decision and stays, because the plan file carries it.)"
-verify = "Written first, failing every time and not by chance: another Account is added after the first look and before the lock is taken, in `accounts_card.rs` during the key check; the add is refused, no Account is added, no key is stored, and the audit chain verifies; today it goes on. With a forced order in `user_accounts.rs`, an add that waits between its question and its answer while another one finishes is refused in the same words, and it succeeds when it is started again; then both are in the file, with one `account_added` entry each. `an_add_planned_on_an_older_state_is_refused` passes unchanged. The test that failed by chance, with its forced order, passes 200 times in a row alone and 50 times under load."
+title = "An add is refused whenever the Accounts file changed since its question"
+description = "(Manager, 2027-01-01; register DR-437, must close.) The test `two_adds_at_once_take_turns_and_the_chain_verifies` (`crates/am-app/tests/user_accounts.rs:892`) fails by chance and stops merges: it failed on macOS CI on PRs that do not touch it (PR 419's first run, PR 421; run 53137212096, job 164558751400) and passed when run again. The second add was refused with 'Something this was built on changed since you were shown it'. **Cause** (proven by the builder with a forced order, 20 of 20): the two looks at the Accounts file differ. The confirmation is bound to the hash of the whole file (`Reads::digest`, `crates/am-app/src/accounts/add.rs:50`, used at `:265` and compared at `:412`), so an add is refused when another one is saved between its question and its answer. AD-15 asks for exactly that. The later look, under `user.lock` (`Reads::still`, `:61`), lets another Account's write through, which AD-15 does not allow. The test expects both adds to succeed, and that depends on the order. **Decided** (owner, 2027-01-01, relayed by the manager): option B. AD-15 stays as written. **This story** makes the look under the lock as strict as the first one: any change of the file's bytes since the question refuses the add, also one that the app made for another Account. Nothing is added and no key is stored, and the person is told to start again. The test gets a forced order and expects what AD-15 says. **Limits.** `change_card.rs`, `replace_key.rs`, `remove.rs` and `migrate.rs` keep their binding to the whole file and are not changed. Nothing that is refused today is let through. No retry and no wait in the app; the test waits only to force its order. (Until r49 the title was 'Two Accounts added at the same moment are both added', from before the decision; the plan file keeps that name.)"
+verify = "Written first, failing every time and not by chance: `an_account_added_during_the_key_check_refuses_the_add` in `accounts_card.rs`, where another Account is added after the first look and before the lock is taken; the add is refused, no Account is added, no key is stored, and the audit chain verifies; before this story it went on. `any_other_change_during_the_key_check_still_refuses_the_add` holds beside it. With a forced order in `user_accounts.rs`, an add that waits between its question and its answer while another one finishes is refused in the same words, and it succeeds when it is started again; then both are in the file, with one `account_added` entry each. `an_add_planned_on_an_older_state_is_refused` passes unchanged. The test that failed by chance, with its forced order, passes 200 times in a row alone and 50 times under load."
 covers = []
 after = []
 hitl = false
@@ -921,7 +921,7 @@ notes = [
   "The builder sets the status with `tickets.py mark`, never by hand (owner, 2027-01-01, relayed by the manager).",
 ]
 
-# 2027-01-01 (r47): 73 to 75 are from the review of story 11 (PR 428, not merged yet). 73 is security and must close; 74 and 75 join the cleanup queue.
+# 2027-01-01 (r47): 73 to 75 are from the review of story 11 (PR 428, merged as d1dfbb3). 73 is security and must close; 74 and 75 join the cleanup queue.
 [[entry]]
 id = 73
 type = "story"
@@ -958,13 +958,70 @@ hitl = false
 risk = "low"
 
 [[entry]]
+id = 77
+type = "story"
+title = "Removing or migrating an Account is refused whenever the Accounts file changed since its question"
+description = "(Owner, 2027-01-01, relayed by the manager: option A; register DR-656, must close.) AD-15 says that `remove` (*Open*) and a migration (*Migrate while the project is open*) are refused when the user Accounts file differs on the fresh read under `user.lock`. Both use `Standing::still` there (`crates/am-app/src/accounts/remove.rs:234` and `:388`, `migrate.rs:1226`), which lets the app's own later write for another Account through, as `add` did before story 72. **First step, before any code:** the plan traces the migration and its rollback, and the builder reports it to the manager. It says what stands on disk and what a person can do next when the look under the lock refuses: on a first migration, on one that is started again after an earlier one added only some of its Accounts, and on a rollback. As read for this ticket, and not run: a migration makes this look before its own first write, and Accounts that an earlier start added count as present; `roll_back` compares the whole file but takes no `user.lock`, though AD-15 asks for the read under it. **This story** then makes the look under the lock in `remove` and `migrate` refuse any change of the file's bytes since the question, in the words each has today, and brings the rollback to AD-15 if the trace confirms the gap. **Limits.** Source changes in `remove.rs` and `migrate.rs` only. No AD changes, and nothing that is refused today is let through. The confirmation stays bound to the whole file as it is. A migration's own writes, one for each Account under the one lock, do not refuse its next one. A removal or a migration that was started and cut off can still be finished. If the trace shows that a refusal leaves something that a person cannot finish or undo, or that the rollback needs more than this, the builder stops and it goes to the owner."
+verify = "The plan holds the trace, made before the first source change. Written first, failing: another Account is saved by the app after the person confirmed and before the lock is taken, once for a removal and once for a migration; each is refused, the Accounts file, its records, the project's files and the keychain are as the other save left them, and the audit chain verifies; today each goes on. Started again, each succeeds. The same for a rollback, if the trace confirms the gap. A migration of two new Accounts still adds both in one go; one that was cut off after the first Account, and a removal that was cut off after its start, are finished when they are started again. The tests in `accounts_remove.rs` and `accounts_migrate.rs` pass with their assertions unchanged; one that expects today's laxer look is named in the plan and reported before it is changed."
+covers = []
+after = [72]
+hitl = false
+risk = "high"
+notes = [
+  "Model: Opus. Security and confirmation: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "It shares no source file with story 73 or epic 12 story 49.",
+]
+
+[[entry]]
+id = 76
+type = "story"
+title = "Cleanup: a write by the app itself is not called a change from outside"
+description = "(Sofia, 2027-01-01: cleanup queue; register DR-655.) Files: `crates/am-app/src/user.rs` and `crates/am-app/tests/user_accounts.rs`. `Standing::read_with` reads the Accounts file and its latest History entry without `user.lock`. While another process of the app writes, the two can disagree, and the person is told to undo a change that they never made. **This story** gives that case its own words: the Accounts were being saved at that moment, start again. If the plan finds no safe way to tell the two cases apart, the one refusal names both causes. In `two_adds_at_once_take_turns_and_the_chain_verifies`, an add that fails before its question makes the test fail with that add's error; today the other add waits at the barrier for ever. **Limits.** Everything that is refused today is still refused, and nothing is written in either case. `user.lock` is never held while a person is asked. The comparisons under the lock are not changed (story 77 does that); if `Standing::still` has no user left after 72 and 77, it is removed here."
+verify = "Written first, failing: with a write of the app held between the file and its History entry, a command that reads at that moment is refused, writes nothing and does not tell the person to undo a change; a real change from outside is refused in today's words. A trial change that makes one add fail before its question fails the test within its limit, with that add's error; the plan holds the output."
+covers = []
+after = [72, 77]
+hitl = false
+risk = "low"
+
+# 2027-01-02 (r50): 78 and 79 are from the review of story 73 (PR 432, not merged yet). 78 is security and must close; 79 joins the cleanup queue.
+[[entry]]
+id = 78
+type = "story"
+title = "The start says how many recorded imports have a name that looks like a key"
+description = "(Manager, 2027-01-02, decided for the owner, who may overrule; register DR-657, must close.) Story 73 refuses an import with a key in a file's name, but an import that was recorded before it keeps its paths in tables that are append-only (`import_proposals.source`, `import_proposal_files.path`, `import_applications.seed_files`), and, when it was applied, in History and in the project folder. **This story**: `agentic serve` at its start and `agentic status` say how many recorded imports hold such a name, and advise to replace at its provider any key that was used in a file's or folder's name. They say too that an applied import may have put the name into the project folder, so the person can look there. An import counts once, however many of its names match. The rule is story 73's. **Limits.** Only the number is shown, never a name, a path or a part of one, nor the import's id, also not in the log. Nothing is deleted, renamed or rewritten, and there is no migration. The count only reads; one that fails does not keep the app from starting, and then the app says that it could not count. With none it says nothing."
+verify = "Written first, failing, with canary values only: a project database in which the test has recorded four imports as they were before story 73: one with a canary in two files' paths, one in the source's name, one in a seed file's path and applied, and one with none. `agentic serve` and `agentic status` say 3 with the advice; the output, the log and the API hold no canary; the tables and the project folder are unchanged, byte for byte. With none of them, nothing is said. When the count cannot be read, the app starts and says so."
+covers = []
+after = [73]
+hitl = false
+risk = "high"
+notes = [
+  "Model: Opus. Security: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "Epic 12 story 49 adds a like count at the same two places: never built beside it. When 49 is merged first, this one uses its way of counting and its place for the words.",
+]
+
+[[entry]]
+id = 79
+type = "story"
+title = "Cleanup: a refused file name shows no piece of a key and can be found"
+description = "(Sofia, 2027-01-02: cleanup queue; register DR-658.) Files: `crates/am-config/src/department.rs` and its tests. (1) When a name is refused for a hidden or non-ASCII character, the look for keys also runs on the name without these characters; if it then holds a key, the refusal is story 73's, with the number only. (2) The plan lists which keys the rule does not find in a name (unknown beginning, right after a letter or digit, changed case) and measures with the real names of the templates and the samples what a stricter look would refuse. It is made stricter for names only where no real name is refused; the rest is written down and goes to Sofia. (3) The refusal says where to look without showing a name: the plan picks a safe way, for example the file's place in the list of the zip, and a folder's name only when it holds no key. **Limits.** No name that looks like a key is shown, in whole or in part. Nothing that is refused today is let through. The rule for contents stays as it is."
+verify = "Written first, failing, with canary values only: a name with a canary split by a hidden character and one split by a non-ASCII letter are refused with the number only, and the answer, the terminal's output and the log hold none of the pieces. A zip of 200 files with one such name is refused, and the words lead to that file without its name. Every template and the Company A sample still import. The plan holds the list of (2)."
+covers = []
+after = [73, 74]
+hitl = false
+risk = "medium"
+notes = [
+  "Security: a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "It starts only when epic 12 story 49 is merged, which changes the same rule file (`redaction.rs`).",
+]
+
+[[entry]]
 id = 14
 type = "story"
 title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, the web lint and unit tests and Playwright on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 72, 73, 74, 75]
+after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 72, 73, 74, 75, 76, 77, 78, 79]
 hitl = false
 risk = "low"
 
