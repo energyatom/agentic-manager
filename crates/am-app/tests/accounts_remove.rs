@@ -15,6 +15,8 @@ use widening_confirm::ConfirmAll as _;
 mod account_desk;
 #[path = "support/not_mounted.rs"]
 mod not_mounted;
+#[path = "support/user_lock_wait.rs"]
+mod user_lock_wait;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1357,4 +1359,94 @@ async fn a_change_while_the_prompt_waits_refuses() {
         assert_eq!(keychain.exists("cloud"), Ok(true), "{what}");
         assert!(env.has("cloud"), "{what}");
     }
+}
+
+/// Story 5.77 (DR-656; AD-15 (3)): a removal during which another Account is
+/// saved, after its first look and before it gets `user.lock`. It is refused
+/// as changed, makes no Keychain call and leaves everything as that save left
+/// it.
+fn refused_by_another_save(env: &Env, keychain: &Arc<FakeSecretStore>, typed: &[&str]) {
+    let kit = Kit::typing(keychain, typed);
+    let held = keychain.exists("cloud");
+    let (ran, left) = user_lock_wait::other_save_before_the_lock(
+        &env.places,
+        || kit.run(env, &REMOVE),
+        || env.state(),
+    );
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    for words in [
+        "changed since you were shown this",
+        "No Account was removed",
+        "start again",
+    ] {
+        assert!(ran.err.contains(words), "{words}: {}", ran.err);
+    }
+    assert!(kit.calls().is_empty(), "{:?}", kit.calls());
+    assert_eq!(env.state(), left, "as the other save left it");
+    assert!(env.has(user_lock_wait::OTHER_ID));
+    assert_eq!(keychain.exists("cloud"), held);
+    assert_eq!(env.reader().verify_audit_chain().unwrap(), None);
+    assert_no_key(env, &[&ran]);
+}
+
+/// Started again after that refusal, the removal ends with `outcome`.
+async fn removed_when_started_again(
+    env: &Env,
+    keychain: &Arc<FakeSecretStore>,
+    typed: &[&str],
+    outcome: &str,
+) {
+    let ran = Kit::typing(keychain, typed).run(env, &REMOVE).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(env.started("cloud"), vec!["present"], "one start");
+    assert_eq!(env.removed("cloud"), vec![outcome]);
+    assert!(!env.has("cloud") && env.has(user_lock_wait::OTHER_ID));
+    assert_eq!(keychain.exists("cloud"), Ok(false));
+    assert_eq!(env.reader().verify_audit_chain().unwrap(), None);
+    assert_no_key(env, &[&ran]);
+}
+
+/// Story 5.77, REMOVE.
+#[tokio::test]
+async fn another_account_saved_before_the_lock_refuses_a_removal() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    cloud(&env, &keychain).await;
+    refused_by_another_save(&env, &keychain, &["cloud", YES]);
+    assert!(env.has("cloud"));
+    assert!(env.started("cloud").is_empty(), "no start recorded");
+    removed_when_started_again(&env, &keychain, &["cloud", YES], "deleted").await;
+}
+
+/// Story 5.77, REMOVE_STARTED: cut off after its start, before the key was
+/// deleted.
+#[tokio::test]
+async fn another_account_saved_before_the_lock_refuses_a_started_removal() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    cloud(&env, &keychain).await;
+    cut(&env, &keychain, &REMOVE, Cut::BeforeDelete).await;
+    refused_by_another_save(&env, &keychain, &["cloud", YES]);
+    assert!(env.has("cloud"));
+    assert_eq!(env.started("cloud"), vec!["present"], "recorded once");
+    assert!(env.removed("cloud").is_empty(), "no end recorded");
+    removed_when_started_again(&env, &keychain, &["cloud", YES], "deleted").await;
+}
+
+/// Story 5.77, REMOVE_LEFT: the Account has left the file, so only the end is
+/// to be recorded, and nothing is typed.
+#[tokio::test]
+async fn another_account_saved_before_the_lock_refuses_the_end_of_a_removal() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    keyless(&env, &keychain, "llama", "openai-compatible", LOOP).await;
+    let without = env.text();
+    cloud(&env, &keychain).await;
+    cut(&env, &keychain, &REMOVE, Cut::BeforeFile).await;
+    env.accepted_hand_edit(&without);
+    refused_by_another_save(&env, &keychain, &[]);
+    assert!(!env.has("cloud"));
+    assert_eq!(env.started("cloud"), vec!["present"]);
+    assert!(env.removed("cloud").is_empty(), "no end recorded");
+    removed_when_started_again(&env, &keychain, &[], "gone").await;
 }
