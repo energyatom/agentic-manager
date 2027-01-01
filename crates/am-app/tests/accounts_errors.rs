@@ -14,10 +14,13 @@ use std::sync::Arc;
 #[path = "support/account_desk.rs"]
 mod account_desk;
 use account_desk::accounts;
+#[path = "support/key_names.rs"]
+mod key_names;
 use am_app::cli::AccountsContext;
 use am_app::runtime::Places;
 use am_domain::{AuditSink, EgressClient, EgressDirectory, SecretStore};
 use am_testkit::{FakeEgress, FakeProjectIdentity, FakeResponse, FakeSecretStore, FakeTerminal};
+use key_names::{CANARIES, refuses_a_key};
 
 const KEY_AN: &str = "sk-ant-api03-Q7zcanary-0123456789-w9Kx";
 const KEY_OA: &str = "sk-proj-Q7zcanary-0123456789abcd-w9Kx";
@@ -406,6 +409,11 @@ async fn a_key_in_the_place_of_an_id_a_model_or_a_url_is_never_repeated() {
         ),
         (
             vec!["probe", "co", KEY_RUN, "--project", &folder],
+            "looks like a key",
+        ),
+        // Only the wider rule takes this one for a key.
+        (
+            vec!["probe", "co", "canaryofonlyletters", "--project", &folder],
             "the Account 'co' is not probed",
         ),
     ] {
@@ -422,6 +430,10 @@ async fn a_key_in_the_place_of_an_id_a_model_or_a_url_is_never_repeated() {
 
 /// A key with no known prefix: one run of letters and digits.
 const KEY_RUN: &str = "Q7z4plainCanary8Kd02w9Kx";
+
+/// One run of letters with no digit: hidden in a refusal, yet no key by the
+/// rule of story 12.48, so it is sent.
+const LETTERS: &str = "QzwPlainCanaryNoDigits";
 
 /// Owner, 2026-12-22: a model's name is no secret and makes a refusal
 /// useful, so the typed one is shown, in the provider's own message too,
@@ -448,11 +460,8 @@ async fn a_typed_model_is_shown_unless_it_is_shaped_as_a_key() {
         ("claude-haiku-5-5", true),
         ("qwen2.5:7b-instruct", true),
         ("mistralai/Mistral-7B-Instruct-v0.3", true),
-        ("sk-Q7zcanary", false),
-        ("sk-proj-Q7zcanary-0123456789abcd-w9Kx", false),
-        ("sk-Q7z****w9Kx", false),
-        (KEY_RUN, false),
-        ("Q7z4plainCanary8Kd02/w9Kx", false),
+        (LETTERS, false),
+        ("QzwPlainCanaryNoDigits/other", false),
     ] {
         let named = if shown { typed } else { "<model>" };
         for (status, body, words) in [
@@ -482,11 +491,51 @@ async fn a_typed_model_is_shown_unless_it_is_shaped_as_a_key() {
                 text.contains(&format!("the Account 'co' (model {named}) failed")),
                 "{typed}: {text}"
             );
-            if shown || !typed.starts_with("sk-") {
-                assert!(text.contains(&words), "{typed}: {text}");
-            }
+            assert!(text.contains(&words), "{typed}: {text}");
             assert_eq!(text.contains(typed), shown, "{typed}: {text}");
-            assert!(!text.contains("Q7z") && !text.contains("w9Kx"), "{text}");
+            assert!(!text.contains("Qzw"), "{typed}: {text}");
+        }
+    }
+}
+
+/// Story 12.48 (DR-634): a name that the narrower rule takes for a key is
+/// not sent at all, so no answer can repeat it. No Keychain read either.
+#[tokio::test]
+async fn a_key_typed_as_the_model_of_a_test_is_refused_before_it_is_sent() {
+    let env = env();
+    let term = FakeTerminal::new();
+    term.line("co");
+    term.line(KEY_OA);
+    let url = ["openai-compatible", "--base-url", "https://models.example"];
+    let args = [&["add", "co", "--provider"][..], &url[..]].concat();
+    let (code, text) = run(&env, term, FakeSecretStore::new(), FakeEgress::new(), &args).await;
+    assert_eq!(code, 0, "{text}");
+    for typed in CANARIES.into_iter().chain([
+        "sk-Q7zcanary",
+        "sk-proj-Q7zcanary-0123456789abcd-w9Kx",
+        "sk-Q7z****w9Kx",
+        "sk-Q7zcanary\nx",
+        "sk-Q7zcanary\u{1b}x",
+        "sk-Q7zcanary\tx",
+        "sk-Q7zcanary\u{202E}x",
+        KEY_RUN,
+        "Q7z4plainCanary8Kd02/w9Kx",
+    ]) {
+        for id in ["co", "local-lmstudio", "local-ollama"] {
+            let egress = FakeEgress::new();
+            egress.respond("http", FakeResponse::json(404, "{}"));
+            // No key is stored: a Keychain read would be the refusal.
+            let (code, text) = run(
+                &env,
+                FakeTerminal::piped(),
+                FakeSecretStore::new(),
+                egress.clone(),
+                &["test", id, "--model", typed],
+            )
+            .await;
+            assert_eq!(code, 1, "{id} {typed:?}: {text}");
+            assert!(egress.requests().is_empty(), "{id}: {typed:?} was sent");
+            refuses_a_key(&text, typed);
         }
     }
 }
@@ -503,10 +552,10 @@ async fn a_key_typed_as_the_model_is_hidden_with_a_control_character_in_it() {
     let (code, text) = run(&env, term, FakeSecretStore::new(), FakeEgress::new(), &args).await;
     assert_eq!(code, 0, "{text}");
     for typed in [
-        "sk-Q7zcanary\nx",
-        "sk-Q7zcanary\u{1b}x",
-        "sk-Q7zcanary\tx",
-        "sk-Q7zcanary\u{202E}x",
+        "QzwPlainCanaryNoDigits\nx",
+        "QzwPlainCanaryNoDigits\u{1b}x",
+        "QzwPlainCanaryNoDigits\tx",
+        "QzwPlainCanaryNoDigits\u{202E}x",
     ] {
         let egress = FakeEgress::new();
         let gone = openai(404, "invalid_request_error", "model_not_found", "Gone.");
@@ -521,7 +570,7 @@ async fn a_key_typed_as_the_model_is_hidden_with_a_control_character_in_it() {
         .await;
         assert_eq!(code, 1, "{typed:?}: {text}");
         assert!(text.contains("has no model '<model>'"), "{typed:?}: {text}");
-        assert!(!text.contains("Q7z"), "{typed:?}: {text}");
+        assert!(!text.contains("Qzw"), "{typed:?}: {text}");
     }
 }
 

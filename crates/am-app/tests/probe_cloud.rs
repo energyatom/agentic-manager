@@ -23,12 +23,15 @@ use std::sync::{Arc, Mutex};
 #[path = "support/account_desk.rs"]
 mod account_desk;
 use account_desk::accounts;
+#[path = "support/key_names.rs"]
+mod key_names;
 use am_app::cli::AccountsContext;
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_domain::net::EgressDirectory;
 use am_domain::{AuditSink, EgressClient, SecretError, SecretStore, SecretString};
 use am_store::{ApprovedDestination, GrantApproval, GrantReason};
 use am_testkit::{FakeEgress, FakeProjectIdentity, FakeSecretStore, FakeTerminal};
+use key_names::{CANARIES, files_under, places_of, refuses_a_key};
 
 const ANTHROPIC_MESSAGES: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_CANARY: &str = "sk-ant-probe-cloud-canary-3c7e";
@@ -219,6 +222,15 @@ impl Env {
     }
 
     async fn probe(&self, root: &Path, fake: &Arc<FakeEgress>) -> (Ran, Arc<Counting>) {
+        self.probe_model(root, fake, MODEL).await
+    }
+
+    async fn probe_model(
+        &self,
+        root: &Path,
+        fake: &Arc<FakeEgress>,
+        model: &str,
+    ) -> (Ran, Arc<Counting>) {
         let keychain = Arc::new(Counting {
             inner: self.keychain.clone(),
             reads: Mutex::new(Vec::new()),
@@ -226,13 +238,18 @@ impl Env {
         let p = root.to_string_lossy().into_owned();
         let ran = self
             .accounts_with(
-                &["probe", "anthropic", MODEL, "--project", &p],
+                &["probe", "anthropic", model, "--project", &p],
                 &[],
                 fake.clone(),
                 keychain.clone(),
             )
             .await;
         (ran, keychain)
+    }
+
+    fn layout(&self, root: &Path) -> am_domain::RuntimeLayout {
+        let id = am_config::read_company(root).unwrap().project_id.unwrap();
+        self.places.base.project(&id)
     }
 
     fn db(&self, root: &Path) -> Option<PathBuf> {
@@ -745,6 +762,60 @@ async fn a_refused_cloud_probe_says_why_in_one_sentence_and_stores_nothing() {
             assert!(!ran.all().contains(piece), "{status}: {}", ran.all());
             assert!(!String::from_utf8_lossy(&store).contains(piece));
         }
+    }
+}
+
+/// Story 12.48 (DR-634): a key typed as the model is refused on a cloud
+/// Account too, also when `prices.yaml` lists it: no Keychain read, nothing
+/// sent, reserved or stored, and no byte of it in this Mac's files.
+#[tokio::test]
+async fn a_key_typed_as_the_model_of_a_cloud_account_reserves_nothing() {
+    let env = env();
+    env.add_anthropic().await;
+    let mut kept = Vec::new();
+    let mut said = Vec::new();
+    for (n, canary) in CANARIES.into_iter().enumerate() {
+        for (m, status) in [400, 200].into_iter().enumerate() {
+            let root = env.project(&format!("key-{n}-{m}"), false, "");
+            std::fs::create_dir_all(root.join("models")).unwrap();
+            let prices = PRICES.replace(MODEL, canary);
+            std::fs::write(root.join("models/prices.yaml"), prices).unwrap();
+            env.approve(&root, vec![anthropic_at_443()]);
+            let fake = match status {
+                200 => replaying(),
+                _ => FakeEgress::new(),
+            };
+            fake.respond("https://", am_testkit::FakeResponse::json(status, "{}"));
+            let layout = env.layout(&root);
+            let before = files_under(layout.dir());
+
+            let (ran, keys) = env.probe_model(&root, &fake, canary).await;
+
+            let mut stands = files_under(layout.dir());
+            // What the approval of the price list left is not the probe's.
+            stands.retain(|path, bytes| before.get(path) != Some(bytes));
+            kept.push((
+                canary,
+                keys.reads.lock().unwrap().len(),
+                fake.requests().len(),
+                env.spend(&root).len(),
+                env.probes(&root).len(),
+                places_of(&stands, None, canary),
+            ));
+            said.push((ran.code, ran.all(), canary));
+        }
+    }
+    // Keychain reads, calls sent, calls reserved, probes stored, and where the
+    // key stands.
+    let none = |canary| (canary, 0, 0, 0, 0, Vec::<String>::new());
+    let want: Vec<_> = CANARIES
+        .into_iter()
+        .flat_map(|canary| [none(canary), none(canary)])
+        .collect();
+    assert_eq!(kept, want);
+    for (code, words, canary) in said {
+        assert_eq!(code, 1, "{words}");
+        refuses_a_key(&words, canary);
     }
 }
 

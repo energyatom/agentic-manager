@@ -24,6 +24,8 @@ use am_store::SCHEMA_VERSION;
 
 #[path = "support/account_desk.rs"]
 mod account_desk;
+#[path = "support/key_names.rs"]
+mod key_names;
 
 const WAIT: Duration = Duration::from_secs(60);
 const COMPANY: &str = "schema_version: 1\nname: Example\ntimezone: UTC\ncurrency: EUR\n";
@@ -1402,6 +1404,52 @@ async fn a_paid_test_in_the_app_is_refused_after_a_stop_that_was_not_saved() {
     assert_eq!(code, 500, "{said}");
     refused_until_a_restart(&test_the_model(port, &person, &cost));
     serve.stop(&root);
+}
+
+/// Story 12.48 (DR-634): the route of "Test this model" in the real server.
+/// A key for a model is answered 409 in the app's words, and is not in the
+/// answer, the server's output, its log, the open database, its WAL or the
+/// audit export. The Account's host does not exist, and no key is stored.
+#[tokio::test]
+async fn a_key_named_as_the_model_of_a_test_is_refused_by_the_route() {
+    let e = Env::new();
+    let root = project_with_a_paid_account(&e).await;
+    let mut serve = e.serve(&root, &[]);
+    let port = serve.wait_serving();
+    let (cookie, csrf) = signed_in(&mut serve, port);
+    let origin = format!("http://127.0.0.1:{port}");
+    let person = [
+        ("Cookie", cookie.as_str()),
+        ("X-AM-CSRF", csrf.as_str()),
+        ("Origin", origin.as_str()),
+    ];
+    let layout = e.layout(&root);
+    let mut said = Vec::new();
+    for canary in key_names::CANARIES {
+        for account in ["router", "no-such"] {
+            let body = serde_json::json!({"account": account, "model": canary, "cost": ""});
+            let route = ("POST", "/api/v1/seats/scout/test-model");
+            let (code, head, words) = ask(port, route, &person, &body.to_string());
+            said.push((canary, code, format!("{head}{words}")));
+        }
+    }
+    assert!(layout.state_db().with_extension("db-wal").exists());
+    let log = layout.logs().join(am_app::logging::LOG_FILE);
+    assert!(log.exists(), "the log is among the files");
+    let files = key_names::files_under(e.dir.path());
+    for (canary, code, words) in said {
+        let places = key_names::places_of(&files, Some(&layout.state_db()), canary);
+        assert!(places.is_empty(), "{places:?}");
+        assert_eq!(code, 409, "{words}");
+        assert!(words.contains("test-refused"), "{words}");
+        key_names::refuses_a_key(&words, canary);
+    }
+    serve.stop(&root);
+    while let Ok(line) = serve.lines.recv_timeout(Duration::from_secs(1)) {
+        serve.seen.push(line);
+    }
+    let printed = serve.seen.join("\n");
+    assert!(!printed.contains("Q7z"), "{printed}");
 }
 
 /// The lines the server in this process prints, and its project's writer.

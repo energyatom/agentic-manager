@@ -42,6 +42,10 @@ use local_servers::{
 #[path = "support/pasted.rs"]
 mod pasted;
 
+#[path = "support/key_names.rs"]
+mod key_names;
+
+use key_names::{CANARIES, files_under, places_of, refuses_a_key};
 use pasted::{CONTROL_NAMES, ODD, ODD_NAMES, assert_suggests_value};
 
 const LMSTUDIO: &str = "local-lmstudio";
@@ -1292,6 +1296,82 @@ async fn words_for(name: &str) -> (String, String) {
     let code = if name.starts_with('-') { 2 } else { 1 };
     assert_eq!(ran.code, code, "{}", ran.all());
     (pull, ran.err.trim_end_matches('\n').to_string())
+}
+
+/// Story 12.48 (DR-634): "Test this model" with a key for a model is refused
+/// before anything is sent, whatever the server would answer. The project is
+/// open, so its WAL is there, and no byte of the key is in it.
+#[tokio::test]
+async fn a_key_named_as_the_model_of_a_test_is_not_sent_and_not_stored() {
+    for canary in CANARIES {
+        for answers in [
+            vec![Answer::json(400, "{}"), Answer::json(400, "{}")],
+            vec![tool_call(), says(GOOD_JSON)],
+        ] {
+            let wire = LocalWire::new();
+            wire.on_each(LMS_CHAT, answers);
+            let r = local_rig(&wire, seat("Scout", "Analyst", ""), &[]);
+            let db = r.opened.layout.state_db();
+            assert!(db.with_extension("db-wal").exists(), "the WAL is there");
+            let done = r.desk.test(owner(), test_ask(LMSTUDIO, canary, FREE)).await;
+            let kept = (
+                wire.hops().len(),
+                r.probes(),
+                places_of(&r.home.tree(), Some(&db), canary),
+            );
+            assert_eq!(kept, (0, 0, vec![]), "calls, probes and the key's places");
+            let e = done.expect_err("refused");
+            assert_eq!(e.kind, TestRefusalKind::Refused, "{}", e.words);
+            refuses_a_key(&e.words, canary);
+        }
+    }
+}
+
+/// The same on an approved cloud Account whose price list names the key as a
+/// model: no reservation and no Keychain read either.
+#[tokio::test]
+async fn a_key_named_as_the_model_of_a_cloud_test_reserves_nothing() {
+    for canary in CANARIES {
+        let fake = replaying();
+        let home = home();
+        let keychain = FakeSecretStore::new();
+        add_keyed(&home, &keychain, "cloud", "anthropic", None, KEY).await;
+        let prices = format!(
+            "schema_version: 2\nupdated: 2026-11-25\nmodels:\n  - provider: anthropic\n    model: {canary}\n    input_usd_per_mtok: 7.0\n    output_usd_per_mtok: 33.0\n"
+        );
+        let files = [
+            ("company.yaml", company("USD", None)),
+            (SCOUT, seat("Scout", "Analyst", "")),
+            ("models/prices.yaml", prices),
+        ];
+        let r = rig(home, &keychain, &files, faked(&fake));
+        r.approve(vec![anthropic_at_443()]);
+        // The approval keeps a copy of the price list, so the key stands in
+        // the WAL before the test: what the test itself writes is looked at.
+        let before = files_under(r.opened.layout.dir());
+        let first = r.desk.test(owner(), test_ask("cloud", canary, "")).await;
+        let first = first.expect_err("no cost was confirmed").words;
+        // Before this story the refusal told the cost to confirm.
+        let cost = first
+            .split_once("was shown: ")
+            .and_then(|(_, rest)| rest.split_once(". Nothing was sent"))
+            .map_or("Up to 0.01 USD", |(cost, _)| cost);
+        let done = r.desk.test(owner(), test_ask("cloud", canary, cost)).await;
+        let mut written = files_under(r.opened.layout.dir());
+        written.retain(|path, bytes| before.get(path) != Some(bytes));
+        let asked = r.secrets.calls();
+        let reads = asked.iter().filter(|c| c.starts_with("get:")).count();
+        let kept = (
+            reads,
+            sent(&fake).len(),
+            r.reserved(),
+            r.probes(),
+            places_of(&written, Some(&r.opened.layout.state_db()), canary),
+        );
+        assert_eq!(kept, (0, 0, 0, 0, vec![]), "{canary}");
+        refuses_a_key(&first, canary);
+        refuses_a_key(&done.expect_err("refused").words, canary);
+    }
 }
 
 /// Story 12.45 (DR-627): an imported seat's model name is one plain argument

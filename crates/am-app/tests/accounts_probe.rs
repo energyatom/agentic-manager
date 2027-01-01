@@ -52,9 +52,12 @@ use am_domain::RuntimeLayout;
 use am_store::{ProbeRow, Reader};
 use am_testkit::FakeSecretStore;
 
+#[path = "support/key_names.rs"]
+mod key_names;
 #[path = "../../am-e2e/tests/trust/support/local_servers.rs"]
 mod local_servers;
 
+use key_names::{CANARIES, places_of, real_names, refuses_a_key};
 use local_servers::*;
 
 const DATE: &str = "2026-12-04";
@@ -775,6 +778,96 @@ fn assert_nothing_opened(home: &Home, before: &std::collections::BTreeMap<PathBu
             .is_none_or(|n| n != am_domain::runtime::OPEN_MARKER && n != "company.yaml")),
         "no marker and no project id: {added:?}"
     );
+}
+
+/// Story 12.48 (DR-634): a key typed as the model is refused, whatever the
+/// server would answer. Nothing is sent, and no byte of the key is in a file
+/// (the database, its WAL and the log among them), the audit export or the
+/// output. An ordinary probe first makes all of those.
+#[tokio::test]
+async fn a_key_typed_as_the_model_is_not_sent_and_not_stored() {
+    am_app::logging::install_stderr();
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let root = project(&home, false);
+    let wire = LocalWire::new();
+    wire.on_each(LMS_CHAT, passing("qwen3.5:9b"));
+    let id = "local-lmstudio";
+    let w = probe(&home, &keychain, &wire, &root, id, "qwen3.5:9b").await;
+    assert_eq!(w.code, 0, "{}", w.all());
+    let layout = layout(&home, &root).unwrap();
+    let log = layout.logs().join(am_app::logging::LOG_FILE);
+    assert!(log.exists(), "the log is among the files");
+
+    let mut kept = Vec::new();
+    let mut said = Vec::new();
+    for canary in CANARIES {
+        for answers in [
+            vec![Answer::json(400, "{}"), Answer::json(400, "{}")],
+            passing(canary),
+        ] {
+            let wire = LocalWire::new();
+            wire.on_each(LMS_CHAT, answers);
+            let w = probe(&home, &keychain, &wire, &root, id, canary).await;
+            assert_eq!(w.calls, Vec::<String>::new(), "no Keychain call");
+            kept.push((
+                canary,
+                w.hops.len(),
+                probes(&home, &root).len(),
+                places_of(&home.tree(), Some(&layout.state_db()), canary),
+            ));
+            said.push((w.code, w.all(), canary));
+        }
+    }
+    // Calls sent, models with a stored probe, and where the key stands.
+    let none = |canary| (canary, 0, 1, Vec::<String>::new());
+    let want: Vec<_> = CANARIES
+        .into_iter()
+        .flat_map(|canary| [none(canary), none(canary)])
+        .collect();
+    assert_eq!(kept, want);
+    for (code, words, canary) in said {
+        assert_eq!(code, 1, "{words}");
+        refuses_a_key(&words, canary);
+    }
+}
+
+/// Story 12.48: the refusal comes before the project is opened, so a folder
+/// that was never opened stays so. The same for an Account added on this Mac.
+#[tokio::test]
+async fn a_key_typed_as_the_model_opens_no_project() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    add_keyless(&home, &keychain, "bench", BENCH_URL).await;
+    let root = project(&home, true);
+    let before = home.tree();
+    for id in ["local-lmstudio", "local-ollama", "bench", "no-such"] {
+        for canary in CANARIES {
+            let wire = LocalWire::both_running();
+            let w = probe(&home, &keychain, &wire, &root, id, canary).await;
+            assert_eq!(w.code, 1, "{id}: {}", w.all());
+            assert!(w.hops.is_empty(), "{id}: {:?}", w.urls());
+            assert_nothing_opened(&home, &before);
+            refuses_a_key(&w.all(), canary);
+        }
+    }
+}
+
+/// Story 12.48 (owner, 2027-01-01): every real model's name is still probed.
+#[tokio::test]
+async fn every_real_models_name_is_still_probed() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let root = project(&home, false);
+    for name in real_names() {
+        let wire = LocalWire::new();
+        wire.on_each(LMS_CHAT, passing(&name));
+        let w = probe(&home, &keychain, &wire, &root, "local-lmstudio", &name).await;
+        assert_eq!(w.code, 0, "{name}: {}", w.all());
+        assert_eq!(w.hops.len(), 2, "{name}: {:?}", w.urls());
+        let row = probe_of(&home, &root, "local-lmstudio", &name);
+        assert!(row.is_some_and(|r| r.passed), "{name} is stored");
+    }
 }
 
 /// Row "HTTP 4xx from server": the server refusing the tool call is a
