@@ -1644,6 +1644,95 @@ fn a_copied_file_in_a_drop_folder_is_made_owner_only_and_loaded() {
     serve.stop(&root);
 }
 
+/// Every file at any depth under `dir`.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// Story 12.37 (DR-596, AD-13): the `.DS_Store` (0644) that Finder writes
+/// directly in `drop/` does not keep the app from starting. The start makes
+/// it owner-only, with its bytes as they were. The Source beside it loads its
+/// own file, and nothing of the Finder file reaches the project's records.
+#[test]
+fn a_finder_file_directly_in_drop_does_not_block_the_start_and_is_never_loaded() {
+    use am_store::{GrantApproval, GrantReason, Reader};
+    const SOURCE: &str = "kept";
+    const CANARY: &str = "finder-canary-7c21";
+    let e = Env::new();
+    let root = e.dir.path().join("projects/p");
+    am_testkit::copy_tree(&am_testkit::fixture("projects/drop-folder"), &root);
+    let root = root.canonicalize().unwrap();
+    let layout = e.base().project(&e.open_once(&root));
+    let (store, _) = am_store::open_runtime(&layout, "seed".into()).unwrap();
+    let confirmed = GrantApproval {
+        reason: GrantReason::FirstLoad,
+        files: am_config::grant_files(&root),
+        outside_edits: Vec::new(),
+        widened: Vec::new(),
+    };
+    let owner = am_domain::HumanActor::new("owner", "Owner");
+    store
+        .writer()
+        .approve_grant_set(owner.into(), confirmed)
+        .unwrap();
+    drop(store);
+
+    for dir in [layout.drops(), layout.drop(SOURCE)] {
+        if !dir.exists() {
+            std::fs::create_dir(&dir).unwrap();
+        }
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).unwrap();
+    }
+    let finder = layout.drops().join(".DS_Store");
+    // Not a kind that needs the parser.
+    let dropped = layout.drop(SOURCE).join("copied.png");
+    for (path, bytes) in [(&finder, CANARY), (&dropped, "\u{89}PNG copied")] {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, PermissionsExt::from_mode(0o644)).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+    }
+
+    let mut serve = e.serve(&root, &[]);
+    serve.wait_serving();
+    assert_eq!(mode(&finder), 0o600);
+    let deadline = Instant::now() + WAIT;
+    let loads = || {
+        Reader::open(&layout.state_db())
+            .unwrap()
+            .load_runs(SOURCE)
+            .unwrap()
+            .len()
+    };
+    while loads() == 0 {
+        assert!(Instant::now() < deadline, "the copied file was not loaded");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    serve.stop(&root);
+
+    assert_eq!(std::fs::read(&finder).unwrap(), CANARY.as_bytes());
+    let holding: Vec<PathBuf> = files_under(layout.dir())
+        .into_iter()
+        .filter(|path| {
+            let bytes = std::fs::read(path).unwrap();
+            bytes
+                .windows(CANARY.len())
+                .any(|part| part == CANARY.as_bytes())
+        })
+        .collect();
+    assert_eq!(holding, [finder], "only the Finder file holds its bytes");
+}
+
 /// Story 12.34 (DR-590, AD-13): a file others can read (0644) is dropped and
 /// loaded while the app runs. The load archives it owner-only, with its bytes
 /// and its time as they were, so the next start is not refused.

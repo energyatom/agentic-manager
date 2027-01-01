@@ -494,7 +494,7 @@ fn fire(day: u32) -> LoadStart {
         scheduled_for: format!("2027-01-{day:02}T08:00:00.000Z"),
         day_from: format!("2027-01-{:02}T08:00:00.000Z", day - 1),
         next_fire: format!("2027-01-{:02}T08:00:00.000Z", day + 7),
-        missed: None,
+        ..Default::default()
     })
 }
 

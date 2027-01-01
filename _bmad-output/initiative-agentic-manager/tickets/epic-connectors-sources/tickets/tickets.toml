@@ -240,7 +240,8 @@ hitl = false
 risk = "high"
 notes = [
   "Money, and it loosens a budget check in the way the owner chose: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
-  "AD-9 says 'If any scope would exceed, nothing is called', so Winston adds this exception to its wording, from the owner's answer, before the story is merged.",
+  "Decided (owner, 2026-12-31, relayed by the manager): a cloud Account whose price is 0 is still refused; after 'Leave stopped' the same cap is not asked about again until a new period or a changed cap; the caps on single calls and steps still apply to free uses.",
+  "AD-9 has the exception since PR 404 (commit b0fd48b), in the owner's narrow words: 'a use with a known price of 0 on this Mac may proceed above a cap; every other use is refused as before'. So the wording no longer holds up the merge.",
   "The shared ask also covers DR-601 (1), and its words cover DR-601 (2); the builder reports on both.",
 ]
 
@@ -257,6 +258,7 @@ risk = "high"
 notes = [
   "Stop everything and spend: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
   "It may touch `crates/am-engine/src/scheduler.rs`, as story 36 does, so the two are not built at the same time.",
+  "Merged on 2027-01-01 (PR 405, commit 3837d68). The hold is the store's now, one for each open project. DR-611 is closed; the low findings are DR-616 and DR-617.",
 ]
 
 [[entry]]
@@ -272,6 +274,69 @@ risk = "high"
 notes = [
   "Stop everything, money and a confirmation: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
   "It was in epic 9 story 6 until 2026-12-31; the owner wants it done, so it does not wait for that story. DR-588 stays there.",
+  "Merged on 2027-01-01 (PR 403, commit 25ae6aa). DR-605 is closed; the low findings are DR-614, and what an `agentic stop` does to an approved call is DR-588 (epic 9 story 6).",
+]
+
+# 2027-01-01 (owner): a small tightening after 39 and 40.
+[[entry]]
+id = 41
+type = "story"
+title = "Nothing in the server can hold a stop of its own"
+description = "(Owner, 2027-01-01, relayed by the manager; from story 39's review; register DR-613.) A stop that could not be saved is held by one object, `UnsavedStop`, which belongs to the project's store. `ServeDriver::new` (`crates/am-app/src/serve_driver.rs:79-80`) makes a private one instead, and a driver built with it would go on starting work during such a stop. The app does not use it; only tests do (`golden_chain.rs`, `rule_15_run_start.rs`, `support/grant.rs` and `schedule_fire.rs` in `crates/am-e2e/tests`). **This story** removes `ServeDriver::new`, and those tests give the driver their store's hold. The plan lists every part of `agentic serve` that asks the hold (the run driver, the scheduler, the Sources, the drop folders, Approve once, the model test and the app's state, whose default in `crates/am-server/src/state.rs:481` is also a private one) and shows that each has the store's. **Limits.** A tightening: nothing that is held today is let go, and no behaviour of the shipped app changes."
+verify = "Written first, failing: a test through the wiring of `agentic serve` that sets the hold through the project's writer alone and finds every part in the plan's list holding. Today's test covers Approve once and the model test only. Because the wiring is right today, the new cases are shown to fail on trial changes that give one part an `UnsavedStop::default()` of its own, at least the run driver and the Sources; the output is in the plan and no trial is committed. `ServeDriver::new` is gone, and the tests that used it pass with their assertions unchanged."
+covers = ["R1"]
+after = [39, 40]
+hitl = false
+risk = "medium"
+notes = [
+  "Stop everything: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2027-01-01).",
+]
+
+# 2027-01-01 (manager, by the owner's rule for low findings: security, money and blocking ones become stories): 42, 43 and 44, all must close. 44 waits for the owner.
+[[entry]]
+id = 42
+type = "story"
+title = "A run queued before an unsaved stop does not start after the restart"
+description = "(Manager, 2027-01-01, by the owner's rule for low findings; from story 39's review; register DR-621, must close.) A person's Stop everything also cancels the runs that wait in the queue. When the stop could not be saved, that cancel often fails too, and the writer tries it again only after a later command (`crates/am-store/src/lib.rs:2604-2610`). With no later command, such a run is still queued at the restart, starts, and can spend. Stories 32 and 39 do not cover it: the hold ends with the server, and 39 drops only new events. **This story** makes the writer try the cancel again at a fixed interval while it is owed, and once more when it ends, before it closes the database. **What it cannot do.** If nothing can be written until the server has ended, or the server is killed first, the next start cannot know of the stop. So while the cancel is owed, the words about this stop also say that runs already in the queue can start after a restart, and a server that ends with the cancel still owed says so in its log and on its error output. **Limits.** Only the runs that a saved stop would cancel are cancelled, by the same command and with the same audit entries, and a run that a person queued after the stop is left alone. No file beside the database is written, and nothing new is asked at the next start."
+verify = "Written first, failing: a run waits in the queue, all writes are made to fail and a person stops everything; then writes work again, no other command is sent, and the server is ended in the usual way. After the restart the run is cancelled with its audit entry and does not start; today it starts. Also: with the server left running, the run is cancelled within the interval (FakeClock); when writes never work again, the app, `agentic stop`, the log and the error output say that the queued runs can start after a restart, and once the cancel is done they no longer say it; a run that a person queued after the stop is not cancelled; a saved stop works as before."
+covers = ["R1"]
+after = [39]
+hitl = false
+risk = "high"
+notes = [
+  "Stop everything and spend: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "It touches `crates/am-store/src/lib.rs`. Words on the screen that EXPERIENCE.md fixes are Sally's to change first.",
+]
+
+[[entry]]
+id = 43
+type = "story"
+title = "A command that the start suggests is safe to paste"
+description = "(Manager, 2027-01-01, by the owner's rule for low findings; from story 37's review; register DR-622, must close.) When the start refuses a file or folder in the runtime folder, it suggests an `rm` or `chmod` command with the name as it is (`owner_only_entry` in `crates/am-app/src/serving.rs`). A dropped file can have any name, so a name with a space, a quote, `;` or `$(...)` can make the pasted command do something else. **This story** quotes the path in every suggested command so that a shell takes it as one plain argument. For a name with control characters it gives no command: it shows the name with those characters escaped and says what to do in words. The plan lists every other message in the shipped code that puts a path into a command (`crates/am-app/src/service.rs`, `crates/am-app/src/user.rs` and `crates/am-store/src/lib.rs:243` among them), and they use the same helper. **Limits.** Only words change: what is refused, and when, stays the same. No new dependency."
+verify = "Written first, failing: files named with a space, a single quote, `;`, `$(...)`, a backtick and a leading dash are refused at the start, and the suggested command, split by the rules of a shell without being run, is the command and exactly that one path; today it is not. For a name with a line break or an escape character the message holds no command and no raw control character. An ordinary path reads as well as today. Each message in the plan's list has a case."
+covers = ["R1", "R13"]
+after = [37]
+hitl = false
+risk = "medium"
+notes = [
+  "Security: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "It changes the same function as story 44, so the two are not built at the same time.",
+]
+
+[[entry]]
+id = 44
+type = "story"
+title = "A Finder file elsewhere in the runtime folder does not keep the app from starting"
+description = "(Manager, 2027-01-01, by the owner's rule for low findings; from story 37's review; register DR-623, must close.) Finder writes a `.DS_Store` into a folder that a person opens. Story 37 lets the start repair such a file directly in `drop/`. Directly in `drop-archive/` or in the runtime folder itself it still makes `agentic serve` refuse to start. **This story, once the owner has answered:** the start also takes the other users' rights away from such a file in these two places, by the same narrow rule, same owner/regular file/one name, as in stories 33 and 37. The check itself stays: after the start nothing in the runtime folder is readable by others. **Limits.** The file is never read, loaded or deleted. Links, hard links, folders with a wrong mode and files of another owner are refused as today, and so is a file in any other place."
+verify = "Written first, failing: with a `.DS_Store` of mode 644 directly in `drop-archive/`, and with one directly in the runtime folder, `agentic serve` starts and the file has mode 600 and the same bytes; today both starts are refused. Also refused as today: a symbolic link, a hard link and a file of another owner under that name, a `.DS_Store` in any other folder, and, if the owner chooses A, a file with any other name in these two places, with the database and the audit key as cases."
+covers = ["R1", "R13"]
+after = [37]
+hitl = false
+risk = "medium"
+unknown = "Waits for the owner (2027-01-01), whose approval of story 37 named `drop/` only. May the start also repair a file directly in `drop-archive/` and in the runtime folder itself? A (Sofia recommends): yes, by the same narrow rule and only for the name `.DS_Store`, because the runtime folder also holds the database and the audit key, and one of those that others could read must still be refused, not repaired silently. B: yes, for any name, as in `drop/`. C: no; the person repairs it by hand, as today."
+notes = [
+  "It touches a security check at the start, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "It changes the same function as story 43, so the two are not built at the same time.",
 ]
 
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
@@ -560,7 +625,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check` and CI on main are green, including the connectors_* trust tests and the injection pack, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
+after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
 hitl = false
 risk = "low"
 

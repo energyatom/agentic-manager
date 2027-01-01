@@ -177,6 +177,10 @@ const KNOWN: &[&str] = &[
     // no cap, and queues nothing for a paused schedule.
     "RecordCatchUp",
     "SkipCatchUp",
+    // Story 12.36: the scheduler's create of a run with the fire it is for,
+    // refused unless the schedule is active; it resumes none and raises no
+    // cap.
+    "StartForFire",
     // Story 4.15: System syncs an event trigger (it never sets one active:
     // a new or widened one starts `paused:owner`); a person alone resumes
     // one, and one from another department only confirmed
