@@ -245,6 +245,7 @@ notes = [
   "Decided (owner, 2026-12-31, relayed by the manager): a cloud Account whose price is 0 is still refused; after 'Leave stopped' the same cap is not asked about again until a new period or a changed cap; the caps on single calls and steps still apply to free uses.",
   "AD-9 has the exception since PR 404 (commit b0fd48b), in the owner's narrow words: 'a use with a known price of 0 on this Mac may proceed above a cap; every other use is refused as before'. So the wording no longer holds up the merge.",
   "The shared ask also covers DR-601 (1), and its words cover DR-601 (2); the builder reports on both.",
+  "Decided (owner, 2027-01-01, relayed by the manager), on PR 410: (c) a load or a run that a person starts may ask again after 'Leave stopped'; automatic fires do not, until a new period or a changed cap. (d) stays as built: the caps of a single run, of a seat in a run and of a chain ask for each run, also after 'Leave stopped'.",
 ]
 
 [[entry]]
@@ -294,7 +295,7 @@ notes = [
   "Stop everything: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (owner, 2027-01-01).",
 ]
 
-# 2027-01-01 (manager, by the owner's rule for low findings: security, money and blocking ones become stories): 42, 43 and 44, all must close. 44 waits for the owner.
+# 2027-01-01 (manager, by the owner's rule for low findings: security, money and blocking ones become stories): 42, 43 and 44, all must close. The owner answered 44 the same day, so it can build.
 [[entry]]
 id = 42
 type = "story"
@@ -331,19 +332,18 @@ notes = [
 id = 44
 type = "story"
 title = "A Finder file elsewhere in the runtime folder does not keep the app from starting"
-description = "(Manager, 2027-01-01, by the owner's rule for low findings; from story 37's review; register DR-623, must close.) Finder writes a `.DS_Store` into a folder that a person opens. Story 37 lets the start repair such a file directly in `drop/`. Directly in `drop-archive/` or in the runtime folder itself it still makes `agentic serve` refuse to start. **This story, once the owner has answered:** the start also takes the other users' rights away from such a file in these two places, by the same narrow rule, same owner/regular file/one name, as in stories 33 and 37. The check itself stays: after the start nothing in the runtime folder is readable by others. **Limits.** The file is never read, loaded or deleted. Links, hard links, folders with a wrong mode and files of another owner are refused as today, and so is a file in any other place."
-verify = "Written first, failing: with a `.DS_Store` of mode 644 directly in `drop-archive/`, and with one directly in the runtime folder, `agentic serve` starts and the file has mode 600 and the same bytes; today both starts are refused. Also refused as today: a symbolic link, a hard link and a file of another owner under that name, a `.DS_Store` in any other folder, and, if the owner chooses A, a file with any other name in these two places, with the database and the audit key as cases."
+description = "(Manager, 2027-01-01, by the owner's rule for low findings; from story 37's review; register DR-623, must close.) Finder writes a `.DS_Store` into a folder that a person opens. Story 37 lets the start repair such a file directly in `drop/`. Directly in `drop-archive/` or in the runtime folder itself it still makes `agentic serve` refuse to start. **This story** (owner, 2027-01-01, relayed by the manager: option A): the start also takes the other users' rights away from a file directly in these two places, only when its name is exactly `.DS_Store`, and by the same narrow rule, same owner/regular file/one name, as in stories 33 and 37. A file with any other name there still makes the start refuse, because the runtime folder also holds the database and the audit key. The check itself stays: after the start nothing in the runtime folder is readable by others. **Limits.** The file is never read, loaded or deleted. Links, hard links, folders with a wrong mode and files of another owner are refused as today, and so is a file in any other place."
+verify = "Written first, failing: with a `.DS_Store` of mode 644 directly in `drop-archive/`, and with one directly in the runtime folder, `agentic serve` starts and the file has mode 600 and the same bytes; today both starts are refused. Also refused as today: a symbolic link, a hard link and a file of another owner under that name, a `.DS_Store` in any other folder, and a file with any other name in these two places, with the database, the audit key and `.ds_store` in other letter case as cases."
 covers = ["R1", "R13"]
 after = [37]
 hitl = false
 risk = "medium"
-unknown = "Waits for the owner (2027-01-01), whose approval of story 37 named `drop/` only. May the start also repair a file directly in `drop-archive/` and in the runtime folder itself? A (Sofia recommends): yes, by the same narrow rule and only for the name `.DS_Store`, because the runtime folder also holds the database and the audit key, and one of those that others could read must still be refused, not repaired silently. B: yes, for any name, as in `drop/`. C: no; the person repairs it by hand, as today."
 notes = [
   "It touches a security check at the start, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
-  "It changes the same function as story 43, so the two are not built at the same time.",
+  "It changes the same function as story 43 (`crates/am-app/src/serving.rs`), which is merged. It shares no file with stories 46 and 47, so it can be built beside either.",
 ]
 
-# 2027-01-01 (Sofia, by the owner's rule for low findings, from the reviews of 42 and 43): 45, 46 and 47, all must close. 46 waits for the owner.
+# 2027-01-01 (Sofia, by the owner's rule for low findings, from the reviews of 42 and 43): 45, 46 and 47, all must close. The owner answered 46 the same day. 46 is built first, then 47, never both at once.
 [[entry]]
 id = 45
 type = "story"
@@ -362,15 +362,16 @@ notes = [
 id = 46
 type = "story"
 title = "Stop everything also cancels a queued run that a hand-off made"
-description = "(Sofia, 2027-01-01, by the owner's rule for low findings; from story 42's review; register DR-628, must close.) In the running server, Stop everything cancels the queued runs that schedules and events made, but not a queued run that a hand-off made. After a stop that could not be saved and a restart, that run starts and can spend, and the words about the stop do not say so. With no server running, `agentic stop` does cancel it, and AD-20 says that Stop everything, unlike the cancel of one run, also cancels the runs started through hand-offs. **This story, once the owner has answered (written here for A):** the stop cancels such queued runs too, saved or not, with the same audit entries as the others; the cancel that an unsaved stop still owes includes them, and the app's count of queued runs and its words do too. **Limits.** A run that a person queued stays, as today. Nothing is delivered again, and the payload of the hand-off is kept. No cap or ledger rule changes."
+description = "(Sofia, 2027-01-01, by the owner's rule for low findings; from story 42's review; register DR-628, must close.) In the running server, Stop everything cancels the queued runs that schedules and events made, but not a queued run that a hand-off made. After a stop that could not be saved and a restart, that run starts and can spend, and the words about the stop do not say so. With no server running, `agentic stop` does cancel it, and AD-20 says that Stop everything, unlike the cancel of one run, also cancels the runs started through hand-offs. **This story** (owner, 2027-01-01, relayed by the manager: option A, after a saved and after an unsaved stop): the stop cancels such queued runs too, with the same audit entries as the others, and a person starts that work again; the cancel that an unsaved stop still owes includes them, and the app's count of queued runs and its words do too. **Limits.** A run that a person queued stays, as today. Nothing is delivered again, and the payload of the hand-off is kept. No cap or ledger rule changes."
 verify = "Written first, failing: a run that a hand-off made waits in the queue behind another one; after Stop everything in the running server it is cancelled with its audit entry, and it does not start after a release; today it starts. The same with a stop that could not be saved: once writes work again the run is cancelled, and after a restart it does not start; while the cancel is owed, the app counts it and says that it can start after a restart. A run that a person queued still starts after the release. The tests that pin today's behaviour (story 38 of epic 5) change only for hand-offs, and the plan names each."
 covers = ["R1"]
 after = [42]
 hitl = false
 risk = "high"
-unknown = "Waits for the owner (2027-01-01), because epic 5 story 38 pinned today's behaviour with a test and said that a change goes to the owner first. Should Stop everything also cancel a queued run that a hand-off made? A (Sofia recommends): yes, after a saved and an unsaved stop, as AD-20 says and as `agentic stop` does with no server running; the work is then started again by a person. B: only after a stop that could not be saved; after a saved one it waits and starts at the release, as today. C: no; the words only say that it can start."
 notes = [
   "Stop everything and spend: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "The owner's answer allows the change of the tests that epic 5 story 38 pinned, for hand-offs only.",
+  "Expected files: `crates/am-store/src/schedule.rs` and `stop_flag.rs`, `crates/am-server/src/stop.rs` and the scheduler. Built before story 47, never beside it.",
 ]
 
 [[entry]]
@@ -380,13 +381,213 @@ title = "`agentic stop` never says that a stop holds when it could not be saved"
 description = "(Sofia, 2027-01-01, by the owner's rule for low findings; from story 42's review; register DR-629, must close.) With no server running, `agentic stop` ends with 'nothing starts on its own until `agentic stop --release`' (`everything_stopped_words`, `crates/am-app/src/run.rs:3104`, printed at `:3810`) also when the stop could not be saved. The error output and the exit code 1 say the opposite. A person who trusts the last line lets schedules start at the next `agentic serve`, and they can spend. **This story** prints that line only when the stop is saved. Otherwise the last line says what was cancelled, that the stop is not saved, that schedules and queued runs start again with the next `agentic serve`, and to run `agentic stop` again. The plan checks the other two places that print the line (`:3564`, `:3756`). **Limits.** Words only: what is stopped, the exit codes and the saved case stay the same."
 verify = "Written first, failing: with no server running and a run that waits, the write of the stop flag is made to fail; the output of `agentic stop` nowhere says that nothing starts until a release, it says that the stop is not saved and what happens at the next start, and the exit code is 1; today the false line is there. The same with no run at all. With a saved stop the output is the same as today, byte for byte."
 covers = ["R1"]
-after = [42]
+after = [42, 46]
 hitl = false
 risk = "medium"
 notes = [
   "Stop everything: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
-  "It touches the words of a stop, as story 46 does, so the two are not built at the same time.",
+  "It touches the words of a stop (`crates/am-app/src/run.rs`), as story 46 may, so it is built after 46 and its words count the queued runs of hand-offs too.",
 ]
+
+# 2027-01-01 (security, must close): a key typed as a model's name is stored outside the Keychain. 48 builds now; 49 after it, with the owner's three answers; 50 is from story 45's review.
+[[entry]]
+id = 48
+type = "story"
+title = "A key typed as a model's name is refused before a probe sends or stores it"
+description = "(Manager, 2027-01-01, by the owner's rule that a key never stands outside the Keychain; found by a read-only check of main at 32aacaf; register DR-634 and DR-642, must close.) `agentic accounts probe <account> <model>` and `POST /api/v1/seats/{id}/test-model` take any text as the model. Neither `target` nor `judge` (`crates/am-app/src/accounts/probe.rs:269` and `:497`) looks for a key, and the text is then stored as it is in the project database (`RecordProbe`, `:617-619`; `capability_probes.model`, `crates/am-store/src/probes.rs:90`; also `capability_file_probes.model`, `:60`). A probe that the server answers with 400 or 404 is stored too. The table refuses UPDATE and DELETE, so the app cannot take the key out again, and the copy made before a migration holds it as well. **The rule** (owner, 2027-01-01, relayed by the manager: option B; story 49 uses the same one): a name is key-shaped when it begins with a known key prefix, holds a known key shape, whole or masked, or holds, in one of its parts between slashes, a run of 16 or more letters, digits, `+` or `=` with at least one digit in it. It is a new function in `crates/am-domain/src/redaction.rs`, beside `key_shaped_name` (`:182`), for example `key_shaped_model`. `key_shaped_name`, which hides a name in refusal words, and `redact_base64_runs`, which also serves PEM blocks, do not change, so nothing that is hidden today is shown. **This story** refuses a model's name that is key-shaped by that rule, on both paths and for local and cloud Accounts, before the project is opened, anything is sent or anything is stored, the audit log and the ledger included. The refusal does not repeat what was typed; it says that the name looks like a key, that nothing was sent or stored, and that a key belongs in the Account's card. `agentic accounts test <id> --model <name>`, which stores nothing but sends the name, refuses by the same rule, so no success line can show a key (`probe.rs:239-244`, `accounts.rs:1390` and `:1833`). **Limits.** Only what a person types into a probe or a test is checked. The config writer, what other parts store and the rows that exist already are story 49. The rule misses an unprefixed key of fewer than 16 characters, one without a digit, and one broken by dashes into shorter pieces; the plan says so. A person's own name for a model with such a run and a digit in it is refused, and the refusal says why."
+verify = "Written first, failing, with canary values only, FakeSecretStore and a fake server that answers once with 400 and once with a pass: `accounts probe local-lmstudio <canary>` and the test-model route, each with (a) an `sk-ant-` canary, (b) a short `sk-` one and (c) an unprefixed one of 32 characters with digits in it. Each is refused, the server gets no request, and the raw bytes of `state.db` and its WAL, the audit export, the logs and the output hold no canary; today (b) and (c) are found in the database at least. The same for a cloud Account whose `prices.yaml` lists the canary as a model: no reservation is written. `accounts test --model` with the three sends nothing and prints none of them. A table test of the rule in am-domain (owner, 2027-01-01) holds real names that must pass: `togethercomputer/llama-2-7b-chat`, `togethercomputer/RedPajama-INCITE-7B-Chat`, `meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo`, `mistralai/Mixtral-8x7B-Instruct-v0.1`, `claude-haiku-5-5`, `claude-3-5-sonnet-20241022`, `gpt-4o-2024-08-06`, `gpt-4.1-mini-2025-04-14`, `llama3.1:8b-instruct-q4_K_M`, `qwen2.5-coder:32b-instruct-q8_0`, `qwen3.5:9b`, `deepseek-r1-distill-qwen-32b`, `nomic-embed-text-v1.5` and `lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF`, and every model's name in `templates/`, `fixtures/`, the docs and the `prices.yaml` files, which the builder adds. Each is still probed. If a real name fails, the builder stops and reports it; the rule is not loosened in the story. The table also holds the edges: 15 and 16 characters with a digit, and 16 letters without one. The tests of `key_shaped_name` pass unchanged."
+covers = ["R1"]
+after = [45]
+hitl = false
+risk = "high"
+notes = [
+  "Security: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges. No real key anywhere, and no Keychain.",
+  "It uses the rule that the owner chose for story 49, so 49 does not change what a probe accepts.",
+  "It changes `probe.rs` and `accounts.rs`, as story 45 (PR 419) does, so it starts from a main that has 45.",
+]
+
+[[entry]]
+id = 49
+type = "story"
+title = "No other path stores a key that was typed as a model's name"
+description = "(Manager, 2027-01-01; the second half of the same finding; register DR-635, must close.) The config writer refuses the known key shapes as a model on every path, but it accepts a short `sk-` key or one without a prefix (`crates/am-config/src/writer.rs:839`, `:886`, `:922`, `:1238` and `:2758`; `seats.rs:276`; `kinds.rs:254` and `:283`). Such a key then stands in the seat's file, in History and in a department's export, and a run copies it into `model_calls.model` (`crates/am-store/src/lib.rs:3126`) and `context_overflows.model` (`overflow.rs:177`). The audit entries `capability.probed` and `probe_call.reserved` hide known shapes only, and the patches of a Proposal are stored as they come (`proposal.rs:770`). **This story** makes the writer refuse a key-shaped model's name on every path (seat model and fallback, company default, prices, capabilities, import, Proposal) by the rule of story 48 and with its function, and hides a key-shaped name where a model's name is written to the database or the audit log, as a second line of defence. **Decided** (owner, 2027-01-01, relayed by the manager): (i) the rule is option B, a run of 16 or more characters counts only with a digit in it, with the list of real names in story 48 that must pass. (ii) Rows stored already stay as they are. `agentic serve` at its start and `agentic status` say how many stored model names are key-shaped and advise to replace the key at its provider; they never show such a name, and say nothing when there is none. (iii) A Proposal with a key-shaped model's name in a patch is refused whole when it is raised, and nothing of it is stored. **Limits.** No migration, and no row is rewritten or deleted. The count only reads, and a count that fails does not keep the app from starting. A project whose files already hold such a name still opens; the plan says what the person sees, and it never shows the name."
+verify = "Written first, failing, with canary values only: a seat's model saved through the API, an edit of the file with Reload, an import and a Proposal, each with a short `sk-` canary and with an unprefixed one of 32 characters with digits in it, are refused, and no file, History entry, export, `state.db` byte or audit export holds the canary. Each store command that takes a model's name is given a canary directly, past the writer: the stored row and its audit entry hold the marker. Every real model's name on story 48's list is still accepted on every path. A Proposal with one good patch and one with a canary is refused whole: no row, no Inbox item, and the refusal does not show the canary. In a project whose tables already hold three canaries, put there by the test, `agentic serve` and `agentic status` say 3 with the advice and show none of them, and the rows are unchanged, byte for byte; with none stored they say nothing."
+covers = ["R1"]
+after = [48]
+hitl = false
+risk = "high"
+notes = [
+  "Security: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "It crosses am-config and am-store. If the plan finds it too large for one commit, it stops and Sofia splits it along that line.",
+  "It changes `writer.rs` and the audit log's code, as epic 5 stories 59, 60 and 64 do, so none of these is built beside it.",
+]
+
+[[entry]]
+id = 50
+type = "story"
+title = "A suggested command is safe to paste in fish too"
+description = "(Sofia, 2027-01-01, from story 45's review, PR 419; register DR-639, must close, and DR-640 and DR-631 (1) and (2).) `crates/am-domain/src/shell.rs:83` quotes a name for a POSIX shell. In fish a backslash inside single quotes escapes the next quote, so a name with a backslash, a quote and `$(...)` can break out and run a program when the command is pasted. The name can come from an imported department. **This story** makes the quoting hold in sh, bash, zsh and fish, or gives no command when it cannot. It also shows a model's name without raw control characters in the two messages that have no command (`routing.rs:366-369` and `:390-393`), and looks at the prose that shows a hostile name (`:371-375`). The checklist of `golden_local.rs:853-868` uses the same words as the other places when no safe path can be given, and its line with the quoted project path (`:865`) is one of the cases for fish. Tests: the splitter in `tests/support/pasted.rs:57` no longer has the helper's own set of plain characters; U+202E, U+200B and U+FFFD and a leading dash are tried through a command's output; `am-domain/tests/routing.rs` no longer includes a file of am-app by its path. **Limits.** Words and quoting only. The search for more such places is done (DR-641, closed 2027-01-01): in the source of the crates, xtask and the web app it found no command that the helper does not already quote."
+verify = "Written first, failing: a table of hostile names and paths (backslash and quote, `$(...)`, a newline, control and hidden characters, a leading dash) goes through the helper, and a splitter written from fish's documented rules, next to the one for POSIX shells, gives back exactly one word with the name's own characters, or no command was given; today the backslash case breaks out in fish. A trial change that widens the helper's set of plain characters makes the tests fail. No message holds a raw control character."
+covers = ["R1"]
+after = [45, 48]
+hitl = false
+risk = "medium"
+notes = [
+  "Security: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+]
+
+# 2027-01-01 (owner): 51 to 63, with epic 5 stories 59 to 69, are the cleanup queue: the kept low findings, grouped by file. One builder slot takes them whenever it is free, in the order that
+# `docs/deferred-register.md` gives (Cleanup queue), not in table order. They block nothing. Each row is closed with the commit. 52, 55 and 58 to 63 get a separate verify-only reviewer.
+[[entry]]
+id = 51
+type = "story"
+title = "Cleanup: every process gets its turn at a slow host"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-547 (2) and DR-549.) Files: `crates/am-connectors/src/fetcher.rs`, `crates/am-app/src/host_pace.rs` and their tests. A process with a long `rate_per_host` can wait without end while others keep asking the same host (`fetcher.rs:127-139`). It must get its turn, or stop after a bounded wait and say why. Two tests added after PR 357's review never failed: each is shown to fail on a trial change, or is mended. **Limits.** Never less than the wait a host asks for, robots.txt's included."
+verify = "Written first, failing, on FakeClock: two callers of one host, one with a long wait and one that asks all the time; the slow one is served, or refused in words, within the bound the plan names. The gap between two requests to the host is never shorter than today. The plan holds the failing output of the two older tests on trial changes that are not committed."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 52
+type = "story"
+title = "Cleanup: the repair of a loaded file is described and tested exactly"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-594 (3) and DR-607 (1), (3) and (4).) File: `crates/am-connectors/src/local_repository.rs` and `crates/am-e2e/tests/trust/connectors_cleanup.rs`. When the rename fails after the change of mode, the Notice also says that the file is now readable by its owner only. The comment of `finish_moves` names every case that is left between the last look and the removal. Tests fix that there are two looks and their order, and cover a hidden name that was replaced and a third name that was added. A test makes sure that only tests use `finish_moves_after`. DR-607 (2), writing the bytes back when the last name is gone, is not built: the owner closed it (2027-01-01, relayed by the manager), because only another process of the same user can cause it. **Limits.** The repair never removes more than today."
+verify = "Written first, failing: the Notice names the changed mode; trial changes that drop the second look, or swap the two, make a test fail; a use of `finish_moves_after` in a source file makes a test fail. In every case the file's bytes are still in one of the two folders."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "medium"
+notes = ["It touches the removal of a person's file: a verify-only review pass by a separate reviewer, not the agent that merges."]
+
+[[entry]]
+id = 53
+type = "story"
+title = "Cleanup: a renamed drop file is tried soon, and a release of held files goes on"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-615.) Files: `crates/am-app/src/drop_watch.rs` and `sources.rs`, `connectors_watch.rs` and `connectors_retry_held.rs`. A file that failed under an Office lock name such as `~$x.docx` and is then renamed waits up to 1 hour, because tries are counted by content: a new name is tried at the next look. `--retry-held` stops the whole release when one held file changes meanwhile: it goes on with the others and names the one it left. **Limits.** No file is loaded twice, and no limit of a Source changes."
+verify = "Written first, failing: on FakeClock a file that failed under a lock name is renamed and loaded at the next look; the same file under the same name still waits. With three held files of which one changes, two are released, the third is named, and nothing is lost."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 54
+type = "story"
+title = "Cleanup: a copy that broke off can be made again, and the import says what it lists"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-568 (2) and DR-575.) Files: `crates/am-app/src/import_apply.rs` and `seat_files.rs`. A copy of a reference file that fails part-way leaves the broken file under its name, and adding the file again is refused as 'another file' (`copy_new`): the app takes away only what this copy wrote itself, or writes under a temporary name first. The import says that its answer lists every paused schedule, but it lists only those paused by a person or by this import: the words say exactly that. **Limits.** A file that was there before is never written over or deleted."
+verify = "Written first, failing: a copy that fails after half of its bytes leaves nothing under the name, and adding the file again works; a file that stood there before is unchanged, byte for byte. With a schedule paused by the app itself, the import's words match its list."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 55
+type = "story"
+title = "Cleanup: a Source that changes during an import cannot slip past the pause"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-602 and DR-618.) Files: `crates/am-app/src/import_apply.rs`, `connectors_schedule_import_outside.rs` and `widening_skill_undo.rs`. An end-to-end test covers a Source that gains a schedule after the confirm token is taken. The small window between the second look for such Sources and the write is closed, or the plan shows why it cannot be and what it can cost; the same for workflows. The test of an Undo sent with the command line's own token asks for the exact refusal (`widening_skill_undo.rs:236`). **Limits.** Nothing is confirmed less often than today."
+verify = "Written first, failing: a Source that gains a schedule between the token and the write is paused, or the apply is refused with nothing written. The Undo's refusal is checked by its status and code, and a trial change of the code makes the test fail."
+covers = ["R1"]
+after = [54]
+hitl = false
+risk = "medium"
+notes = ["It touches a confirmation flow: a verify-only review pass by a separate reviewer, not the agent that merges."]
+
+[[entry]]
+id = 56
+type = "story"
+title = "Cleanup: a schedule's daily limit is worded as it counts, with its odd days tested"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-567, DR-568 (1) and the first three cases of DR-569.) Files: `crates/am-store/src/notice.rs`, `crates/am-engine/src/sources.rs`, `docs/config-schema.md` and `connectors_schedule.rs`. A skipped fire says 'in the last 24 hours' (`notice.rs:35`), but for a fire the limit counts a calendar day. The page says that after a late wake two loads can start on one date with a limit of 1, because a missed fire counts at the time it was due. Tests cover a day of 25 hours, a change of time zone and a clock that goes backwards. **Limits.** Words and tests: what the limit counts stays as it is. If a new test finds a fault, it goes to Sofia."
+verify = "Written first, failing: the notice of a skipped fire names the calendar day, and that of a person's load still the last 24 hours. The three cases run on FakeClock; each is shown to fail on a trial change that is not committed."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 57
+type = "story"
+title = "Cleanup: the tests of `agentic serve` do not depend on time or on the test runner"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-563 (2), DR-617 and DR-637.) File: `crates/am-app/tests/serve_project.rs`. Two tests share the statics PRINTED and WRITER and send TERM to their own process, which is safe under nextest only: they run the server as a child, or are kept apart. The drop-folder test judges 'nothing loaded' after a fixed 4 s, while the rescan takes 60 s: it waits for a sign that the folder was looked at. The check on a file set aside was written after its fix: it is shown to fail. **Limits.** Tests only, and no assertion gets weaker."
+verify = "`cargo test` with several threads passes 20 times in a row for this file, in its own build folder; today the plan shows what goes wrong there. Trial changes (a load during the hold; the file not put back) make the two tests fail; the output is in the plan and no trial is committed."
+covers = ["R1"]
+after = [41]
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 58
+type = "story"
+title = "Cleanup: what a load says about its spend is right and tested"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-555, DR-556 (1), (2) and (4), DR-601 (2) and DR-626 (4) and (5).) Files: `crates/am-engine/src/service_spend.rs`, `crates/am-app/src/touch.rs` and `crates/am-config/tests/prices.rs`. The plan first checks each point against the code of story 38, which changes the same words, and closes what is gone. Then: a Budget ask also says that a free page is refused when the cap cannot be checked, and that the schedule stays active and is refused again; a later load that meets a cap whose ask is open names its failed pages in the Inbox; the words about failed pages have a test; the panel finds a service's price by the Account's id only, as a load does (`touch.rs:472`); schedules that cannot be read are refused in words; price tests get 0.3, 0.1, 1e-6 and a negative price. That LM Studio is trusted by its address and model name only is written down where the code decides it. **Limits.** What is refused, reserved or counted stays the same."
+verify = "Written first, failing: one test for each point that is left, with the exact words. The ledger's rows are the same as before for every case."
+covers = ["R1"]
+after = [38]
+hitl = false
+risk = "medium"
+notes = ["Money: a verify-only review pass by a separate reviewer, not the agent that merges."]
+
+[[entry]]
+id = 59
+type = "story"
+title = "Cleanup: budget asks and alerts come once, in time, and never leave a run waiting"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-556 (3), DR-601 (1) and (3) and DR-626 (1) to (3), (6) and (7).) File: `crates/am-store/src/budget.rs` and its tests. The plan first checks each point against the code of story 38 and closes what is gone. Then: use above the reservation that takes a cap past 80% raises the alert at once; a scheduled run that joins an ask already answered 'Leave stopped' does not wait with no open item in the Inbox; a use joins an old ask only when the kind of breach fits, and the seat is compared for a load's own caps; the tests cover two refused free loads that share one ask, a load whose Source is missing from the list to pause, an unsaved stop above a cap, a changed currency and the money cap of a single call; the reviewer confirms that the replaced test of DR-626 (7) lost no check. **Limits.** No cap gets looser, and nothing is paid that is refused today. Anything else goes to the owner first."
+verify = "Written first, failing: one test for each point that is left. A run above a cap either has an open item in the Inbox or has ended."
+covers = ["R1"]
+after = [38, 58]
+hitl = false
+risk = "medium"
+notes = ["Money: a verify-only review pass by a separate reviewer, not the agent that merges."]
+
+[[entry]]
+id = 60
+type = "story"
+title = "Cleanup: `agentic stop` says exactly what it stopped"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-568 (3), the terminal's half, DR-592 and DR-616 (3).) File: `crates/am-app/src/run.rs`. After the wait of 10 s a load that already took the stop request is still called 'not stopped; it can still make requests' (`:3195`). A load that failed by itself just as the stop came is reported as stopped. With no server, a run that was cancelled just before can be said not to be cancelled. The list shows `source:<id>` instead of the Source's name. **Limits.** Words only: what is stopped and the exit codes stay."
+verify = "Written first, failing: one test for each of the four cases with the exact words. No case says that something is stopped when it can still make a request."
+covers = ["R1"]
+after = [47]
+hitl = false
+risk = "medium"
+notes = ["Stop everything: a verify-only review pass by a separate reviewer, not the agent that merges."]
+
+[[entry]]
+id = 61
+type = "story"
+title = "Cleanup: approvals and probes name the stop, and no part can hide a hold of its own"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-614 and DR-636.) Files: `crates/am-app/src/accounts.rs` and `accounts/probe.rs`, `crates/am-store/src/approval.rs`, and the guard in `crates/am-app/tests/serve_project.rs`. An approved call that is given back unrun names the stop in its Failure item. A saved stop between the recorded approval and the call's start does not leave the row `approved`. A paid probe asks the hold once more immediately before it sends. `agentic accounts test <id>` on a cloud Account asks the saved stop first. (The owner had kept that one as a low without a story, 2026-12-31; it is here because every kept low now has one, and the owner agreed on 2027-01-01, relayed by the manager.) The guard against a second hold also finds `Default::default()`, a derived default, an alias, and a `ProjectSources::new` without `.holding()`. `probe.rs:226` uses the store's `unsaved_stop()`. **Limits.** Nothing that a stop holds today is let go."
+verify = "Written first, failing: one test for each point; for the calls, the fake server gets no request after the stop. Trial changes that make a second hold in each of the four ways fail the guard; no trial is committed."
+covers = ["R1"]
+after = [41, 48, 57]
+hitl = false
+risk = "medium"
+notes = ["Stop everything and money: a verify-only review pass by a separate reviewer, not the agent that merges."]
+
+[[entry]]
+id = 62
+type = "story"
+title = "Cleanup: a stop that could not be saved is shown and worded everywhere"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register the fourth case of DR-569, DR-606 (1), DR-616 (2) and (4), DR-624 (1) and DR-630.) Files: `crates/am-server/src/stop.rs`, `crates/am-store/src/stop_flag.rs` and `schedule.rs`, `crates/am-engine/src/scheduler.rs`. `agentic schedules list` shows the hold. A second stop is not silent while the notice of an earlier one is open. The words speak of queued runs only when there are some. A locked database does not hold the scheduler's tick for 5 s at each try. `StartForFire` refuses the first run itself. Tests: a queued run of a hand-off during a stop, by the owner's answer to story 46; the wait of 5 s before a new try; the release of a saved stop while a cancel is owed; Stop everything during a load of the drop folder. **Limits.** Nothing that a stop holds today is let go."
+verify = "Written first, failing: one test for each point, on FakeClock where time matters. With a locked database another fire of the same tick is not late by more than the plan's bound."
+covers = ["R1"]
+after = [38, 46]
+hitl = false
+risk = "medium"
+notes = ["Stop everything: a verify-only review pass by a separate reviewer, not the agent that merges."]
+
+[[entry]]
+id = 63
+type = "story"
+title = "Cleanup: the scheduler's tick keeps no fire waiting and has one way to record it"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-566 (2), DR-593 (3), DR-616 (5) and DR-624 (2) and (3).) Files: `crates/am-engine/src/scheduler.rs` and `crates/am-store/src/schedule.rs`. The parser's self-test does not run inside the tick. The next fire that a person's resume sets is not overwritten by a skip (`next_after_skip`). The notice of a catch-up no longer says that the schedule was paused when it was not (`schedule.rs:664`). `RecordFire`, `RecordCatchUp` and the old `tick()` go, if only tests use them. With catch-up `all`, one later fire that is recorded already does not refuse the whole group. **Limits.** One fire still never starts two runs or two loads."
+verify = "Written first, failing: one test for each point. The tests of stories 29 and 36 pass with their assertions unchanged."
+covers = ["R1"]
+after = [62]
+hitl = false
+risk = "medium"
+notes = ["One fire that starts twice costs money: a verify-only review pass by a separate reviewer, not the agent that merges."]
 
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
 [[entry]]
@@ -675,7 +876,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check` and CI on main are green, including the connectors_* trust tests and the injection pack, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
+after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
 hitl = false
 risk = "low"
 
