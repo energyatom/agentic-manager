@@ -1,6 +1,6 @@
 ---
 title: 'A slow file watcher no longer fails the outside-edit test'
-type: story
+type: bugfix
 ticket: 68
 created: '2027-01-02'
 status: built
