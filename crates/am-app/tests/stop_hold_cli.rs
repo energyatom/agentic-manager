@@ -454,6 +454,15 @@ async fn an_unsaved_stop_with_no_server_says_whether_queued_runs_can_start() {
         "{}",
         failed.all()
     );
+    // Story 47.
+    assert!(
+        failed
+            .err
+            .contains(&format!("run {queued} was not cancelled")),
+        "{}",
+        failed.all()
+    );
+    assert_eq!(failed.out, unsaved_words(0), "{}", failed.err);
 
     db.execute_batch("DROP TRIGGER no_cancel").unwrap();
     let stopped = env.stop(&root);
@@ -465,6 +474,170 @@ async fn an_unsaved_stop_with_no_server_says_whether_queued_runs_can_start() {
         "{}",
         stopped.all()
     );
+    assert_eq!(
+        stopped.out,
+        format!("run {queued} cancelled\n{}", unsaved_words(1)),
+        "{}",
+        stopped.err
+    );
+    assert!(
+        !stopped.err.contains("was not cancelled"),
+        "{}",
+        stopped.err
+    );
+}
+
+/// Epic connectors-sources story 47 (DR-629): the last line of a stop that
+/// could not be saved and that cancelled `queued` queued runs.
+fn unsaved_words(queued: usize) -> String {
+    let runs = if queued == 1 { "run" } else { "runs" };
+    format!(
+        "agentic: Stopped 0 running workflows and cancelled {queued} queued {runs}, but this stop is not saved: active schedules and any run still in the queue start again with the next `agentic serve`. Run `agentic stop` again before that\n"
+    )
+}
+
+/// The last line of a saved stop that paused nothing.
+const SAVED_WORDS: &str = "agentic: Stopped 0 running workflows and paused 0 schedules; nothing starts on its own until `agentic stop --release` (a run you start yourself runs, only that run)\n";
+
+impl Env {
+    /// A project opened once, and a connection to its database.
+    fn opened_once(&self) -> (PathBuf, rusqlite::Connection) {
+        let root = self.copy_of("hand-offs");
+        assert_eq!(self.stop(&root).code, 0);
+        let db = rusqlite::Connection::open(self.layout(&root).state_db()).unwrap();
+        db.execute_batch("DELETE FROM global_stop").unwrap();
+        (root, db)
+    }
+}
+
+const NO_STOP: &str = "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+     BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;";
+
+/// Story 47: with no run at all, an unsaved stop says so too; a saved one
+/// says what it always said, byte for byte.
+#[tokio::test]
+async fn a_stop_with_no_run_says_whether_it_is_saved() {
+    let env = env();
+    let (root, db) = env.opened_once();
+    let nothing = format!(
+        "agentic: nothing is running in {}: no run is running, waiting, queued or interrupted\n",
+        root.display()
+    );
+
+    db.execute_batch(NO_STOP).unwrap();
+    let unsaved = env.stop(&root);
+    assert_eq!(unsaved.code, 1, "{}", unsaved.all());
+    assert!(!env.held(&root), "it was saved");
+    assert_eq!(unsaved.out, format!("{nothing}{}", unsaved_words(0)));
+    assert!(!unsaved.all().contains(RELEASE), "{}", unsaved.all());
+
+    db.execute_batch("DROP TRIGGER no_stop").unwrap();
+    let saved = env.stop(&root);
+    assert_eq!(saved.code, 0, "{}", saved.all());
+    assert_eq!(saved.out, format!("{nothing}{SAVED_WORDS}"));
+    assert_eq!(saved.err, "");
+}
+
+/// Story 47 (PR 423's review, L2): after an unsaved stop the writer cancels
+/// the queued runs of schedules itself, before the command asks for it
+/// (`true`) or after the command's own try failed (`false`). Either way the
+/// run is named once as cancelled, and never as not cancelled.
+#[tokio::test]
+async fn a_queued_run_that_the_writer_cancelled_is_never_said_to_be_left() {
+    for writer_first in [true, false] {
+        let env = env();
+        let (root, db) = env.opened_once();
+        env.active_schedule(&root, "wf-any");
+        // The newest is cancelled first.
+        let (timed, own) = if writer_first {
+            ("2026-12-01T09:00:00.000Z", "2026-12-02T09:00:00.000Z")
+        } else {
+            ("2026-12-02T09:00:00.000Z", "2026-12-01T09:00:00.000Z")
+        };
+        for (id, origin, at) in [("r-timed", "catch-up", timed), ("r-own", "manual", own)] {
+            db.execute(
+                "INSERT INTO runs (id, workflow, origin, status, created_at, updated_at)
+                 VALUES (?1, 'wf-any', ?2, 'queued', ?3, ?3)",
+                [id, origin, at],
+            )
+            .unwrap();
+        }
+        // The schedule's run can be cancelled only once the person's is.
+        db.execute_batch(&format!(
+            "INSERT INTO fires (trigger_id, scheduled_for, fired_at, kind, run_id)
+             SELECT id, '{CLOCK}', '{CLOCK}', 'catch_up', 'r-timed' FROM triggers;
+             {NO_STOP}
+             CREATE TRIGGER no_cancel BEFORE UPDATE ON runs
+             WHEN NEW.status = 'cancelled' AND NEW.id = 'r-timed'
+              AND (SELECT status FROM runs WHERE id = 'r-own') = 'queued'
+             BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;"
+        ))
+        .unwrap();
+
+        let stopped = env.stop(&root);
+
+        for id in ["r-timed", "r-own"] {
+            let run = env.reader(&root).run(id).unwrap().unwrap();
+            assert_eq!(run.status, "cancelled", "{id}");
+        }
+        assert!(
+            !stopped.err.contains("was not cancelled"),
+            "writer first: {writer_first}\n{}",
+            stopped.all()
+        );
+        assert_eq!(
+            stopped.out,
+            format!(
+                "run r-own cancelled\nrun r-timed cancelled\n{}",
+                unsaved_words(2)
+            ),
+            "{}",
+            stopped.err
+        );
+        assert_eq!(stopped.code, 1, "{}", stopped.all());
+    }
+}
+
+/// Story 47: a saved stop with queued runs says what it always said, byte
+/// for byte. One that is saved, but whose count of schedules cannot be read,
+/// never says that it is not saved.
+#[tokio::test]
+async fn a_saved_stop_with_a_queued_run_says_what_it_always_said() {
+    let env = env();
+    let (root, db) = env.opened_once();
+    let queue = |id: &str| {
+        db.execute(
+            "INSERT INTO runs (id, workflow, origin, status, created_at, updated_at)
+             VALUES (?1, 'wf-any', 'manual', 'queued', ?2, ?2)",
+            [id, CLOCK],
+        )
+        .unwrap();
+    };
+    queue("r-one");
+    let saved = env.stop(&root);
+    assert_eq!(saved.code, 0, "{}", saved.all());
+    assert_eq!(saved.out, format!("run r-one cancelled\n{SAVED_WORDS}"));
+    assert_eq!(saved.err, "");
+
+    queue("r-two");
+    db.execute_batch(
+        "DELETE FROM global_stop;
+         CREATE TRIGGER no_count AFTER INSERT ON global_stop
+         BEGIN UPDATE global_stop SET paused = 'x'; END;",
+    )
+    .unwrap();
+    let unread = env.stop(&root);
+    assert_eq!(unread.code, 1, "{}", unread.all());
+    assert!(unread.err.contains("is saved"), "{}", unread.all());
+    assert!(
+        unread.err.contains("nothing starts on its own until"),
+        "{}",
+        unread.all()
+    );
+    for wrong in ["not saved", "could not be persisted", "paused 0"] {
+        assert!(!unread.all().contains(wrong), "{}", unread.all());
+    }
+    assert_eq!(unread.out, "run r-two cancelled\n");
 }
 
 /// `agentic stop --release` from piped input is refused, nothing written;

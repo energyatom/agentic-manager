@@ -1072,6 +1072,46 @@ async fn stop_cancels_a_run_waiting_on_an_approval_and_gate_refuses_it_in_words(
     assert_eq!(env.run_row(&root, &run_id).status, "cancelled");
 }
 
+/// Epic connectors-sources story 47 (DR-629): a run waits at its gate and
+/// the stop cannot be saved. The run is cancelled, the exit code is 1, and
+/// the last line says that the stop is not saved and what starts at the next
+/// `agentic serve`, never that nothing starts until a release. A saved stop
+/// says what it always said, byte for byte.
+#[tokio::test]
+async fn an_unsaved_stop_of_a_waiting_run_never_says_that_it_holds() {
+    for saved in [false, true] {
+        let env = env();
+        let root = env.copy_of("hand-offs");
+        let (run_id, item) = waiting(&env, &root, &texts(&[DRAFT_1])).await;
+        if !saved {
+            rusqlite::Connection::open(env.layout(&root).state_db())
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+                     BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+                )
+                .unwrap();
+        }
+
+        let stopped = env.stop(&root);
+
+        let named = format!("run {run_id} cancelled\nitem {item} closed: run cancelled\n");
+        let last = if saved {
+            "agentic: Stopped 1 running workflow and paused 0 schedules; nothing starts on its own until `agentic stop --release` (a run you start yourself runs, only that run)\n"
+        } else {
+            "agentic: Stopped 1 running workflow and cancelled 0 queued runs, but this stop is not saved: active schedules and any run still in the queue start again with the next `agentic serve`. Run `agentic stop` again before that\n"
+        };
+        assert_eq!(stopped.out, format!("{named}{last}"), "{}", stopped.err);
+        assert_eq!(stopped.code, i32::from(!saved), "{}", stopped.all());
+        assert!(
+            saved || !stopped.all().contains("--release"),
+            "{}",
+            stopped.all()
+        );
+        assert_eq!(env.run_row(&root, &run_id).status, "cancelled");
+    }
+}
+
 // ------------------------------------------------------------ overflow
 
 /// 3.10's overflow project, as `gate_cli.rs`'s `overflow` module writes it.
