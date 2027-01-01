@@ -7,7 +7,7 @@
 # the story's path completed keyboard-only, and reduced motion honoured.
 
 # 2027-01-01 (owner: the kept lows go into small cleanup stories now): 15, 16 and 17 are dropped, and their ids are never reused. Their rows are in epic 12 stories 50 to 63
-# and epic 5 stories 59 to 70. 14 stays, for what is left after v0.2 (epic 6 story 11). It belongs to no requirement of this epic, and 1 does not wait for it.
+# and epic 5 stories 59 to 69. 14 stays, for what is left after v0.2 (epic 6 story 11). It belongs to no requirement of this epic, and 1 does not wait for it.
 [[entry]]
 id = 14
 type = "story"
