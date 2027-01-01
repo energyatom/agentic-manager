@@ -374,6 +374,7 @@ fn a_key_as_a_field_under_a_model_is_refused() {
     for bad in [
         patch("seats/b.md", &["model"], json!({"sk-Q7zcanary9": "x"})),
         patch("seats/b.md", &["model", "sk-Q7zcanary9"], json!("x")),
+        json!({"file": "seats/b.md", "ops": [{"op": "remove", "path": ["model", "sk-Q7zcanary9"]}]}),
     ] {
         let args = json!({"patches": [bad], "summary": "s"}).to_string();
         let why = am_store::parse_proposal_args(&args).expect_err("refused");

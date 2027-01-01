@@ -652,6 +652,40 @@ async fn a_seats_own_model_and_fallbacks_are_shown() {
     assert_eq!(p.review, None, "a model on this Mac needs no approval");
 }
 
+/// Story 12.49 (security review): the picker's JSON for a seat whose file holds
+/// a key as its model and its fallback shows it in none of its words. Only the
+/// `model` values hold it: the page matches the file's own value by them.
+#[tokio::test]
+async fn the_pickers_words_do_not_show_a_key_shaped_name() {
+    // A project with the first, a whole key, does not load.
+    for canary in &CANARIES[1..] {
+        for account in [LMSTUDIO, OLLAMA] {
+            let own = format!(
+                "model:\n  account: {account}\n  model: \"{canary}\"\nfallback:\n  - account: {account}\n    model: \"{canary}\"\n"
+            );
+            let r = local_rig(
+                &LocalWire::both_running(),
+                seat("Scout", "Analyst", &own),
+                &[],
+            );
+            let p = r.picker("scout").await;
+            assert!(
+                p.warnings
+                    .iter()
+                    .any(|w| w.contains("does not list [redacted]")),
+                "{:?}",
+                p.warnings
+            );
+            let mut json = serde_json::to_value(&p).unwrap();
+            json["current"]["model"] = "".into();
+            json["fallback"][0]["model"] = "".into();
+            let json = json.to_string();
+            assert!(!json.contains("Q7z"), "{json}");
+            assert!(!json.contains("ollama pull"), "{json}");
+        }
+    }
+}
+
 /// Row "Human seat": no groups and no model. A seat there is not is `None`.
 #[tokio::test]
 async fn a_human_seat_has_no_models() {

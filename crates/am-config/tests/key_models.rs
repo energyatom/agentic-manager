@@ -301,6 +301,27 @@ fn a_projects_key_shaped_names_are_found_with_their_place() {
     snapshot(root);
 }
 
+/// A key typed as a field's name under a model is found as a name is, and
+/// neither its place nor the project's errors show it.
+#[test]
+fn a_key_as_a_fields_name_under_a_model_is_found_and_not_shown() {
+    for canary in CANARIES {
+        for field in [format!("\"{canary}\": x"), format!("\"{canary}\":")] {
+            let dir = copy_of("valid");
+            edit(dir.path(), SEAT, "model: example-local", &field);
+            let found = am_config::key_models(&am_config::grant_files(dir.path()));
+            assert_eq!(found.len(), 1, "{canary}: {found:?}");
+            assert_eq!(found[0].field, "model.[redacted]");
+            let text = std::fs::read_to_string(dir.path().join(SEAT)).unwrap();
+            let at = text.lines().position(|l| l.contains("Q7z")).unwrap() as u32 + 1;
+            assert_eq!(found[0].line, at);
+            let errors = common::findings(dir.path());
+            assert!(!errors.is_empty());
+            assert!(!format!("{errors:?}").contains("Q7z"), "{errors:#?}");
+        }
+    }
+}
+
 /// A model with a key-shaped name priced twice is an error that does not
 /// show the name.
 #[test]

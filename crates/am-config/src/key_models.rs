@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use am_domain::model_keys::names_a_model;
-use am_domain::redaction::key_shaped_model;
+use am_domain::redaction::{key_shaped_model, shown_model};
 
 use crate::canon::{self, FileKind};
 use crate::node::{Kind, Node};
@@ -66,6 +66,10 @@ fn walk(node: &Node, path: &mut Vec<String>, found: &mut dyn FnMut(&[String], u3
         Kind::Map(entries) => {
             for (key, value) in entries {
                 path.push(key.name.clone());
+                // One typed as the field's own name, under a model.
+                if names_a_model(path) && key_shaped_model(&key.name) {
+                    found(path, key.line, &key.name);
+                }
                 walk(value, path, found);
                 path.pop();
             }
@@ -97,7 +101,7 @@ fn field(path: &[String]) -> String {
         if !out.is_empty() && !part.starts_with('[') {
             out.push('.');
         }
-        out.push_str(part);
+        out.push_str(&shown_model(part));
     }
     out
 }

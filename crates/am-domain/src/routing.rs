@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::local::{LocalHealth, LocalModel, LocalModelKind};
 use crate::net::{LOCAL_LMSTUDIO, LOCAL_OLLAMA};
+use crate::redaction::{MARKER, key_shaped_model, shown_model};
 use crate::shell;
 
 /// One Account › Model.
@@ -199,7 +200,7 @@ pub fn display(choice: &ModelChoice, facts: &RouteFacts) -> String {
     format!(
         "{} › {}",
         account_label(&choice.account, facts),
-        crate::redaction::shown_model(&choice.model)
+        shown_model(&choice.model)
     )
 }
 
@@ -366,7 +367,12 @@ pub fn resolve_seat(seat: &SeatInput, facts: &RouteFacts) -> SeatRoute {
                 route.warnings.push(if m.account == LOCAL_LMSTUDIO {
                     format!(
                         "LM Studio does not list {}. Load it in LM Studio, or choose another model for {name}.",
-                        m.model
+                        shown_model(&m.model)
+                    )
+                } else if key_shaped_model(&m.model) {
+                    // Story 12.49: no command with a key in it.
+                    format!(
+                        "Ollama does not list {MARKER}. Correct the name where it is set, or choose another model for {name}."
                     )
                 } else {
                     let shown = shell::shown(&m.model);
@@ -390,7 +396,7 @@ pub fn resolve_seat(seat: &SeatInput, facts: &RouteFacts) -> SeatRoute {
         if fact.thinks == Some(true) {
             route.notes.push(format!(
                 "{} thinks before it answers; its thinking is kept apart from the answer and counts toward each step's output limit (max_tokens).",
-                m.model
+                shown_model(&m.model)
             ));
         }
     }

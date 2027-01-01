@@ -29,8 +29,10 @@ mod import;
 mod proposal;
 
 use std::path::Path;
+use std::sync::Arc;
 
-use am_domain::{HistoryKind, NewIntent};
+use am_app::cli::RunContext;
+use am_domain::{EgressClient, HistoryKind, NewIntent, RunDriver, RunStartRequest};
 use am_engine::run::run_plan;
 use am_store::{GrantApproval, GrantReason, Store};
 use grant::{SEAT, confirm_first_load, hand_edit, opened, refusing, served_on, set_rows};
@@ -225,6 +227,116 @@ async fn an_approved_projects_run_stores_the_marker() {
     // A failed call's words, too.
     let ran = cli.run(&root, grant::WORKFLOW, refusing()).await;
     assert!(!ran.all().contains("Q7z"), "{}", ran.all());
+}
+
+/// The app's own providers over local servers that are up and do not list the
+/// seat's model.
+fn wired() -> am_app::cli::ProvidersFactory {
+    am_app::cli::wired_providers(Arc::new(|_, _, _| {
+        am_testkit::Discovering::loaded(am_testkit::FakeEgress::new()) as Arc<dyn EgressClient>
+    }))
+}
+
+fn wired_context(places: &am_app::runtime::Places) -> RunContext {
+    RunContext {
+        places: places.clone(),
+        identity: Arc::new(am_testkit::FakeProjectIdentity::new("Test Mac")),
+        terminal: Box::new(am_testkit::FakeTerminal::new()),
+        providers: wired(),
+        clock: am_testkit::FakeClock::at("2026-12-04T10:00:00Z"),
+        limits: am_engine::limits::ExecLimits::new(),
+        raw_stream: None,
+    }
+}
+
+/// Security review: with the app's own providers a seat's notes go to the
+/// terminal (`agentic run`) and to the log file (a start in the server). A
+/// project approved before this story, whose seat has a key as its model and
+/// as a fallback that is left out, shows the marker in both.
+#[tokio::test]
+async fn a_runs_notes_show_the_marker_on_the_terminal_and_in_the_log_file() {
+    // A project with the first, a whole key, does not load.
+    for canary in &CANARIES[1..] {
+        for account in ["local-lmstudio", "local-ollama"] {
+            let (cli, root, db) = opened("scheduled");
+            type_in(&root, SEAT, canary);
+            hand_edit(
+                &root,
+                SEAT,
+                "account: local-lmstudio",
+                &format!("account: {account}"),
+            );
+            hand_edit(
+                &root,
+                SEAT,
+                "\n---\nAnswer",
+                &format!(
+                    "\nfallback:\n  - account: elsewhere\n    model: \"{canary}\"\n---\nAnswer"
+                ),
+            );
+            confirm_first_load(&cli, &root);
+            let layout = cli.layout(&root).expect("opened once");
+            let logger = am_app::logging::Logger::new(Box::new(std::io::sink()));
+            logger.open_file(&layout).unwrap();
+            let _default = tracing::subscriber::set_default(logger.clone());
+
+            let argv = vec![
+                grant::WORKFLOW.to_string(),
+                "--project".to_string(),
+                root.to_string_lossy().into_owned(),
+            ];
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            am_app::cli::run(&argv, wired_context(&cli.places), &mut out, &mut err).await;
+            let said = String::from_utf8([out, err].concat()).unwrap();
+            assert!(
+                said.contains("› [redacted] is left out of this run"),
+                "{said}"
+            );
+            assert!(!said.contains("Q7z"), "{said}");
+
+            let store = Arc::new(Store::open(&db).unwrap());
+            let hold = store.unsaved_stop();
+            let driver = am_app::serve_driver::ServeDriver::holding(
+                wired_context(&cli.places),
+                root.clone(),
+                store,
+                hold,
+            );
+            // A schedule's start plans on this thread, where the log is.
+            let _ = driver
+                .start(RunStartRequest::Scheduled {
+                    workflow: grant::WORKFLOW.into(),
+                    trigger_id: "log-test".into(),
+                    fire: Default::default(),
+                })
+                .await;
+            let log = std::fs::read_to_string(layout.logs().join(am_app::logging::LOG_FILE));
+            let log = log.unwrap();
+            assert!(
+                log.contains("› [redacted] is left out of this run"),
+                "{log}"
+            );
+            assert!(!log.contains("Q7z"), "{log}");
+        }
+    }
+}
+
+/// Security review: a key typed as a field's name under a model is refused as
+/// a name is, and no answer shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_approval_takes_in_a_key_as_a_fields_name_under_a_model() {
+    let (cli, root, db) = opened("scheduled");
+    hand_edit(&root, SEAT, "model: example-local", "sk-Q7zcanary9: x");
+    let s = served_on(cli, root).await;
+    let session = s.rig.sign_in().await;
+    let _ws = s.rig.events_with_session(&session, None).await;
+    let r = s.reload(&session, "{}").await;
+    assert!(r.status >= 400, "{}", r.text());
+    assert!(r.body.contains("looks like a key"), "{}", r.body);
+    assert!(!r.text().contains("Q7z"), "{}", r.text());
+    let hold = serde_json::to_string(&s.hold().await).unwrap();
+    assert!(!hold.contains("Q7z"), "{hold}");
+    clean(&db, "a field's name");
 }
 
 #[tokio::test]

@@ -30,7 +30,7 @@ deferred:
     location: >-
       crates/am-config/src/department.rs, the listed files' diff
     severity: low
-source_seal: 64a17ec9ed40142649080b761a39a06ef7a2ec67e20e6e549570d76bdd810a52
+source_seal: bf12ed3e5a2ab9f106d3f6aad6886672b102f38ffdccea1a8a3489fb32a71b28
 ---
 
 <intent-contract>
@@ -186,6 +186,29 @@ error[E0432]: unresolved import `am_domain::redaction::shown_model`
 error: could not compile `am-domain` (test "key_shaped_model") due to 1 previous error
 ```
 
+**Security review, 2027-01-02**, before any further `src/` edit. `cargo nextest run` of the six new or extended tests:
+
+```text
+    thread 'no_words_about_a_model_show_a_key_shaped_name' panicked at crates/am-domain/tests/routing.rs:642:17:
+    ["LM Studio does not list sk-ant-api03-Q7zcanary-0123456789-w9Kx. Load it in LM Studio, or choose another model for Eta."]
+
+    thread 'the_pickers_words_do_not_show_a_key_shaped_name' panicked at crates/am-app/tests/model_desk.rs:672:13:
+    ["LM Studio does not list sk-Q7zcanary9. Load it in LM Studio, or choose another model for Scout."]
+
+    thread 'a_key_as_a_fields_name_under_a_model_is_found_and_not_shown' panicked at crates/am-config/tests/key_models.rs:313:13:
+    assertion `left == right` failed: sk-ant-api03-Q7zcanary-0123456789-w9Kx: []
+
+    thread 'no_approval_takes_in_a_key_as_a_fields_name_under_a_model' panicked at crates/am-e2e/tests/trust/rule_12_model_name_keys.rs:326:5:
+    {"code":"config-invalid","message":"Refused: the config on disk has errors, so nothing was taken in: ... seats/alpha.md:9: unknown key 'sk-Q7zcanary9' in model ..."}
+
+    thread 'a_key_as_a_field_under_a_model_is_refused' panicked at crates/am-store/tests/key_models.rs:380:56:
+    refused: ProposalArgs { patches: [ConfigPatch { file: "seats/b.md", ops: [Remove { path: ["model", "sk-Q7zcanary9"] }] }], ... }
+
+        PASS [   6.196s] (2/2) am-e2e::rule_12_model_name_keys a_runs_notes_show_the_marker_on_the_terminal_and_in_the_log_file
+```
+
+The first runs of the picker's test and of the run's failed on their own first canary (a whole key, whose project does not load); both leave it out now. The run's test then passed before the fix: a run plans with no discovery (`routing::facts(.., None)`) and `thinks` is never known there, so none of the three texts comes up in a run today. The note that does (a fallback left out) already showed the marker. The test stays as the guard for the terminal and the log file.
+
 ### Notes
 
 **What a project approved earlier with such a name sees**, until the person removes it by hand:
@@ -230,6 +253,14 @@ The way round is an alias on the server. A way to say "this is a real name" woul
   - `[low]` `[reject]` The Proposal check looks at every file, not only the four kinds — a check by file name could be passed by an odd path; it costs a refusal only for key-shaped text under a field called `model` in another file.
   - `[maybe-false]` `[patch]` `accounts chips`, the seat card and the Account page show a configured name — the rule does not clearly cover them; they show the marker now.
 
+### 2027-01-02 — Separate security review
+- verdicts: 4 findings — medium 1, low 3
+- findings:
+  - `[medium]` `[patch]` Three texts of `resolve_seat` hold the raw name — they show the marker, and no `ollama pull` command is given for such a name. The leak was in the picker's words. In a run the texts do not come up today (see the red run), so nothing of them reached the log file or the terminal; a test guards both.
+  - `[low]` `[patch]` A Proposal's `remove` with a key in its path is not checked — its path is checked as a `set`'s is.
+  - `[low]` `[patch]` A key typed as a field's name under a model is not found, and the unknown-key error shows it — it is found, its place reads `model.[redacted]`, and the error shows the marker.
+  - `[low]` `[patch]` `resume.rs` falls back to the raw stored name — it uses the marker. No test: the line before it has already required the next link, so the link itself is always there.
+
 ## Design Notes
 
 - `am-store` may not depend on `am-config`, so the place rule (`names_a_model`) is in `am-domain` and each crate walks its own format.
@@ -247,7 +278,7 @@ The way round is an alias on the server. A way to say "this is a real name" woul
 
 **Follow-up review:** yes. A high finding was patched in the Reload's History entry; the separate verify-only security reviewer should look at `outside_edits` and at the journaled call's masking.
 
-**Verification:** whole workspace before the review's patches: 6,140 run, 6,139 passed, 1 failed (the import's list, above). After them: the new tests and all of am-domain, 160 passed; clippy `-D warnings` clean. `just check` runs in the commit's hook.
+**Verification:** whole workspace before the review's patches: 6,140 run, 6,139 passed, 1 failed (the import's list, above). After them: the new tests and all of am-domain, 160 passed; clippy `-D warnings` clean. `just check` runs in the commit's hook. After the security review's patches: 1,251 tests of the touched parts passed; clippy clean.
 
 **Residual risks:** the two deferred import displays; History copies are not counted; the pickers show a configured name.
 
@@ -260,3 +291,4 @@ The way round is an alias on the server. A way to say "this is a real name" woul
 ## Finishes
 
 - finished 2027-01-01T18:44:44Z, source 64a17ec9ed40
+- finished 2027-01-01T19:21:55Z, source bf12ed3e5a2a

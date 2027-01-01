@@ -1024,7 +1024,9 @@ impl Run<'_> {
                     .fallbacks_since(&step.seat, &o.account, &since)?
                     == 0
                 {
-                    let from_display = links.get(from).map_or(o.model.as_str(), |l| &l.display);
+                    let from_display = links
+                        .get(from)
+                        .map_or_else(|| shown_model(&o.model), |l| l.display.clone());
                     self.exec(
                         engine(),
                         WriteCommand::Audit {

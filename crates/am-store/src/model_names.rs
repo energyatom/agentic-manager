@@ -136,24 +136,25 @@ fn in_value(path: &mut Vec<String>, value: &Value, found: &mut BTreeSet<String>)
 }
 
 /// Refuses `patches` whole, in words that do not show it, when one sets a
-/// model's name that is shaped as a key. The marker is refused too: it is
-/// what the journal kept of such a call, which a restart may play again.
+/// model's name that is shaped as a key, or has one in its path. The marker is
+/// refused too: it is what the journal kept of such a call, which a restart
+/// may play again.
 pub(crate) fn refuse_key(patches: &[ConfigPatch]) -> Result<(), String> {
     for (i, patch) in patches.iter().enumerate() {
         for op in &patch.ops {
-            let PatchOp::Set { path, value_json } = op else {
-                continue;
+            let value: Value = match op {
+                PatchOp::Set { value_json, .. } => serde_json::from_str(value_json)
+                    .map_err(|_| format!("patch {} has a value that is not JSON", i + 1))?,
+                PatchOp::Remove { .. } => Value::Null,
             };
-            let value: Value = serde_json::from_str(value_json)
-                .map_err(|_| format!("patch {} has a value that is not JSON", i + 1))?;
             let mut found = BTreeSet::new();
-            in_change(path, &value, &mut found);
+            in_change(op.path(), &value, &mut found);
             if found
                 .iter()
                 .any(|name| key_shaped_model(name) || name.contains(MARKER))
             {
                 return Err(format!(
-                    "patch {} sets a model's name that looks like a key, so the whole change is refused; keys live in the Keychain, and a person adds one on the Account card in Models & Costs",
+                    "patch {} has a model's name that looks like a key, so the whole change is refused; keys live in the Keychain, and a person adds one on the Account card in Models & Costs",
                     i + 1
                 ));
             }
