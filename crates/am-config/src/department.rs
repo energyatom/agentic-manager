@@ -64,7 +64,8 @@ pub enum ExportRefusal {
     )]
     Secret { file: String, lines: String },
     #[error(
-        "the project has errors, so nothing was exported: run `agentic validate {root}` to see each error with its fix"
+        "the project has errors, so nothing was exported: run {} to see each error with its fix",
+        am_domain::shell::agentic("validate", "", Path::new(.root), "")
     )]
     Invalid { root: String },
     #[error(
@@ -839,7 +840,8 @@ pub enum ImportRefusal {
     #[error("there is no project folder at {0}")]
     NotFound(String),
     #[error(
-        "the project has errors, so an import cannot be compared with it: run `agentic validate {root}` to see each error with its fix"
+        "the project has errors, so an import cannot be compared with it: run {} to see each error with its fix",
+        am_domain::shell::agentic("validate", "", Path::new(.root), "")
     )]
     Invalid { root: String },
     #[error(

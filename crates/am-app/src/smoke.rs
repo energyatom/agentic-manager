@@ -19,6 +19,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use am_domain::shell;
 use am_domain::{
     AuditEvent, AuditSink, Clock, EgressClient, LocalHealth, LocalModelKind, ProjectIdentity,
     Terminal,
@@ -246,8 +247,8 @@ pub async fn smoke_local(ctx: SmokeContext, out: &mut dyn Write, err: &mut dyn W
                 let status = held.map_or("none".to_string(), |(_, status, _)| status);
                 let _ = writeln!(
                     err,
-                    "agentic smoke-local: the run did not reach its gate (its status is {status}); decide any run that waits with `agentic gate --project {}`, then run the command again.",
-                    root.display()
+                    "agentic smoke-local: the run did not reach its gate (its status is {status}); decide any run that waits with {}, then run the command again.",
+                    shell::agentic("gate", "--project", &root, "")
                 );
             }
         }
@@ -273,8 +274,8 @@ pub async fn smoke_local(ctx: SmokeContext, out: &mut dyn Write, err: &mut dyn W
     }
     let _ = writeln!(
         err,
-        "agentic smoke-local: not finished; `agentic status --project {}` shows why.",
-        root.display()
+        "agentic smoke-local: not finished; {} shows why.",
+        shell::agentic("status", "--project", &root, "")
     );
     EXIT_ERRORS
 }

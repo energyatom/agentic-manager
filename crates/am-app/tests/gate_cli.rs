@@ -62,6 +62,8 @@ use std::time::Duration;
 
 #[path = "support/first_load.rs"]
 mod first_load;
+#[path = "support/pasted.rs"]
+mod pasted;
 use am_app::cli::{GateContext, RunContext, gate, status};
 use am_app::runtime::{OpenRequest, Opened, Places, Prompt, open_project};
 use am_config::ModelRef;
@@ -1558,31 +1560,29 @@ async fn a_timeout_says_the_item_still_waits_and_how_to_answer_it() {
 
 /// The command in the still-waiting line pastes as is: a project folder with
 /// a space (the smoke project lives under "Application Support") is quoted.
+/// Story 12.43 (DR-622): so is one with any other shell character, and one
+/// with a control character gets no command.
 #[tokio::test]
 async fn the_still_waiting_command_quotes_a_folder_with_a_space() {
-    let env = env();
-    let copied = env.copy_of("hand-offs");
-    let root = copied.with_file_name("hand offs");
-    std::fs::rename(&copied, &root).unwrap();
-    let llm = texts(&[DRAFT_1, "never"]);
-    let (_, item) = waiting(&env, &root, "gated", &llm).await;
-    let t = FakeTerminal::new();
-    t.time_out();
+    use pasted::{CONTROL_NAMES, ODD, assert_suggests};
+    for name in ["hand offs", ODD].into_iter().chain(CONTROL_NAMES) {
+        let env = env();
+        let copied = env.copy_of("hand-offs");
+        let root = copied.with_file_name(name);
+        std::fs::rename(&copied, &root).unwrap();
+        let llm = texts(&[DRAFT_1, "never"]);
+        let (_, item) = waiting(&env, &root, "gated", &llm).await;
+        let t = FakeTerminal::new();
+        t.time_out();
 
-    let ran = env.gate(&root, &[], &t, llm.clone()).await;
+        let ran = env.gate(&root, &[], &t, llm.clone()).await;
 
-    let all = ran.all();
-    let line = all
-        .lines()
-        .find(|l| l.contains("still waiting"))
-        .unwrap_or_else(|| panic!("no still-waiting line: {all}"));
-    assert!(
-        line.contains(&format!(
-            "`agentic gate {item} --project '{}'`",
-            root.display()
-        )),
-        "{line}"
-    );
+        let all = ran.all();
+        let (_, line) = all
+            .split_once("is still waiting")
+            .unwrap_or_else(|| panic!("no still-waiting line: {all}"));
+        assert_suggests(line, &["agentic", "gate", &item, "--project"], &root, &[]);
+    }
 }
 
 /// The lines `status` printed for the run `id`: its own line first, then

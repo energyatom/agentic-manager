@@ -628,7 +628,7 @@ fn serve_refuses_a_runtime_folder_with_loose_permissions() {
     let (status, out, err) = e.serve_to_exit(&root, &[]);
     assert!(!status.success(), "{out}{err}");
     assert!(
-        err.contains(&format!("chmod 700 {}", dir.display())),
+        err.contains(&am_domain::shell::owner_only(&dir, "700")),
         "{err}"
     );
     assert!(!open_marker(&root).exists());
@@ -2068,7 +2068,7 @@ fn a_loose_app_data_dir_stops_serve_before_anything_is_written() {
     let (status, out, err) = e.serve_to_exit(&root, &[]);
     assert!(!status.success(), "{out}{err}");
     assert!(
-        err.contains(&format!("chmod 700 {}", app_data.display())),
+        err.contains(&am_domain::shell::owner_only(&app_data, "700")),
         "{err}"
     );
     assert!(!out.contains("serving on"), "{out}");

@@ -26,6 +26,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use am_domain::shell;
+
 use crate::runtime::{Places, Refusal};
 
 /// The label's prefix: the app's reverse-DNS name (as the desktop app's
@@ -378,9 +380,9 @@ impl Found {
         let head = am_config::read_company(&root).map_err(|e| Refusal(e.to_string()))?;
         let Some(id) = head.project_id else {
             return Err(Refusal(format!(
-                "{} has no project_id in company.yaml yet; open the project once with `agentic serve --project {}`",
-                root.display(),
-                root.display()
+                "{} has no project_id in company.yaml yet; open the project once with {}",
+                shell::shown_path(&root),
+                shell::agentic("serve", "--project", &root, "")
             )));
         };
         let label = label(&id.to_string());
@@ -432,9 +434,9 @@ fn install(ctx: &ServiceContext, found: &Found, out: &mut dyn Write, err: &mut d
     }
     let _ = writeln!(
         out,
-        "agentic: installed {}: it runs `agentic serve --project {} --no-browser` now and at each login",
+        "agentic: installed {}: it runs {} now and at each login",
         found.label,
-        found.root.display()
+        shell::agentic("serve", "--project", &found.root, " --no-browser")
     );
     let _ = writeln!(out, "agentic: its file is {}", found.plist.display());
     let _ = writeln!(
@@ -444,8 +446,8 @@ fn install(ctx: &ServiceContext, found: &Found, out: &mut dyn Write, err: &mut d
     );
     let _ = writeln!(
         out,
-        "agentic: open the app with `agentic open`; remove the service with `agentic service uninstall --project {}`",
-        found.root.display()
+        "agentic: open the app with `agentic open`; remove the service with {}",
+        shell::agentic("service uninstall", "--project", &found.root, "")
     );
     EXIT_OK
 }
@@ -484,9 +486,9 @@ fn uninstall(ctx: &ServiceContext, found: &Found, out: &mut dyn Write, err: &mut
     if file && let Err(e) = std::fs::remove_file(&found.plist) {
         let _ = writeln!(
             err,
-            "agentic: the service was unloaded but {} could not be removed ({e}); remove it with `rm {}`",
-            found.plist.display(),
-            found.plist.display()
+            "agentic: the service was unloaded but {} could not be removed ({e}); {}",
+            shell::shown_path(&found.plist),
+            shell::remove(&found.plist)
         );
         return EXIT_REFUSED;
     }
@@ -521,9 +523,9 @@ fn status(ctx: &ServiceContext, found: &Found, out: &mut dyn Write, err: &mut dy
     let file = found.plist.exists();
     let line = match (file, loaded) {
         (false, None) => format!(
-            "the service for {} is not installed (run `agentic service install --project {}`)",
-            found.root.display(),
-            found.root.display()
+            "the service for {} is not installed (run {})",
+            shell::shown_path(&found.root),
+            shell::agentic("service install", "--project", &found.root, "")
         ),
         (true, None) => format!(
             "the service for {} is installed but not loaded: it starts at your next login (its file is {})",
@@ -549,10 +551,10 @@ fn status(ctx: &ServiceContext, found: &Found, out: &mut dyn Write, err: &mut dy
             }
         ),
         (false, Some(_)) => format!(
-            "the service {} is loaded but its file {} is missing; run `agentic service uninstall --project {}`",
+            "the service {} is loaded but its file {} is missing; run {}",
             found.label,
-            found.plist.display(),
-            found.root.display()
+            shell::shown_path(&found.plist),
+            shell::agentic("service uninstall", "--project", &found.root, "")
         ),
     };
     let _ = writeln!(out, "agentic: {line}");
@@ -569,16 +571,16 @@ fn owner_only_log(dir: &Path, log: &Path) -> Result<(), Refusal> {
     match std::fs::symlink_metadata(log) {
         Ok(m) if !m.file_type().is_file() => {
             return Err(Refusal(format!(
-                "{} is not a plain file; remove it (`rm {}`)",
-                log.display(),
-                log.display()
+                "{} is not a plain file; {}",
+                shell::shown_path(log),
+                shell::remove(log)
             )));
         }
         Ok(m) if m.permissions().mode() & 0o077 != 0 => {
             return Err(Refusal(format!(
-                "{} can be read by other users; run `chmod 600 {}`",
-                log.display(),
-                log.display()
+                "{} can be read by other users; {}",
+                shell::shown_path(log),
+                shell::owner_only(log, "600")
             )));
         }
         Ok(_) => return Ok(()),

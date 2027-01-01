@@ -541,20 +541,10 @@ pub struct ConfigProblem {
     pub message: String,
 }
 
-/// Story 4.3 (DR-323): `agentic validate <project>` with the project's
-/// folder as given, quoted for a shell when it holds anything but plain
-/// path characters.
+/// Story 4.3 (DR-323): "`agentic validate <project>`" with the project's
+/// folder as given, safe to paste (story 12.43).
 pub fn validate_words(project: &Path) -> String {
-    let shown = project.display().to_string();
-    let plain = !shown.is_empty()
-        && shown
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~'));
-    if plain {
-        format!("agentic validate {shown}")
-    } else {
-        format!("agentic validate '{}'", shown.replace('\'', "'\\''"))
-    }
+    am_domain::shell::agentic("validate", "", project, "")
 }
 
 /// Story 4.1, Q8 addendum: the notice of a pause event, `paused` schedules
@@ -578,7 +568,7 @@ pub fn config_notice(paused: usize, problems: &[ConfigProblem], project: &Path) 
         format!("{paused} schedules were")
     };
     let body = format!(
-        "{count} paused because the project's config does not load (the problem is in {files}; the detail shows what the config check found). Run `{}` to see each problem with its fix. After the fix, paused schedules stay paused until a person resumes each one; `agentic schedules list` shows them.",
+        "{count} paused because the project's config does not load (the problem is in {files}; the detail shows what the config check found). Run {} to see each problem with its fix. After the fix, paused schedules stay paused until a person resumes each one; `agentic schedules list` shows them.",
         validate_words(project)
     );
     let detail = problems
@@ -610,7 +600,7 @@ pub fn schedule_notice(spec: &ScheduleSpec, error: &str, project: &Path) -> NewN
         ),
     };
     let body = format!(
-        "The schedule of {named} ({at}) was paused: its timing cannot be worked out from its cron and time zone (the detail shows them and why). Fix that trigger's `cron:` or `timezone:` and run `{}`; the schedule then stays paused until a person resumes it, and `agentic schedules list` shows it.",
+        "The schedule of {named} ({at}) was paused: its timing cannot be worked out from its cron and time zone (the detail shows them and why). Fix that trigger's `cron:` or `timezone:` and run {}; the schedule then stays paused until a person resumes it, and `agentic schedules list` shows it.",
         validate_words(project)
     );
     let detail = format!(

@@ -48,6 +48,8 @@ use std::sync::{Arc, Mutex};
 mod account_desk;
 #[path = "support/first_load.rs"]
 mod first_load;
+#[path = "support/pasted.rs"]
+mod pasted;
 use account_desk::accounts;
 use am_app::cli::{AccountsContext, GateContext, RunContext, fixed, gate, wired_providers};
 use am_app::runtime::Places;
@@ -113,8 +115,12 @@ struct Env {
 }
 
 fn env() -> Env {
+    env_in("home")
+}
+
+fn env_in(home: &str) -> Env {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
+    let home = dir.path().join(home);
     std::fs::create_dir(&home).unwrap();
     let places = Places::under(&home.join("Library/Application Support"), &home);
     Env { dir, places }
@@ -1075,6 +1081,41 @@ async fn a_queued_start_is_not_a_success_and_prints_no_checklist() {
         0,
         "no gate was asked for a run that never reached one"
     );
+}
+
+/// Story 12.43 (DR-622): the commands a smoke run that did not finish names
+/// take its folder as one plain argument; a folder with a control character
+/// gets no command.
+#[tokio::test]
+async fn the_commands_of_an_unfinished_smoke_run_paste_as_they_are() {
+    use pasted::{CONTROL_NAMES, ODD, assert_suggests};
+    for name in [ODD].into_iter().chain(CONTROL_NAMES) {
+        let env = env_in(name);
+        let turns = || {
+            let llm = Arc::new(FakeLlm::new(vec![
+                ScriptedTurn::text("writing").tool_call("table_write", &insert()),
+                ScriptedTurn::text("wrote it"),
+            ]));
+            let providers: am_app::cli::Providers =
+                Arc::new(move |_m: &ModelRef| Ok(llm.clone() as Arc<dyn LlmProvider>));
+            env.context(
+                &FakeTerminal::new(),
+                fixed(providers),
+                ollama_up("ollama/tags.json"),
+                vars(&[]),
+            )
+        };
+        let root = env.project();
+        let status = ["agentic", "status", "--project"];
+        // The first run waits at its gate; the second queues behind it.
+        let first = env.smoke(turns()).await;
+        let (_, end) = first.err.split_once("smoke-local: not finished").unwrap();
+        assert_suggests(end, &status, &root, &[]);
+        let second = env.smoke(turns()).await;
+        let (_, end) = second.err.split_once("did not reach its gate").unwrap();
+        assert_suggests(end, &["agentic", "gate", "--project"], &root, &[]);
+        assert_suggests(end, &status, &root, &[]);
+    }
 }
 
 /// Review 3: a smoke project whose company.yaml lacks the fixed id is
