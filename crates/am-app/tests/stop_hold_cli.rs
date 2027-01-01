@@ -691,6 +691,228 @@ async fn release_is_refused_from_piped_input_and_clears_the_flag_on_a_terminal()
     assert_eq!(env.audit(&root, "stop.released").len(), 1);
 }
 
+impl Env {
+    /// A run of `sender` whose step sent its output to `receiver`, past
+    /// `review` when given, and whose process ended before the delivery.
+    fn undelivered(
+        &self,
+        root: &Path,
+        (sender, receiver): (&str, &str),
+        review: Option<am_store::NewReview>,
+    ) -> am_store::DeliveryRow {
+        let store = am_store::Store::open(&self.layout(root).state_db()).unwrap();
+        let exec = |cmd| {
+            let engine = Actor::System {
+                component: "engine".into(),
+            };
+            store.writer().exec(engine, cmd).unwrap();
+        };
+        let held = review.is_some();
+        let run_id = am_store::new_id();
+        exec(WriteCommand::CreateRun {
+            run_id: run_id.clone(),
+            workflow: sender.into(),
+            origin: "manual".into(),
+            steps: vec!["send".into()],
+            config_hash: None,
+            accounts_sha256: None,
+            destinations: vec![],
+            branches: vec![],
+            hand_offs: vec![am_store::NewHandOff {
+                from_step: "send".into(),
+                from_team: "team-a".into(),
+                to_teams: vec!["team-b".into()],
+                to_workflow: receiver.into(),
+                to_step: None,
+                payload: am_store::HandOffPayload::Output,
+                review,
+            }],
+        });
+        let step_run_id = store.reader().unwrap().steps(&run_id).unwrap()[0]
+            .id
+            .clone();
+        exec(WriteCommand::StartAttempt {
+            step_run_id: step_run_id.clone(),
+            inputs: vec![],
+            taint: am_domain::Taint::Clean,
+            prompt: vec![],
+            writes: am_store::AttemptWrites {
+                seat: "seat-a".into(),
+                table: None,
+                document: None,
+            },
+            started_at: am_store::now(),
+        });
+        let status = "succeeded".to_string();
+        exec(WriteCommand::FinishStep {
+            step_run_id,
+            status: status.clone(),
+            output: Some("done".into()),
+        });
+        if !held {
+            let run_id = run_id.clone();
+            exec(WriteCommand::FinishRun { run_id, status });
+        }
+        self.sent(root, &run_id)
+    }
+
+    /// The one hand-off that the run `run_id` sent.
+    fn sent(&self, root: &Path, run_id: &str) -> am_store::DeliveryRow {
+        let mut sent = self.reader(root).deliveries_of_run(run_id).unwrap();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        sent.remove(0)
+    }
+
+    /// The release, then `agentic resume`: nothing starts.
+    async fn nothing_starts_after_the_release(&self, root: &Path, receiver: &str) {
+        let t = FakeTerminal::new();
+        t.line("release");
+        let released = self.release(root, t);
+        assert_eq!(released.code, 0, "{}", released.all());
+        let llm = texts(&["Taken."]);
+        let resumed = self.resume(root, &llm).await;
+        let made = self.runs_of(root, receiver);
+        assert!(made.is_empty(), "{}\n{made:#?}", resumed.all());
+        assert_eq!(llm.calls(), 0, "{}", resumed.all());
+    }
+}
+
+/// Epic connectors-sources story 65 (DR-648): `agentic stop` with no server
+/// cancels a hand-off that is not delivered yet, names it, and never says
+/// that nothing was running; no run comes of it after the release.
+#[tokio::test]
+async fn stop_with_no_server_cancels_a_hand_off_that_is_not_delivered() {
+    let env = env();
+    let root = env.copy_of("cross-teams");
+    let (sender, receiver) = sender_and_receiver(&root);
+    assert_eq!(env.stop(&root).code, 0);
+    let t = FakeTerminal::new();
+    t.line("release");
+    assert_eq!(env.release(&root, t).code, 0);
+    let sent = env.undelivered(&root, (&sender, &receiver), None);
+
+    let stopped = env.stop(&root);
+
+    assert_eq!(stopped.code, 0, "{}", stopped.all());
+    assert_eq!(
+        stopped.out,
+        format!(
+            "hand-off {} into {receiver} cancelled: it was not delivered yet\n{SAVED_WORDS}",
+            sent.id
+        ),
+        "{}",
+        stopped.err
+    );
+    assert_eq!(env.sent(&root, &sent.from_run).status, "cancelled");
+    let entries = env.audit(&root, "handoff.cancelled");
+    assert_eq!(entries.len(), 1, "{entries:#?}");
+    assert_eq!(entries[0]["target"], sent.id.as_str());
+    assert_eq!(entries[0]["actor"]["kind"], "human");
+    env.nothing_starts_after_the_release(&root, &receiver).await;
+}
+
+/// Story 65: the same with a stop that cannot be saved. While no write can
+/// cancel it, it is said to be left; the next `agentic stop` cancels it.
+#[tokio::test]
+async fn an_unsaved_stop_with_no_server_cancels_a_hand_off_that_is_not_delivered() {
+    let env = env();
+    let root = env.copy_of("cross-teams");
+    let (sender, receiver) = sender_and_receiver(&root);
+    assert_eq!(env.stop(&root).code, 0);
+    let db = rusqlite::Connection::open(env.layout(&root).state_db()).unwrap();
+    db.execute_batch("DELETE FROM global_stop").unwrap();
+    let sent = env.undelivered(&root, (&sender, &receiver), None);
+    let id = &sent.id;
+    db.execute_batch(NO_STOP).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_drop BEFORE UPDATE ON handoff_deliveries WHEN NEW.status = 'cancelled'
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+    )
+    .unwrap();
+
+    let failed = env.stop(&root);
+    assert_eq!(failed.code, 1, "{}", failed.all());
+    assert_eq!(env.sent(&root, &sent.from_run).status, "pending");
+    let left = format!("hand-off {id} into {receiver} was not cancelled");
+    assert!(failed.err.contains(&left), "{}", failed.all());
+    assert!(
+        failed.err.contains("can start after a restart"),
+        "{}",
+        failed.all()
+    );
+
+    db.execute_batch("DROP TRIGGER no_drop").unwrap();
+    let stopped = env.stop(&root);
+    assert_eq!(stopped.code, 1, "{}", stopped.all());
+    assert!(!env.held(&root), "it was saved");
+    assert_eq!(env.sent(&root, &sent.from_run).status, "cancelled");
+    let named = format!("hand-off {id} into {receiver} cancelled");
+    assert!(stopped.out.contains(&named), "{}", stopped.all());
+    assert!(!stopped.err.contains(&left), "{}", stopped.all());
+    let llm = texts(&["Taken."]);
+    env.resume(&root, &llm).await;
+    assert!(env.runs_of(&root, &receiver).is_empty());
+    assert_eq!(llm.calls(), 0);
+}
+
+/// Story 65, option B (owner, 2027-01-02): what `agentic stop` with no server
+/// does to an interrupted run whose hand-off is held for an AI review. With a
+/// stop that cannot be saved, a run whose cancel the writer makes only as the
+/// project closes is never said to be left.
+#[tokio::test]
+async fn stop_with_no_server_cancels_a_run_held_for_an_ai_review() {
+    for saved in [true, false] {
+        let env = env();
+        let root = env.copy_of("cross-teams");
+        let (sender, receiver) = sender_and_receiver(&root);
+        assert_eq!(env.stop(&root).code, 0);
+        let db = rusqlite::Connection::open(env.layout(&root).state_db()).unwrap();
+        db.execute_batch("DELETE FROM global_stop").unwrap();
+        let review = am_store::NewReview {
+            seat: "seat-b".into(),
+            team: "team-b".into(),
+            person: false,
+            max_returns: 1,
+            timeout_ms: None,
+        };
+        let held = env.undelivered(&root, (&sender, &receiver), Some(review));
+        let run = &held.from_run;
+        if !saved {
+            // The run can be cancelled only once the queued one is.
+            db.execute_batch(&format!(
+                "INSERT INTO runs (id, workflow, origin, status, created_at, updated_at)
+                 VALUES ('r-own', '{sender}', 'manual', 'queued', '{CLOCK}', '{CLOCK}');
+                 {NO_STOP}
+                 CREATE TRIGGER no_cancel BEFORE UPDATE ON runs
+                 WHEN NEW.status = 'cancelled' AND NEW.id = '{run}'
+                  AND (SELECT status FROM runs WHERE id = 'r-own') = 'queued'
+                 BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;"
+            ))
+            .unwrap();
+        }
+
+        let stopped = env.stop(&root);
+
+        assert_eq!(stopped.code, if saved { 0 } else { 1 }, "{}", stopped.all());
+        let status = env.reader(&root).run(run).unwrap().unwrap().status;
+        assert_eq!(status, "cancelled", "saved: {saved}\n{}", stopped.all());
+        assert!(
+            stopped.out.contains(&format!("run {run} cancelled")),
+            "{}",
+            stopped.all()
+        );
+        assert!(
+            !stopped.err.contains("was not cancelled"),
+            "{}",
+            stopped.all()
+        );
+        if saved {
+            env.nothing_starts_after_the_release(&root, &receiver).await;
+        }
+        assert!(env.reader(&root).interrupted_runs().unwrap().is_empty());
+    }
+}
+
 /// With the flag set, `agentic run` runs only that run to its end; the
 /// flag is still set and its hand-off run stays queued; `agentic resume`
 /// in the hold starts no queued run; after the release `agentic resume`

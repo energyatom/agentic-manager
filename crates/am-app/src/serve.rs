@@ -151,8 +151,8 @@ impl Running {
         drop(self.opened);
         // Story 12.42 (DR-621): the writer's last try failed too. The log
         // writes an error to the error output as well.
-        if unsaved.owes_cancel() {
-            tracing::error!("The server has ended. {}", crate::stop_hold::QUEUED_LEFT);
+        if let Some(left) = crate::stop_hold::left(&unsaved) {
+            tracing::error!("The server has ended. {left}");
         }
     }
 }

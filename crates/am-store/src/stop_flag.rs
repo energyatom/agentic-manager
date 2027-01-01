@@ -8,7 +8,9 @@
 //!   every `active` schedule moves to `paused:stop` (audited
 //!   `trigger.paused` with reason stop) and the set is audited `stop.set`.
 //!   Their queued runs are cancelled, and so is every queued run that a
-//!   hand-off made (epic connectors-sources story 46, DR-628); one that a
+//!   hand-off made (epic connectors-sources story 46, DR-628), and every
+//!   hand-off that made none yet (story 65, DR-648), also one that a run
+//!   which began before the stop sends later ([`cancel_sent`]); a run that a
 //!   person queued stays.
 //! - [`release`] is `WriteCommand::ReleaseGlobalStop`: a person's alone,
 //!   refused while nothing holds. Each fire that fell due during the hold
@@ -28,7 +30,7 @@ use am_domain::Actor;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
-use crate::{Entry, MissedFires, Reader, StoreError};
+use crate::{Entry, MissedFires, Reader, StopBy, StoreError, WriteCommand};
 
 /// The state of a schedule Stop everything paused.
 pub const PAUSED_STOP: &str = "paused:stop";
@@ -71,20 +73,37 @@ pub struct HeldFire {
 /// Story 12.39 (DR-611): each opened store has one ([`crate::Store::unsaved_stop`]),
 /// and its writer drops events while it holds. Story 12.42 (DR-621): it also
 /// says whether the queued runs still wait for the cancel such a stop owes
-/// them, which only that writer sets and clears.
+/// them, which only that writer sets and clears. Story 12.65 (DR-648): so for
+/// the hand-offs not delivered yet, and for the interrupted runs whose
+/// hand-off is held for an AI review.
 #[derive(Debug, Clone, Default)]
 pub struct UnsavedStop(Arc<Unsaved>);
 
 #[derive(Debug, Default)]
 struct Unsaved {
     holds: AtomicBool,
-    /// The person whose stop still owes the queued runs their cancel.
-    owed: Mutex<Option<Actor>>,
+    owed: Mutex<Owed>,
 }
 
-/// Story 12.42: what the words about such a stop add while
-/// [`UnsavedStop::owes_cancel`].
+#[derive(Debug, Clone, Default)]
+struct Owed {
+    /// The person whose stop still owes the queued runs (and the hand-offs
+    /// that made none yet) their cancel.
+    queued: Option<Actor>,
+    /// Story 12.65: the audit log's newest entry at the newest such stop,
+    /// kept as long as the hold: a run that began by then is the stop's.
+    mark: Option<i64>,
+    /// Story 12.65: the interrupted runs held for an AI review whose cancel
+    /// failed, each with the person who stops it.
+    runs: Vec<(Actor, String)>,
+}
+
+/// Story 12.42: what the words about such a stop add while it owes the queued
+/// runs their cancel ([`UnsavedStop::can_start`]).
 pub const QUEUED_CAN_START: &str = "Runs already in the queue can start after a restart until they are cancelled; the server keeps trying.";
+
+/// Story 12.65: and while it owes an interrupted run its cancel.
+pub const INTERRUPTED_CAN_START: &str = "`agentic resume` can still start an interrupted run again, whose hand-off waits for an AI review, until that run is cancelled; the server keeps trying.";
 
 impl UnsavedStop {
     pub fn holds(&self) -> bool {
@@ -98,50 +117,224 @@ impl UnsavedStop {
     }
 
     /// Story 12.42: the runs that were queued before the stop are not
-    /// cancelled yet, so after a restart they start.
+    /// cancelled yet, so after a restart they start; or (story 12.65) an
+    /// interrupted run that it stops is not.
     pub fn owes_cancel(&self) -> bool {
-        self.owed().is_some()
+        let owed = self.owed();
+        owed.queued.is_some() || !owed.runs.is_empty()
     }
 
-    fn owed(&self) -> MutexGuard<'_, Option<Actor>> {
+    /// What can still start while [`Self::owes_cancel`], in words.
+    pub fn can_start(&self) -> Option<String> {
+        let owed = self.owed();
+        let words: Vec<&str> = [
+            owed.queued.as_ref().map(|_| QUEUED_CAN_START),
+            owed.runs.first().map(|_| INTERRUPTED_CAN_START),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!words.is_empty()).then(|| words.join(" "))
+    }
+
+    /// Story 12.65: [`Self::owes_cancel`] for the queued runs and the
+    /// hand-offs not delivered yet.
+    pub fn owes_queued(&self) -> bool {
+        self.owed().queued.is_some()
+    }
+
+    fn owed(&self) -> MutexGuard<'_, Owed> {
         self.0.owed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A stop of `by` could not be saved.
-    pub(crate) fn hold_for(&self, by: &Actor) {
+    /// A stop of `by` could not be saved, with `mark` the audit log's newest
+    /// entry.
+    fn hold_for(&self, by: &Actor, mark: i64) {
         self.hold();
-        *self.owed() = Some(by.clone());
+        let mut owed = self.owed();
+        owed.queued = Some(by.clone());
+        owed.mark = Some(mark);
     }
 
     /// The queued runs are cancelled, by [`cancel_owed`] or by a stop that
     /// was saved ([`set`]).
-    pub(crate) fn cancelled(&self) {
-        *self.owed() = None;
+    fn cancelled(&self) {
+        self.owed().queued = None;
     }
+
+    /// Whether a run that began at the audit entry `began` did so before the
+    /// stop that could not be saved. A hold with no mark covers every run.
+    fn covers(&self, began: i64) -> bool {
+        self.holds() && self.owed().mark.is_none_or(|mark| began <= mark)
+    }
+}
+
+/// Story 12.65: what a person's command that was `done` leaves to the hold,
+/// before the next command, so that no event is committed between a stop and
+/// its hold. A stop that failed holds and owes the queued runs their cancel;
+/// while it holds, so does the failed cancel of an interrupted run that it
+/// stops.
+pub(crate) fn after(
+    conn: &Connection,
+    actor: &Actor,
+    cmd: &WriteCommand,
+    done: &Result<(), StoreError>,
+    unsaved: &UnsavedStop,
+) {
+    if !matches!(actor, Actor::Human { .. }) {
+        return;
+    }
+    match (cmd, done) {
+        (WriteCommand::SetGlobalStop { .. }, Ok(())) => unsaved.cancelled(),
+        (WriteCommand::SetGlobalStop { .. }, Err(_)) => {
+            // A log that cannot be read covers every run.
+            unsaved.hold_for(actor, newest_entry(conn).unwrap_or(i64::MAX));
+        }
+        (
+            WriteCommand::StopRun {
+                run_id,
+                by: StopBy::Direct,
+                ..
+            },
+            Err(_),
+        ) if is_owed(conn, run_id, unsaved).unwrap_or(false) => {
+            let mut owed = unsaved.owed();
+            if owed.runs.iter().all(|(_, id)| id != run_id) {
+                owed.runs.push((actor.clone(), run_id.clone()));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the interrupted run `run_id`, held for an AI review, is one that
+/// the stop which could not be saved stops (not one started again since).
+fn is_owed(conn: &Connection, run_id: &str, unsaved: &UnsavedStop) -> Result<bool, StoreError> {
+    Ok(unsaved.covers(began(conn, run_id)?) && crate::stop::held_for_an_ai(conn, run_id)?)
+}
+
+/// The audit entry at which `run_id` last began: created, started from the
+/// queue or resumed by a person. 0 when the log has none.
+pub(crate) fn began(conn: &Connection, run_id: &str) -> Result<i64, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT seq FROM audit_log
+              WHERE target = ?1 AND action IN ('run.created', 'run.started', 'run.resumed')
+              ORDER BY seq DESC LIMIT 1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+/// Story 12.65: whether Stop everything was set after `run_id` began, saved
+/// or not, and released since or not.
+fn began_before_a_stop(
+    conn: &Connection,
+    run_id: &str,
+    unsaved: &UnsavedStop,
+) -> Result<bool, StoreError> {
+    let began = began(conn, run_id)?;
+    Ok(unsaved.covers(began) || stopped_since(conn, began)?)
+}
+
+fn stopped_since(conn: &Connection, mark: i64) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM audit_log WHERE seq > ?1 AND action = 'stop.set')",
+        params![mark],
+        |r| r.get(0),
+    )?)
+}
+
+fn newest_entry(conn: &Connection) -> Result<i64, StoreError> {
+    let newest = "SELECT COALESCE(MAX(seq), 0) FROM audit_log";
+    Ok(conn.query_row(newest, [], |r| r.get(0))?)
+}
+
+/// Story 12.65 (owner: "a stop cancels a hand-off whose delivery is
+/// pending"): in the commit of the step run `step_run_id` that sent a
+/// hand-off into another workflow, or approved one: it is cancelled when its
+/// run began before a stop. What a run that a person started since sends is
+/// left.
+pub(crate) fn cancel_sent(
+    tx: &Transaction,
+    unsaved: &UnsavedStop,
+    step_run_id: &str,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    let run_id: String = tx.query_row(
+        "SELECT run_id FROM step_runs WHERE id = ?1",
+        params![step_run_id],
+        |r| r.get(0),
+    )?;
+    let sent = crate::handoff::undelivered(tx, Some(&run_id))?;
+    if sent.is_empty() || !began_before_a_stop(tx, &run_id, unsaved)? {
+        return Ok(Vec::new());
+    }
+    sent.into_iter()
+        .map(|(id, _)| crate::handoff::cancel_undelivered(tx, id, &run_id, now))
+        .collect()
 }
 
 /// Stories 12.39 and 12.42: the cancel a stop that could not be saved still
 /// owes, tried again; nothing when none is owed. Only the writer calls it.
+/// Story 12.65: each interrupted run's too, in a transaction of its own; one
+/// that fails does not keep the others from being tried.
 pub(crate) fn cancel_owed(conn: &mut Connection, unsaved: &UnsavedStop) -> Result<(), StoreError> {
     let owed = unsaved.owed().clone();
-    if let Some(by) = owed {
-        cancel_queued(conn, &by)?;
-        unsaved.cancelled();
+    let mut first = Ok(());
+    if let Some(by) = owed.queued {
+        match cancel_queued(conn, &by, owed.mark) {
+            Ok(()) => unsaved.cancelled(),
+            Err(e) => first = Err(e),
+        }
     }
-    Ok(())
+    for (by, run_id) in owed.runs {
+        match cancel_run(conn, &by, &run_id, unsaved) {
+            Ok(()) => unsaved.owed().runs.retain(|(_, id)| *id != run_id),
+            Err(e) => first = first.and(Err(e)),
+        }
+    }
+    first
+}
+
+/// The stop of the interrupted run `run_id`, unless nothing is owed it any
+/// more.
+fn cancel_run(
+    conn: &mut Connection,
+    by: &Actor,
+    run_id: &str,
+    unsaved: &UnsavedStop,
+) -> Result<(), StoreError> {
+    if !is_owed(conn, run_id, unsaved)? {
+        return Ok(());
+    }
+    let stop = WriteCommand::StopRun {
+        run_id: run_id.to_string(),
+        calls: vec![],
+        by: StopBy::Direct,
+        nonce: None,
+    };
+    crate::apply(conn, by, &stop, unsaved)
 }
 
 /// Story 12.39: after a person's stop that could not be saved, the queued
 /// runs that [`set`] would have cancelled are cancelled, in a transaction of
-/// their own. None of them started, so no event comes of it.
-fn cancel_queued(conn: &mut Connection, actor: &Actor) -> Result<(), StoreError> {
+/// their own. None of them started, so no event comes of it. Story 12.65: not
+/// what a run that began after `mark` handed off.
+fn cancel_queued(
+    conn: &mut Connection,
+    actor: &Actor,
+    mark: Option<i64>,
+) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = crate::now_ts();
     let mut entries: Vec<Entry> = Vec::new();
     for id in active(&tx)? {
         entries.extend(crate::schedule::cancel_queued(&tx, &id, "stopped", &now)?);
     }
-    entries.extend(crate::handoff::cancel_queued(&tx, &now)?);
+    entries.extend(crate::handoff::cancel_queued(&tx, mark, &now)?);
     for (action, target, args) in &entries {
         crate::audit::append(&tx, actor, action, target, "ok", args.as_ref(), &now)?;
     }
@@ -227,7 +420,7 @@ pub(crate) fn set(
         // Story 4.5: a paused schedule never catches up.
         entries.extend(crate::schedule::drop_queued(tx, id, now)?);
     }
-    entries.extend(crate::handoff::cancel_queued(tx, now)?);
+    entries.extend(crate::handoff::cancel_queued(tx, None, now)?);
     let paused = i64::try_from(active.len()).unwrap_or(i64::MAX);
     tx.execute(
         "INSERT INTO global_stop (id, set_at, set_by, nonce, paused) VALUES (1, ?1, ?2, ?3, ?4)
@@ -339,13 +532,14 @@ impl Reader {
 
     /// Story 5.6: how many queued runs a stop would cancel: those of every
     /// active schedule and trigger (`schedule::drop_queued`'s own choice) and
-    /// (story 12.46) those that a hand-off made.
+    /// (story 12.46) those that a hand-off made, and (story 12.65) the
+    /// hand-offs that made none yet.
     pub fn queued_that_a_stop_cancels(&self) -> Result<u32, StoreError> {
         let mut st = self
             .conn
             .prepare("SELECT id FROM triggers WHERE state = 'active'")?;
         let active: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        let mut queued = crate::handoff::queued_runs(&self.conn)?.len();
+        let mut queued = crate::handoff::queued_count(&self.conn)?;
         for id in active {
             queued += crate::schedule::queued_of(&self.conn, &id)?.len();
         }
@@ -354,18 +548,23 @@ impl Reader {
 
     /// Story 12.1: the newest audit entry, for [`Self::stopped_since`].
     pub fn audit_mark(&self) -> Result<i64, StoreError> {
-        let newest = "SELECT COALESCE(MAX(seq), 0) FROM audit_log";
-        Ok(self.conn.query_row(newest, [], |r| r.get(0))?)
+        newest_entry(&self.conn)
+    }
+
+    /// Story 12.65: whether a stop, saved or (`unsaved`) not, was made after
+    /// `run_id` began, so that the run is that stop's to end.
+    pub fn began_before_a_stop(
+        &self,
+        run_id: &str,
+        unsaved: &UnsavedStop,
+    ) -> Result<bool, StoreError> {
+        began_before_a_stop(&self.conn, run_id, unsaved)
     }
 
     /// Story 12.1 (AD-20): whether Stop everything was pressed after `mark`,
     /// by any process, and also while it held already.
     pub fn stopped_since(&self, mark: i64) -> Result<bool, StoreError> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM audit_log WHERE seq > ?1 AND action = 'stop.set')",
-            params![mark],
-            |r| r.get(0),
-        )?)
+        stopped_since(&self.conn, mark)
     }
 
     /// The global stop flag, while Stop everything holds.

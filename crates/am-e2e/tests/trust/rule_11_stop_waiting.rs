@@ -172,6 +172,7 @@ async fn the_read_counts_what_a_stop_would_end_and_changes_nothing() {
             approved_calls: 0,
             queued_runs: 0,
             waiting_runs: 1,
+            interrupted_runs: 0,
             active_schedules: 1,
             stopped_schedules: 0,
         }
@@ -346,6 +347,7 @@ async fn a_stop_cancels_a_run_that_waits_for_a_person_and_closes_its_item() {
             approved_calls: 0,
             queued_runs: 0,
             waiting_runs: 0,
+            interrupted_runs: 0,
             active_schedules: 0,
             stopped_schedules: 1,
         }

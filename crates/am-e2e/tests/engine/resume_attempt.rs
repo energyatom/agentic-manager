@@ -1104,6 +1104,44 @@ async fn a_resume_does_not_guess_between_two_hidden_models_of_an_account() {
     assert_ledger_reconciles(&db, &run);
 }
 
+/// Two hidden models of one Account, killed on link 1 in the turn after the
+/// switch: a turn's first try stays on its link, or is back on link 0 when
+/// its request holds a file, and the journal does not say which. The resume
+/// cannot tell, so it calls neither, and the Inbox asks the person.
+#[tokio::test]
+async fn a_resume_does_not_guess_on_a_turn_after_the_switch() {
+    let (_dir, db) = fresh_db();
+    let models = [HIDDEN_ZERO, HIDDEN_ONE];
+    let zero = Brain::new().account("one-account").fail_at(1, 401).arc();
+    let one = Brain::new().account("one-account").hang_before(2).arc();
+    let plan = two_models(models, &zero, ("one-account", &one));
+    let run = kill_in_call(&db, &plan, &one).await;
+    assert_eq!((zero.calls(), one.calls()), (1, 2));
+    let last = journal(&db).calls.into_iter().max_by_key(|c| c.call_seq);
+    let last = last.unwrap();
+    assert_eq!(
+        (last.turn, last.try_kind),
+        (Some(2), Some(am_store::TryKind::First))
+    );
+
+    let (zero, one, status) = resumed_on(&db, &run, models, "one-account").await;
+
+    assert_eq!((zero, one), (0, 0), "no model is called");
+    assert_eq!(status, "failed");
+    let j = journal(&db);
+    assert_eq!(j.calls.len(), 3, "no new call: {:#?}", j.calls);
+    let asks: Vec<_> = j
+        .items
+        .iter()
+        .filter(|i| i.kind == InboxKind::Failure)
+        .collect();
+    assert_eq!(asks.len(), 1, "{:#?}", j.items);
+    let words = format!("{:?}", asks[0]);
+    assert!(words.contains("two models"), "{words}");
+    assert!(!words.contains("Q7z"), "{words}");
+    assert_ledger_reconciles(&db, &run);
+}
+
 /// Two hidden models of one Account, killed on link 0, in its first call and
 /// after a served turn: no try was a switch, so the run is still on link 0.
 #[tokio::test]
