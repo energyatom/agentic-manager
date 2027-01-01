@@ -22,7 +22,8 @@
 //!     body am_api::RunStartBody { workflow: String, idempotency_key: String }   // camelCase
 //!     2xx  am_api::RunStartDto { run_id: String, status: String }             // camelCase; status "running" | "queued"
 //! AppStateBuilder::run_driver(Arc<dyn am_domain::RunDriver>)
-//! am_app::serve_driver::ServeDriver::new(ctx: RunContext, root: PathBuf, store: Arc<Store>)
+//! am_app::serve_driver::ServeDriver::holding(ctx: RunContext, root: PathBuf, store: Arc<Store>,
+//!     unsaved: UnsavedStop)                                               // the store's
 //! ```
 //!
 //! FakeLlm only; no network beyond 127.0.0.1. Written before the route
@@ -108,8 +109,9 @@ async fn served_as(confirmed: bool) -> Served {
         limits: am_engine::limits::ExecLimits::new(),
         raw_stream: None,
     };
+    let hold = store.unsaved_stop();
     let driver: Arc<dyn RunDriver> =
-        am_app::serve_driver::ServeDriver::new(ctx, root.clone(), store.clone());
+        am_app::serve_driver::ServeDriver::holding(ctx, root.clone(), store.clone(), hold);
     let (listener, port) = bind(0).await.unwrap();
     let state = AppState::builder(port)
         .clock(clock as Arc<dyn Clock>)
@@ -381,7 +383,9 @@ async fn a_start_that_waits_behind_another_does_not_outlive_a_stop() {
         limits: am_engine::limits::ExecLimits::new(),
         raw_stream: None,
     };
-    let driver = am_app::serve_driver::ServeDriver::new(ctx, s.root.clone(), s.store.clone());
+    let hold = s.store.unsaved_stop();
+    let driver =
+        am_app::serve_driver::ServeDriver::holding(ctx, s.root.clone(), s.store.clone(), hold);
     let press = |key: &str| {
         tokio::spawn(driver.start(am_domain::RunStartRequest::Manual {
             workflow: WORKFLOW.into(),
@@ -556,8 +560,9 @@ fn bare_driver(
         limits: am_engine::limits::ExecLimits::new(),
         raw_stream: None,
     };
+    let hold = store.unsaved_stop();
     let driver: Arc<dyn RunDriver> =
-        am_app::serve_driver::ServeDriver::new(ctx, root.clone(), store.clone());
+        am_app::serve_driver::ServeDriver::holding(ctx, root.clone(), store.clone(), hold);
     (root, db, store, driver, llm)
 }
 

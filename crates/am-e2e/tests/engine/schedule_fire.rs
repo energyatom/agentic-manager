@@ -15,8 +15,8 @@
 //!
 //! ```text
 //! am_app::schedules::config_source(root: PathBuf) -> am_engine::scheduler::ConfigSource
-//! am_app::serve_driver::ServeDriver::new(ctx: am_app::cli::RunContext, root: PathBuf,
-//!     store: Arc<am_store::Store>) -> Arc<ServeDriver>            // impl am_domain::RunDriver
+//! am_app::serve_driver::ServeDriver::holding(ctx: am_app::cli::RunContext, root: PathBuf,
+//!     store: Arc<am_store::Store>, unsaved: UnsavedStop) -> Arc<ServeDriver>   // impl am_domain::RunDriver
 //! am_app::cli::schedules(args: &[String], places: &Places, out: &mut dyn Write,
 //!     err: &mut dyn Write) -> i32                                  // `agentic schedules list --project <root>`
 //! ```
@@ -89,7 +89,7 @@ fn serve_driver(
         limits: am_engine::limits::ExecLimits::new(),
         raw_stream: None,
     };
-    ServeDriver::new(ctx, root.to_path_buf(), store.clone())
+    ServeDriver::holding(ctx, root.to_path_buf(), store.clone(), store.unsaved_stop())
 }
 
 /// The loop over `driver` with am-app's config source of the copy at `root`.
@@ -745,7 +745,8 @@ async fn a_schedule_paused_while_its_run_is_planned_starts_nothing() {
             limits: am_engine::limits::ExecLimits::new(),
             raw_stream: None,
         };
-        let driver = ServeDriver::new(ctx, p.root.clone(), store.clone());
+        let hold = store.unsaved_stop();
+        let driver = ServeDriver::holding(ctx, p.root.clone(), store.clone(), hold);
         let mut l = loop_of(&p.root, &store, &FakeClock::at(at), driver.clone());
         tick(&mut l).await;
         p.settled(&driver).await;
