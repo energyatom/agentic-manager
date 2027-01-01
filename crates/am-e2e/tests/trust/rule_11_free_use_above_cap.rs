@@ -652,6 +652,27 @@ async fn a_workflows_refused_fires_share_one_ask_after_leave_stopped() {
     assert_eq!(BTreeSet::from([first, own, changed, next]).len(), 4);
 }
 
+/// Owner, 2027-01-01: a person may be asked again after Leave stopped, and a
+/// fire still is not, also when the person stopped their run with no answer.
+/// (No fire starts while the person's run waits: a workflow has one run.)
+#[tokio::test]
+async fn a_persons_unanswered_ask_does_not_let_a_fire_ask_again() {
+    let r = spent();
+    let plan = paid_plan(seat_week(CAP));
+    let first = refused_run(&r, &plan, ORIGIN_SCHEDULED, true).await;
+    assert_ne!(refused_run(&r, &plan, "manual", false).await, first);
+    let fire = refused_run(&r, &plan, ORIGIN_SCHEDULED, false).await;
+    assert_eq!(fire, first);
+    assert_eq!(asks(&r).len(), 2);
+
+    // Another cap that was asked about and not answered is a change.
+    let changed = paid_plan(seat_week(CAP + 1));
+    refused_run(&r, &changed, ORIGIN_SCHEDULED, false).await;
+    let back = refused_run(&r, &plan, ORIGIN_SCHEDULED, false).await;
+    assert_ne!(back, first);
+    assert_eq!(asks(&r).len(), 4);
+}
+
 /// Another workflow of the same seat is another schedule.
 #[tokio::test]
 async fn another_workflow_at_the_same_cap_is_asked_about() {

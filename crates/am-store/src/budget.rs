@@ -1298,7 +1298,8 @@ struct SameCap<'a> {
 /// with 'Leave stopped' when it is the latest one at `breach`'s cap and the
 /// cap is still the same. Repeated refused fires share it instead of asking
 /// again. A use that a person started (`origin`) never does: it asks, so
-/// that they can raise the cap once.
+/// that they can raise the cap once (owner, 2027-01-01). An ask at the same
+/// cap that got no answer does not let a fire ask again.
 fn left_stopped(
     tx: &Transaction,
     breach: &CapBreach,
@@ -1317,6 +1318,7 @@ fn left_stopped(
              WHERE i.kind = 'budget_ask' AND b.unit = 'money' AND b.scope = ?1 AND (r.kind = 'load') = ?2
                AND (?3 IS NULL OR r.workflow = ?3)
                AND (?4 IS NULL OR (b.scope_key = ?4 AND b.period = ?5))
+               AND (i.status = 'resolved' OR b.cap_micro <> ?7 OR b.currency <> ?8)
              ORDER BY b.created_at DESC, b.rowid DESC LIMIT 1",
             params![
                 breach.scope.as_str(),

@@ -10,7 +10,7 @@ route_source: auto
 risk: high
 review_loop_iteration: 0
 context: []
-source_seal: e885b0d56c62ee108875e7494faf91cf6bfbb6a64327840fd3ca9d8bff32ca0d
+source_seal: 14a943144e8b18310b0129a5e9568b6601b714744a92389ecd4a9abfd3af544e
 ---
 
 <frozen-after-approval reason="human-owned intent — do not modify unless human renegotiates">
@@ -34,7 +34,7 @@ Oneshot, in `am-store` (the check and the shared ask) and `am-engine` (what runs
 - **What stays refused although it costs 0.** A model of a listed Account on a loopback address, because the app cannot check which model that server runs (`Unchecked` in `crates/am-app/src/run.rs`), and an Ollama model whose place is remote or could not be read. The ticket refuses a use whose place cannot be decided.
 - **Which caps let a free use through.** Run, seat (run, week, month), workflow (week, month), company week and chain. A single call's and a step's cap hold (AD-9), and so does `max_spend_per_load` (a load limit). A cap that cannot be checked refuses, as before.
 - **One ask for a schedule's refused loads.** An open ask is joined as before. If there is none, a load that no person started joins the latest ask at that cap when it was answered 'Leave stopped' and the cap's amount and currency are the same. Each refused load still has its breach row and audit entries.
-- **A person's own load asks anew.** After 'Leave stopped' a person who starts the load again gets an ask, or could not raise the cap once.
+- **A person's own load or run asks anew.** After 'Leave stopped' a person who starts it again gets an ask, or could not raise the cap once. Owner, 2027-01-01: "A load or run a person starts may ask again after Leave stopped; automatic fires still don't ask again until a new period or a changed cap." So an ask at the same cap that ended with no answer (a person stopped their run) does not hide an earlier 'Leave stopped' from a fire.
 - **A workflow's scheduled runs share an ask too,** for the week, month and company caps. A run's own cap, a seat's cap per run and a chain's cap have a new period with each run, and a raise holds for that run only, so each has its own ask as before.
 
 ### Red run
@@ -85,6 +85,18 @@ panicked at crates/am-e2e/tests/engine/trigger_chain_budget.rs:171:5:
 error: test run failed
 ```
 
+Second red run, 2027-01-01, after the owner's answer on a person's own run and before its source change: `cargo nextest run -p am-e2e --test rule_11_free_use_above_cap --no-fail-fast`. The test then also had a second case, a person's run that still waits; it was taken out after the change, because a workflow has one run at a time and no fire starts then.
+
+```
+    thread 'a_persons_unanswered_ask_does_not_let_a_fire_ask_again' (84826164) panicked at crates/am-e2e/tests/trust/rule_11_free_use_above_cap.rs:672:9:
+    assertion `left == right` failed: the person's run stopped: true
+      left: "01a2d0a2-61e9-7356-849c-752aefc80245"
+     right: "01a2d0a2-61be-773c-8087-69be15f9890f"
+     Summary [   1.765s] 17 tests run: 16 passed, 1 failed, 0 skipped
+        FAIL [   0.515s] ( 9/17) am-e2e::rule_11_free_use_above_cap a_persons_unanswered_ask_does_not_let_a_fire_ask_again
+error: test run failed
+```
+
 ### Earlier tests changed
 
 - `connectors_caps_spend.rs`, `over_the_seats_cap`: the seat's model was a free one on this Mac, which now goes on above the cap. It is now a model that a local server forwards (`-cloud`), so the step is still refused and the same schedules are checked.
@@ -103,3 +115,4 @@ None yet: the ticket asks for a separate verify-only review pass before merge.
 ## Finishes
 
 - finished 2026-12-31T20:28:55Z, source e885b0d56c62
+- finished 2027-01-01T09:44:54Z, source 14a943144e8b
