@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use am_config::{ConfigEdit, ConfigEvent, ConfigSession, EditOp, ReloadError, load};
 use am_domain::{Actor, ConfigHistory, HistoryKind};
@@ -29,7 +29,9 @@ use sha2::{Digest, Sha256};
 const SEAT: &str = "seats/alpha.md";
 /// Stands for private file content: it must never reach the audit log.
 const CANARY: &str = "am-config-canary-5d1a keep these instructions private";
-const WAIT: Duration = Duration::from_secs(10);
+/// The most a save may take to be announced, re-saving every [`RESAVE`].
+const WAIT: Duration = Duration::from_secs(30);
+const RESAVE: Duration = Duration::from_secs(1);
 const QUIET: Duration = Duration::from_millis(1500);
 
 fn reviewer() -> Actor {
@@ -97,6 +99,33 @@ fn audit(store: &Store) -> (String, Vec<Value>) {
     (text, config)
 }
 
+/// Saves `text` from another process and returns the event that announces it.
+///
+/// Story 12.68 (DR-661). `ConfigSession::open` returns once the FSEvents
+/// stream is started, but `fseventsd` registers a "since now" stream a moment
+/// later, and on a busy machine (another test creating 100,000 files, the
+/// daemon at full CPU) a save that lands in that gap, or whose event is held
+/// back, produces no event in a fixed 10 s. The stream then stays live, so a
+/// later save is seen. This saves, and while no event has come within
+/// [`RESAVE`] saves the same bytes again: a repeat of bytes that were already
+/// announced never announces twice (the session compares bytes with the last
+/// announced hash), so the caller's "exactly one event" and "nothing applies
+/// before Reload" checks stay as they were. The total limit is [`WAIT`]; a
+/// watcher that never delivers still fails the test.
+fn save_and_await_event(root: &Path, text: &str, events: &Receiver<ConfigEvent>) -> ConfigEvent {
+    let started = Instant::now();
+    save_from_another_process(root, text);
+    loop {
+        match events.recv_timeout(RESAVE) {
+            Ok(e) => return e,
+            Err(RecvTimeoutError::Timeout) if started.elapsed() < WAIT => {
+                save_from_another_process(root, text);
+            }
+            Err(e) => panic!("no event within {WAIT:?} of the outside save: {e}"),
+        }
+    }
+}
+
 fn actions(config: &[Value]) -> Vec<String> {
     config
         .iter()
@@ -130,10 +159,6 @@ fn config_reload_outside_edit_waits_for_reload_on_a_real_store() {
     let session = ConfigSession::open(root, history.clone(), on_event).expect("the session opens");
     let first_hash = session.snapshot().hash().to_string();
     assert_eq!(first_hash, disk_hash(root));
-    let next = || match events.recv_timeout(WAIT) {
-        Ok(e) => e,
-        Err(e) => panic!("no event within {WAIT:?}: {e}"),
-    };
     let quiet = |why: &str| match events.recv_timeout(QUIET) {
         Err(RecvTimeoutError::Timeout) => {}
         Ok(e) => panic!("{why}: an unexpected event {e:?}"),
@@ -142,9 +167,8 @@ fn config_reload_outside_edit_waits_for_reload_on_a_real_store() {
 
     // 1. Another editor saves the seat file: exactly one event with its diff.
     let edited = seat.replacen("per_run: 1.5", "per_run: 2", 1);
-    save_from_another_process(root, &edited);
     #[allow(unreachable_patterns)]
-    let diff = match next() {
+    let diff = match save_and_await_event(root, &edited, &events) {
         ConfigEvent::ChangedOnDisk {
             file,
             before_sha256,
@@ -256,9 +280,8 @@ fn config_reload_outside_edit_waits_for_reload_on_a_real_store() {
     // never applied.
     let (_, before_invalid) = audit(&store);
     let invalid = read(root).replacen("team: core", "team: no-such-team", 1);
-    save_from_another_process(root, &invalid);
     #[allow(unreachable_patterns)]
-    match next() {
+    match save_and_await_event(root, &invalid, &events) {
         ConfigEvent::ChangedOnDisk { file, findings, .. } => {
             assert_eq!(file, SEAT);
             assert!(
