@@ -33,6 +33,7 @@
 
 use std::sync::Arc;
 
+use am_domain::money::CallPrice;
 use am_domain::{FilePart, LlmProvider, Part, Taint, UntrustedData, record_label};
 use am_store::{Reader, SourceRecordRow, StepInput, StoreError, TraceSeeds};
 
@@ -132,15 +133,21 @@ pub(crate) fn read(
 /// loopback Account's server, which am-app reports off this Mac (PR 211
 /// review round 1, item 2).
 pub(crate) fn on_this_mac(step: &StepPlan) -> bool {
-    let stays = |model: &str, provider: &Arc<dyn LlmProvider>| {
-        !am_domain::net::forwards_off_this_mac(model) && !provider.reports_off_this_mac(model)
-    };
-    step.price.as_ref().is_some_and(|p| p.local)
-        && stays(&step.model, &step.provider)
+    step.price
+        .as_ref()
+        .is_some_and(|p| runs_here(p, &step.model, &step.provider))
         && step
             .fallbacks
             .iter()
-            .all(|f| f.price.local && stays(&f.model, &f.provider))
+            .all(|f| runs_here(&f.price, &f.model, &f.provider))
+}
+
+/// One model's part of [`on_this_mac`]; story 12.38 (AD-9): also what a call
+/// needs to go on above a cap.
+pub(crate) fn runs_here(price: &CallPrice, model: &str, provider: &Arc<dyn LlmProvider>) -> bool {
+    price.local
+        && !am_domain::net::forwards_off_this_mac(model)
+        && !provider.reports_off_this_mac(model)
 }
 
 /// Review round 1, item 1 (until story 4.17): the words why `step` must

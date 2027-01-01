@@ -172,6 +172,10 @@ pub struct CallCaps {
     pub max_calls: Option<i64>,
     /// Story 4.31: step attempts the run may start, a count.
     pub max_steps: Option<i64>,
+    /// Story 12.38 (AD-9): whether the engine knows that this call's model
+    /// runs on this Mac. Only such a call, at a cost of 0, goes on above a
+    /// cap; false unless the engine sets it.
+    pub on_this_mac: bool,
 }
 
 impl CallCaps {
@@ -194,6 +198,7 @@ impl CallCaps {
             seat_workflows: Vec::new(),
             max_calls: None,
             max_steps: None,
+            on_this_mac: false,
         }
     }
 }
@@ -350,6 +355,7 @@ impl Budgets {
             seat_workflows: st.workflows,
             max_calls: Some(wf.max_calls),
             max_steps: Some(wf.max_steps),
+            on_this_mac: false,
         }
     }
 }
@@ -921,10 +927,15 @@ pub(crate) fn step_breach_before_start(
     }))
 }
 
-/// Checks `reservation` (company micro-units) of a call of `step_run_id`
-/// against every capped scope, in order; the first breach refuses. On a
-/// pass, the capped scopes (for the 80% alerts). `load_seat`: the seat a
-/// load spends for, whose step journals none (story 12.25).
+/// Checks the reservation `cost` of a call of `step_run_id` against every
+/// capped scope, in order; the first breach refuses. On a pass, the capped
+/// scopes (for the 80% alerts). `load_seat`: the seat a load spends for,
+/// whose step journals none (story 12.25).
+///
+/// Story 12.38 (AD-9; owner, 2026-12-31): a use that costs 0 and runs
+/// `on_this_mac` goes on where spend is over a cap, except the cap of one
+/// call or step and a load's own limit. A cap that cannot be checked
+/// refuses it too.
 pub(crate) fn check_call(
     tx: &Transaction,
     step_run_id: &str,
@@ -932,8 +943,10 @@ pub(crate) fn check_call(
     caps: &CallCaps,
     week: &str,
     rate: &Rate,
-    reservation: i64,
+    (cost, on_this_mac): (&Money, bool),
 ) -> Result<Vec<Passed>, StoreError> {
+    let reservation = cost.company_micro;
+    let free_here = on_this_mac && cost.usd_micro == 0 && reservation == 0;
     let a = attempt(tx, step_run_id)?;
     let month = caps.month.as_str();
     month_span(month)?;
@@ -1074,17 +1087,32 @@ pub(crate) fn check_call(
             _ => vec![wf.to_string()],
         }
     };
-    check_scopes(tx, &scopes, &rate.currency, reservation, workflows)
+    let goes_on = |scope: CapScope| {
+        free_here
+            && match scope {
+                CapScope::Call | CapScope::Step => false,
+                CapScope::Run => load_seat.is_none(),
+                CapScope::SeatRun
+                | CapScope::SeatWeek
+                | CapScope::SeatMonth
+                | CapScope::WorkflowWeek
+                | CapScope::WorkflowMonth
+                | CapScope::CompanyWeek
+                | CapScope::Chain => true,
+            }
+    };
+    check_scopes(tx, &scopes, &rate.currency, reservation, workflows, goes_on)
 }
 
 /// Checks each scope in order: the first breach refuses; else the scopes
-/// passed.
+/// passed. `goes_on`: whether the use may go on above that scope's cap.
 fn check_scopes(
     conn: &Connection,
     scopes: &[Scope],
     currency: &str,
     reservation: i64,
     workflows: impl Fn(CapScope) -> Vec<String>,
+    goes_on: impl Fn(CapScope) -> bool,
 ) -> Result<Vec<Passed>, StoreError> {
     let mut passed = Vec::new();
     for s in scopes {
@@ -1139,7 +1167,7 @@ fn check_scopes(
         let after = spend
             .checked_add(reservation)
             .ok_or_else(|| breach(spend, BreachKind::Unchecked("the sum does not fit".into())))?;
-        if after > cap {
+        if after > cap && !goes_on(s.scope) {
             return Err(breach(spend, BreachKind::Over));
         }
         if s.scope != CapScope::Call {
@@ -1256,10 +1284,63 @@ pub(crate) fn refused(why: String) -> StoreError {
     StoreError::Invalid(format!("refused: {why}; nothing was written"))
 }
 
+/// Which earlier breaches a refused use may share the ask of (story 12.38).
+struct SameCap<'a> {
+    /// Loads, or runs of a workflow.
+    loads: bool,
+    /// Only this workflow's (a load's is its Source's).
+    workflow: Option<&'a str>,
+    /// Only the same key and period; else any run's.
+    same_period: bool,
+}
+
+/// Story 12.38 (DR-601; owner, 2026-12-31): the Budget ask a person answered
+/// with 'Leave stopped' when it is the latest one at `breach`'s cap and the
+/// cap is still the same. Repeated refused fires share it instead of asking
+/// again. A use that a person started (`origin`) never does: it asks, so
+/// that they can raise the cap once (owner, 2027-01-01). An ask at the same
+/// cap that got no answer does not let a fire ask again.
+fn left_stopped(
+    tx: &Transaction,
+    breach: &CapBreach,
+    origin: &str,
+    same: &SameCap,
+) -> Result<Option<String>, StoreError> {
+    if origin == "manual" || breach.unit != CapUnit::Money {
+        return Ok(None);
+    }
+    Ok(tx
+        .query_row(
+            "SELECT b.item_id, i.status = 'resolved' AND i.decision = ?6 AND b.cap_micro = ?7 AND b.currency = ?8
+             FROM budget_breaches b
+             JOIN inbox_items i ON i.id = b.item_id
+             JOIN runs r ON r.id = b.run_id
+             WHERE i.kind = 'budget_ask' AND b.unit = 'money' AND b.scope = ?1 AND (r.kind = 'load') = ?2
+               AND (?3 IS NULL OR r.workflow = ?3)
+               AND (?4 IS NULL OR (b.scope_key = ?4 AND b.period = ?5))
+               AND (i.status = 'resolved' OR b.cap_micro <> ?7 OR b.currency <> ?8)
+             ORDER BY b.created_at DESC, b.rowid DESC LIMIT 1",
+            params![
+                breach.scope.as_str(),
+                same.loads,
+                same.workflow,
+                same.same_period.then_some(breach.scope_key.as_str()),
+                breach.period,
+                Decision::LeaveStopped.as_str(),
+                breach.cap_micro,
+                breach.currency
+            ],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?)),
+        )
+        .optional()?
+        .and_then(|(item, left)| (left == Some(true)).then_some(item)))
+}
+
 /// [`crate::WriteCommand::PauseForBudget`]: the attempt waits on a Budget
-/// ask (a new one, or the run's open one for the same scope, key and
-/// period), the breach is recorded, and the affected `active` schedules go
-/// `paused:budget`. Engine only.
+/// ask (a new one, the run's open one for the same scope, key and period,
+/// or, for a run no person started, the one of its workflow that was left
+/// stopped at the same week, month or company cap), the breach is recorded,
+/// and the affected `active` schedules go `paused:budget`. Engine only.
 pub(crate) fn pause(
     tx: &Transaction,
     actor: &Actor,
@@ -1355,13 +1436,34 @@ pub(crate) fn pause(
             |r| r.get(0),
         )
         .optional()?;
+    // The other caps have a new period with each run, or are one call's.
+    let lasts = matches!(
+        breach.scope,
+        CapScope::SeatWeek
+            | CapScope::SeatMonth
+            | CapScope::WorkflowWeek
+            | CapScope::WorkflowMonth
+            | CapScope::CompanyWeek
+    );
+    let shared = match open {
+        None if lasts => {
+            let a = attempt(tx, step_run_id)?;
+            let same = SameCap {
+                loads: false,
+                workflow: Some(&a.workflow),
+                same_period: true,
+            };
+            left_stopped(tx, breach, &a.origin, &same)?
+        }
+        open => open,
+    };
     tx.execute(
         "UPDATE step_runs SET status = 'waiting_human', updated_at = ?2 WHERE id = ?1",
         params![step_run_id, now],
     )?;
     let attempt = crate::step_of(tx, step_run_id)?;
     let mut entries = Vec::new();
-    let item_id = match open {
+    let item_id = match shared {
         Some(id) => id,
         None => {
             entries.push(create_item_with(tx, &attempt, item, None, now)?);
@@ -1438,9 +1540,10 @@ fn record_breach(
 
 /// Story 12.25: ends the running load of `source` whose next paid use met
 /// `breach`: its Budget ask stands in for the Failure item. A cap another
-/// load met already, with its ask still open, is asked about once; of a cap
-/// that is one load's own, once a Source. The caller checked the actor and
-/// the run.
+/// load met already is asked about once, while its ask is open and, for a
+/// load no person started, after it was left stopped ([`left_stopped`]); of
+/// a cap that is one load's own, once a Source. The caller checked the actor
+/// and the run.
 pub(crate) fn end_load(
     tx: &Transaction,
     step: &crate::StepState,
@@ -1479,9 +1582,25 @@ pub(crate) fn end_load(
             |r| r.get(0),
         )
         .optional()?;
+    let shared = match open {
+        None => {
+            let a = attempt(tx, &step.id)?;
+            let own = matches!(
+                breach.scope,
+                CapScope::Run | CapScope::SeatRun | CapScope::Step
+            );
+            let same = SameCap {
+                loads: true,
+                workflow: own.then_some(a.workflow.as_str()),
+                same_period: !own,
+            };
+            left_stopped(tx, breach, &a.origin, &same)?
+        }
+        open => open,
+    };
     crate::finish_step(tx, &step.id, "failed", &Some(output.to_string()), now)?;
     let mut entries = Vec::new();
-    let item_id = match open {
+    let item_id = match shared {
         Some(id) => id,
         None => {
             entries.push(create_item_with(tx, step, item, None, now)?);
@@ -1602,7 +1721,14 @@ pub(crate) fn reserve_assistant(
             filter: Some(Filter::CompanyWeek(week)),
         });
     }
-    let passed = check_scopes(tx, &scopes, currency, money.company_micro, |_| Vec::new())?;
+    let passed = check_scopes(
+        tx,
+        &scopes,
+        currency,
+        money.company_micro,
+        |_| Vec::new(),
+        |_| false,
+    )?;
     let counted = i64::try_from(counted_input_tokens)
         .map_err(|_| refused("the counted prompt tokens do not fit".into()))?;
     tx.execute(
@@ -1805,7 +1931,14 @@ pub(crate) fn reserve_probe(
             filter: Some(Filter::CompanyWeek(week)),
         });
     }
-    let passed = check_scopes(tx, &scopes, currency, money.company_micro, |_| Vec::new())?;
+    let passed = check_scopes(
+        tx,
+        &scopes,
+        currency,
+        money.company_micro,
+        |_| Vec::new(),
+        |_| false,
+    )?;
     let counted = i64::try_from(counted_input_tokens)
         .map_err(|_| refused("the counted prompt tokens do not fit".into()))?;
     tx.execute(

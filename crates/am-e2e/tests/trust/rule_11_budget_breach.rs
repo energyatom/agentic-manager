@@ -535,6 +535,12 @@ async fn a_breach_within_the_cap_names_no_overshoot() {
     let j = journal(&p.db);
     let asks = budget_asks(&j);
     let body = asks[0].body.words();
-    assert!(!body.contains("over the cap"), "{body}");
+    assert!(!body.contains("Spend is already"), "{body}");
     assert!(body.contains("A cap of 0 refuses paid calls"), "{body}");
+    assert!(
+        body.contains(
+            "Once spend is over the cap, only a use that costs nothing and runs on this Mac goes on."
+        ),
+        "{body}"
+    );
 }

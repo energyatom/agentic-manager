@@ -130,3 +130,45 @@ async fn the_third_run_of_a_chain_capped_at_two_and_a_half_runs_is_refused_with_
         "settled chain spend {settled} within the cap"
     );
 }
+
+/// Story 12.38 (AD-9 as amended 2026-12-31): a chain over its cap still
+/// starts and runs a workflow on a model of this Mac.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_the_chains_cap_a_model_on_this_mac_goes_on() {
+    let s = shared();
+    let clock = FakeClock::at(MONDAY);
+    // Reserves one run's worth and reports three: the chain is over.
+    let mut over = priced_plan("wf-b");
+    over.steps = vec![priced_step(
+        "work",
+        "seat-work",
+        R,
+        paying("wf-b done", 3 * u64::from(R)),
+    )];
+    let mut here = priced_plan("wf-c");
+    here.steps = vec![support::step("work", support::texts(&["done here"]))];
+    let driver = FakeDriver::new(&s.db).with(over).with(here);
+    let config = triggers(
+        vec![
+            event("wf-b", &completed("wf-a")),
+            event("wf-c", &completed("wf-b")),
+        ],
+        3,
+    );
+    let mut l = schedule_loop(&s.store, &clock, driver.clone(), &config);
+    tick(&mut l).await;
+    resume_all(&s.store, &s.db);
+
+    run_manual(&s.store, &priced_plan("wf-a")).await;
+    for _ in 0..4 {
+        tick(&mut l).await;
+    }
+    driver.settle();
+
+    let reader = Reader::open(&s.db).unwrap();
+    let c = runs_of(&s.db, "wf-c");
+    assert_eq!(c.len(), 1, "{c:#?}");
+    assert_eq!(c[0].status, "succeeded", "{c:#?}");
+    let ledger = reader.ledger_for_run(&c[0].id).unwrap();
+    assert_eq!((ledger.len(), settled_of(&ledger)), (1, 0));
+}
