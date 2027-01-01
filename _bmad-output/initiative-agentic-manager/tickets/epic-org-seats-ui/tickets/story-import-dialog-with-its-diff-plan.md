@@ -18,7 +18,7 @@ context:
   - '{project-root}/docs/owner-standing-rules.md'
 warnings: ['oversized']
 deferred: []
-source_seal: 8a4f1b6a31de2a63772ab36af4f1375a64c8d068843dbfa03e47df452b9322eb
+source_seal: ed1f3320241268d157bfc9ed6192b673ff541a1b97bd7e2c44320e8698797b49
 ---
 
 <intent-contract>
@@ -207,6 +207,7 @@ One assertion of story 4.11b changed on purpose: `after_a_stop_that_leaves_error
 ## Plan Change Log
 
 - 2027-01-01, review pass 1: sections gain `widens`; `ImportFileDto.diff` of a new file is its whole text; the dialog's props gain `onStopped`.
+- 2027-01-01, after CI on the PR: reopened only to regenerate `ImportFileDto.ts`, whose comment was stale. The first commit's gate had missed it, because the xtask in the build dir had been built from the main checkout and its checks read that checkout.
 
 ## Review Triage Log
 
@@ -270,3 +271,4 @@ findings:
 ## Finishes
 
 - finished 2027-01-01T14:40:12Z, source 8a4f1b6a31de
+- finished 2027-01-01T15:01:13Z, source ed1f33202412

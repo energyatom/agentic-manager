@@ -2,6 +2,7 @@
 import type { UntrustedTextDto } from "./UntrustedTextDto";
 
 /**
- * One file of an import: `new`, `changed` (with its diff) or `unchanged`.
+ * One file of an import: `new` (`diff` is its whole text), `changed` (its
+ * diff) or `unchanged`. An import with errors has no text of a new file.
  */
 export type ImportFileDto = { path: UntrustedTextDto, change: string, diff: UntrustedTextDto | null, };
