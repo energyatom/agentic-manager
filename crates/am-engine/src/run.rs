@@ -845,10 +845,22 @@ pub struct StartKey {
     pub from_app: bool,
 }
 
+/// What commits with a run's row, or neither does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartWith {
+    Key(StartKey),
+    /// Story 12.36 (DR-595): the fire of the schedule `trigger_id` that
+    /// starts the run.
+    Fire {
+        trigger_id: String,
+        fire: am_domain::Fire,
+    },
+}
+
 /// Story 4.1: [`run_plan`] creating (or queueing) the run as `run_id`, a
 /// fresh UUIDv7 the caller chose, so a driver that starts the run in a task
-/// of its own knows the row to wait for. `key` is a person's idempotency
-/// key: it commits with the run's row, or neither does.
+/// of its own knows the row to wait for. `with` is what commits with it: a
+/// person's idempotency key, or a schedule's fire.
 pub async fn run_plan_as(
     store: &Store,
     started_by: Actor,
@@ -856,13 +868,28 @@ pub async fn run_plan_as(
     plan: &RunPlan,
     cancel: CancellationToken,
     run_id: String,
-    key: Option<StartKey>,
+    with: Option<StartWith>,
 ) -> Result<RunOutcome, RunError> {
     let commits = Commits::new(None);
     let write = commits.exec(store);
-    let exec = |actor: Actor, cmd: WriteCommand| match (&key, cmd) {
+    let exec = |actor: Actor, cmd: WriteCommand| match (&with, cmd) {
         (
-            Some(StartKey { key, from_app }),
+            Some(StartWith::Fire { trigger_id, fire }),
+            // A schedule's start never queues; wrapped, the writer would
+            // refuse one that did, not lose its fire.
+            start @ (WriteCommand::CreateRun { .. }
+            | WriteCommand::QueueRun { .. }
+            | WriteCommand::StartEstimated { .. }),
+        ) => write(
+            actor,
+            WriteCommand::StartForFire {
+                start: Box::new(start),
+                trigger_id: trigger_id.clone(),
+                fire: fire.clone(),
+            },
+        ),
+        (
+            Some(StartWith::Key(StartKey { key, from_app })),
             start @ (WriteCommand::CreateRun { .. }
             | WriteCommand::QueueRun { .. }
             | WriteCommand::StartEstimated { .. }),

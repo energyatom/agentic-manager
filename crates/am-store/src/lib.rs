@@ -143,7 +143,7 @@ mod tries;
 pub mod user;
 mod wizard;
 
-pub use am_domain::MissedFires;
+pub use am_domain::{DroppedFires, MissedFires};
 pub use approval::{
     DENIED, HeldCall, RETURNED, RETURNED_UNRUN, ToolApprovalRow, first_record, returned_item,
 };
@@ -196,9 +196,9 @@ pub use rows::{
     RowSnapshot,
 };
 pub use schedule::{
-    ACTIVE, AppStart, CatchUpRun, DroppedFires, DueBranch, DueJoin, ORIGIN_CATCH_UP,
-    ORIGIN_SCHEDULED, PAUSED_INVALID, PAUSED_OWNER, ScheduleRow, is_scheduler_origin,
-    scheduled_words, valid_start_key,
+    ACTIVE, AppStart, CatchUpRun, DueBranch, DueJoin, ORIGIN_CATCH_UP, ORIGIN_SCHEDULED,
+    PAUSED_INVALID, PAUSED_OWNER, ScheduleRow, is_scheduler_origin, scheduled_words,
+    valid_start_key,
 };
 pub use service_spend::{NewServiceCall, ServiceCommand, ServiceUse};
 pub use sources::{
@@ -1425,6 +1425,18 @@ pub enum WriteCommand {
         run_id: String,
         from_app: bool,
     },
+    /// Story 12.36 (DR-595; AD-18, AD-19): `start` (the create of a
+    /// workflow's run for a schedule's fire) with `fire` of the schedule
+    /// `trigger_id`, and the runs of the missed fires queued behind it, in
+    /// one transaction: a refused start records no fire, and a fire that is
+    /// not due any more or was recorded before starts no run, so one fire
+    /// never starts two. The scheduler only. Audited as `start` is, then as
+    /// [`WriteCommand::RecordFire`] or [`WriteCommand::RecordCatchUp`].
+    StartForFire {
+        start: Box<WriteCommand>,
+        trigger_id: String,
+        fire: am_domain::Fire,
+    },
     /// Story 4.1, Q8 addendum (AD-10, AD-28): a notice not tied to a run,
     /// raised by the app; its detail is stored marked untrusted. System
     /// only. Audited `notice.raised`, target the notice id.
@@ -1591,6 +1603,7 @@ impl WriteCommand {
             | WriteCommand::SkipCatchUp { .. }
             | WriteCommand::ScheduleNotice { .. }
             | WriteCommand::ClaimRunStartKey { .. }
+            | WriteCommand::StartForFire { .. }
             | WriteCommand::RaiseNotice { .. }
             | WriteCommand::PauseWithNotice { .. }
             | WriteCommand::DismissNotice { .. }
@@ -2826,6 +2839,9 @@ pub(crate) fn execute(
                 "refused key: only a run's start carries one; nothing was written".into(),
             ));
         }
+        execute(tx, actor, start, unsaved)?;
+    }
+    if let WriteCommand::StartForFire { start, .. } = cmd {
         execute(tx, actor, start, unsaved)?;
     }
     // A `config.*` entry comes only with a config intent (its History
@@ -4187,6 +4203,22 @@ pub(crate) fn execute(
                 entries.push(schedule::app_start(run_id, workflow));
             }
             built = Some(entries);
+        }
+        // Its start ran above too; a refusal here takes it back.
+        WriteCommand::StartForFire {
+            start,
+            trigger_id,
+            fire,
+        } => {
+            built = Some(schedule::take_run_fire(
+                tx,
+                actor,
+                trigger_id,
+                start,
+                fire,
+                unsaved.holds(),
+                &now,
+            )?);
         }
         WriteCommand::RaiseNotice { notice } => {
             built = Some(vec![notice::raise(tx, actor, notice, &now)?]);

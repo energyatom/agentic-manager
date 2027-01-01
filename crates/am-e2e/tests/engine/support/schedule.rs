@@ -6,8 +6,9 @@
 //!
 //! The loop's `tick()` is driven directly on a FakeClock, never slept on.
 //! Runs are started through [`FakeDriver`], this rig's `RunDriver`: it
-//! drives the engine's own `run_plan_probed` (origin `scheduled`, as
-//! `System(scheduler)`) and `start_queued` on the test's plans, each drive
+//! drives the engine's own `run_plan_as` (origin `scheduled`, as
+//! `System(scheduler)`, with the schedule's fire: story 12.36) and
+//! `start_queued` on the test's plans, each drive
 //! on a thread of its own, and answers `start` once the run row is
 //! committed (or the writer refused it).
 //!
@@ -61,14 +62,14 @@
 //! ```
 #![allow(dead_code)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use am_domain::{Actor, BoxFuture, Clock, RunDriver, RunDriverError, RunStartRequest, RunStarted};
-use am_engine::run::{CommitProbe, RunError, RunPlan};
+use am_engine::run::{RunError, RunPlan, StartWith};
 use am_engine::scheduler::{
     CatchUp, ConfigProblem, ConfigSource, LoopParts, ScheduleConfig, ScheduleEntry, ScheduleLoop,
     ScheduleSpec, StopWatch,
@@ -338,48 +339,22 @@ impl FakeDriver {
         &self,
         workflow: &str,
         origin: &'static str,
+        trigger_id: String,
+        fire: am_domain::Fire,
     ) -> BoxFuture<Result<RunStarted, RunDriverError>> {
         let plan = self.plan_of(workflow);
-        let before: BTreeSet<String> = Reader::open(&self.db)
-            .unwrap()
-            .runs()
-            .unwrap()
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<RunStarted, RunDriverError>>();
-        let tx = Arc::new(Mutex::new(Some(tx)));
+        let run_id = am_store::new_id();
         let cancel = CancellationToken::new();
         let done = Arc::new(AtomicBool::new(false));
-        let probe: CommitProbe = {
-            let (tx, db, drives) = (tx.clone(), self.db.clone(), self.drives.clone());
-            let (cancel, done) = (cancel.clone(), done.clone());
-            Arc::new(move |_n: u64| {
-                let mut slot = tx.lock().unwrap();
-                if slot.is_none() {
-                    return;
-                }
-                let reader = Reader::open(&db).unwrap();
-                let Some(run) = reader
-                    .runs()
-                    .unwrap()
-                    .into_iter()
-                    .find(|r| !before.contains(&r.id))
-                else {
-                    return;
-                };
-                drives.lock().unwrap().push(Drive {
-                    run_id: run.id.clone(),
-                    cancel: cancel.clone(),
-                    done: done.clone(),
-                });
-                let _ = slot
-                    .take()
-                    .unwrap()
-                    .send(Ok(RunStarted::Started { run_id: run.id }));
-            })
-        };
-        let db = self.db.clone();
+        self.drives.lock().unwrap().push(Drive {
+            run_id: run_id.clone(),
+            cancel: cancel.clone(),
+            done: done.clone(),
+        });
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<RunStarted, RunDriverError>>();
+        let (db, id, ended) = (self.db.clone(), run_id.clone(), done.clone());
+        // Story 12.36: the run commits with its fire.
+        let with = StartWith::Fire { trigger_id, fire };
         let thread = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -387,32 +362,41 @@ impl FakeDriver {
                 .unwrap();
             let out = rt.block_on(async {
                 let store = Store::open(&db).unwrap();
-                am_engine::run::run_plan_probed(
+                am_engine::run::run_plan_as(
                     &store,
                     scheduler(),
                     origin,
                     &plan,
                     cancel,
-                    None,
-                    probe,
+                    id,
+                    Some(with),
                 )
                 .await
             });
-            done.store(true, Ordering::SeqCst);
-            if let Some(tx) = tx.lock().unwrap().take() {
-                let _ = tx.send(match out {
-                    Err(RunError::Busy { blocking_run, .. }) => {
-                        Ok(RunStarted::Busy { blocking_run })
-                    }
-                    Err(e) => Err(RunDriverError(e.to_string())),
-                    Ok(o) => Ok(RunStarted::Started { run_id: o.run_id }),
-                });
-            }
+            ended.store(true, Ordering::SeqCst);
+            let _ = tx.send(match out {
+                Err(RunError::Busy { blocking_run, .. }) => Ok(RunStarted::Busy { blocking_run }),
+                Err(e) => Err(RunDriverError(e.to_string())),
+                Ok(o) => Ok(RunStarted::Started { run_id: o.run_id }),
+            });
         });
         self.threads.lock().unwrap().push(thread);
+        let db = self.db.clone();
         Box::pin(async move {
-            rx.await
-                .unwrap_or_else(|_| Err(RunDriverError("the drive ended without a word".into())))
+            // The run's row, or the end of a drive that wrote none.
+            loop {
+                if done.load(Ordering::SeqCst) {
+                    return rx.await.unwrap_or_else(|_| {
+                        Err(RunDriverError("the drive ended without a word".into()))
+                    });
+                }
+                if Reader::open(&db).unwrap().run(&run_id).unwrap().is_some() {
+                    return Ok(RunStarted::Started { run_id });
+                }
+                // Never the test's tokio clock, which may be paused.
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                tokio::task::yield_now().await;
+            }
         })
     }
 }
@@ -420,13 +404,21 @@ impl FakeDriver {
 impl RunDriver for FakeDriver {
     fn start(&self, request: RunStartRequest) -> BoxFuture<Result<RunStarted, RunDriverError>> {
         match request {
-            RunStartRequest::Scheduled { workflow, .. } => {
+            RunStartRequest::Scheduled {
+                workflow,
+                trigger_id,
+                fire,
+            } => {
                 self.calls.lock().unwrap().push(format!("start:{workflow}"));
-                self.scheduled(&workflow, "scheduled")
+                self.scheduled(&workflow, "scheduled", trigger_id, fire)
             }
-            RunStartRequest::CatchUp { workflow, .. } => {
+            RunStartRequest::CatchUp {
+                workflow,
+                trigger_id,
+                fire,
+            } => {
                 self.calls.lock().unwrap().push(format!("start:{workflow}"));
-                self.scheduled(&workflow, "catch-up")
+                self.scheduled(&workflow, "catch-up", trigger_id, fire)
             }
             RunStartRequest::Manual { workflow, .. } => {
                 self.calls

@@ -19,7 +19,7 @@ use am_domain::{
     Taint,
 };
 use am_store::{
-    ACTIVE, CatchUpRun, DroppedFires, MissedFires, NOTICE_CONFIG_INVALID, NOTICE_SCHEDULE_INVALID,
+    ACTIVE, DroppedFires, MissedFires, NOTICE_CONFIG_INVALID, NOTICE_SCHEDULE_INVALID,
     NewInboxItem, NewNotice, PAUSED_INVALID, Reader, ScheduleRow, Store, StoreError, TriggerRow,
     WriteCommand, Writer, new_id, ts,
 };
@@ -723,14 +723,9 @@ fn fire_of(
         day_from: ts(day_from.timestamp()),
         next_fire: ts(next),
         missed,
+        later: Vec::new(),
+        dropped: None,
     })
-}
-
-/// Story 12.29 (DR-578): whether what `row` starts records the fire itself,
-/// in the write that starts it: a Source's load does, so nothing between
-/// two writes can start it twice. The loop records a workflow's.
-fn records_its_fire(row: &ScheduleRow) -> bool {
-    am_domain::source_of_workflow(&row.workflow).is_some()
 }
 
 /// The catch-up policy `row` goes by. Story 12.26: a load reads what is
@@ -1639,7 +1634,7 @@ impl ScheduleLoop {
                 self.catch_up(&row, &missed, &fires, new_next, now).await?;
                 continue;
             }
-            for (at, kind) in fires {
+            for (at, _) in fires {
                 if self.held() {
                     self.skip(&row, at, new_next, None, "stopped")?;
                     continue;
@@ -1656,24 +1651,18 @@ impl ScheduleLoop {
                     })
                     .await;
                 match started {
+                    // Its fire was recorded in the write that started it
+                    // (stories 12.29 and 12.36), so nothing between two
+                    // writes can start it twice.
                     Ok(RunStarted::Started { run_id } | RunStarted::Queued { run_id }) => {
                         tracing::info!(trigger = %row.id, run = %run_id, "a schedule fired a run");
-                        if records_its_fire(&row) {
-                            continue;
-                        }
-                        self.exec(WriteCommand::RecordFire {
-                            trigger_id: row.id.clone(),
-                            scheduled_for: ts(at),
-                            kind: kind.as_str().into(),
-                            next_fire: ts(new_next),
-                        })?;
                     }
                     Ok(RunStarted::Busy { blocking_run }) => {
                         self.skip(&row, at, new_next, Some(&blocking_run), "unfinished_run")?;
                         self.notice(&row, at, &blocking_run)?;
                     }
                     Ok(RunStarted::Skipped { reason, why }) => {
-                        tracing::info!(trigger = %row.id, "a scheduled fire did not start its load: {why}");
+                        tracing::info!(trigger = %row.id, "a scheduled fire started nothing: {why}");
                         self.skip(&row, at, new_next, None, reason.as_str())?;
                     }
                     Err(e) if e.is_stopped() => {
@@ -1690,9 +1679,9 @@ impl ScheduleLoop {
     }
 
     /// Story 4.5: the missed fires `fires` of `row` (all of `missed` under
-    /// its policy). The first starts as a `catch-up` run; only then are the
-    /// others (catch-up `all`) queued behind it, with their fire records, in
-    /// one writer command. A workflow with an unfinished run, Stop
+    /// its policy). The first starts as a `catch-up` run, and the others
+    /// (catch-up `all`) are queued behind it, with every fire record, in the
+    /// write that starts it. A workflow with an unfinished run, Stop
     /// everything, a pause or a refused start skips them all. Every fire
     /// not run is said in a notice the same command raises.
     async fn catch_up(
@@ -1729,36 +1718,17 @@ impl ScheduleLoop {
         } else if self.held() {
             (None, "stopped", None)
         } else {
+            let mut fire = fire_of(row, first_at, now, new_next, Some(missed.fires()))?;
+            fire.later = times.iter().skip(1).map(|at| ts(*at)).collect();
+            fire.dropped = dropped.clone();
             let request = RunStartRequest::CatchUp {
                 workflow: row.workflow.clone(),
                 trigger_id: row.id.clone(),
-                fire: fire_of(row, first_at, now, new_next, Some(missed.fires()))?,
+                fire,
             };
             match self.start(request).await {
                 Ok(RunStarted::Started { run_id } | RunStarted::Queued { run_id }) => {
                     tracing::info!(trigger = %row.id, run = %run_id, "a missed schedule fire started a catch-up run");
-                    if records_its_fire(row) {
-                        return Ok(());
-                    }
-                    let queued = times
-                        .iter()
-                        .skip(1)
-                        .map(|at| CatchUpRun {
-                            run_id: new_id(),
-                            scheduled_for: ts(*at),
-                        })
-                        .collect();
-                    self.exec(WriteCommand::RecordCatchUp {
-                        trigger_id: row.id.clone(),
-                        first: CatchUpRun {
-                            run_id,
-                            scheduled_for: ts(first_at),
-                        },
-                        queued,
-                        dropped,
-                        missed: missed.fires(),
-                        next_fire: ts(new_next),
-                    })?;
                     return Ok(());
                 }
                 Ok(RunStarted::Busy { blocking_run }) => {

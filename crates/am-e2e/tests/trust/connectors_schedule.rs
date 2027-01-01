@@ -59,7 +59,7 @@ fn first_fire() -> Fire {
         scheduled_for: "2026-12-15T08:00:00.000Z".into(),
         day_from: "2026-12-14T08:00:01.000Z".into(),
         next_fire: "2026-12-22T08:00:00.000Z".into(),
-        missed: None,
+        ..Fire::default()
     }
 }
 
