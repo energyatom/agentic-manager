@@ -856,6 +856,142 @@ async fn an_add_planned_on_an_older_state_is_refused() {
     assert!(env.check.requests().is_empty(), "no key was sent");
 }
 
+/// Story 5.72 (DR-437): a key check during which something else happens.
+struct Meanwhile {
+    act: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    answers: Arc<FakeEgress>,
+}
+
+impl EgressClient for Meanwhile {
+    fn send(&self, request: HttpRequest) -> BoxFuture<Result<HttpResponse, EgressError>> {
+        let act = self.act.lock().unwrap().take();
+        if let Some(act) = act {
+            // Its own thread: a runtime cannot block inside another.
+            std::thread::spawn(act).join().unwrap();
+        }
+        self.answers.send(request)
+    }
+}
+
+/// The refusal of an add of `cloud` during whose key check, so after its
+/// confirmation was compared and before the look under `user.lock`, `act`
+/// happens. What `act` left is left as it was: nothing of the add is written
+/// or stored.
+async fn refused_when(env: &Arc<Env>, act: impl FnOnce(&Env) + Send + 'static) -> AccountRefusal {
+    env.check.respond(
+        ANTHROPIC_MODELS,
+        FakeResponse::json(200, r#"{"data":[{"id":"example-large"}]}"#),
+    );
+    let after = Arc::new(Mutex::new(None));
+    let (on, left) = (env.clone(), after.clone());
+    let check = Arc::new(Meanwhile {
+        act: Mutex::new(Some(Box::new(move || {
+            act(&on);
+            *left.lock().unwrap() = Some((on.state(), on.stored("cloud")));
+        }))),
+        answers: env.check.clone(),
+    });
+    let desk = env.desk_asking(None, check);
+    let planned = desk.plan_add(cloud()).map_err(told).unwrap();
+    let refused = desk
+        .add(person(), cloud(), planned.binding, checked(KEY))
+        .await
+        .expect_err("something changed during the key check");
+    assert_eq!(env.check.requests().len(), 1, "the first look had passed");
+    let after = after.lock().unwrap().take().expect("it happened");
+    assert_eq!((env.state(), env.stored("cloud")), after);
+    refused
+}
+
+/// Adds `ask` from start to end, on a runtime of its own.
+fn added(env: &Env, ask: impl Fn() -> AddAsk, key: NewKey) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(env.add(ask, key))
+        .unwrap();
+}
+
+/// Story 5.72 (DR-437; AD-15 *Open*; owner, option B): the look under
+/// `user.lock` is as strict as the first. Another Account the app itself
+/// added since the sentence changed the file, so the add is refused.
+#[tokio::test]
+async fn an_account_added_during_the_key_check_refuses_the_add() {
+    // The first Account of this Mac, then one more.
+    for earlier in [false, true] {
+        let env = Arc::new(env());
+        if earlier {
+            env.add(router, unchecked(EARLIER)).await.unwrap();
+        }
+        let refused = refused_when(&env, |env| {
+            added(env, || compatible("llama", LOOP, true), no_key(false));
+        })
+        .await;
+        assert!(refused.kind == AccountRefusalKind::Changed);
+        let words = told(refused);
+        assert!(
+            words.contains("start again to see how things are now"),
+            "{words}"
+        );
+        no_canary("the refusal", &words);
+        assert!(env.has("llama") && !env.has("cloud"));
+    }
+}
+
+/// Story 5.72: what the look under `user.lock` refused before, it refuses
+/// still, each in its own words: the same id added, the file changed by hand,
+/// a project that now names the id, a project that cannot be reached any
+/// more, and a key that appeared under the id.
+#[tokio::test]
+async fn any_other_change_during_the_key_check_still_refuses_the_add() {
+    type Act = fn(&Env);
+    let acts: [(&str, Act, &str); 5] = [
+        (
+            "the same id",
+            |env| added(env, cloud, unchecked(KEY)),
+            "already has an Account 'cloud'",
+        ),
+        (
+            "the file by hand",
+            |env| {
+                let text = format!("{}# by hand\n", env.text());
+                std::fs::write(env.places.user.accounts_file(), text).unwrap();
+            },
+            "changed on disk outside the app",
+        ),
+        (
+            "a project names it",
+            |env| {
+                env.project("alpha", &[("alpha.md", seat("Alpha", "cloud"))]);
+            },
+            "this was built on changed since you were shown it",
+        ),
+        (
+            "a project is gone",
+            |env| {
+                let root = env.dir.path().join("projects/beta");
+                std::fs::rename(&root, root.with_extension("aside")).unwrap();
+            },
+            "this was built on changed since you were shown it",
+        ),
+        (
+            "a key appeared",
+            |env| env.hold("cloud", EARLIER),
+            "Keychain entry for 'cloud' changed",
+        ),
+    ];
+    for (what, act, why) in acts {
+        let env = Arc::new(env());
+        env.add(router, unchecked(OTHER)).await.unwrap();
+        env.project("beta", &[]);
+        let words = told(refused_when(&env, act).await);
+        assert!(words.contains(why), "{what}: {words}");
+        no_canary(what, &words);
+        assert_eq!(env.has("cloud"), what == "the same id", "{what}");
+    }
+}
+
 /// Only a person adds or removes: no engine, seat or system actor.
 #[tokio::test]
 async fn only_a_person_adds_or_removes() {
