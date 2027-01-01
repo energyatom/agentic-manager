@@ -983,6 +983,37 @@ after = [72, 77]
 hitl = false
 risk = "low"
 
+# 2027-01-02 (r50): 78 and 79 are from the review of story 73 (PR 432, not merged yet). 78 is security and must close; 79 joins the cleanup queue.
+[[entry]]
+id = 78
+type = "story"
+title = "The start says how many recorded imports have a name that looks like a key"
+description = "(Manager, 2027-01-02, decided for the owner, who may overrule; register DR-657, must close.) Story 73 refuses an import with a key in a file's name, but an import that was recorded before it keeps its paths in tables that are append-only (`import_proposals.source`, `import_proposal_files.path`, `import_applications.seed_files`), and, when it was applied, in History and in the project folder. **This story**: `agentic serve` at its start and `agentic status` say how many recorded imports hold such a name, and advise to replace at its provider any key that was used in a file's or folder's name. They say too that an applied import may have put the name into the project folder, so the person can look there. An import counts once, however many of its names match. The rule is story 73's. **Limits.** Only the number is shown, never a name, a path or a part of one, nor the import's id, also not in the log. Nothing is deleted, renamed or rewritten, and there is no migration. The count only reads; one that fails does not keep the app from starting, and then the app says that it could not count. With none it says nothing."
+verify = "Written first, failing, with canary values only: a project database in which the test has recorded four imports as they were before story 73: one with a canary in two files' paths, one in the source's name, one in a seed file's path and applied, and one with none. `agentic serve` and `agentic status` say 3 with the advice; the output, the log and the API hold no canary; the tables and the project folder are unchanged, byte for byte. With none of them, nothing is said. When the count cannot be read, the app starts and says so."
+covers = []
+after = [73]
+hitl = false
+risk = "high"
+notes = [
+  "Model: Opus. Security: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "Epic 12 story 49 adds a like count at the same two places: never built beside it. When 49 is merged first, this one uses its way of counting and its place for the words.",
+]
+
+[[entry]]
+id = 79
+type = "story"
+title = "Cleanup: a refused file name shows no piece of a key and can be found"
+description = "(Sofia, 2027-01-02: cleanup queue; register DR-658.) Files: `crates/am-config/src/department.rs` and its tests. (1) When a name is refused for a hidden or non-ASCII character, the look for keys also runs on the name without these characters; if it then holds a key, the refusal is story 73's, with the number only. (2) The plan lists which keys the rule does not find in a name (unknown beginning, right after a letter or digit, changed case) and measures with the real names of the templates and the samples what a stricter look would refuse. It is made stricter for names only where no real name is refused; the rest is written down and goes to Sofia. (3) The refusal says where to look without showing a name: the plan picks a safe way, for example the file's place in the list of the zip, and a folder's name only when it holds no key. **Limits.** No name that looks like a key is shown, in whole or in part. Nothing that is refused today is let through. The rule for contents stays as it is."
+verify = "Written first, failing, with canary values only: a name with a canary split by a hidden character and one split by a non-ASCII letter are refused with the number only, and the answer, the terminal's output and the log hold none of the pieces. A zip of 200 files with one such name is refused, and the words lead to that file without its name. Every template and the Company A sample still import. The plan holds the list of (2)."
+covers = []
+after = [73, 74]
+hitl = false
+risk = "medium"
+notes = [
+  "Security: a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "It starts only when epic 12 story 49 is merged, which changes the same rule file (`redaction.rs`).",
+]
+
 [[entry]]
 id = 14
 type = "story"
@@ -990,7 +1021,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, the web lint and unit tests and Playwright on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 72, 73, 74, 75, 76, 77]
+after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 72, 73, 74, 75, 76, 77, 78, 79]
 hitl = false
 risk = "low"
 

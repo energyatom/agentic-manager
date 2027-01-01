@@ -422,6 +422,7 @@ notes = [
   "Security: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
   "It crosses am-config and am-store. If the plan finds it too large for one commit, it stops and Sofia splits it along that line.",
   "It changes `writer.rs` and the audit log's code, as epic 5 stories 59, 60 and 64 do, so none of these is built beside it.",
+  "It changes `key_shaped_model` in `redaction.rs`, the file whose rule epic 5 story 73 (PR 432) uses for the names of imported files. Whichever of the two merges second runs the tests `department_import` and `widening_import_dialog` again on the merged code.",
 ]
 
 [[entry]]
