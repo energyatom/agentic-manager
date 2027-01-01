@@ -57,12 +57,11 @@ impl Reads {
     }
 
     /// Whether `now`, read under the lock, still stands where this read
-    /// stood: the app's own write of another Account may have come between.
-    fn still(&self, now: &Reads, id: &str) -> bool {
-        self.standing.still(&now.standing, id, false)
-            && self.scan.uses == now.scan.uses
-            && self.scan.unreachable == now.scan.unreachable
-            && self.confirmed == now.confirmed
+    /// stood, by the hash the confirmation is bound to: the file's bytes
+    /// too, so the app's own write of another Account since the sentence
+    /// refuses the add (AD-15 *Open*; story 5.72).
+    fn still(&self, now: &Reads) -> bool {
+        self.digest() == now.digest()
     }
 }
 
@@ -471,7 +470,7 @@ fn commit(
     let (places, no_key) = (&desk.places, plan.target.no_key);
     let locked = card::lock(places, NOT_ADDED_NOR_STORED, told)?;
     let now = read(places, ask, &plan.target).map_err(again)?;
-    if !plan.reads.still(&now, id) {
+    if !plan.reads.still(&now) {
         return Err(changed(&now.scan));
     }
     // The ports again (story 2.10, review K4): an `agentic serve` may have

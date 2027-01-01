@@ -865,37 +865,76 @@ async fn the_same_id_added_by_another_process_meanwhile_refuses_the_add() {
 
 /// Concurrency: two adds of different ids at once, each on its own thread
 /// (its own runtime and its own `user.lock` file description, as two
-/// processes have): both succeed, one after the other, and the user store's
-/// audit chain verifies.
+/// processes have). The order is forced (story 5.72, DR-437): both are shown
+/// their sentence before either goes on, and the second answers once the
+/// first has ended. The first changed the file the second was shown (AD-15
+/// *Open*), so exactly one is added; the other is told to start again and
+/// stored nothing, and started again it is added. The user store's audit
+/// chain verifies. The look under `user.lock` has its own test,
+/// `accounts_card.rs`.
 #[test]
 fn two_adds_at_once_take_turns_and_the_chain_verifies() {
-    let env = env();
     let keychain = FakeSecretStore::new();
-    let barrier = Arc::new(Barrier::new(2));
-    let env = Arc::new(env);
-    let handles: Vec<_> = ["first", "second"]
-        .into_iter()
-        .map(|id| {
-            let (env, keychain, barrier) = (env.clone(), keychain.clone(), barrier.clone());
-            std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                barrier.wait();
-                rt.block_on(add(&env, &keychain, id, "anthropic", None, CANARY))
-            })
+    let env = Arc::new(env());
+    let run = |id: &'static str, at_the_prompt: Box<dyn FnOnce() + Send>| {
+        let (env, keychain) = (env.clone(), keychain.clone());
+        std::thread::spawn(move || {
+            let kit = Kit::with_secrets(FakeTerminal::new(), keychain);
+            kit.term.line_and(id, at_the_prompt);
+            kit.term.line(CANARY);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(kit.run(&env, &["add", id, "--provider", "anthropic"]))
         })
-        .collect();
-    for h in handles {
-        let ran = h.join().unwrap();
-        assert_eq!(ran.code, 0, "{}", ran.all());
-    }
-    let loaded = am_config::user_accounts::load(&env.accounts_path());
-    let mut ids = loaded.accounts.ids();
-    ids.sort();
-    assert_eq!(ids, ["first", "second"]);
+    };
+    let both_shown = Arc::new(Barrier::new(2));
+    let shown = both_shown.clone();
+    let first = run(
+        "first",
+        Box::new(move || {
+            shown.wait();
+        }),
+    );
+    let second = run(
+        "second",
+        Box::new(move || {
+            both_shown.wait();
+            let ran = first.join().unwrap();
+            assert_eq!(ran.code, 0, "the first add: {}", ran.all());
+        }),
+    );
+
+    let ran = second.join().unwrap();
+
+    assert_ne!(ran.code, 0, "the second add: {}", ran.all());
+    assert!(
+        ran.all().contains("changed since you were shown it")
+            && ran.all().contains("start again to see how things are now"),
+        "{}",
+        ran.all()
+    );
+    let ids = || {
+        let mut ids = am_config::user_accounts::load(&env.accounts_path())
+            .accounts
+            .ids();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids(), ["first"]);
+    assert!(!keychain.exists("second").unwrap(), "no key stored");
     let reader = UserReader::open(&env.places.user).unwrap();
+    assert_eq!(reader.verify_audit_chain().unwrap(), None);
+    assert_eq!(audit_lines(&env.audit(), "account_added").len(), 1);
+
+    let ran = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(add(&env, &keychain, "second", "anthropic", None, CANARY));
+    assert_eq!(ran.code, 0, "started again: {}", ran.all());
+    assert_eq!(ids(), ["first", "second"]);
     assert_eq!(reader.verify_audit_chain().unwrap(), None);
     assert_eq!(audit_lines(&env.audit(), "account_added").len(), 2);
 }
