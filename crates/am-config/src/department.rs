@@ -853,6 +853,10 @@ pub enum ImportRefusal {
         "the import holds both department.yaml and company.yaml; an import brings its teams from one of them"
     )]
     BothCompanyFiles,
+    /// Story 5.73 (DR-649): how many of the import's files have a key in
+    /// their path. It never says which, as the path is the key.
+    #[error("{}", key_in_name(.0))]
+    KeyInName(usize),
     /// The name, with every hidden or control character escaped.
     #[error(
         "the import holds {0}, a name with a control or hidden character that could change what the terminal shows; nothing was planned. Rename it with plain characters"
@@ -886,6 +890,34 @@ pub enum ImportRefusal {
         id: String,
         existing: String,
     },
+}
+
+fn key_in_name(count: &usize) -> String {
+    let what = if *count == 1 {
+        "1 file in the import has a name, or is in a folder with a name, that looks like a key"
+            .to_string()
+    } else {
+        format!(
+            "{count} files in the import have names, or are in folders with names, that look like a key"
+        )
+    };
+    format!(
+        "{what}, so nothing was planned; the names are not shown. Keys live in the Keychain, never in a file's name: rename what holds one and import again"
+    )
+}
+
+/// Story 5.73 (DR-649): refuses an import with a key in any path, also one
+/// that is not taken, by the rule the content is looked at by. A path is
+/// stored in the import's record and in History, and named in the review.
+fn check_keys(files: &BTreeMap<String, Vec<u8>>) -> Result<(), ImportRefusal> {
+    match files
+        .keys()
+        .filter(|p| crate::checks::has_secret_prefix(p))
+        .count()
+    {
+        0 => Ok(()),
+        count => Err(ImportRefusal::KeyInName(count)),
+    }
 }
 
 /// `name` as the terminal may show it: every hidden or control character,
@@ -1012,8 +1044,9 @@ fn take(path: &str) -> Take {
 
 /// The diff of laying the import `files` (project-relative path to bytes)
 /// over the project at `root` (see the module docs). Nothing is written.
-/// Refused when the project has an error, or when the import holds both
-/// `department.yaml` and `company.yaml`.
+/// Refused when a path of the import holds a key, when the project has an
+/// error, or when the import holds both `department.yaml` and
+/// `company.yaml`.
 pub fn plan_import(
     root: &Path,
     files: &BTreeMap<String, Vec<u8>>,
@@ -1024,6 +1057,8 @@ pub fn plan_import(
     let invalid = || ImportRefusal::Invalid {
         root: root.display().to_string(),
     };
+    // First: a later refusal may quote a path.
+    check_keys(files)?;
     if files.contains_key(DEPARTMENT_FILE) && files.contains_key(COMPANY_FILE) {
         return Err(ImportRefusal::BothCompanyFiles);
     }

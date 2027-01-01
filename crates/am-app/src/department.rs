@@ -557,11 +557,12 @@ fn record(
     let opened =
         crate::runtime::open_project_unchanged(&ctx.places, ctx.identity.as_ref(), project)
             .map_err(|r| r.to_string())?;
+    let name = source
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| source.display().to_string());
     let new = am_store::NewImportProposal {
-        source: source
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| source.display().to_string()),
+        source: crate::import_desk::named_safely(&name),
         files: am_config::department::taken_files(files),
     };
     opened

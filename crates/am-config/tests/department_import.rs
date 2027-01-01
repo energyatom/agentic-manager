@@ -703,6 +703,69 @@ fn a_non_ascii_import_path_is_refused() {
     assert!(words.contains("ASCII"), "{words}");
 }
 
+// ---------------------------------- story 5.73 (DR-649): a key in a path
+
+/// A canary key: key-shaped, never a real one.
+const KEY: &str = "sk-ant-canary0canary0canary";
+
+/// Every path with a key is counted, and this refusal comes before those
+/// that would quote a path (a control character) or look at the files.
+#[test]
+fn keys_in_import_paths_are_counted_and_never_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let blank = copy(&dir, &blank_template(), "blank");
+    let team = blank_team(&blank);
+    let files = BTreeMap::from([
+        (format!("seats/{KEY}.md"), seat_file(&team, "One")),
+        (format!("notes/\u{1b}{KEY}.txt"), b"two\n".to_vec()),
+        (
+            format!("runtime-seed/knowledge/{KEY}/guide.md"),
+            b"three\n".to_vec(),
+        ),
+        ("seats/plain.md".to_string(), seat_file(&team, "Plain")),
+        ("company.yaml".to_string(), b"schema_version: 2\n".to_vec()),
+        (
+            "department.yaml".to_string(),
+            b"schema_version: 2\n".to_vec(),
+        ),
+    ]);
+    let words = refused(&blank, &files);
+    assert!(!words.contains("canary0"), "the name is shown");
+    assert!(words.contains("3 files "), "{words}");
+    assert!(words.contains("look like a key"), "{words}");
+}
+
+/// The rule is the content's: a whole secret value this process knows is
+/// found in a path too, and a word too short to be a key is not.
+#[test]
+fn import_paths_are_looked_at_by_the_contents_rule() {
+    const KNOWN: &str = "plain canary value 0123456789";
+    am_domain::redaction::register(KNOWN);
+    let dir = tempfile::tempdir().unwrap();
+    let blank = copy(&dir, &blank_template(), "blank");
+    let team = blank_team(&blank);
+    let one = |path: String| BTreeMap::from([(path, seat_file(&team, "One"))]);
+    let words = refused(&blank, &one(format!("notes/{KNOWN}.md")));
+    assert!(!words.contains(KNOWN), "the value is shown");
+    assert!(words.contains("1 file "), "{words}");
+    plan(&blank, &one("seats/sk-short.md".to_string()));
+}
+
+/// No template has a path that is taken for a key.
+#[test]
+fn every_template_is_still_planned() {
+    let dir = tempfile::tempdir().unwrap();
+    let blank = copy(&dir, &blank_template(), "blank");
+    let mut templates = vec![sample(), blank_template()];
+    for role in std::fs::read_dir(repo().join("templates/roles")).unwrap() {
+        templates.push(role.unwrap().path());
+    }
+    assert!(templates.len() > 2);
+    for template in templates {
+        plan(&blank, &files_of(&template));
+    }
+}
+
 // ------------------------------------------- story 4.11b (part b, entry 36)
 //
 // Pinned here (part b plan's Code Map):

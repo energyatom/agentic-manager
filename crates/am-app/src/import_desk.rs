@@ -189,10 +189,11 @@ impl am_server::ImportDesk for ImportDesk {
     }
 }
 
-/// The zip's name, as it is recorded and shown: the dialog's title quotes
-/// it, so no quote of its own, or character that looks like one, may end
-/// that, and a key in it is not kept.
-fn named_safely(name: &str) -> String {
+/// The name of the zip (or, from the terminal, the folder), as it is
+/// recorded and shown: the dialog's title quotes it, so no quote of its own,
+/// or character that looks like one, may end that, and a key in it is not
+/// kept.
+pub(crate) fn named_safely(name: &str) -> String {
     const QUOTES: [char; 12] = [
         '"', '\u{201C}', '\u{201D}', '\u{201E}', '\u{201F}', '\u{2033}', '\u{2036}', '\u{02BA}',
         '\u{02DD}', '\u{301D}', '\u{301E}', '\u{FF02}',
