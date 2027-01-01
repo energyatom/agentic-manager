@@ -210,6 +210,7 @@ risk = "high"
 notes = [
   "Money: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges (the owner's standing rule).",
   "It shares `crates/am-engine/src/scheduler.rs` with story 32, which is merged (PR 395), so it can start.",
+  "Merged on 2027-01-01 (PR 412, commit 7b36b78). DR-595 is closed; the low findings are DR-624.",
 ]
 
 [[entry]]
@@ -225,6 +226,7 @@ risk = "medium"
 notes = [
   "It touches a security check at the start, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
   "It changes the same repair at the start as story 35, which is merged (PR 394), so it can start.",
+  "Merged on 2027-01-01 (PR 408, commit ab63ea6). DR-596 is closed; what its review found is DR-622 and DR-623.",
 ]
 
 # 2026-12-31 (owner answers): 38, 39 and 40, all must close. 38 builds before the first Account connector (6, 8 and 12).
@@ -306,6 +308,7 @@ risk = "high"
 notes = [
   "Stop everything and spend: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
   "It touches `crates/am-store/src/lib.rs`. Words on the screen that EXPERIENCE.md fixes are Sally's to change first.",
+  "Merged on 2027-01-01 (PR 414, commit fcbf930). DR-621 is closed. Its review led to stories 46 and 47 (DR-628, DR-629); the low findings are DR-630.",
 ]
 
 [[entry]]
@@ -321,6 +324,7 @@ risk = "medium"
 notes = [
   "Security: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
   "It changes the same function as story 44, so the two are not built at the same time.",
+  "Merged on 2027-01-01 (PR 415, commit d6fa819). DR-622 is closed. Its review led to story 45 (DR-627); the low findings are DR-631.",
 ]
 
 [[entry]]
@@ -337,6 +341,51 @@ unknown = "Waits for the owner (2027-01-01), whose approval of story 37 named `d
 notes = [
   "It touches a security check at the start, so the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
   "It changes the same function as story 43, so the two are not built at the same time.",
+]
+
+# 2027-01-01 (Sofia, by the owner's rule for low findings, from the reviews of 42 and 43): 45, 46 and 47, all must close. 46 waits for the owner.
+[[entry]]
+id = 45
+type = "story"
+title = "A model's name in a suggested command is safe to paste"
+description = "(Sofia, 2027-01-01, by the owner's rule for low findings; from story 43's review; register DR-627, must close.) Two messages put a model's name as it is into a command: `ollama pull {model}` (`crates/am-domain/src/routing.rs:371`) and `agentic accounts test {id} --model {model}` (`crates/am-app/src/accounts/probe.rs:297`). The name can come from a seat's file, so also from an imported department, and the config accepts any text. A name with `$(...)` would run a program when a person pastes the command. **This story** writes the name as one plain argument with the helper of story 43 (`crates/am-domain/src/shell.rs`), by a function for values that are not paths: the `./` that a path with a leading dash gets would be a wrong model name. For a name with control or hidden characters, or with a leading dash, the message gives no command: it shows the name with such characters escaped and says what to do in words. The plan lists every other message in the shipped code and in `web/src` that puts a value into a command, and says for each where the value comes from and why it is safe or how it is made safe. **Limits.** Only words change: no model name is newly refused in a config file, and no call, permission or price changes. No new dependency."
+verify = "Written first, failing: a seat in an imported department names a model with a space, a single quote, `;`, `$(...)` or a backtick; each of the two commands, split by the rules of a shell without being run, is the command and exactly that one name; today it is not. With a line break, an escape character or a leading dash in the name the message holds no command and no raw control character. An ordinary name such as `qwen3.5:9b` or `org/model-1.2` reads as today. Each message in the plan's list has a case or a reason."
+covers = ["R1", "R13"]
+after = [43]
+hitl = false
+risk = "medium"
+notes = [
+  "Security: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+]
+
+[[entry]]
+id = 46
+type = "story"
+title = "Stop everything also cancels a queued run that a hand-off made"
+description = "(Sofia, 2027-01-01, by the owner's rule for low findings; from story 42's review; register DR-628, must close.) In the running server, Stop everything cancels the queued runs that schedules and events made, but not a queued run that a hand-off made. After a stop that could not be saved and a restart, that run starts and can spend, and the words about the stop do not say so. With no server running, `agentic stop` does cancel it, and AD-20 says that Stop everything, unlike the cancel of one run, also cancels the runs started through hand-offs. **This story, once the owner has answered (written here for A):** the stop cancels such queued runs too, saved or not, with the same audit entries as the others; the cancel that an unsaved stop still owes includes them, and the app's count of queued runs and its words do too. **Limits.** A run that a person queued stays, as today. Nothing is delivered again, and the payload of the hand-off is kept. No cap or ledger rule changes."
+verify = "Written first, failing: a run that a hand-off made waits in the queue behind another one; after Stop everything in the running server it is cancelled with its audit entry, and it does not start after a release; today it starts. The same with a stop that could not be saved: once writes work again the run is cancelled, and after a restart it does not start; while the cancel is owed, the app counts it and says that it can start after a restart. A run that a person queued still starts after the release. The tests that pin today's behaviour (story 38 of epic 5) change only for hand-offs, and the plan names each."
+covers = ["R1"]
+after = [42]
+hitl = false
+risk = "high"
+unknown = "Waits for the owner (2027-01-01), because epic 5 story 38 pinned today's behaviour with a test and said that a change goes to the owner first. Should Stop everything also cancel a queued run that a hand-off made? A (Sofia recommends): yes, after a saved and an unsaved stop, as AD-20 says and as `agentic stop` does with no server running; the work is then started again by a person. B: only after a stop that could not be saved; after a saved one it waits and starts at the release, as today. C: no; the words only say that it can start."
+notes = [
+  "Stop everything and spend: Opus, tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+]
+
+[[entry]]
+id = 47
+type = "story"
+title = "`agentic stop` never says that a stop holds when it could not be saved"
+description = "(Sofia, 2027-01-01, by the owner's rule for low findings; from story 42's review; register DR-629, must close.) With no server running, `agentic stop` ends with 'nothing starts on its own until `agentic stop --release`' (`everything_stopped_words`, `crates/am-app/src/run.rs:3104`, printed at `:3810`) also when the stop could not be saved. The error output and the exit code 1 say the opposite. A person who trusts the last line lets schedules start at the next `agentic serve`, and they can spend. **This story** prints that line only when the stop is saved. Otherwise the last line says what was cancelled, that the stop is not saved, that schedules and queued runs start again with the next `agentic serve`, and to run `agentic stop` again. The plan checks the other two places that print the line (`:3564`, `:3756`). **Limits.** Words only: what is stopped, the exit codes and the saved case stay the same."
+verify = "Written first, failing: with no server running and a run that waits, the write of the stop flag is made to fail; the output of `agentic stop` nowhere says that nothing starts until a release, it says that the stop is not saved and what happens at the next start, and the exit code is 1; today the false line is there. The same with no run at all. With a saved stop the output is the same as today, byte for byte."
+covers = ["R1"]
+after = [42]
+hitl = false
+risk = "medium"
+notes = [
+  "Stop everything: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "It touches the words of a stop, as story 46 does, so the two are not built at the same time.",
 ]
 
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
@@ -448,6 +497,7 @@ risk = "medium"
 notes = [
   "From story 25 (owner, 2026-12-30, its decisions 14 and 17): this story connects the paid search tool to the reservations that story 25 builds, with the same pause as a model call when a cap would be passed. It also puts service spend into the estimates, which say 'model calls only' until then.",
   "**Must (money, DR-553):** a workflow step's service reservation is closed whenever its run ends, also when the run ends because a step failed: a failure item, a refused review, hand-off or approval, and the end of a fan-out. Story 25 closes it only when a run finishes, is stopped or is cancelled. Written first, failing: after each of these endings no reservation is open, and the caps and the meter count no leftover. Not sent is released at zero, sent is settled.",
+  "**Must (money, DR-625, from the review of PR 410):** a service on a loopback address whose listed price is above 0 counts as paid. Today `crates/am-app/src/prices.rs:296-299` sets that price to 0, which is harmless only while `web_sources.rs:100` refuses every Source with an `account`. Written first, failing: such a use is reserved and settled at its price, counts under every cap and is refused above one; a service on this Mac with no listed price or a price of 0 is treated as story 38 says.",
 ]
 
 [[entry]]
@@ -625,7 +675,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check` and CI on main are green, including the connectors_* trust tests and the injection pack, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
+after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
 hitl = false
 risk = "low"
 

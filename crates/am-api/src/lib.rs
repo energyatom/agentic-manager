@@ -203,6 +203,11 @@ pub struct StopStateDto {
     /// without a saved one: until the server restarts, whatever is released.
     #[serde(default)]
     pub held_until_restart: bool,
+    /// Story 12.42 (DR-621): the cancel of the `queuedRuns` failed with that
+    /// stop, and is tried again: until it is done they can start after a
+    /// restart.
+    #[serde(default)]
+    pub queued_cancel_owed: bool,
     pub running_workflows: u32,
     pub branches_in_flight: u32,
     pub approved_calls: u32,

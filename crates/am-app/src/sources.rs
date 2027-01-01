@@ -142,9 +142,9 @@ fn open_by_owner(
     let found = am_config::owner_children(project);
     if !found.enabled.is_empty() || !found.broken.is_empty() {
         return Err(format!(
-            "`agentic sources {verb}` does not run from the command line while the project enables, or may enable, a program that runs as you ({}). {not_done}; remove or disable it first, or run `agentic validate {}`",
+            "`agentic sources {verb}` does not run from the command line while the project enables, or may enable, a program that runs as you ({}). {not_done}; remove or disable it first, or run {}",
             found.words().unwrap_or_else(|| found.broken.join(", ")),
-            project.display()
+            am_domain::shell::agentic("validate", "", project, "")
         ));
     }
     let req = OpenRequest {

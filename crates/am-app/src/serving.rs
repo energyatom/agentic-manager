@@ -33,6 +33,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use am_domain::RuntimeLayout;
+#[cfg(unix)]
+use am_domain::shell;
 use am_server::CliToken;
 
 use crate::runtime::{Places, Refusal, ensure_private_dir, replace_file};
@@ -199,9 +201,9 @@ fn owner_only_tree(top: &Path, what: &str, runtime: Option<&RuntimeLayout>) -> R
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(refused(format!(
-            "{what} {} cannot be checked ({e}); make sure you own it and it is reachable, run `chmod 700 {}`",
-            top.display(),
-            top.display()
+            "{what} {} cannot be checked ({e}); make sure you own it and it is reachable, {}",
+            shell::shown_path(top),
+            shell::owner_only(top, "700")
         ))),
     }
 }
@@ -262,9 +264,9 @@ fn owner_only_entry(
     let ft = m.file_type();
     if ft.is_symlink() {
         return Err(refused(format!(
-            "{} is a symbolic link inside {what}, which must hold only its own files and folders; remove it (`rm {}`)",
-            path.display(),
-            path.display()
+            "{} is a symbolic link inside {what}, which must hold only its own files and folders; {}",
+            shell::shown_path(path),
+            shell::remove(path)
         )));
     }
     if !ft.is_dir() {
@@ -282,25 +284,25 @@ fn owner_only_entry(
                 }
             }
             return Err(refused(format!(
-                "{} can be read by other users (mode {mode:o}){why}; run `chmod 600 {}`",
-                path.display(),
-                path.display()
+                "{} can be read by other users (mode {mode:o}){why}; {}",
+                shell::shown_path(path),
+                shell::owner_only(path, "600")
             )));
         }
         return Ok(());
     }
     if mode & 0o077 != 0 {
         return Err(refused(format!(
-            "{} in {what} can be read or entered by other users (mode {mode:o}); run `chmod 700 {}`",
-            path.display(),
-            path.display()
+            "{} in {what} can be read or entered by other users (mode {mode:o}); {}",
+            shell::shown_path(path),
+            shell::owner_only(path, "700")
         )));
     }
     let cannot_read = |e: std::io::Error| {
         refused(format!(
-            "{} in {what} cannot be read ({e}); run `chmod 700 {}`",
-            path.display(),
-            path.display()
+            "{} in {what} cannot be read ({e}); {}",
+            shell::shown_path(path),
+            shell::owner_only(path, "700")
         ))
     };
     for entry in std::fs::read_dir(path).map_err(cannot_read)? {
@@ -310,11 +312,15 @@ fn owner_only_entry(
             Ok(m) => owner_only_entry(&child, &m, what, drops)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
+                let fix = match shell::shell_path(&child) {
+                    Some(arg) => {
+                        format!("run `chmod 600 {arg}` (a file) or `chmod 700 {arg}` (a folder)")
+                    }
+                    None => shell::owner_only(&child, "600"),
+                };
                 return Err(refused(format!(
-                    "{} in {what} cannot be checked ({e}); run `chmod 600 {}` (a file) or `chmod 700 {}` (a folder)",
-                    child.display(),
-                    child.display(),
-                    child.display()
+                    "{} in {what} cannot be checked ({e}); {fix}",
+                    shell::shown_path(&child)
                 )));
             }
         }

@@ -100,6 +100,7 @@ use std::sync::Arc;
 
 use am_config::{ConfigSnapshot, ModelRef, Severity};
 use am_domain::rows::{ColumnKind, ColumnSpec, DeclaredTable, RowTool};
+use am_domain::shell;
 use am_domain::{
     BoxFuture, CancelSignal, ChatOutcome, ChatRequest, Clock, EventSink, Instruction, LlmProvider,
     ModelCapabilities, ProjectIdentity, ProviderError, Terminal,
@@ -396,14 +397,14 @@ fn no_owner_child(project: &Path) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "{} {}, so `agentic run` cannot tell whether the project enables a program that runs as you, and starts no run from the command line. {NOT_STARTED}; run `agentic validate {}` to see each error with its fix",
+        "{} {}, so `agentic run` cannot tell whether the project enables a program that runs as you, and starts no run from the command line. {NOT_STARTED}; run {} to see each error with its fix",
         found.broken.join(", "),
         if found.broken.len() == 1 {
             "has an error"
         } else {
             "have errors"
         },
-        project.display()
+        shell::agentic("validate", "", project, "")
     ))
 }
 
@@ -1697,9 +1698,9 @@ pub(crate) fn snapshot_of(
             .map(|o| format!("{} from schema_version {} to {}", o.file, o.from, o.to))
             .collect();
         return Err(format!(
-            "the project waits for a config migration ({}), and nothing runs on config you have not accepted. {not_done}; `agentic validate {}` names each file and its fix",
+            "the project waits for a config migration ({}), and nothing runs on config you have not accepted. {not_done}; {} names each file and its fix",
             files.join(", "),
-            project.display()
+            shell::agentic("validate", "", project, "")
         ));
     }
     let loaded = am_config::load_in(root, crate::cli::project_load_options(Some(places), root))
@@ -1717,13 +1718,13 @@ pub(crate) fn snapshot_of(
                 .map(|f| format!(" (the first: {}:{}: {})", f.file, f.line, f.message))
                 .unwrap_or_default();
             Err(format!(
-                "the project's config has {}{first}, so no run can be built from it. {not_done}; run `agentic validate {}` to see each error with its fix",
+                "the project's config has {}{first}, so no run can be built from it. {not_done}; run {} to see each error with its fix",
                 if errors.len() == 1 {
                     "1 error".to_string()
                 } else {
                     format!("{} errors", errors.len())
                 },
-                project.display()
+                shell::agentic("validate", "", project, "")
             ))
         }
     }
@@ -2757,9 +2758,9 @@ fn read_runs(places: &Places, project: &Path) -> Result<StatusRead, String> {
     let db = layout.state_db();
     if !db.is_file() {
         return Err(format!(
-            "no project database at {}; open the project once with `agentic serve --project {}`",
-            db.display(),
-            project.display()
+            "no project database at {}; open the project once with {}",
+            shell::shown_path(&db),
+            shell::agentic("serve", "--project", project, "")
         ));
     }
     am_store::check_database(&db).map_err(|e| e.to_string())?;
@@ -2767,9 +2768,9 @@ fn read_runs(places: &Places, project: &Path) -> Result<StatusRead, String> {
     let found = reader.schema_version().map_err(|e| e.to_string())?;
     if found < am_store::SCHEMA_VERSION {
         return Err(format!(
-            "the project's database is at version {found}, older than this app's version {}, and `agentic status` never migrates it; open the project once with this version (`agentic serve --project {}` backs the database up and migrates it), then run `agentic status` again",
+            "the project's database is at version {found}, older than this app's version {}, and `agentic status` never migrates it; open the project once with this version ({} backs the database up and migrates it), then run `agentic status` again",
             am_store::SCHEMA_VERSION,
-            project.display()
+            shell::agentic("serve", "--project", project, "")
         ));
     }
     // Story 3.9: a run is interrupted only when no process holds the
@@ -2870,7 +2871,7 @@ fn status_redacted(
             let _ = writeln!(
                 err,
                 "agentic: cannot read the runs of {}: {why}",
-                project.display()
+                shell::shown_path(&project)
             );
             return EXIT_ERRORS;
         }
@@ -2882,7 +2883,7 @@ fn status_redacted(
         .and_then(|layout| crate::stop_hold::unsaved_hold(places, &layout))
         .unwrap_or_else(|why| {
             let _ = writeln!(err, "agentic: {why}");
-            false
+            crate::stop_hold::Unsaved::default()
         });
     if let Some(line) = crate::stop_hold::held_line(places, &project, unsaved) {
         let _ = writeln!(out, "{line}");
@@ -3564,10 +3565,10 @@ fn ask_the_server(
                 not_persisted = false;
                 // Story 12.32: an earlier stop may hold beyond the release.
                 match crate::stop_hold::unsaved_hold(&ctx.places, layout) {
-                    Ok(false) => {}
-                    Ok(true) => {
+                    Ok(unsaved) if unsaved.holds => {
                         let _ = writeln!(out, "agentic: {}", crate::stop_hold::UNSAVED_TOO);
                     }
+                    Ok(_) => {}
                     Err(why) => {
                         let _ = writeln!(err, "agentic: {why}");
                     }
@@ -3578,6 +3579,16 @@ fn ask_the_server(
                     err,
                     "agentic: the server took the request, and its stop flag is not written yet (it holds until it restarts); run `agentic status` to see whether everything is stopped"
                 );
+                // Story 12.42: what such a stop may not prevent.
+                match crate::stop_hold::unsaved_hold(&ctx.places, layout) {
+                    Ok(unsaved) if unsaved.owes_cancel => {
+                        let _ = writeln!(err, "agentic: {}", am_store::QUEUED_CAN_START);
+                    }
+                    Ok(_) => {}
+                    Err(why) => {
+                        let _ = writeln!(err, "agentic: {why}");
+                    }
+                }
             }
         }
     }
@@ -3661,6 +3672,25 @@ fn stop_directly(
             return EXIT_ERRORS;
         }
     };
+    let unsaved = opened.store.unsaved_stop();
+    let code = stop_opened(&opened, project, before, out, err);
+    // Story 12.42: the writer tries the queued runs' cancel once more as the
+    // project closes.
+    drop(opened);
+    if unsaved.owes_cancel() {
+        let _ = writeln!(err, "agentic: {}", crate::stop_hold::QUEUED_LEFT);
+    }
+    code
+}
+
+/// [`stop_directly`], on the project it opened.
+fn stop_opened(
+    opened: &crate::runtime::Opened,
+    project: &Path,
+    before: Before,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     // Story 4.4 (R6, AD-20): Stop everything is persisted first, as the
     // owner, so nothing starts on its own from here on, a restart included:
     // the flag set and every active schedule paused with reason stop.

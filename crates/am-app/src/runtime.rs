@@ -50,6 +50,7 @@ use am_config::{ConfigIdentityAssign, ConfigIdentityDecision, ConfigWriter};
 use am_domain::runtime::{
     APP_DATA_NAME, AppDataLayout, RUNTIME_BASE_NAME, legacy_dir, open_marker,
 };
+use am_domain::shell;
 use am_domain::{
     Actor, AuditNote, IdentityError, MacId, ProjectId, ProjectIdentity, RootIdentity, RuntimeBase,
     RuntimeLayout, VolumeState,
@@ -1051,9 +1052,9 @@ fn resolve(
                             project: id,
                         };
                         let action = approvals.ask(&reason, Refusal(format!(
-                            "project {id} was last opened at {}, on a volume that is not mounted now, so this folder may be a copy or the project moved; mount that volume and open the project from there, or, if this folder is the project now, open it with `agentic serve --project {} --confirm-move` in a terminal",
-                            other.root.path.display(),
-                            root.display()
+                            "project {id} was last opened at {}, on a volume that is not mounted now, so this folder may be a copy or the project moved; mount that volume and open the project from there, or, if this folder is the project now, open it with {} in a terminal",
+                            shell::shown_path(&other.root.path),
+                            shell::agentic("serve", "--project", &root, " --confirm-move")
                         )))?;
                         if action == Action::ConfirmMove {
                             moved
@@ -1209,10 +1210,10 @@ fn resolve(
                     });
                 } else {
                     approvals.ask(&Reason::AnotherMac { marker: other.clone() }, Refusal(format!(
-                        "the project is open on another Mac, {} (since {}); close it there first. If that Mac is off or the marker is left over, open it here with `agentic serve --project {} --take-over` in a terminal",
+                        "the project is open on another Mac, {} (since {}); close it there first. If that Mac is off or the marker is left over, open it here with {} in a terminal",
                         other.mac_name,
                         other.opened_at,
-                        root.display()
+                        shell::agentic("serve", "--project", &root, " --take-over")
                     )))?;
                 }
                 taken_from = Some(other);
@@ -1694,28 +1695,29 @@ impl Writes<'_> {
 /// folder, or no runtime folder on this Mac.
 pub fn find_runtime(places: &Places, root: &Path) -> Result<RuntimeLayout, Refusal> {
     let head = am_config::read_company(root).map_err(words)?;
+    let serve = || shell::agentic("serve", "--project", root, "");
     let Some(id) = head.project_id else {
         return refuse(format!(
-            "{} has no project_id in company.yaml yet; open the project once with `agentic serve --project {}`",
-            root.display(),
-            root.display()
+            "{} has no project_id in company.yaml yet; open the project once with {}",
+            shell::shown_path(root),
+            serve()
         ));
     };
     let old = legacy_dir(root);
     if old.is_dir() {
         return refuse(format!(
-            "{} still holds the old runtime folder {}; open the project once with `agentic serve --project {}` to move it",
-            root.display(),
-            old.display(),
-            root.display()
+            "{} still holds the old runtime folder {}; open the project once with {} to move it",
+            shell::shown_path(root),
+            shell::shown_path(&old),
+            serve()
         ));
     }
     let layout = places.base.project(&id);
     if !layout.dir().is_dir() {
         return refuse(format!(
-            "project {id} has no runtime folder on this Mac ({}); open it here once with `agentic serve --project {}`",
-            layout.dir().display(),
-            root.display()
+            "project {id} has no runtime folder on this Mac ({}); open it here once with {}",
+            shell::shown_path(layout.dir()),
+            serve()
         ));
     }
     Ok(layout)
@@ -1757,15 +1759,15 @@ pub fn recorded_runtime(
     {
         Some(rec) if rec.project_id == id => Ok(Some(layout)),
         Some(rec) => refuse(format!(
-            "this folder's project id changed: this Mac records {} as project '{}', but its company.yaml has '{id}'; `agentic stop` reads no lock and asks no process from here. Open the project once with `agentic serve --project {}` to settle it",
-            canonical.display(),
+            "this folder's project id changed: this Mac records {} as project '{}', but its company.yaml has '{id}'; `agentic stop` reads no lock and asks no process from here. Open the project once with {} to settle it",
+            shell::shown_path(&canonical),
             rec.project_id,
-            canonical.display()
+            shell::agentic("serve", "--project", &canonical, "")
         )),
         None => refuse(format!(
-            "{} is not the folder this Mac records for project {id} (it is a copy of the project, or the project moved); `agentic stop` reads no lock and asks no process from here. Run it with the project's own folder, or open this one once with `agentic serve --project {}` to settle it",
-            canonical.display(),
-            canonical.display()
+            "{} is not the folder this Mac records for project {id} (it is a copy of the project, or the project moved); `agentic stop` reads no lock and asks no process from here. Run it with the project's own folder, or open this one once with {} to settle it",
+            shell::shown_path(&canonical),
+            shell::agentic("serve", "--project", &canonical, "")
         )),
     }
 }
@@ -1815,7 +1817,7 @@ pub fn open_project_unchanged(
             ));
         }
     };
-    let serve = format!("`agentic serve --project {}`", root.display());
+    let serve = shell::agentic("serve", "--project", &root, "");
     // 1. The identity tools.
     let id_root = identity.root(&root).map_err(identity_words)?;
     let mac_name = identity.mac_name().map_err(identity_words)?;
@@ -1824,7 +1826,7 @@ pub fn open_project_unchanged(
     let Some(id) = head.project_id else {
         return refuse(format!(
             "{} has no project_id in company.yaml yet, and this command never gives a project its id; open the project once with {serve}, then run this command again",
-            root.display()
+            shell::shown_path(&root)
         ));
     };
     // 3. The base lock, only where a runtime base already is.
@@ -1832,7 +1834,7 @@ pub fn open_project_unchanged(
     let not_here = || {
         Refusal(format!(
             "project {id} has no runtime folder on this Mac ({}), and this command never creates one; open the project here once with {serve}, then run this command again",
-            layout.dir().display()
+            shell::shown_path(layout.dir())
         ))
     };
     if !places.base.dir().is_dir() {
@@ -1855,7 +1857,7 @@ pub fn open_project_unchanged(
         Some(rec) => {
             return refuse(format!(
                 "this folder's project id changed: its runtime folder {} belongs to project id '{}', but company.yaml now has '{id}'; nothing is opened. Settle it by opening the project with {serve}",
-                places.base.project(&rec.project_id).dir().display(),
+                shell::shown_path(places.base.project(&rec.project_id).dir()),
                 rec.project_id
             ));
         }
@@ -1874,8 +1876,8 @@ pub fn open_project_unchanged(
     if old.is_dir() || unfinished {
         return refuse(format!(
             "{} still holds the old runtime folder {} (or its move out of the project is unfinished), and this command never moves it; open the project once with {serve} to move it, then run this command again",
-            root.display(),
-            old.display()
+            shell::shown_path(&root),
+            shell::shown_path(&old)
         ));
     }
     // 6. The database version (a newer one; an older one is refused below,
@@ -1900,8 +1902,8 @@ pub fn open_project_unchanged(
                 ),
             };
             return refuse(format!(
-                "the project is open on another Mac, {name} (since {since}); close it there first. This command never takes a project over: if that Mac is off or the marker is left over, settle it with `agentic serve --project {} --take-over` in a terminal",
-                root.display()
+                "the project is open on another Mac, {name} (since {since}); close it there first. This command never takes a project over: if that Mac is off or the marker is left over, settle it with {} in a terminal",
+                shell::agentic("serve", "--project", &root, " --take-over")
             ));
         }
         // This Mac's marker: a live holder is refused by the store's lock,

@@ -18,8 +18,8 @@
 //!   (scheduled, catch-up, triggered, hand-off) is refused in words.
 //! - [`UnsavedStop`]: the hold after a stop whose flag could not be written.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use am_domain::Actor;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -66,26 +66,72 @@ pub struct HeldFire {
 /// server restarts, whatever is saved or released meanwhile.
 ///
 /// Story 12.39 (DR-611): each opened store has one ([`crate::Store::unsaved_stop`]),
-/// and its writer drops events while it holds.
+/// and its writer drops events while it holds. Story 12.42 (DR-621): it also
+/// says whether the queued runs still wait for the cancel such a stop owes
+/// them, which only that writer sets and clears.
 #[derive(Debug, Clone, Default)]
-pub struct UnsavedStop(Arc<AtomicBool>);
+pub struct UnsavedStop(Arc<Unsaved>);
+
+#[derive(Debug, Default)]
+struct Unsaved {
+    holds: AtomicBool,
+    /// The person whose stop still owes the queued runs their cancel.
+    owed: Mutex<Option<Actor>>,
+}
+
+/// Story 12.42: what the words about such a stop add while
+/// [`UnsavedStop::owes_cancel`].
+pub const QUEUED_CAN_START: &str = "Runs already in the queue can start after a restart until they are cancelled; the server keeps trying.";
 
 impl UnsavedStop {
     pub fn holds(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.holds.load(Ordering::SeqCst)
     }
 
     /// Set before the running work is told to stop: a start that did not see
     /// this then sees that.
     pub fn hold(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.holds.store(true, Ordering::SeqCst);
     }
+
+    /// Story 12.42: the runs that were queued before the stop are not
+    /// cancelled yet, so after a restart they start.
+    pub fn owes_cancel(&self) -> bool {
+        self.owed().is_some()
+    }
+
+    fn owed(&self) -> MutexGuard<'_, Option<Actor>> {
+        self.0.owed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A stop of `by` could not be saved.
+    pub(crate) fn hold_for(&self, by: &Actor) {
+        self.hold();
+        *self.owed() = Some(by.clone());
+    }
+
+    /// The queued runs are cancelled, by [`cancel_owed`] or by a stop that
+    /// was saved ([`set`]).
+    pub(crate) fn cancelled(&self) {
+        *self.owed() = None;
+    }
+}
+
+/// Stories 12.39 and 12.42: the cancel a stop that could not be saved still
+/// owes, tried again; nothing when none is owed. Only the writer calls it.
+pub(crate) fn cancel_owed(conn: &mut Connection, unsaved: &UnsavedStop) -> Result<(), StoreError> {
+    let owed = unsaved.owed().clone();
+    if let Some(by) = owed {
+        cancel_queued(conn, &by)?;
+        unsaved.cancelled();
+    }
+    Ok(())
 }
 
 /// Story 12.39: after a person's stop that could not be saved, the queued
 /// runs that [`set`] would have cancelled are cancelled, in a transaction of
 /// their own. None of them started, so no event comes of it.
-pub(crate) fn cancel_queued(conn: &mut Connection, actor: &Actor) -> Result<(), StoreError> {
+fn cancel_queued(conn: &mut Connection, actor: &Actor) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = crate::now_ts();
     for id in active(&tx)? {

@@ -62,7 +62,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use am_domain::{Clock, EgressClient, InboxKind, ProjectId, ProjectIdentity, Terminal};
+use am_domain::{Clock, EgressClient, InboxKind, ProjectId, ProjectIdentity, Terminal, shell};
 use am_engine::limits::ExecLimits;
 
 use crate::cli::{EXIT_ERRORS, EXIT_OK, EXIT_USAGE};
@@ -519,7 +519,7 @@ async fn golden_run(
         for draft in drafts {
             let _ = writeln!(
                 out,
-                "agentic golden-local: Draft item {} waits for you; dismiss it with `{}`.",
+                "agentic golden-local: Draft item {} waits for you; dismiss it with {}.",
                 draft.id,
                 gate_command(&draft.id, &root)
             );
@@ -531,8 +531,8 @@ async fn golden_run(
         // delivered) is printed already; the run itself has not failed.
         let _ = writeln!(
             err,
-            "agentic golden-local: the run succeeded, but golden-local ended with the error above; `agentic status --project {}` shows the run.",
-            root.display()
+            "agentic golden-local: the run succeeded, but golden-local ended with the error above; {} shows the run.",
+            shell::agentic("status", "--project", &root, "")
         );
         return EXIT_ERRORS;
     }
@@ -543,8 +543,8 @@ async fn golden_run(
     {
         let _ = writeln!(
             out,
-            "agentic golden-local: the run is waiting for your Review item {item}, which was skipped until the answer loop ended; answer it with `agentic gate --project {}`.",
-            root.display()
+            "agentic golden-local: the run is waiting for your Review item {item}, which was skipped until the answer loop ended; answer it with {}.",
+            shell::agentic("gate", "--project", &root, "")
         );
         return EXIT_OK;
     }
@@ -555,9 +555,9 @@ async fn golden_run(
     }
     let _ = writeln!(
         err,
-        "agentic golden-local: the run did not succeed; `agentic status --project {}` shows why, and `agentic gate --project {}` decides anything that waits.",
-        root.display(),
-        root.display()
+        "agentic golden-local: the run did not succeed; {} shows why, and {} decides anything that waits.",
+        shell::agentic("status", "--project", &root, ""),
+        shell::agentic("gate", "--project", &root, "")
     );
     EXIT_ERRORS
 }
@@ -629,9 +629,9 @@ fn check_template(template: &Path, workflow: &str) -> Result<Vec<Reviewing>, Str
         .map_err(|e| format!("cannot read the template {}: {e}", template.display()))?;
     let snapshot = loaded.snapshot.as_ref().ok_or_else(|| {
         format!(
-            "the template {} does not load; `agentic validate --template {}` shows why. Nothing was made or sent.",
-            template.display(),
-            template.display()
+            "the template {} does not load; {} shows why. Nothing was made or sent.",
+            shell::shown_path(template),
+            shell::agentic("validate", "--template", template, "")
         )
     })?;
     if let Some(found) = snapshot.workflows().get(workflow) {
@@ -789,7 +789,7 @@ fn only_drafts(layout: &am_domain::RuntimeLayout) -> Option<Vec<am_store::InboxI
 
 /// The command that decides the item `id` of the scratch project at `root`.
 fn gate_command(id: &str, root: &Path) -> String {
-    format!("agentic gate {id}{}", crate::gate::project_flag(root))
+    shell::agentic(&format!("gate {id}"), "--project", root, "")
 }
 
 /// The last words when an item other than a Draft still waits (stories 4.57
@@ -813,7 +813,7 @@ fn still_waits(
                 .iter()
                 .find(|i| i.run_id == run && crate::gate::holds_run(i.kind))?;
             Some(format!(
-                "the run is waiting for you at {} item {}; answer it with `{}`.",
+                "the run is waiting for you at {} item {}; answer it with {}.",
                 at.kind.title(),
                 at.id,
                 gate_command(&at.id, root)
@@ -822,7 +822,7 @@ fn still_waits(
         "succeeded" => {
             let at = open.iter().find(|i| i.kind != InboxKind::Draft)?;
             Some(format!(
-                "the run succeeded, and {} item {} still waits for you; answer it with `{}`.",
+                "the run succeeded, and {} item {} still waits for you; answer it with {}.",
                 at.kind.title(),
                 at.id,
                 gate_command(&at.id, root)
@@ -835,7 +835,6 @@ fn still_waits(
 /// What the owner checks (docs/3.13-golden-local-checklist.md), with the
 /// scratch project's path; `models` names the model, or both.
 fn checklist(out: &mut dyn Write, root: &Path, account: &str, models: &str, seeded: bool) {
-    let project = root.display();
     let _ = writeln!(
         out,
         "\nagentic golden-local: owner's checklist ({account}, {models})"
@@ -855,13 +854,19 @@ fn checklist(out: &mut dyn Write, root: &Path, account: &str, models: &str, seed
             "  [ ] the scratch copy's table holds the seeded test rows (tainted, Import); the sample never does"
         );
     }
-    let _ = writeln!(out, "Scratch project: {project}");
-    let _ = writeln!(out, "  agentic status --project {project}");
-    let _ = writeln!(out, "  agentic gate --project {project}");
-    let _ = writeln!(
-        out,
-        "  agentic lineage <report version id> --project {project} --format markdown"
-    );
+    let _ = writeln!(out, "Scratch project: {}", shell::shown_path(root));
+    for (command, after) in [
+        ("status", ""),
+        ("gate", ""),
+        ("lineage <report version id>", " --format markdown"),
+    ] {
+        // A line of its own, so without the backticks.
+        let line = match shell::shell_path(root) {
+            Some(project) => format!("agentic {command} --project {project}{after}"),
+            None => shell::agentic(command, "--project", root, after),
+        };
+        let _ = writeln!(out, "  {line}");
+    }
     let _ = writeln!(
         out,
         "Send back the lines of docs/3.13-golden-local-checklist.md section 5."
@@ -1048,9 +1053,9 @@ pub fn seed_test_rows(
         .map_err(|e| format!("cannot read the project {}: {e}", root.display()))?;
     let snapshot = loaded.snapshot.as_ref().ok_or_else(|| {
         format!(
-            "the project {} does not load; `agentic validate --project {}` shows why. Nothing was written.",
-            root.display(),
-            root.display()
+            "the project {} does not load; {} shows why. Nothing was written.",
+            shell::shown_path(root),
+            shell::agentic("validate", "--project", root, "")
         )
     })?;
     if !snapshot.tables().contains_key(&file.table) {
@@ -1096,6 +1101,34 @@ pub fn seed_test_rows(
 
 #[cfg(test)]
 mod tests {
+    /// Story 12.43 (DR-622): the command for a template that does not load
+    /// takes its folder as one plain argument, or is not given.
+    #[test]
+    fn the_templates_validate_command_pastes_as_it_is() {
+        for (name, quoted) in [
+            ("with space", Some("with space")),
+            ("it's; $(x) `y`", Some("it'\\''s; $(x) `y`")),
+            ("line\nbreak", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let template = dir.path().join(name);
+            std::fs::create_dir(&template).unwrap();
+            std::fs::write(template.join("company.yaml"), "schema_version: 1\n").unwrap();
+            let Err(words) = super::check_template(&template, "x") else {
+                panic!("it must not load");
+            };
+            assert!(words.contains("does not load"), "{words}");
+            let Some(quoted) = quoted else {
+                assert!(words.contains("line\\nbreak"), "{words}");
+                assert!(!words.contains('\n') && !words.contains('`'), "{words}");
+                continue;
+            };
+            let parent = dir.path().display();
+            let command = format!("`agentic validate --template '{parent}/{quoted}'`");
+            assert!(words.contains(&command), "{words}");
+        }
+    }
+
     /// Story 4.21 (review round 2): a path none of whose ancestors resolves
     /// (a `..` past a missing folder) is taken as inside, never judged by
     /// its raw text, so seeding fails closed; an existing folder outside is

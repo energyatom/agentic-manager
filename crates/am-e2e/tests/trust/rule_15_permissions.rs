@@ -15,6 +15,10 @@ use am_app::runtime::Places;
 use am_app::serving::{owner_only_at_start, write_cli_token};
 use am_domain::RuntimeLayout;
 
+#[path = "../../../am-app/tests/support/pasted.rs"]
+mod pasted;
+use pasted::{CONTROL_NAMES, ODD_NAMES, assert_suggests};
+
 fn chmod(p: &Path, mode: u32) {
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
 }
@@ -645,6 +649,57 @@ fn a_hidden_file_with_one_name_is_never_removed() {
     owner_only_at_start(&e.places, Some(&e.runtime)).unwrap();
     assert_eq!(std::fs::read(&hidden).unwrap(), b"x\n");
     assert_eq!(mode(&hidden), 0o600);
+}
+
+/// Story 12.43 (DR-622): whatever a file or a folder is called, the command
+/// that the refused start suggests is that command and exactly that one
+/// path. For a name with a control character there is no command, and the
+/// name is shown with that character escaped.
+#[test]
+fn the_suggested_command_takes_any_name_as_one_argument() {
+    for name in ODD_NAMES.into_iter().chain(CONTROL_NAMES) {
+        let refused = |e: &Env| {
+            let refused = owner_only_at_start(&e.places, Some(&e.runtime));
+            refused.expect_err("the server must not start").to_string()
+        };
+        let e = env();
+        let path = e.runtime.dir().join(name);
+        file_at(&path, 0o644);
+        assert_suggests(&refused(&e), &["chmod", "600"], &path, &[]);
+
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(e.dir.path(), &path).unwrap();
+        assert_suggests(&refused(&e), &["rm"], &path, &[]);
+
+        // A loose folder; one that cannot be read; one whose entries cannot
+        // be looked at; and one that cannot be looked at itself.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        chmod(&path, 0o755);
+        assert_suggests(&refused(&e), &["chmod", "700"], &path, &[]);
+        chmod(&path, 0o000);
+        assert_suggests(&refused(&e), &["chmod", "700"], &path, &[]);
+        chmod(&path, 0o700);
+        let inner = path.join(name);
+        file_at(&inner, 0o600);
+        chmod(&path, 0o600);
+        let words = refused(&e);
+        chmod(&path, 0o700);
+        assert!(words.contains("cannot be checked"), "{words}");
+        assert_suggests(&words, &["chmod", "600"], &inner, &[]);
+        assert_suggests(&words, &["chmod", "700"], &inner, &[]);
+
+        let parent = private_dirs(e.dir.path(), "parent");
+        let e = Env {
+            runtime: RuntimeLayout::at(parent.join(name)),
+            ..e
+        };
+        chmod(&parent, 0o000);
+        let words = refused(&e);
+        chmod(&parent, 0o700);
+        assert!(words.contains("cannot be checked"), "{words}");
+        assert_suggests(&words, &["chmod", "700"], e.runtime.dir(), &[]);
+    }
 }
 
 /// P1: a metadata error other than "not found" is refused, not taken for a

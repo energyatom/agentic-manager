@@ -97,7 +97,8 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Response {
             None
         }
         Err(e) => {
-            tracing::warn!(error = %e, "Stop everything could not be saved; this server starts nothing on its own until it restarts");
+            let queued = queued_can_start(&unsaved);
+            tracing::warn!(error = %e, "Stop everything could not be saved; this server starts nothing on its own until it restarts.{queued}");
             let left = if complete {
                 ""
             } else {
@@ -107,7 +108,7 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Response {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "stop-not-persisted",
                 &format!(
-                    "Everything is stopped ({}{cancelled}). This stop is in force now, but it could not be saved, so it will not hold after a restart. Until then nothing starts on its own; no schedule was paused.{left}",
+                    "Everything is stopped ({}{cancelled}). This stop is in force now, but it could not be saved, so it will not hold after a restart. Until then nothing starts on its own; no schedule was paused.{queued}{left}",
                     plural(stopped, "running workflow")
                 ),
                 Some(
@@ -156,6 +157,16 @@ pub(crate) fn earlier(unsaved: &UnsavedStop) -> &'static str {
         " An earlier stop could not be saved and holds too: no release ends that one, only a restart of `agentic serve`."
     } else {
         ""
+    }
+}
+
+/// Story 12.42: what the words about a stop that could not be saved add
+/// while the queued runs are not cancelled.
+fn queued_can_start(unsaved: &UnsavedStop) -> String {
+    if unsaved.owes_cancel() {
+        format!(" {}", am_store::QUEUED_CAN_START)
+    } else {
+        String::new()
     }
 }
 
@@ -224,8 +235,10 @@ async fn cancel_late_waiting(state: AppState, driven: Vec<String>) {
 pub(crate) async fn state(State(state): State<AppState>) -> Response {
     let driven = driving(&state);
     let approved = count(state.approvals_running().len());
-    let held_until_restart = state.unsaved_stop().holds();
+    let unsaved = state.unsaved_stop();
     let found = crate::runs::read(&state, move |r| {
+        let owed = unsaved.owes_cancel();
+        let queued_runs = r.queued_by_active_triggers()?;
         let mut branches = 0;
         for run in &driven {
             branches += r
@@ -237,13 +250,14 @@ pub(crate) async fn state(State(state): State<AppState>) -> Response {
         let waiting = r.waiting_runs()?;
         Ok(StopStateDto {
             held: r.global_stop()?.is_some(),
-            held_until_restart,
+            held_until_restart: unsaved.holds(),
+            queued_cancel_owed: owed && queued_runs > 0,
             running_workflows: count(driven.len()),
             branches_in_flight: count(branches),
             waiting_runs: count(waiting.iter().filter(|id| !driven.contains(id)).count()),
             approved_calls: approved,
             active_schedules: r.triggers_in(am_store::ACTIVE)?,
-            queued_runs: r.queued_by_active_triggers()?,
+            queued_runs,
             stopped_schedules: r.triggers_in(am_store::PAUSED_STOP)?,
         })
     })
@@ -278,7 +292,9 @@ pub(crate) async fn release(
     })
     .await;
     // Story 12.32: what no release ends.
-    let unsaved = state.unsaved_stop().holds();
+    let hold = state.unsaved_stop();
+    let unsaved = hold.holds();
+    let queued = queued_can_start(&hold);
     match done {
         Ok(Ok(skipped)) => {
             let fires = plural(u32::try_from(skipped).unwrap_or(u32::MAX), "fire");
@@ -295,7 +311,7 @@ pub(crate) async fn release(
                     waiting_runs: 0,
                     paused_schedules: 0,
                     words: format!(
-                        "{released}: {fires} missed during the stop skipped and logged, not caught up; no schedule was resumed."
+                        "{released}: {fires} missed during the stop skipped and logged, not caught up; no schedule was resumed.{queued}"
                     ),
                 },
             )
@@ -306,7 +322,9 @@ pub(crate) async fn release(
             envelope::error(
                 StatusCode::CONFLICT,
                 "stop-not-released",
-                "The stop that holds could not be saved, so there is nothing a release can end: nothing starts on its own until `agentic serve` is restarted. Nothing was released.",
+                &format!(
+                    "The stop that holds could not be saved, so there is nothing a release can end: nothing starts on its own until `agentic serve` is restarted. Nothing was released.{queued}"
+                ),
                 Some("Restart `agentic serve` to end it."),
             )
         }

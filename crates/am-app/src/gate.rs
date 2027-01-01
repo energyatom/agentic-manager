@@ -74,6 +74,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use am_domain::shell;
 use am_domain::{
     Clock, Decision, HumanActor, InboxKind, ProjectIdentity, QuestionChoice, REVIEWER_HAT,
     Terminal, TerminalError,
@@ -389,14 +390,14 @@ fn no_owner_child(project: &Path) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "{} {}, so `agentic gate` cannot tell whether the project enables a program that runs as you, and decides nothing from the command line. Nothing was read or written; run `agentic validate {}` to see each error with its fix, and `agentic status` for any notice about schedules paused meanwhile",
+        "{} {}, so `agentic gate` cannot tell whether the project enables a program that runs as you, and decides nothing from the command line. Nothing was read or written; run {} to see each error with its fix, and `agentic status` for any notice about schedules paused meanwhile",
         found.broken.join(", "),
         if found.broken.len() == 1 {
             "has an error"
         } else {
             "have errors"
         },
-        project.display()
+        shell::agentic("validate", "", project, "")
     ))
 }
 
@@ -671,20 +672,6 @@ fn later_story(kind: InboxKind) -> Option<&'static str> {
     }
 }
 
-/// ` --project <folder>` for a printed command, quoted when the folder holds
-/// a space or a shell character, so the command pastes as is.
-pub(crate) fn project_flag(folder: &Path) -> String {
-    let folder = folder.display().to_string();
-    if folder
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "/._-+@:,".contains(c))
-    {
-        format!(" --project {folder}")
-    } else {
-        format!(" --project '{}'", folder.replace('\'', "'\\''"))
-    }
-}
-
 /// How one item ended.
 enum Next {
     /// Go on with the next item.
@@ -822,14 +809,14 @@ impl Gate<'_> {
                 );
                 if timed_out && !self.current.is_empty() {
                     let item = &self.current;
-                    let flag = if self.project == Path::new(".") {
-                        String::new()
+                    let command = if self.project == Path::new(".") {
+                        format!("`agentic gate {item}`")
                     } else {
-                        project_flag(self.root)
+                        shell::agentic(&format!("gate {item}"), "--project", self.root, "")
                     };
                     let _ = writeln!(
                         self.err,
-                        "agentic: gate: item {item} is still waiting in the Inbox and nothing was decided; answer it with `agentic gate {item}{flag}`"
+                        "agentic: gate: item {item} is still waiting in the Inbox and nothing was decided; answer it with {command}"
                     );
                 }
                 Err(EXIT_ERRORS)

@@ -22,7 +22,7 @@
 // and `seats-only` one with a seat and no company.yaml. `macLocale` and
 // `macTimezone` are what the test server takes for this Mac's own
 // (AGENTIC_E2E_LOCALE, AGENTIC_E2E_TIMEZONE); an empty string is unknown.
-import { test as base } from "@playwright/test";
+import { type Page, type Request, test as base } from "@playwright/test";
 import { type ChildProcess, spawn } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -505,7 +505,7 @@ export async function start(
   answers: Answers | null,
   mac: MacSettings = { locale: null, timezone: null },
   since: Since | null = null,
-): Promise<{ served: Served; stop: (limitMs?: number) => Promise<void> }> {
+): Promise<{ served: Served; stop: (limitMs?: number) => Promise<void>; state: () => string }> {
   const program = answers === null ? binary() : testBinary();
   const scratch = mkdtempSync(join(tmpdir(), "am-e2e-"));
   let project = join(scratch, "project");
@@ -585,9 +585,18 @@ export async function start(
     child.stderr?.on("data", look);
     child.on("exit", (status) => fail(new Error(`agentic serve exited (${status}):\n${seen}`)));
   });
+  stopped.delete(ready.origin);
+  // What it said since it was ready, without the lines that hold the pairing code.
+  const state = () => {
+    const ended = child.exitCode !== null || child.signalCode !== null;
+    const since = seen.slice(seen.indexOf("serving on http"));
+    const said = since.split("\n").filter((line) => line !== "" && !line.includes("pairing code"));
+    return [ended ? `ended (${child.exitCode ?? child.signalCode})` : "running", ...said.slice(-20)].join("\n  ");
+  };
   // Story 5.32: the server may write in its folder until it has exited, so the
   // folder is deleted only then.
   const stop = async (limitMs = STOP_LIMIT_MS) => {
+    stopped.add(ready.origin);
     child.removeAllListeners("exit");
     let killed = false;
     if (child.exitCode === null && child.signalCode === null) {
@@ -609,7 +618,80 @@ export async function start(
     await stop();
     throw new Error(`${program} is not the test server agentic-e2e: it did not print its marker line`);
   }
-  return { served: { ...ready, project, home, pid: child.pid!, cliToken, answer, disk, log }, stop };
+  return { served: { ...ready, project, home, pid: child.pid!, cliToken, answer, disk, log }, stop, state };
+}
+
+/** The servers the helper has ended: what a page still asks them is no fault. */
+const stopped = new Set<string>();
+
+/** What became of a page's requests. */
+interface Requests {
+  /** Each one the browser gave up on, with the browser's own reason. */
+  lost: string[];
+  /** Each one with no answer yet. */
+  waiting: Map<Request, string>;
+  /** Everything heard of every request, in order, with the browser's words (`console`). */
+  all: string[];
+}
+
+/** How many lines of each record a failing test prints. */
+const LAST = 40;
+
+/**
+ * What the browser itself recorded of the page's requests (Resource Timing),
+ * with status 0 for one that got no answer. Read only after a failure, so that
+ * nothing in the page is changed while a test runs.
+ */
+async function browserRecord(page: Page): Promise<string[]> {
+  return page
+    .evaluate((last) => {
+      const at = (ms: number) => new Date(performance.timeOrigin + ms).toISOString();
+      return (performance.getEntriesByType("resource") as PerformanceResourceTiming[])
+        .filter((e) => new URL(e.name).pathname.startsWith("/api/"))
+        .slice(-last)
+        .map((e) => `${at(e.startTime)} to ${at(e.responseEnd || e.startTime)} ${e.responseStatus} ${new URL(e.name).pathname}`);
+    }, LAST)
+    .catch((why: unknown) => [`not readable: ${String(why)}`]);
+}
+
+const watched = new WeakMap<Page, Requests>();
+
+/**
+ * Story 5.58 (DR-526): the page says "Could not reach the local server." for
+ * every request that fails, and not which one or why. This keeps both, with
+ * the time, to lay beside what the server said. Never a header or a body.
+ */
+function watchRequests(page: Page): Requests {
+  const seen: Requests = { lost: [], waiting: new Map(), all: [] };
+  const named = (request: Request) => {
+    const { pathname } = new URL(request.url());
+    return `${new Date().toISOString()} ${request.method()} ${pathname}`;
+  };
+  page.on("request", (request) => {
+    seen.waiting.set(request, named(request));
+    seen.all.push(`${named(request)}: sent`);
+  });
+  page.on("response", (response) => seen.all.push(`${named(response.request())}: answered ${response.status()}`));
+  page.on("requestfinished", (request) => {
+    seen.waiting.delete(request);
+    seen.all.push(`${named(request)}: finished`);
+  });
+  page.on("console", (message) => {
+    if (message.type() === "error") seen.all.push(`${new Date().toISOString()} console: ${message.text()}`);
+  });
+  page.on("requestfailed", (request) => {
+    seen.waiting.delete(request);
+    seen.all.push(`${named(request)}: failed, ${request.failure()?.errorText ?? "no reason given"}`);
+    if (stopped.has(new URL(request.url()).origin)) return;
+    seen.lost.push(`${named(request)}: ${request.failure()?.errorText ?? "no reason given"}`);
+  });
+  watched.set(page, seen);
+  return seen;
+}
+
+/** The requests of a test's page that the browser gave up on. */
+export function lostRequests(page: Page): string[] {
+  return [...(watched.get(page)?.lost ?? [])];
 }
 
 export const test = base.extend<{
@@ -619,15 +701,26 @@ export const test = base.extend<{
   macTimezone: string | null;
   served: Served;
 }>({
+  // Story 5.58: a test that fails prints what became of its requests.
+  page: async ({ page }, use, testInfo) => {
+    const seen = watchRequests(page);
+    await use(page);
+    if (testInfo.status === testInfo.expectedStatus) return;
+    for (const line of seen.lost) console.log(`request lost: ${line}`);
+    for (const line of seen.waiting.values()) console.log(`request without an answer: ${line}`);
+    console.log(`the page's last requests, by Playwright:\n  ${seen.all.slice(-LAST).join("\n  ")}`);
+    console.log(`the same, by the browser's own record:\n  ${(await browserRecord(page)).join("\n  ")}`);
+  },
   project: ["valid-ui-unheld", { option: true }],
   answers: [null, { option: true }],
   macLocale: [null, { option: true }],
   macTimezone: [null, { option: true }],
-  served: async ({ project, answers, macLocale, macTimezone }, use) => {
-    const { served, stop } = await start(project, answers, { locale: macLocale, timezone: macTimezone });
+  served: async ({ project, answers, macLocale, macTimezone }, use, testInfo) => {
+    const { served, stop, state } = await start(project, answers, { locale: macLocale, timezone: macTimezone });
     try {
       await use(served);
     } finally {
+      if (testInfo.status !== testInfo.expectedStatus) console.log(`server at the end of the test: ${state()}`);
       await stop();
     }
   },

@@ -101,7 +101,9 @@ pub async fn with_pin_check(pin: Option<Arc<dyn PinCheck>>) -> Rig {
     let mut builder = AppState::builder(port)
         .clock(clock.clone() as Arc<dyn Clock>)
         .project_db(layout.state_db())
-        .project_writer(store.writer());
+        .project_writer(store.writer())
+        // The store's own hold, as `agentic serve` wires it (story 12.39).
+        .unsaved_stop(store.unsaved_stop());
     if let Some(pin) = pin {
         builder = builder.pin_check(pin);
     }

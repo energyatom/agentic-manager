@@ -578,7 +578,7 @@ pub fn lineage(
             let _ = writeln!(
                 err,
                 "agentic: cannot read the lineage of {id} in {}: {why}",
-                project.display()
+                am_domain::shell::shown_path(&project)
             );
             EXIT_ERRORS
         }
@@ -716,14 +716,14 @@ fn change_schedule(
     }
     if !found.broken.is_empty() {
         return Err(format!(
-            "{} {}, so `agentic schedules {verb}` cannot tell whether the project enables a program that runs as you, and changes nothing from the command line. Nothing was read or written; run `agentic validate {}` to see each error with its fix",
+            "{} {}, so `agentic schedules {verb}` cannot tell whether the project enables a program that runs as you, and changes nothing from the command line. Nothing was read or written; run {} to see each error with its fix",
             found.broken.join(", "),
             if found.broken.len() == 1 {
                 "has an error"
             } else {
                 "have errors"
             },
-            project.display()
+            am_domain::shell::agentic("validate", "", project, "")
         ));
     }
     let held = || {
@@ -861,7 +861,7 @@ pub fn schedules(
             let _ = writeln!(
                 err,
                 "agentic: cannot read the schedules of {}: {why}",
-                project.display()
+                am_domain::shell::shown_path(&project)
             );
             return EXIT_ERRORS;
         }

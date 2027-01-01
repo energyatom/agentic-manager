@@ -628,7 +628,7 @@ fn serve_refuses_a_runtime_folder_with_loose_permissions() {
     let (status, out, err) = e.serve_to_exit(&root, &[]);
     assert!(!status.success(), "{out}{err}");
     assert!(
-        err.contains(&format!("chmod 700 {}", dir.display())),
+        err.contains(&am_domain::shell::owner_only(&dir, "700")),
         "{err}"
     );
     assert!(!open_marker(&root).exists());
@@ -1237,6 +1237,144 @@ fn a_stop_all_in_the_app_that_could_not_be_saved_holds_until_a_restart() {
     serve.stop(&root);
 }
 
+/// Story 12.42 (DR-621): the stop could not be saved and the run in the queue
+/// could not be cancelled. Until it is, the answer, the app's state, `agentic
+/// status` and `agentic stop` say that it can start after a restart; the
+/// running server cancels it by itself as soon as it can be written. A server
+/// that ends before that says so in its log and on its error output.
+#[test]
+fn a_server_cancels_the_queued_runs_of_an_unsaved_stop_or_says_that_they_can_start() {
+    use am_store::Reader;
+    const STOP: &str = "/api/v1/stop";
+    const CAN_START: &str = "can start after a restart";
+    const ENDED: &str = "The server has ended";
+    const NO_CANCEL: &str =
+        "CREATE TRIGGER no_cancel BEFORE UPDATE ON runs WHEN NEW.status = 'cancelled'
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;";
+    let e = Env::new();
+    let root = e.dir.path().join("projects/p");
+    am_testkit::copy_tree(&am_testkit::fixture("projects/drop-folder"), &root);
+    std::fs::write(
+        root.join("workflows/timed.yaml"),
+        "schema_version: 2\nname: Timed\nteam: core\ndescription: One step on a schedule.\ntriggers:\n  - schedule:\n      cron: \"0 0 1 1 *\"\n      catch_up: once\nsteps:\n  - id: say\n    seat: keeper\n    instruction: Say hello in one line.\n",
+    )
+    .unwrap();
+    let root = root.canonicalize().unwrap();
+    let layout = e.base().project(&e.open_once(&root));
+    let (store, _) = am_store::open_runtime(&layout, "seed".into()).unwrap();
+    let confirmed = am_store::GrantApproval {
+        reason: am_store::GrantReason::FirstLoad,
+        files: am_config::grant_files(&root),
+        outside_edits: Vec::new(),
+        widened: Vec::new(),
+    };
+    let owner = am_domain::HumanActor::new("owner", "Owner");
+    store
+        .writer()
+        .approve_grant_set(owner.into(), confirmed)
+        .unwrap();
+    drop(store);
+    let reader = || Reader::open(&layout.state_db()).unwrap();
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + WAIT;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let status = || {
+        let args = ["status", "--project", root.to_str().unwrap()];
+        let ran = e.cmd(&args).stdin(Stdio::null()).output().unwrap();
+        assert!(ran.status.success(), "{ran:?}");
+        String::from_utf8(ran.stdout).unwrap()
+    };
+    let run = |id: &str| reader().run(id).unwrap().unwrap().status;
+
+    let mut serve = e.serve(&root, &[]);
+    let port = serve.wait_serving();
+    until("the schedule", &|| {
+        !reader().schedules().unwrap().is_empty()
+    });
+    let db = rusqlite::Connection::open(layout.state_db()).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    // One catch-up run of the active schedule, queued behind a run that goes
+    // on, so nothing starts it.
+    let queue = |id: &str| {
+        db.execute(
+            "INSERT INTO runs (id, workflow, origin, status, created_at, updated_at)
+             VALUES (?1, 'timed', 'catch-up', 'queued', ?2, ?2)",
+            [id, &am_store::ts(am_store::now())],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO fires (trigger_id, scheduled_for, fired_at, kind, run_id)
+             SELECT id, ?2, ?2, 'catch_up', ?1 FROM triggers",
+            [id, &am_store::ts(am_store::now())],
+        )
+        .unwrap();
+    };
+    db.execute_batch(
+        "BEGIN IMMEDIATE;
+         INSERT INTO runs (id, workflow, origin, status, created_at, updated_at)
+         VALUES ('r-before', 'timed', 'manual', 'running', '2026-12-01T09:00:00.000Z', '2026-12-01T09:00:00.000Z');
+         UPDATE triggers SET state = 'active', next_fire = '2099-01-01T00:00:00.000Z';
+         CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;
+         COMMIT;",
+    )
+    .unwrap();
+    queue("r-one");
+    db.execute_batch(NO_CANCEL).unwrap();
+    let app_data = am_domain::runtime::AppDataLayout::new(e.app_data());
+    let token = std::fs::read_to_string(app_data.cli_token(serve.pid())).unwrap();
+    let by_token = [("X-AM-CLI-Token", token.trim())];
+    let owed = || {
+        let (_, _, state) = ask(port, ("GET", STOP), &by_token, "");
+        state.contains("\"queuedCancelOwed\":true")
+    };
+
+    let waits = reader().queued_by_active_triggers().unwrap();
+    assert_eq!((run("r-one").as_str(), waits), ("queued", 1));
+
+    let (code, _, said) = ask(port, ("POST", STOP), &by_token, "{}");
+    assert_eq!(code, 500, "{said}");
+    assert!(said.contains(CAN_START), "{said}");
+    assert!(owed(), "the app's state does not say it");
+    assert!(status().contains(CAN_START), "{}", status());
+    if cfg!(target_os = "macos") {
+        let stop = ["stop", "--project", root.to_str().unwrap()];
+        let ran = e.cmd(&stop).stdin(Stdio::null()).output().unwrap();
+        let told = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.status.code(), Some(1), "{told}");
+        assert!(told.contains(CAN_START), "{told}");
+    }
+    assert_eq!(run("r-one"), "queued");
+
+    // The cancel can be written again, and nothing else is asked.
+    db.execute_batch("DROP TRIGGER no_cancel").unwrap();
+    until("the cancel", &|| run("r-one") == "cancelled");
+    until("the state", &|| !owed());
+    let told = status();
+    assert!(told.contains("could not be saved"), "{told}");
+    assert!(!told.contains(CAN_START), "{told}");
+
+    // A second one, whose cancel never can be.
+    queue("r-two");
+    db.execute_batch(NO_CANCEL).unwrap();
+    let (code, _, said) = ask(port, ("POST", STOP), &by_token, "{}");
+    assert_eq!(code, 500, "{said}");
+    serve.stop(&root);
+    assert_eq!(run("r-two"), "queued");
+    let shown: Vec<String> = serve.lines.iter().collect();
+    let last = |lines: &str| {
+        let line = lines.lines().find(|l| l.contains(ENDED));
+        line.is_some_and(|l| l.contains(CAN_START))
+    };
+    assert!(last(&shown.join("\n")), "{shown:#?}");
+    let log = std::fs::read_to_string(layout.logs().join(am_app::logging::LOG_FILE)).unwrap();
+    assert!(last(&log), "{log}");
+}
+
 /// Story 12.40 (DR-605): "Test this model" on an Account off this Mac asks
 /// the same hold as the stop route sets, in the real server. The project was
 /// never approved, which refuses the test right after the stop is asked: even
@@ -1456,6 +1594,217 @@ async fn a_hold_the_writer_sets_refuses_approve_once_and_a_paid_test() {
     drop(writer);
     kill(std::process::id(), "-TERM");
     assert_eq!(server.join().unwrap(), 0, "{}", printed());
+}
+
+/// Story 12.41 (DR-613): that hold is also the one that the scheduler, the
+/// run driver and the Sources ask, as `serve` wires them. Only the writer is
+/// told of the stop.
+#[tokio::test]
+async fn a_hold_the_writer_sets_holds_the_scheduler_the_runs_and_the_sources() {
+    use am_testkit::{FakeEgress, FakeProjectIdentity, FakeSecretStore, FakeTerminal};
+    let e = Env::new();
+    let root = e.dir.path().join("projects/p");
+    am_testkit::copy_tree(&am_testkit::fixture("projects/drop-folder"), &root);
+    let root = root.canonicalize().unwrap();
+    let yearly = "schedule:\n      cron: \"0 0 1 1 *\"\n      catch_up: once\n";
+    let workflow = format!(
+        "schema_version: 2\nname: Timed\nteam: core\ndescription: One step on a schedule.\ntriggers:\n  - {yearly}steps:\n  - id: say\n    seat: keeper\n    instruction: Say hello in one line.\n"
+    );
+    std::fs::write(root.join("workflows/timed.yaml"), workflow).unwrap();
+    let source = root.join("sources/kept.yaml");
+    let text = std::fs::read_to_string(&source).unwrap();
+    std::fs::write(&source, format!("{text}trigger:\n    {yearly}")).unwrap();
+
+    let places = places_of(&e);
+    let identity = Arc::new(FakeProjectIdentity::new("Test Mac"));
+    let request = am_app::runtime::OpenRequest {
+        root: root.clone(),
+        confirm_move: false,
+        take_over: false,
+    };
+    let mut prompt = am_app::runtime::TerminalPrompt;
+    let opened = am_app::runtime::open_project(&places, &*identity, &request, &mut prompt).unwrap();
+    let parts = am_app::serve::ServeParts {
+        owner: am_app::cli::OwnerSide {
+            places,
+            identity,
+            terminal: Box::new(FakeTerminal::new()),
+        },
+        secrets: FakeSecretStore::new(),
+        egress: Arc::new(|_, _, _| FakeEgress::new()),
+        output: am_app::serve::ServeOutput {
+            say: |_| {},
+            warn: |_| {},
+            stdout: || Box::new(std::io::sink()),
+        },
+        extend: |builder, _, _, _| builder,
+        locale: Default::default,
+    };
+    let attached = am_app::serve::testing::attach(parts, &opened, &root).unwrap();
+    let mut schedules = attached.schedules;
+    // The config's schedules arrive.
+    schedules.tick().await.unwrap();
+    assert!(!schedules.held());
+
+    break_the_stop_flag(&e, &root);
+    let owner = am_domain::HumanActor::new("owner", "Owner");
+    let stop = am_store::WriteCommand::SetGlobalStop { nonce: None };
+    opened.store.writer().exec(owner.into(), stop).unwrap_err();
+    let scheduler = schedules.held();
+
+    // The scheduler's own hold would keep a due fire from the other two:
+    // here alone it is taken away, so that each answers for itself.
+    let mut schedules = schedules.holding(am_engine::scheduler::UnsavedStop::default());
+    let due = am_store::ts(am_store::now() - jiff::SignedDuration::from_secs(5));
+    let db = rusqlite::Connection::open(opened.layout.state_db()).unwrap();
+    let set_due = "UPDATE triggers SET state = 'active', next_fire = ?1";
+    let moved = db.execute(set_due, [due]).unwrap();
+    assert_eq!(moved, 2, "the workflow's schedule and the Source's");
+    schedules.tick().await.unwrap();
+    let reader = opened.store.reader().unwrap();
+    // Why the due fire of `workflow` started nothing.
+    let skipped = |workflow: &str| -> Vec<String> {
+        let rows = reader.schedules().unwrap();
+        let row = rows.iter().find(|r| r.workflow == workflow).unwrap();
+        let skips = reader.audit_args("trigger.skipped", &row.id).unwrap();
+        skips.iter().map(|a| a["reason"].clone()).collect()
+    };
+    let stopped = vec!["stopped".to_string()];
+    assert_eq!(
+        (scheduler, skipped("timed"), skipped("source:kept")),
+        (true, stopped.clone(), stopped),
+        "the scheduler, the run driver and the Sources"
+    );
+    attached.sources.close().await;
+}
+
+/// Story 12.41 (DR-613): and the one of the drop folders and of the app's
+/// state, in a running server and told as above.
+#[test]
+fn a_hold_the_writer_sets_holds_the_drop_folders_and_the_apps_state() {
+    use am_store::{GrantApproval, GrantReason, Reader};
+    const SOURCE: &str = "kept";
+    let e = Env::new();
+    let root = e.dir.path().join("projects/p");
+    am_testkit::copy_tree(&am_testkit::fixture("projects/drop-folder"), &root);
+    let root = root.canonicalize().unwrap();
+    let server = serve_in_this_process(&e, &root);
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + WAIT;
+        while !done() {
+            assert!(
+                Instant::now() < deadline && !server.is_finished(),
+                "waiting for {what}: {}",
+                printed()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    const SERVING: &str = "serving on http://127.0.0.1:";
+    until("the server", &|| {
+        printed()
+            .split_once(SERVING)
+            .is_some_and(|(_, rest)| rest.contains('\n'))
+    });
+    let text = printed();
+    let port = text.split_once(SERVING).unwrap().1.lines().next().unwrap();
+    let port: u16 = port.parse().unwrap();
+    let app_data = am_domain::runtime::AppDataLayout::new(e.app_data());
+    let token = std::fs::read_to_string(app_data.cli_token(std::process::id())).unwrap();
+    let state_holds = || {
+        let by_token = [("X-AM-CLI-Token", token.trim())];
+        let (code, _, said) = ask(port, ("GET", "/api/v1/stop"), &by_token, "");
+        assert_eq!(code, 200, "{said}");
+        said.contains("\"heldUntilRestart\":true")
+    };
+
+    let writer = WRITER.lock().unwrap().take().unwrap();
+    let owner = || am_domain::HumanActor::new("owner", "Owner");
+    let confirmed = GrantApproval {
+        reason: GrantReason::FirstLoad,
+        files: am_config::grant_files(&root),
+        outside_edits: Vec::new(),
+        widened: Vec::new(),
+    };
+    writer.approve_grant_set(owner().into(), confirmed).unwrap();
+    let layout = e.layout(&root);
+    let put = |name: &str| {
+        let path = layout.drop(SOURCE).join(name);
+        // Not a kind that needs the parser.
+        std::fs::write(&path, format!("\u{89}PNG {name}")).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+    };
+    let loads = || {
+        let reader = Reader::open(&layout.state_db()).unwrap();
+        reader.load_runs(SOURCE).unwrap().len()
+    };
+    until("the drop folder", &|| layout.drop(SOURCE).is_dir());
+    put("before.png");
+    until("the watch's first load", &|| loads() == 1);
+    assert!(!state_holds());
+
+    break_the_stop_flag(&e, &root);
+    let stop = am_store::WriteCommand::SetGlobalStop { nonce: None };
+    writer.exec(owner().into(), stop).unwrap_err();
+
+    put("after.png");
+    std::thread::sleep(Duration::from_secs(4));
+    // Both are asked before either is judged, so a failure names both.
+    assert_eq!(
+        (loads() == 1, state_holds()),
+        (true, true),
+        "whether the drop folders hold, and the app's state"
+    );
+
+    // The server gives up the store only when no writer is left.
+    drop(writer);
+    kill(std::process::id(), "-TERM");
+    assert_eq!(server.join().unwrap(), 0, "{}", printed());
+}
+
+/// Story 12.41 (DR-613): nothing else in the server's code makes a hold of
+/// its own. A hold made beside the store's is never set by a stop, so what
+/// asks it goes on. The ones left are replaced before they are asked, or
+/// belong to no open project.
+#[test]
+fn no_part_of_the_server_makes_a_hold_of_its_own() {
+    const MADE: &str = "UnsavedStop::default()";
+    const LEFT: [(&str, &str); 3] = [
+        // A command in a terminal: it asks the running server itself.
+        ("am-app/src/accounts/probe.rs", "the terminal's probe"),
+        // `serve` gives it the store's (`ProjectSources::holding`).
+        ("am-app/src/web_sources.rs", "before `holding`"),
+        // No project is open yet; `serve` gives the store's with it.
+        ("am-server/src/state.rs", "before a project"),
+    ];
+    fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = Vec::new();
+    for part in ["am-app/src", "am-server/src"] {
+        sources(&crates.join(part), &mut files);
+    }
+    let mut made: Vec<String> = Vec::new();
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        // A file's tests are its last module.
+        let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+        let name = path.strip_prefix(crates).unwrap().display().to_string();
+        made.extend(code.matches(MADE).map(|_| name.clone()));
+    }
+    made.sort();
+    assert_eq!(made, LEFT.map(|(file, _)| file));
 }
 
 fn places_of(e: &Env) -> am_app::runtime::Places {
@@ -1930,7 +2279,7 @@ fn a_loose_app_data_dir_stops_serve_before_anything_is_written() {
     let (status, out, err) = e.serve_to_exit(&root, &[]);
     assert!(!status.success(), "{out}{err}");
     assert!(
-        err.contains(&format!("chmod 700 {}", app_data.display())),
+        err.contains(&am_domain::shell::owner_only(&app_data, "700")),
         "{err}"
     );
     assert!(!out.contains("serving on"), "{out}");
