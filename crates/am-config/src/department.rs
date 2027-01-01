@@ -1132,7 +1132,45 @@ pub fn plan_import(
             .map_err(|_| ImportRefusal::NotFound(root.display().to_string()))?;
     let empty = before.empty_grants();
     let after = parts.as_ref().unwrap_or(&empty);
-    let hidden = key_names(base.iter().chain(files));
+
+    // No key may reach the project, an import record or History: a file the
+    // import writes, or one that is recorded as it came (also what is dropped
+    // of it), holding a secret-looking value is an error.
+    let recorded = taken_files(files);
+    let mut keyed: BTreeMap<&String, Vec<u32>> = BTreeMap::new();
+    for (path, bytes) in recorded.iter().chain(
+        merged
+            .iter()
+            .filter(|p| overlay.get(*p) != base.get(*p))
+            .filter_map(|p| overlay.get_key_value(p)),
+    ) {
+        // `department.yaml` is read as the `company.yaml` it is merged into.
+        let read_as = if path == DEPARTMENT_FILE {
+            COMPANY_FILE
+        } else {
+            path
+        };
+        let lines = secret_lines(read_as, bytes);
+        if !lines.is_empty() {
+            keyed.entry(path).or_insert(lines);
+        }
+    }
+    for (path, lines) in &keyed {
+        read_errors.push(Finding {
+            file: path.to_string(),
+            line: lines[0],
+            severity: Severity::Error,
+            message: format!("the import's {path} {}", secret_note(lines)),
+            fix: "remove the value from the import (reference an Account instead) and import again"
+                .into(),
+        });
+    }
+    // An import must not choose what its own review hides (AD-38): a name it
+    // brings is hidden only when it is refused just above.
+    let mut hidden = key_names(&base);
+    if !keyed.is_empty() {
+        hidden.extend(key_names(&recorded));
+    }
 
     // Files: the imported ones, and the merged company.yaml / tools.yaml.
     let mut listed: Vec<ImportFile> = Vec::new();
@@ -1185,26 +1223,6 @@ pub fn plan_import(
             })
         })
         .collect();
-    // No key may reach the project, an import record or History: a file the
-    // import writes or seeds holding a secret-looking value is an error.
-    for (path, bytes) in writes
-        .iter()
-        .map(|w| (&w.path, &w.after))
-        .chain(files.iter().filter(|(p, _)| matches!(take(p), Take::Seed)))
-    {
-        let lines = secret_lines(path, bytes);
-        if !lines.is_empty() {
-            read_errors.push(Finding {
-                file: path.clone(),
-                line: lines[0],
-                severity: Severity::Error,
-                message: format!("the import's {path} {}", secret_note(&lines)),
-                fix: "remove the value from the import (reference an Account instead) and import again"
-                    .into(),
-            });
-        }
-    }
-
     let mut errors: Vec<Finding> = added_errors(loaded.findings.clone(), after_findings)
         .into_iter()
         .filter(|f| f.severity == Severity::Error)
@@ -1330,7 +1348,7 @@ const SPELLED_NOTE: &str = "not shown: it holds a model's name that looks like a
 /// Story 12.66: the models' names in `files` that are shaped as keys, which
 /// the plan never shows. They are read from the YAML, by the rule of
 /// `key_models`: a seat that does not load has them, too.
-fn key_names<'a>(files: impl Iterator<Item = (&'a String, &'a Vec<u8>)>) -> BTreeSet<String> {
+fn key_names(files: &BTreeMap<String, Vec<u8>>) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for (path, bytes) in files {
         let kind = match canon::kind_of(path) {
@@ -1415,8 +1433,9 @@ fn shown_diff(path: &str, before: &[u8], after: &[u8], hidden: &BTreeSet<String>
     marked(&linediff::unified(path, before, after), hidden)
 }
 
-/// The lines of a seat file that is no YAML with a word shaped as a key: no
-/// model can be read there, so each word is looked at.
+/// The lines of a seat file that is no YAML with a word shaped as a key, or
+/// with an escape that could spell one: no model can be read there, so each
+/// word is looked at. Such an import is always refused.
 fn unread_key_lines(path: &str, bytes: &[u8]) -> Vec<u32> {
     let text = String::from_utf8_lossy(bytes);
     if canon::kind_of(path) != Some(FileKind::Seat) || canon::parse(FileKind::Seat, &text).is_ok() {
@@ -1425,7 +1444,10 @@ fn unread_key_lines(path: &str, bytes: &[u8]) -> Vec<u32> {
     let apart = |c: char| c.is_whitespace() || "\"'`,;()[]{}<>".contains(c);
     (1..)
         .zip(text.lines())
-        .filter(|(_, line)| line.split(apart).any(key_shaped_model))
+        .filter(|(_, line)| {
+            ["\\x", "\\u", "\\U"].iter().any(|e| line.contains(e))
+                || line.split(apart).any(key_shaped_model)
+        })
         .map(|(at, _)| at)
         .collect()
 }

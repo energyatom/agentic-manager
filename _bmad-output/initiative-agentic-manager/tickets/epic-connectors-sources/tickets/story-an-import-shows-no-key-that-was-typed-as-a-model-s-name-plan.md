@@ -16,7 +16,7 @@ followup_review_recommended: true
 context: ['{project-root}/AGENTS.md']
 warnings: []
 deferred: []
-source_seal: c339acf3f918cad8f29c5559adc8b5590169b86a42e83bba3dcd827ecde5ce2a
+source_seal: 7ea47e34837211dc7a3042aedc52e3ae11bd6dfb34738b4da67ec6e19cfa34d4
 ---
 
 <intent-contract>
@@ -184,11 +184,30 @@ Before the fixes of the review, 2027-01-02, the command above without `binary(ru
 error: test run failed
 ```
 
-### Checked, not changed: a key as the import's own company default is recorded
+### Red run of the security review's findings
+
+On `a71d93e`, before any further source change, the first command above:
+
+```text
+     Summary [  21.228s] 34 tests run: 28 passed, 6 failed, 0 skipped
+        FAIL [   0.057s] ( 1/34) am-config::import_model_names a_seat_that_does_not_read_shows_no_escaped_key
+        FAIL [   0.061s] ( 2/34) am-config::import_model_names a_key_in_a_dropped_setting_refuses_the_import
+        FAIL [   0.112s] ( 5/34) am-config::import_model_names a_file_not_taken_hides_nothing_of_an_import
+        FAIL [   0.077s] ( 6/34) am-config::import_model_names a_whole_key_anywhere_in_a_taken_file_refuses_the_import
+        FAIL [   1.089s] (17/34) am-e2e::rule_12_model_name_keys a_key_in_a_dropped_setting_of_an_import_is_never_recorded
+        FAIL [   1.996s] (21/34) am-e2e::rule_12_import_model_names a_key_in_a_dropped_setting_is_never_recorded
+error: test run failed
+```
+
+### Found while building (fixed after the security review, see the change log): a key as the import's own company default is recorded
 
 An import of a `company.yaml` with a team and a canary as `default_model.model` is accepted today, and `import_proposal_files` then holds the file's bytes, the canary too (a temporary check in the terminal, removed again; the app's upload records through the same `taken_files`). The review does not show it. Refusing it would change what is refused, which the ticket rules out: an owner decision, in the PR.
 
 ## Plan Change Log
+
+- Security review of `a71d93e`, 2027-01-02, two changes:
+  - The names to hide came from every file of the import, also from ones that refuse nothing (`models/prices.yaml`, a dropped `default_model`). So an import could name a phrase there, have its own instructions hidden, and still be applied (AD-38). Now only names that the project holds are hidden; names of the import are added only when a key in it already refused it.
+  - What is refused changes, against this plan's "stays the same": decided by the manager under the owner's overnight rule, for the owner to overrule. Each file that an import's record keeps is now looked at as it came, `department.yaml` as the `company.yaml` it is: a key in a dropped setting or a comment refuses the import before it is recorded.
 
 - Review, 2027-01-02: one source change outside `department.rs`. The app shows a new file's own bytes (`crates/am-app/src/import_desk.rs`, `files`), which `plan_import` cannot mark, as `writes` must stay exact. The plan now gives the marked text in `ImportFile.diff` of a new file, only when a name is hidden in it, and the desk shows that. The task's brief allows `import_desk.rs` if needed; the ticket names `department.rs` only.
 - Review: the names come from the YAML of the project's and the import's files, not from the snapshots (this replaces the second point of the Design Notes): a seat that does not load has no model in a snapshot.
@@ -203,7 +222,12 @@ Quick review, one reviewer, 5 findings, all real and all fixed, each with a test
 - A held name with a YAML escape in another file was shown in its diff: that diff is replaced by words. `a_held_name_said_with_an_escape_hides_that_diff`
 - A key in a comment was called a model's name: fixed. `a_key_in_a_comment_is_not_called_a_models_name`
 
-Left: in a seat that is no YAML, a name spelled with an escape is not recognised, as nothing reads it.
+Security review (separate, verify-only), both must-fix findings fixed with tests that failed first: `a_file_not_taken_hides_nothing_of_an_import`, `a_key_in_a_dropped_setting_refuses_the_import`, `a_whole_key_anywhere_in_a_taken_file_refuses_the_import`, `a_key_in_a_dropped_setting_is_never_recorded` (the app) and `a_key_in_a_dropped_setting_of_an_import_is_never_recorded` (the terminal). Of its lows, one is fixed: a seat that is no YAML with an escape in it (`a_seat_that_does_not_read_shows_no_escaped_key`).
+
+Left, both low:
+
+- The lines for teams, gates and hosts, the errors and the widenings do not hide a name that the project holds and the import repeats there.
+- When a file of the project or of the import spells such a name with an escape, that file's whole diff is not shown, and the import can still be applied.
 
 ## Auto Run Result
 
@@ -228,3 +252,4 @@ Left: in a seat that is no YAML, a name spelled with an escape is not recognised
 ## Finishes
 
 - finished 2027-01-01T22:56:15Z, source c339acf3f918
+- finished 2027-01-01T23:31:19Z, source 7ea47e348372

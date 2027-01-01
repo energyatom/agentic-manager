@@ -255,6 +255,31 @@ async fn a_new_file_that_says_the_name_shows_the_marker() {
     }
 }
 
+/// Security review: a key in what an import drops of its `company.yaml` is
+/// refused before the import is recorded with that file's bytes.
+#[tokio::test]
+async fn a_key_in_a_dropped_setting_is_never_recorded() {
+    let team = "schema_version: 2\nteams:\n  - id: core\n    name: Core group\n";
+    for file in ["company.yaml", "department.yaml"] {
+        for text in [
+            format!("# was {}\n{team}", CANARIES[0]),
+            format!(
+                "{team}default_model:\n  account: local-lmstudio\n  model: \"{}\"\n",
+                CANARIES[1]
+            ),
+        ] {
+            let (cli, p) = holding("company.yaml", "").await;
+            let s = p.rig.sign_in().await;
+            let review = review_of(&upload(&p, &s, file, &text).await);
+            assert_eq!(review.id, None);
+            assert!(!review.errors.is_empty());
+            let all = am_store::Reader::open(&p.db).unwrap().import_proposals();
+            assert!(all.unwrap().is_empty());
+            clean_log(&cli, &p.root);
+        }
+    }
+}
+
 /// The company's default, beside a team that the import changes.
 #[tokio::test]
 async fn the_companys_default_is_not_shown() {

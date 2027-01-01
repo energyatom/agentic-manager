@@ -441,6 +441,24 @@ async fn an_import_over_a_company_default_that_is_a_key_does_not_show_it() {
     }
 }
 
+/// Security review of 12.66: a key in what an import drops of its
+/// `company.yaml` is refused, and the file's bytes are not recorded.
+#[tokio::test]
+async fn a_key_in_a_dropped_setting_of_an_import_is_never_recorded() {
+    let team = "schema_version: 2\nteams:\n  - id: core\n    name: Core group\n";
+    for text in [
+        format!("# was {}\n{team}", CANARIES[0]),
+        format!(
+            "{team}default_model:\n  account: local-lmstudio\n  model: \"{}\"\n",
+            CANARIES[1]
+        ),
+    ] {
+        let ran = imported_over(("company.yaml", ""), ("company.yaml", &text)).await;
+        assert_ne!(ran.code, 0, "{}", ran.all());
+        assert!(!whole(&ran).contains("Q7z"), "{}", ran.all());
+    }
+}
+
 /// Story 12.66: an import that takes the name out can be applied, and its
 /// diff shows the marker.
 #[tokio::test]
