@@ -958,13 +958,28 @@ hitl = false
 risk = "low"
 
 [[entry]]
+id = 77
+type = "story"
+title = "Removing or migrating an Account is refused whenever the Accounts file changed since its question"
+description = "(Owner, 2027-01-01, relayed by the manager: option A; register DR-656, must close.) AD-15 says that `remove` (*Open*) and a migration (*Migrate while the project is open*) are refused when the user Accounts file differs on the fresh read under `user.lock`. Both use `Standing::still` there (`crates/am-app/src/accounts/remove.rs:234` and `:388`, `migrate.rs:1226`), which lets the app's own later write for another Account through, as `add` did before story 72. **First step, before any code:** the plan traces the migration and its rollback, and the builder reports it to the manager. It says what stands on disk and what a person can do next when the look under the lock refuses: on a first migration, on one that is started again after an earlier one added only some of its Accounts, and on a rollback. As read for this ticket, and not run: a migration makes this look before its own first write, and Accounts that an earlier start added count as present; `roll_back` compares the whole file but takes no `user.lock`, though AD-15 asks for the read under it. **This story** then makes the look under the lock in `remove` and `migrate` refuse any change of the file's bytes since the question, in the words each has today, and brings the rollback to AD-15 if the trace confirms the gap. **Limits.** Source changes in `remove.rs` and `migrate.rs` only. No AD changes, and nothing that is refused today is let through. The confirmation stays bound to the whole file as it is. A migration's own writes, one for each Account under the one lock, do not refuse its next one. A removal or a migration that was started and cut off can still be finished. If the trace shows that a refusal leaves something that a person cannot finish or undo, or that the rollback needs more than this, the builder stops and it goes to the owner."
+verify = "The plan holds the trace, made before the first source change. Written first, failing: another Account is saved by the app after the person confirmed and before the lock is taken, once for a removal and once for a migration; each is refused, the Accounts file, its records, the project's files and the keychain are as the other save left them, and the audit chain verifies; today each goes on. Started again, each succeeds. The same for a rollback, if the trace confirms the gap. A migration of two new Accounts still adds both in one go; one that was cut off after the first Account, and a removal that was cut off after its start, are finished when they are started again. The tests in `accounts_remove.rs` and `accounts_migrate.rs` pass with their assertions unchanged; one that expects today's laxer look is named in the plan and reported before it is changed."
+covers = []
+after = [72]
+hitl = false
+risk = "high"
+notes = [
+  "Model: Opus. Security and confirmation: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "It shares no source file with story 73 or epic 12 story 49.",
+]
+
+[[entry]]
 id = 76
 type = "story"
 title = "Cleanup: a write by the app itself is not called a change from outside"
-description = "(Sofia, 2027-01-01: cleanup queue; register DR-655.) Files: `crates/am-app/src/user.rs` and `crates/am-app/tests/user_accounts.rs`. `Standing::read_with` reads the Accounts file and its latest History entry without `user.lock`. While another process of the app writes, the two can disagree, and the person is told to undo a change that they never made. **This story** gives that case its own words: the Accounts were being saved at that moment, start again. If the plan finds no safe way to tell the two cases apart, the one refusal names both causes. In `two_adds_at_once_take_turns_and_the_chain_verifies`, an add that fails before its question makes the test fail with that add's error; today the other add waits at the barrier for ever. **Limits.** Everything that is refused today is still refused, and nothing is written in either case. `user.lock` is never held while a person is asked. The comparisons under the lock are not changed (DR-656 is the owner's)."
+description = "(Sofia, 2027-01-01: cleanup queue; register DR-655.) Files: `crates/am-app/src/user.rs` and `crates/am-app/tests/user_accounts.rs`. `Standing::read_with` reads the Accounts file and its latest History entry without `user.lock`. While another process of the app writes, the two can disagree, and the person is told to undo a change that they never made. **This story** gives that case its own words: the Accounts were being saved at that moment, start again. If the plan finds no safe way to tell the two cases apart, the one refusal names both causes. In `two_adds_at_once_take_turns_and_the_chain_verifies`, an add that fails before its question makes the test fail with that add's error; today the other add waits at the barrier for ever. **Limits.** Everything that is refused today is still refused, and nothing is written in either case. `user.lock` is never held while a person is asked. The comparisons under the lock are not changed (story 77 does that); if `Standing::still` has no user left after 72 and 77, it is removed here."
 verify = "Written first, failing: with a write of the app held between the file and its History entry, a command that reads at that moment is refused, writes nothing and does not tell the person to undo a change; a real change from outside is refused in today's words. A trial change that makes one add fail before its question fails the test within its limit, with that add's error; the plan holds the output."
 covers = []
-after = [72]
+after = [72, 77]
 hitl = false
 risk = "low"
 
@@ -975,7 +990,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, the web lint and unit tests and Playwright on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 72, 73, 74, 75, 76]
+after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 72, 73, 74, 75, 76, 77]
 hitl = false
 risk = "low"
 
