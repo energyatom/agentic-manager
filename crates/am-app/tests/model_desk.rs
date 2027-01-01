@@ -1327,6 +1327,35 @@ async fn a_key_named_as_the_model_of_a_test_is_not_sent_and_not_stored() {
     }
 }
 
+/// Story 12.49 (DR-635): a key picked as a seat's model, or as its fallback,
+/// is refused by the plan and by the save, and no byte of it is kept.
+#[tokio::test]
+async fn a_key_picked_as_a_seats_model_is_not_written() {
+    for canary in CANARIES {
+        for slot in [ModelSlot::Model, ModelSlot::Fallback] {
+            let wire = LocalWire::new();
+            let r = local_rig(&wire, seat("Scout", "Analyst", ""), &[]);
+            let before = r.text(SCOUT);
+            let ask = r.ask(slot, Some((LMSTUDIO, canary)));
+            let words = [
+                r.desk.plan_set(&ask).expect_err("the plan").words,
+                r.desk.set(owner(), ask, None).expect_err("the save").words,
+            ];
+            for words in words {
+                assert!(!words.contains("Q7z"), "{words}");
+                assert!(words.contains(SCOUT), "{words}");
+            }
+            assert_eq!(r.text(SCOUT), before);
+            assert!(r.history().is_empty());
+            let db = r.opened.layout.state_db();
+            assert_eq!(
+                places_of(&r.home.tree(), Some(&db), canary),
+                Vec::<String>::new()
+            );
+        }
+    }
+}
+
 /// The same on an approved cloud Account whose price list names the key as a
 /// model: no reservation and no Keychain read either.
 #[tokio::test]

@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use am_domain::redaction::{key_shaped_model, key_shaped_name};
+use am_domain::redaction::{MARKER, key_shaped_model, key_shaped_name, shown_model};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -81,6 +81,42 @@ fn a_name_shaped_as_a_key_is_found() {
         "model-Q7z4canary8Kd02w9-x",
     ] {
         assert!(key_shaped_model(name), "{name}");
+    }
+}
+
+/// Story 12.49 (DR-653; owner, 2027-01-01): a known beginning counts after
+/// leading spaces and after each `/`, `:` and space, and nowhere else.
+#[test]
+fn a_known_beginning_is_found_after_a_separator() {
+    for (name, found) in [
+        (" sk-Q7z", true),
+        ("   sk-Q7z", true),
+        ("\tsk-Q7z", true),
+        ("vendor/sk-Q7z", true),
+        ("vendor:sk-Q7z", true),
+        ("vendor: sk-Q7z", true),
+        ("my sk-Q7z", true),
+        ("a/b:c hf_Q7z", true),
+        ("vendor//ghp_Q7z", true),
+        ("vendor/AKIAQ7Z/x", true),
+        ("task-7b", false),
+        ("vendor/task-7b", false),
+        ("vendor/my-sk-7b", false),
+        ("vendor.sk-7b", false),
+        ("vendor/", false),
+        (" : / ", false),
+    ] {
+        assert_eq!(key_shaped_model(name), found, "{name:?}");
+    }
+}
+
+/// What is stored or said in place of such a name.
+#[test]
+fn a_key_shaped_name_is_shown_as_the_marker() {
+    assert_eq!(shown_model("vendor/sk-Q7z"), MARKER);
+    assert_eq!(shown_model("Q7z4canary8Kd02w9"), MARKER);
+    for name in real_names() {
+        assert_eq!(shown_model(&name), name);
     }
 }
 

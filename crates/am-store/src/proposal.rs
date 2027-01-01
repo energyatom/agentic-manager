@@ -283,6 +283,8 @@ pub fn parse_proposal_args(arguments_json: &str) -> Result<ProposalArgs, String>
         estimate_micro,
     };
     args.check()?;
+    // Story 12.49: a key typed as a model's name refuses the whole change.
+    crate::model_names::refuse_key(&args.patches)?;
     Ok(args)
 }
 
@@ -726,6 +728,7 @@ pub(crate) fn raise(
     issued_call(tx, step_run_id, call_seq, tool_call_id)?;
     fresh_id(tx, proposal_id)?;
     args.check().map_err(refused)?;
+    crate::model_names::refuse_key(&args.patches).map_err(refused)?;
     let receipt = UntrustedText {
         text: receipt.to_string(),
         taint: Taint::Tainted,
@@ -942,6 +945,7 @@ fn repropose(
         estimate_micro: pred.estimate_micro,
     };
     args.check().map_err(refused)?;
+    crate::model_names::refuse_key(&args.patches).map_err(refused)?;
     let mut sources = Vec::with_capacity(args.sources.len());
     for (s, cited) in pred.sources.iter().zip(&args.sources) {
         let now_taint = match source_taint(tx, cited) {

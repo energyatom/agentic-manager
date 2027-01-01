@@ -571,7 +571,8 @@ impl Cx<'_> {
                 input_micros_per_mtok,
                 output_micros_per_mtok,
             } = p;
-            let subject = format!("{provider}/{model}");
+            let shown = am_domain::redaction::shown_model(model);
+            let subject = format!("{provider}/{shown}");
             if let Some(old) = b
                 .models
                 .iter()

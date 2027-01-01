@@ -75,6 +75,36 @@ impl ConfigHistory for Recording {
     }
 }
 
+/// Story 12.49 (DR-653): while a tracked file holds a model's name that is
+/// shaped as a key, an app write of another file names no approved set, as
+/// following it would store one more copy of every file.
+#[test]
+fn a_write_beside_a_key_shaped_models_name_names_no_approved_set() {
+    let dir = copy_of("valid");
+    let root = dir.path().to_path_buf();
+    let history = Arc::new(Recording::default());
+    let w = ConfigWriter::open(&root, history.clone()).unwrap();
+    let describe = |words: &str| ConfigEdit {
+        file: "company.yaml".into(),
+        ops: vec![EditOp::Set {
+            path: vec!["description".into()],
+            value: json!(words),
+        }],
+        body: None,
+    };
+    common::confirmed::apply(&w, owner(), describe("One.")).unwrap();
+    common::edit(&root, SEAT, "model: example-local", "model: sk-Q7zcanary9");
+    common::confirmed::apply(&w, owner(), describe("Two.")).unwrap();
+    let said: Vec<bool> = history
+        .tracked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(Option::is_some)
+        .collect();
+    assert_eq!(said, vec![true, false]);
+}
+
 #[test]
 fn the_intent_carries_the_hash_of_the_files_the_guard_classified() {
     let dir = copy_of("valid");

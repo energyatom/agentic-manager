@@ -86,6 +86,7 @@ mod spend;
 pub mod spike;
 pub mod stop_hold;
 pub mod stop_watch;
+pub mod stored_keys;
 pub mod terminal;
 mod touch;
 pub mod user;

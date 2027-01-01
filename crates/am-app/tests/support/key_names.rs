@@ -5,11 +5,16 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// A key with a known prefix, a short one, and 32 characters with none.
-pub const CANARIES: [&str; 3] = [
+/// A key with a known prefix, a short one, 32 characters with none, and
+/// (story 12.49) the short one after each separator.
+pub const CANARIES: [&str; 7] = [
     "sk-ant-api03-Q7zcanary-0123456789-w9Kx",
     "sk-Q7zcanary9",
     "Q7z4canary8Kd02w9KxTm31PbV5canar",
+    " sk-Q7zcanary9",
+    "my sk-Q7zcanary9",
+    "vendor/sk-Q7zcanary9",
+    "vendor:sk-Q7zcanary9",
 ];
 
 /// The names of `fixtures/model-names/real.txt`.

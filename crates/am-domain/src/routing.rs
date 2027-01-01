@@ -193,12 +193,13 @@ fn account_label(account: &str, facts: &RouteFacts) -> String {
     }
 }
 
-/// `LM Studio › gpt-oss-20b`.
+/// `LM Studio › gpt-oss-20b`. Story 12.49: a name shaped as a key is shown
+/// as the marker, as this label reaches Inbox items and a run's words.
 pub fn display(choice: &ModelChoice, facts: &RouteFacts) -> String {
     format!(
         "{} › {}",
         account_label(&choice.account, facts),
-        choice.model
+        crate::redaction::shown_model(&choice.model)
     )
 }
 

@@ -1064,7 +1064,10 @@ pub(crate) fn prices(rep: &mut Report, root: &Node) -> Prices {
         {
             rep.error(
                 m.line,
-                format!("the model `{model}` of the provider `{provider}` is priced twice"),
+                format!(
+                    "the model `{}` of the provider `{provider}` is priced twice",
+                    am_domain::redaction::shown_model(model)
+                ),
                 "keep one price per provider and model, and remove this entry",
             );
             continue;

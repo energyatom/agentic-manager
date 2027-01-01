@@ -31,6 +31,7 @@ use am_config::user_accounts::LoadedAccounts;
 use am_config::{ConfigSnapshot, ModelRef, Severity, Source};
 use am_domain::capability::AccountKind;
 use am_domain::money::{CallPrice, NO_SNAPSHOT, Rate, ServicePrice};
+use am_domain::redaction::shown_model;
 use am_engine::run::RunMoney;
 use jiff::civil::Weekday;
 
@@ -165,7 +166,7 @@ pub(crate) fn price_at(
             let (why, fix) = no_price(snapshot, provider, &model.model);
             format!(
                 "the seat `{seat}` runs the model `{}` on the cloud Account `{account}` (provider `{provider}`), and {why}, so its calls cannot be reserved (AD-9); {fix}. {not_done}",
-                model.model
+                shown_model(&model.model)
             )
         })
 }
@@ -176,7 +177,8 @@ pub(crate) fn price_at(
 /// from.
 pub(crate) fn no_price(snapshot: &ConfigSnapshot, provider: &str, model: &str) -> (String, String) {
     let entry = format!(
-        "(`provider: {provider}`, `model: {model}`, `input_usd_per_mtok` and `output_usd_per_mtok`, from the provider's price page)"
+        "(`provider: {provider}`, `model: {}`, `input_usd_per_mtok` and `output_usd_per_mtok`, from the provider's price page)",
+        shown_model(model)
     );
     if snapshot.prices().sha256.is_none() {
         (
@@ -542,7 +544,7 @@ pub(crate) fn chain_cap_warning(
                                 .map(|w| format!("`{w}`"))
                                 .collect::<Vec<_>>()
                                 .join(", "),
-                            model.model,
+                            shown_model(&model.model),
                             model.account
                         ));
                     }
