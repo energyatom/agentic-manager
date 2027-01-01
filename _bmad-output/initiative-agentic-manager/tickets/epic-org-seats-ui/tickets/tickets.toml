@@ -617,6 +617,9 @@ covers = ["R21"]
 after = [48]
 hitl = false
 risk = "low"
+notes = [
+  "Merged on 2027-01-01 (PR 417, commit 32aacaf). DR-612 is closed.",
+]
 
 # 2026-12-30 (owner, DR-580): tests only.
 [[entry]]
@@ -752,6 +755,147 @@ hitl = false
 risk = "medium"
 unknown = "On hold for the owner (2026-12-29): is a Linux-safe variant wanted? As described here the setting makes both Linux jobs run out of disk (run 52498563739; PR 344 closed unmerged). Options: keep the CI-only file, as now; the Cargo.toml setting plus more free disk for the Linux jobs; the Cargo.toml setting, which the Linux jobs set back. See DR-481."
 
+# 2027-01-01 (owner): 59 to 70, with epic 12 stories 51 to 63, are the cleanup queue: the kept low findings, grouped by file. One builder slot takes them whenever it is free, in the order that
+# `docs/deferred-register.md` gives (Cleanup queue), not in table order. They block nothing and belong to no requirement of this epic. Each row is closed with the commit.
+# 59, 63, 64, 65, 69 and 70 get a separate verify-only reviewer.
+[[entry]]
+id = 59
+type = "story"
+title = "Cleanup: a seat's file survives every crash of a removal"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-561, DR-563 (3) and DR-584.) Files: `crates/am-config/src/writer.rs` and `crates/am-config/tests/seat_removal.rs`. A crash between the hard link and the removal of the temporary name leaves both files, and a later removal of that seat is refused: the next start or the next removal settles it. On a volume without hard links a power cut can leave the file only under its temporary name, and the start then records the refused removal as done: the start puts the file back without replacing one, or keeps the removal open and says so. Tests: a point in the crash test at which it fails on purpose, and a failed deletion of the file set aside. **Limits.** No file is written over, and none is deleted whose bytes are not in History."
+verify = "Written first, failing: for a crash at each step of a removal, with and without hard links, the next start ends with the seat's file whole under its name, or with the removal finished and its content in History, and History says what happened. The states are made by hand, as in story 51."
+covers = []
+after = [51]
+hitl = false
+risk = "medium"
+notes = ["It touches a person's files: a verify-only review pass by a separate reviewer, not the agent that merges."]
+
+[[entry]]
+id = 60
+type = "story"
+title = "Cleanup: a removal that did not finish says what is true"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-562.) Files: `crates/am-config/src/writer.rs` and the window's words for such a refusal. 'is recorded at the next start' (`:327-329`) is said only when that will happen. 'move it back' (`:519`) is not said when only the deletion failed. The window does not add 'Nothing was written.' when the file now has another name. **Limits.** Words only."
+verify = "Written first, failing: one test for each of the three cases with the exact words, in Rust for the first two and in vitest for the third."
+covers = []
+after = [59]
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 61
+type = "story"
+title = "Cleanup: small points on the seat's card"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-576.) Files: `web/src/sheet/` and `crates/am-app/src/routing.rs:37`. Arrow keys in the row of tints save once, when the person has chosen. 'Powers' in the jump row is not offered on a person's card. A workflow that needs a capability the seat lacks is named in a notice; if EXPERIENCE.md has no words for it, that point stops and goes to Sally through Sofia. `routing.rs:37` uses the card's present word instead of 'Files'. **Limits.** No change to what is confirmed."
+verify = "Written first, failing: five presses of an arrow key make one save; the jump row of a person's card has no entry without a target; the notice appears and goes with the capability; the word matches the card's. Keyboard only, axe clean in light and dark."
+covers = []
+after = []
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 62
+type = "story"
+title = "Cleanup: waiting keys on the org chart do no harm"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-581.) Files: `web/src/org/useOrgEditor.tsx` and `web/src/pages/OrgPage.tsx`. A waiting ⌥↑ or ⌥↓ that moved nothing counts as done, so an undo queued behind it takes back an older edit: that undo is dropped and says so. A late move does not close a popover that the person opened meanwhile, nor take its focus. **Limits.** An undo is dropped more often, never less."
+verify = "Written first, failing: both cases in vitest with a slow server, and the second in Playwright. The tests of stories 49 and 52 pass with their assertions unchanged."
+covers = []
+after = [52]
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 63
+type = "story"
+title = "Cleanup: Stop and Reload drop a waiting undo, and the window shows a stop at once"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-568 (3), the window's half, DR-585 and DR-606 (3).) Files: `web/src/costs/CostMeter.tsx`, `web/src/app/ConfigBanner.tsx` and `web/src/sheet/edits.ts`. The confirmations of the banner's Reload and of Stop everything go through the same queue as the others, so an undo or redo that waits is dropped when they open. After an `agentic stop` that could not be saved, an open page shows the hold without waiting for the next look. The Stop dialog shows a Source's name instead of `source:<id>`. **Limits.** Stop everything never waits for the queue: pressing it works at once, as today."
+verify = "Written first, failing: an undo that waits is dropped when each of the two confirmations opens; with a full queue Stop everything is still sent at once; the hold shows within the plan's bound; the dialog names the Source."
+covers = []
+after = [62]
+hitl = false
+risk = "medium"
+notes = ["Stop everything and confirmations: a verify-only review pass by a separate reviewer, not the agent that merges."]
+
+[[entry]]
+id = 64
+type = "story"
+title = "Cleanup: the audit log's key is handled strictly"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-600.) Files: `crates/am-store/src/audit_key.rs` and `audit.rs`, `crates/am-app/src/seat_files.rs`. A refusal to record does not create the key as a side effect. A left `audit-target.<uuid>.new` is taken away at the start. The key file is opened first and then checked through the open file, its owner and its number of names too. An old entry `seat/[redacted]` does not count for a file that is really named so. A lookup does not read the whole log under a lock for the whole process. **Limits.** No entry of the log is changed, and the key's place, mode and format stay."
+verify = "Written first, failing: one test for each point; a key file that is a link, has two names or another owner is refused. A lookup in a log of 100,000 entries stays within the plan's bound and does not hold up another command."
+covers = []
+after = []
+hitl = false
+risk = "medium"
+notes = ["Security: a verify-only review pass by a separate reviewer, not the agent that merges. A change of the database's tables is not part of it; if the plan needs an index, it says so first."]
+
+[[entry]]
+id = 65
+type = "story"
+title = "Cleanup: the move of a legacy folder checks everything first"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-608.) Files: `crates/am-store/src/legacy.rs` and `crates/am-app/src/runtime.rs`. The words about a `STATE.DB-journal` on a disk that tells letter case apart say to rename both files first. A lone `STATE.DB` is checked before the move for its version and for being another app's, and an old `LOCK` is tried. Symbolic links that a copy leaves out are named. A decision that is given up leaves no further `legacy-agentic-*` folder. **Limits.** Nothing is deleted that was not made by this move, and no link is followed."
+verify = "Written first, failing: one test for each point, on a disk of each kind where the machine has one, else through the code's own switch for letter case. In every refused case the old folder is unchanged, byte for byte."
+covers = []
+after = []
+hitl = false
+risk = "medium"
+notes = ["It touches a project's database: a verify-only review pass by a separate reviewer, not the agent that merges."]
+
+[[entry]]
+id = 66
+type = "story"
+title = "Cleanup: browser tests hold on every engine"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-552 and DR-632.) Files: `web/e2e/` only. `lost-request.spec.ts:62-68` is run on WebKit and Firefox, and asks for what each engine really does. The end of the page fixture asks the page nothing after a timeout (`server.ts`, about `:704-712`). For the drag of a tool on WebKit the plan reads the runs since PR 364: if it has not failed again, DR-552 is closed with that evidence; if it has, its message names the cause to fix. **Limits.** No retry, no added wait, no skipped test."
+verify = "Written first, failing where a fault is shown. Each changed test passes 50 times in a row on each of the four browsers and 20 times under load."
+covers = []
+after = []
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 67
+type = "story"
+title = "Cleanup: a test's own server always gets its answer through"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-570 (1), DR-633 and DR-638.) Files: the test client and server helper of `crates/am-e2e/tests/trust/support/`. Under load, tests of `widening_account_card.rs`, `widening_import_apply` and `rule_15_inbox.rs` got no answer from the loopback server; the client stops reading after 5 s. The plan finds the cause first: a slow answer, a lost one or a closed connection. It compares them with DR-526. **Limits.** Tests only. A longer limit or a retry alone is not a fix. A cause in the app goes to Sofia as a story of its own."
+verify = "The plan names the cause with its evidence, or what was tried. A failing test says which request got no answer and after how long. The tests pass 50 times in a row alone and 20 times under load."
+covers = []
+after = []
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 68
+type = "story"
+title = "Cleanup: three tests that run a child process hold under load"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-558 and DR-570 (2).) Files: `rule_14_long_pdfs`, `rule_10_approve_once_owner_child` and `rule_11_budget_ask_owner_child` in `crates/am-e2e/tests/trust/`. The first has a real limit of 1 s and failed because the parser had not begun on the file; for the other two the cause is not known. The plan finds it first. **Limits.** Tests only: the parser's limit in the app stays, and the sandbox is not touched."
+verify = "The plan names the cause with its evidence, or what was tried. The tests pass 50 times in a row alone and 20 times under load, and each still fails on a trial change that takes away what it checks."
+covers = []
+after = []
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 69
+type = "story"
+title = "Cleanup: the audit log holds no plain hash of a person's note"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-604.) Files: `crates/am-store/src/lib.rs`, `overflow.rs`, `budget.rs` and `approval.rs`, where `note_sha256` is written. A note is often short, so its plain hash can be guessed. The entry gets a keyed hash with the project's key, as story 53 did for kept files, after the plan has listed everything that reads `note_sha256`. **Limits.** Older entries stay. The other plain hashes that DR-604 lists are for the owner to know and are not changed."
+verify = "Written first, failing: after each kind of answer with a note, the audit export holds neither the note nor its plain SHA-256; the same note gives the same keyed hash in one project and another one in a second project. Everything on the plan's list still works with old and new entries."
+covers = []
+after = ["12.38", 64]
+hitl = false
+risk = "medium"
+notes = ["Security: a verify-only review pass by a separate reviewer, not the agent that merges."]
+
+[[entry]]
+id = 70
+type = "story"
+title = "Cleanup: a killed child cannot damage the coverage numbers"
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-610 (1).) Files: the two coverage workflows and their test in `xtask/tests/`. The processes of a test binary share profile files, so a killed child could damage one; the gate would then be red, never falsely green. Sofia recommends that the owner closes the point instead: it has not been seen, and it fails on the safe side. The builder takes it last, and only if the owner has not closed it. **Limits.** The required check keeps its name, its 80% and its disk use."
+verify = "Written first, failing: a test on the profile setting in both workflows. A coverage run with a child that is killed gives the same numbers as one without it."
+covers = []
+after = [56]
+hitl = false
+risk = "low"
+notes = ["A CI workflow: a verify-only review pass by a separate reviewer, not the agent that merges."]
+
 [[entry]]
 id = 14
 type = "story"
@@ -759,7 +903,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, the web lint and unit tests and Playwright on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58]
+after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70]
 hitl = false
 risk = "low"
 
