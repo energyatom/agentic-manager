@@ -59,6 +59,7 @@ pub mod run_caps;
 pub mod run_driver;
 pub mod runtime;
 pub mod secrets;
+pub mod shell;
 pub mod sources;
 pub mod terminal;
 pub mod text;

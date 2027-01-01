@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use am_config::{AccountUse, AccountsFile, USER_ACCOUNTS_FILE};
 use am_domain::runtime::AppDataLayout;
+use am_domain::shell;
 use am_domain::{
     ConfigHistory, HistoryEntry, PendingIntent, ProjectIdentity, RootIdentity, VolumeState,
 };
@@ -52,9 +53,9 @@ pub fn owner_only(layout: &AppDataLayout) -> Result<(), String> {
             let mode = m.permissions().mode() & 0o777;
             if !m.is_dir() || mode & 0o077 != 0 {
                 return Err(format!(
-                    "this Mac's app data folder {} can be read or entered by other users (mode {mode:o}), and it holds your Accounts' records; run `chmod 700 {}`, then run the command again",
-                    dir.display(),
-                    dir.display()
+                    "this Mac's app data folder {} can be read or entered by other users (mode {mode:o}), and it holds your Accounts' records; {}, then run the command again",
+                    shell::shown_path(dir),
+                    shell::owner_only(dir, "700")
                 ));
             }
         }
@@ -75,9 +76,9 @@ pub fn owner_only(layout: &AppDataLayout) -> Result<(), String> {
                 let mode = m.permissions().mode() & 0o777;
                 if mode & 0o077 != 0 {
                     return Err(format!(
-                        "{} can be read by other users (mode {mode:o}); run `chmod 600 {}`, then run the command again",
-                        path.display(),
-                        path.display()
+                        "{} can be read by other users (mode {mode:o}); {}, then run the command again",
+                        shell::shown_path(&path),
+                        shell::owner_only(&path, "600")
                     ));
                 }
             }
@@ -353,15 +354,7 @@ fn finished_in_terminal(cut: &PendingIntent) -> Option<String> {
 /// too, so no name or path can move the cursor, erase a line, reorder what
 /// is shown or hide where a key goes.
 pub fn shown(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() || am_domain::text::is_hidden(c) {
-                c.escape_default().to_string()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
+    shell::shown(text)
 }
 
 /// What the scan of this Mac's projects found for one Account id.

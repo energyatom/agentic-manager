@@ -240,9 +240,9 @@ pub enum StoreError {
         source: Box<StoreError>,
     },
     #[error(
-        "the folder {} can be read or entered by other users (mode {mode:o}); run `chmod 700 {}` and open the project again",
-        .path.display(),
-        .path.display()
+        "the folder {} can be read or entered by other users (mode {mode:o}); {} and open the project again",
+        am_domain::shell::shown_path(.path),
+        am_domain::shell::owner_only(.path, "700")
     )]
     LoosePermissions { path: PathBuf, mode: u32 },
     #[error(

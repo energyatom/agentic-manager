@@ -38,6 +38,10 @@ use am_app::service::{
 };
 use am_testkit::FakeProjectIdentity;
 
+#[cfg(target_os = "macos")]
+#[path = "support/pasted.rs"]
+mod pasted;
+
 const PREFIX: &str = "app.agentic-manager.serve.";
 
 fn agentic_bin() -> &'static Path {
@@ -110,12 +114,17 @@ struct Env {
 
 impl Env {
     fn new() -> Env {
+        Env::called("home", "one & <two>")
+    }
+
+    /// The home and the project folder with these names.
+    fn called(home: &str, project: &str) -> Env {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
+        let home = dir.path().join(home);
         std::fs::create_dir(&home).unwrap();
         let home = home.canonicalize().unwrap();
         let places = Places::under(&home.join("Library/Application Support"), &home);
-        let root = dir.path().join("projects").join("one & <two>");
+        let root = dir.path().join("projects").join(project);
         am_testkit::copy_tree(&am_testkit::fixture("projects/one-step"), &root);
         let root = root.canonicalize().unwrap();
         let opened = open_project(
@@ -421,6 +430,73 @@ mod on_macos {
         std::fs::remove_file(e.plist_path()).unwrap();
         let (_, said) = e.run("status", true);
         assert!(said.contains("loaded but its file"), "{said}");
+    }
+
+    /// Story 12.43 (DR-622): every command the service's messages suggest
+    /// takes its path as one plain argument; a path with a control
+    /// character gets no command.
+    #[test]
+    fn suggested_commands_take_the_path_as_one_argument() {
+        use crate::pasted::{CONTROL_NAMES, ODD, assert_suggests};
+        let chmod =
+            |p: &Path, mode| std::fs::set_permissions(p, PermissionsExt::from_mode(mode)).unwrap();
+        for name in [ODD].into_iter().chain(CONTROL_NAMES) {
+            let e = Env::called(name, name);
+            let service = |sub| ["agentic", "service", sub, "--project"];
+            let (_, said) = e.run("status", true);
+            assert!(said.contains("is not installed"), "{said}");
+            assert_suggests(&said, &service("install"), &e.root, &[]);
+
+            // The log is refused first as a loose file, then as a folder.
+            let logs = e.runtime.join("logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            chmod(&logs, 0o700);
+            let log = logs.join("service.log");
+            std::fs::write(&log, "x").unwrap();
+            chmod(&log, 0o644);
+            let (code, said) = e.run("install", true);
+            assert_eq!(code, 1, "{said}");
+            assert_suggests(&said, &["chmod", "600"], &log, &[]);
+            std::fs::remove_file(&log).unwrap();
+            std::os::unix::fs::symlink(&e.root, &log).unwrap();
+            let (code, said) = e.run("install", true);
+            assert_eq!(code, 1, "{said}");
+            assert_suggests(&said, &["rm"], &log, &[]);
+            std::fs::remove_file(&log).unwrap();
+
+            let (code, said) = e.run("install", true);
+            assert_eq!(code, 0, "{said}");
+            let serve = ["agentic", "serve", "--project"];
+            let lines: Vec<&str> = said.lines().collect();
+            assert_suggests(lines[0], &serve, &e.root, &["--no-browser"]);
+            let last = lines.last().unwrap();
+            assert_suggests(last, &service("uninstall"), &e.root, &[]);
+
+            chmod(&e.agents(), 0o500);
+            let (code, said) = e.run("uninstall", true);
+            chmod(&e.agents(), 0o700);
+            assert_eq!(code, 1, "{said}");
+            assert_suggests(&said, &["rm"], &e.plist_path(), &[]);
+
+            std::fs::remove_file(e.plist_path()).unwrap();
+            let loaded = Loaded {
+                pid: None,
+                last_exit: None,
+            };
+            e.launchd.loaded.lock().unwrap().insert(e.label(), loaded);
+            let (_, said) = e.run("status", true);
+            assert!(said.contains("loaded but its file"), "{said}");
+            assert_suggests(&said, &service("uninstall"), &e.root, &[]);
+
+            let company = e.root.join("company.yaml");
+            let text = std::fs::read_to_string(&company).unwrap();
+            let id = format!("project_id: {}\n", e.project_id);
+            assert!(text.contains(&id), "{text}");
+            std::fs::write(&company, text.replace(&id, "")).unwrap();
+            let (code, said) = e.run("status", true);
+            assert_eq!(code, 1, "{said}");
+            assert_suggests(&said, &serve, &e.root, &[]);
+        }
     }
 
     /// A project never opened on this Mac has no runtime folder: install is

@@ -511,8 +511,8 @@ async fn loose_permissions_are_refused_naming_the_path_and_the_chmod() {
     let db: PathBuf = env.places.user.user_db();
 
     for (path, loose, fix) in [
-        (dir.clone(), 0o755, format!("chmod 700 {}", dir.display())),
-        (db.clone(), 0o644, format!("chmod 600 {}", db.display())),
+        (dir.clone(), 0o755, format!("chmod 700 '{}'", dir.display())),
+        (db.clone(), 0o644, format!("chmod 600 '{}'", db.display())),
     ] {
         set_mode(&path, loose);
         let history = env.history().len();

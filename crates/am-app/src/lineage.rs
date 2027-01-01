@@ -21,6 +21,7 @@
 
 use std::path::{Path, PathBuf};
 
+use am_domain::shell;
 use am_engine::lineage::{Lineage, LineageError, Node, lineage_of};
 
 use am_store::Reader;
@@ -56,9 +57,9 @@ pub(crate) fn database(places: &Places, project: &Path) -> Result<PathBuf, Strin
     let db = layout.state_db();
     if !db.is_file() {
         return Err(format!(
-            "no project database at {}; open the project once with `agentic serve --project {}`",
-            db.display(),
-            project.display()
+            "no project database at {}; open the project once with {}",
+            shell::shown_path(&db),
+            shell::agentic("serve", "--project", project, "")
         ));
     }
     am_store::check_database(&db).map_err(|e| e.to_string())?;
@@ -66,9 +67,9 @@ pub(crate) fn database(places: &Places, project: &Path) -> Result<PathBuf, Strin
     let found = reader.schema_version().map_err(|e| e.to_string())?;
     if found < am_store::SCHEMA_VERSION {
         return Err(format!(
-            "the project's database is at version {found}, older than this app's version {}, and `agentic lineage` never migrates it; open the project once with this version (`agentic serve --project {}`), then run it again",
+            "the project's database is at version {found}, older than this app's version {}, and `agentic lineage` never migrates it; open the project once with this version ({}), then run it again",
             am_store::SCHEMA_VERSION,
-            project.display()
+            shell::agentic("serve", "--project", project, "")
         ));
     }
     Ok(db)

@@ -58,6 +58,8 @@ use std::sync::{Arc, Mutex};
 
 #[path = "support/first_load.rs"]
 mod first_load;
+#[path = "support/pasted.rs"]
+mod pasted;
 use am_app::cli::{
     GoldenContext, RunContext, fixed, fixed_with_discovery, golden_local, seed_test_rows,
     wired_providers,
@@ -216,10 +218,15 @@ struct Env {
 }
 
 fn env() -> Env {
+    env_with("scratch")
+}
+
+/// The scratch projects are made in a folder called `scratch`.
+fn env_with(scratch: &str) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     std::fs::create_dir(&home).unwrap();
-    let scratch = dir.path().join("scratch");
+    let scratch = dir.path().join(scratch);
     std::fs::create_dir(&scratch).unwrap();
     let places = Places::under(&home.join("Library/Application Support"), &home);
     Env {
@@ -683,7 +690,8 @@ async fn golden_local_copies_the_sample_runs_it_and_leaves_the_sample_unchanged(
 /// succeed". Waiting is not a failure: the exit code is 0.
 #[tokio::test]
 async fn an_escalated_review_waits_for_the_owner_and_says_how_to_answer_it() {
-    let env = env();
+    // Story 12.43: a folder whose name holds shell characters.
+    let env = env_with(pasted::ODD);
     let model = Model::returning();
     let egress = ollama_up("ollama/tags.json");
     // The owner skips whatever is asked (golden-local asks again while the
@@ -733,11 +741,93 @@ async fn an_escalated_review_waits_for_the_owner_and_says_how_to_answer_it() {
         said.contains("skipped") && said.contains("answer loop"),
         "{said}"
     );
-    assert!(
-        said.contains(&format!("agentic gate --project {}", root.display())),
-        "{said}"
-    );
+    let (_, end) = said.split_once("the run is waiting for").unwrap();
+    pasted::assert_suggests(end, &["agentic", "gate", "--project"], &root, &[]);
     only_loopback(&egress);
+}
+
+/// Story 12.43 (DR-622): the commands golden-local prints at the end of a
+/// run take the scratch project as one plain argument; a scratch folder
+/// with a control character gets no command.
+#[tokio::test]
+async fn the_printed_commands_paste_as_they_are() {
+    use pasted::{CONTROL_NAMES, ODD, assert_suggests};
+    for name in [ODD].into_iter().chain(CONTROL_NAMES) {
+        let env = env_with(name);
+        let term = FakeTerminal::new();
+        let ran = env.gated(env.on_fakes(&term, &Model::failing())).await;
+        assert!(ran.err.contains(FAILED), "{}", ran.all());
+        let root = scratch_project(&env.scratch).unwrap();
+        let root = root.canonicalize().unwrap();
+        let gate = ["agentic", "gate", "--project"];
+        let status = ["agentic", "status", "--project"];
+        let (_, end) = ran.err.split_once(FAILED).unwrap();
+        assert_suggests(end, &status, &root, &[]);
+        assert_suggests(end, &gate, &root, &[]);
+
+        // The checklist's commands stand on lines of their own.
+        let (_, list) = ran.out.split_once("owner's checklist").unwrap();
+        let (_, list) = list.split_once("\nScratch project: ").unwrap();
+        if name != ODD {
+            assert!(!list.contains("--project"), "{list:?}");
+            assert!(!list.contains(name), "{list:?}");
+            assert!(!list.contains('\u{1b}'), "{list:?}");
+            continue;
+        }
+        let root = root.to_str().unwrap();
+        let after = ["--format", "markdown"];
+        for (command, after) in [("status", &[][..]), ("gate", &[]), ("lineage", &after)] {
+            let (_, line) = list
+                .split_once(&format!("  agentic {command} "))
+                .unwrap_or_else(|| panic!("no {command}: {list}"));
+            let line = line.trim_start_matches("<report version id> ");
+            let words = pasted::split(line, '\n').unwrap();
+            let want: Vec<&str> = ["--project", root]
+                .into_iter()
+                .chain(after.iter().copied())
+                .collect();
+            assert_eq!(words, want, "{list}");
+        }
+    }
+}
+
+/// Story 12.43: so does the command for an item that still waits.
+#[tokio::test]
+async fn the_command_for_a_waiting_item_pastes_as_it_is() {
+    use pasted::{CONTROL_NAMES, ODD, assert_suggests};
+    for name in [ODD].into_iter().chain(CONTROL_NAMES) {
+        let env = env_with(name);
+        let term = FakeTerminal::new();
+        term.interrupt();
+        let ran = env.gated(env.on_fakes(&term, &Model::new())).await;
+        let root = scratch_project(&env.scratch).unwrap();
+        let root = root.canonicalize().unwrap();
+        let item = env.open_review(&root);
+        let (_, end) = ran.err.split_once("waiting for you at").unwrap();
+        assert_suggests(end, &["agentic", "gate", &item, "--project"], &root, &[]);
+    }
+}
+
+/// Story 12.43: and the one for a scratch project that does not load.
+#[test]
+fn the_seeds_validate_command_pastes_as_it_is() {
+    for name in [pasted::ODD].into_iter().chain(pasted::CONTROL_NAMES) {
+        let env = env_with(name);
+        let root = env.scratch.join("seed-target");
+        let id = ProjectId::mint().to_string();
+        am_config::create_project_from_template(&sample(), &root, &id).unwrap();
+        std::fs::write(
+            root.join("tools.yaml"),
+            "schema_version: 2\nmcp_servers: 7\n",
+        )
+        .unwrap();
+        let root = root.canonicalize().unwrap();
+        let identity = FakeProjectIdentity::new("Test Mac");
+        let words = seed_test_rows(&env.places, &identity, &root, &sample(), &seed_fixture())
+            .expect_err("it does not load");
+        let validate = ["agentic", "validate", "--project"];
+        pasted::assert_suggests(&words, &validate, &root, &[]);
+    }
 }
 
 /// Review round 1 of story 4.26, item 2: only an escalated Review item
@@ -3073,7 +3163,8 @@ mod late_interrupt {
     /// still exits 1, and says that the run succeeded.
     #[tokio::test]
     async fn a_gate_error_after_a_succeeded_run_does_not_say_the_run_failed() {
-        let env = env();
+        // Story 12.43: a folder whose name holds shell characters.
+        let env = env_with(pasted::ODD);
         let signal = Arc::new(Signal::default());
         let term = FakeTerminal::new();
         term.line("a");
@@ -3095,6 +3186,8 @@ mod late_interrupt {
         assert!(!ran.all().contains(FAILED), "{}", ran.all());
         let last = ran.err.lines().last().unwrap_or_default();
         assert!(last.contains("the run succeeded, but "), "{}", ran.all());
+        let status = ["agentic", "status", "--project"];
+        pasted::assert_suggests(last, &status, &ran.scratch(), &[]);
     }
 }
 

@@ -181,14 +181,14 @@ fn released(
     }
     if !found.broken.is_empty() {
         return Err(format!(
-            "{} {}, so `agentic stop --release` cannot tell whether the project enables a program that runs as you, and changes nothing from the command line. Nothing was released; run `agentic validate {}` to see each error with its fix",
+            "{} {}, so `agentic stop --release` cannot tell whether the project enables a program that runs as you, and changes nothing from the command line. Nothing was released; run {} to see each error with its fix",
             found.broken.join(", "),
             if found.broken.len() == 1 {
                 "has an error"
             } else {
                 "have errors"
             },
-            project.display()
+            am_domain::shell::agentic("validate", "", project, "")
         ));
     }
     let held = || {
