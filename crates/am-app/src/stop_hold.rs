@@ -41,23 +41,29 @@ pub struct ReleaseContext {
 
 /// `agentic status`'s line while Stop everything holds, else `None` (also
 /// when the store cannot be read: `status` says that itself). `unsaved`: the
-/// project's server holds after a stop that could not be saved (story 12.32).
-pub(crate) fn held_line(places: &Places, project: &Path, unsaved: bool) -> Option<String> {
+/// project's server holds after a stop that could not be saved (story 12.32),
+/// and whether the queued runs can still start after a restart (story 12.42).
+pub(crate) fn held_line(places: &Places, project: &Path, unsaved: Unsaved) -> Option<String> {
     let flag = crate::lineage::database(places, project)
         .ok()
         .and_then(|db| am_store::Reader::open(&db).ok()?.global_stop().ok()?);
     let starts = "nothing starts on its own, and a run you start yourself runs only that run";
-    match (flag, unsaved) {
+    let queued = if unsaved.owes_cancel {
+        format!(". {}", am_store::QUEUED_CAN_START)
+    } else {
+        String::new()
+    };
+    match (flag, unsaved.holds) {
         (Some(flag), false) => Some(format!(
             "agentic: everything is stopped (Stop everything since {}): {starts}. To release it, run `agentic stop --release`",
             flag.set_at
         )),
         (Some(flag), true) => Some(format!(
-            "agentic: everything is stopped (Stop everything since {}): {starts}. `agentic stop --release` releases this stop; {UNSAVED_TOO}",
+            "agentic: everything is stopped (Stop everything since {}): {starts}. `agentic stop --release` releases this stop; {UNSAVED_TOO}{queued}",
             flag.set_at
         )),
         (None, true) => Some(format!(
-            "agentic: everything is stopped, but the stop could not be saved: it is in force now and will not hold after a restart. Until then {starts}. Only a restart of `agentic serve` ends it"
+            "agentic: everything is stopped, but the stop could not be saved: it is in force now and will not hold after a restart. Until then {starts}. Only a restart of `agentic serve` ends it{queued}"
         )),
         (None, false) => None,
     }
@@ -74,6 +80,20 @@ pub(crate) const UNSAVED_HOLDS: &str = "Stop everything is in force now, but it 
 /// How long the project's server is waited for, a step.
 const SERVER_ANSWERS: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Story 12.42: what is said when this process closed the project after a
+/// stop that could not be saved, with the queued runs still not cancelled.
+pub(crate) const QUEUED_LEFT: &str = "Stop everything could not be saved, and the runs already in the queue could not be cancelled: they can start after a restart. To keep them from starting, run `agentic stop` before the next start of `agentic serve`";
+
+/// What the project's server says of a stop that could not be saved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Unsaved {
+    /// It holds.
+    pub holds: bool,
+    /// Story 12.42: there are queued runs, and it still owes them their
+    /// cancel.
+    pub owes_cancel: bool,
+}
+
 /// Story 12.32 (DR-586): whether the server that holds the project of
 /// `layout`, if one does, holds after a stop that could not be saved. Only
 /// that process knows, so it is asked over loopback; `Err` says why it could
@@ -81,18 +101,21 @@ const SERVER_ANSWERS: std::time::Duration = std::time::Duration::from_secs(3);
 pub(crate) fn unsaved_hold(
     places: &Places,
     layout: &am_domain::RuntimeLayout,
-) -> Result<bool, String> {
+) -> Result<Unsaved, String> {
     if !am_store::lock_is_held(layout) {
-        return Ok(false);
+        return Ok(Unsaved::default());
     }
     let Some(pid) = am_store::lock_holder(layout)
         .filter(|h| h.role.as_deref() == Some("serve"))
         .map(|h| h.pid)
     else {
-        return Ok(false);
+        return Ok(Unsaved::default());
     };
     crate::open_cli::get(places, pid, "/api/v1/stop", SERVER_ANSWERS)
-        .map(|state| state["heldUntilRestart"] == true)
+        .map(|state| Unsaved {
+            holds: state["heldUntilRestart"] == true,
+            owes_cancel: state["queuedCancelOwed"] == true,
+        })
         .map_err(|why| {
             format!(
                 "`agentic serve` (process {pid}) could not be asked whether a stop that could not be saved holds: {why}"

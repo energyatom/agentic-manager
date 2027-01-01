@@ -9,6 +9,8 @@
 //!   holds).
 //! - A stop that was saved, and its release, say nothing of it.
 //! - Story 39 (DR-611): an event that arrives while it holds queues no run.
+//! - Story 42 (DR-621): while the runs queued before it are not cancelled, the
+//!   words say that they can start after a restart.
 //!
 //! On 3.2's server rig with the project's writer (no run driver). No network
 //! beyond 127.0.0.1.
@@ -212,6 +214,72 @@ async fn an_event_after_a_stop_that_could_not_be_saved_queues_nothing() {
     let queued = runs_of(&rig, "wf-next");
     assert_eq!(queued.len(), 1, "a new event queues its run: {queued:#?}");
     assert_eq!(queued[0].status, "queued");
+}
+
+const CAN_START: &str = "can start after a restart";
+
+/// `queuedCancelOwed` as the app reads it.
+async fn owes(rig: &Rig) -> Value {
+    let r = rig.get(STOP, &[(TOKEN_HEADER, rig.token())]).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    json(&r)["queuedCancelOwed"].clone()
+}
+
+/// Story 42 (DR-621): while the queued runs could not be cancelled either,
+/// the words about the stop and the app's state say that they can start after
+/// a restart; once the cancel is done they no longer do.
+#[tokio::test]
+async fn the_words_say_that_queued_runs_can_start_until_they_are_cancelled() {
+    let rig = with_project_writer().await;
+    let s = rig.sign_in().await;
+    let id = am_store::new_id();
+    rig.exec(WriteCommand::SyncEventTrigger {
+        trigger_id: id.clone(),
+        workflow: "wf-next".into(),
+        index: 0,
+        on: "workflow_completed:wf-first".into(),
+        only_if: "succeeded".into(),
+        cross_team: false,
+        max_chain_depth: 3,
+    });
+    let person = am_domain::HumanActor::new("owner", "Owner");
+    let resume = WriteCommand::ResumeEventTrigger {
+        trigger_id: id,
+        confirmed: false,
+    };
+    let writer = rig.store.as_ref().unwrap().writer();
+    writer.exec(person.into(), resume).unwrap();
+    run_first_to_its_end(&rig);
+    assert_eq!(runs_of(&rig, "wf-next")[0].status, "queued");
+    assert_eq!(owes(&rig).await, false);
+
+    break_the_flag(&rig);
+    sql(
+        &rig,
+        "CREATE TRIGGER no_cancel BEFORE UPDATE ON runs WHEN NEW.status = 'cancelled'
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+    );
+    let r = post(&rig, &s, STOP).await;
+    assert_eq!(r.status, 500, "{}", r.text());
+    assert!(r.body.contains(CAN_START), "{}", r.body);
+    assert_eq!(owes(&rig).await, true);
+    let r = post(&rig, &s, RELEASE).await;
+    assert_eq!(r.status, 409, "{}", r.text());
+    assert!(r.body.contains(CAN_START), "{}", r.body);
+
+    // Writes work again: the next command brings the cancel with it.
+    sql(&rig, "DROP TRIGGER no_cancel");
+    rig.create_run_of("wf-other", &["work"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while owes(&rig).await != false {
+        assert!(std::time::Instant::now() < deadline, "it is still owed");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(runs_of(&rig, "wf-next")[0].status, "cancelled");
+    assert_eq!(holds(&rig).await, (false.into(), true.into()));
+    let r = post(&rig, &s, RELEASE).await;
+    assert_eq!(r.status, 409, "{}", r.text());
+    assert!(!r.body.contains(CAN_START), "{}", r.body);
 }
 
 #[tokio::test]

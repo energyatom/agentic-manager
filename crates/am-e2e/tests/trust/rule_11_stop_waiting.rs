@@ -166,6 +166,7 @@ async fn the_read_counts_what_a_stop_would_end_and_changes_nothing() {
         StopStateDto {
             held: false,
             held_until_restart: false,
+            queued_cancel_owed: false,
             running_workflows: 0,
             branches_in_flight: 0,
             approved_calls: 0,
@@ -339,6 +340,7 @@ async fn a_stop_cancels_a_run_that_waits_for_a_person_and_closes_its_item() {
         StopStateDto {
             held: true,
             held_until_restart: false,
+            queued_cancel_owed: false,
             running_workflows: 0,
             branches_in_flight: 0,
             approved_calls: 0,

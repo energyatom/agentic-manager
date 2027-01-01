@@ -16,6 +16,7 @@ afterEach(cleanup);
 const NOTHING: StopStateDto = {
   held: false,
   heldUntilRestart: false,
+  queuedCancelOwed: false,
   runningWorkflows: 0,
   branchesInFlight: 0,
   approvedCalls: 0,
@@ -389,6 +390,19 @@ describe("A stop that could not be saved", () => {
       "Everything is stopped. This stop is in force now, but it could not be saved, so it will not hold after a restart. Nothing starts on its own until the server restarts; Release cannot end it. A run you start yourself still runs.",
     );
     expect(within(banner()!).queryAllByRole("button")).toEqual([]);
+  });
+
+  // Story 12.42 (DR-621).
+  it("says that queued runs can start after a restart only until they are cancelled", () => {
+    const words = "Runs already in the queue can start after a restart until they are cancelled; the server keeps trying.";
+    rig({ ...UNSAVED, queuedRuns: 1, queuedCancelOwed: true });
+    expect(banner()!.textContent).toContain(words);
+    cleanup();
+    rig({ ...BOTH, queuedRuns: 1, queuedCancelOwed: true });
+    expect(banner()!.textContent).toContain(words);
+    cleanup();
+    rig(UNSAVED);
+    expect(banner()!.textContent).not.toContain("in the queue");
   });
 
   it("with a saved stop too, says that it takes a release and a restart", () => {

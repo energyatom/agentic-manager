@@ -123,12 +123,16 @@ export function StopButton({ stop }: { stop: Stop }) {
 }
 
 /** What the banner says of the stop that holds. */
-function holdWords({ held, heldUntilRestart }: StopStateDto): string {
+function holdWords({ held, heldUntilRestart, queuedCancelOwed }: StopStateDto): string {
   if (!heldUntilRestart) return "Nothing starts on its own until you release it.";
+  // Story 12.42 (DR-621).
+  const queued = queuedCancelOwed
+    ? " Runs already in the queue can start after a restart until they are cancelled; the server keeps trying."
+    : "";
   if (!held) {
-    return "This stop is in force now, but it could not be saved, so it will not hold after a restart. Nothing starts on its own until the server restarts; Release cannot end it.";
+    return `This stop is in force now, but it could not be saved, so it will not hold after a restart. Nothing starts on its own until the server restarts; Release cannot end it.${queued}`;
   }
-  return "Nothing starts on its own until you release Stop everything and the server restarts: an earlier stop could not be saved, and only a restart ends that one.";
+  return `Nothing starts on its own until you release Stop everything and the server restarts: an earlier stop could not be saved, and only a restart ends that one.${queued}`;
 }
 
 export function StopBanner({ stop }: { stop: Stop }) {

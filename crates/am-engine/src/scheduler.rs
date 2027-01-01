@@ -1068,6 +1068,9 @@ pub struct ScheduleLoop {
     /// Story 5.6: the runs a taken stop found driven and that are not let
     /// go yet; one that then waits for a person is cancelled.
     stopping: Vec<String>,
+    /// Story 12.42: since when (or since which try) a stop that could not be
+    /// saved has owed the queued runs their cancel.
+    queued_owed: Option<Timestamp>,
     /// Story 5.6: the last stop has not read the waiting runs yet.
     waiting_owed: bool,
     /// Story 5.38: the persisted flag has been read once since this loop
@@ -1088,6 +1091,10 @@ pub struct ScheduleLoop {
 /// How often `run` ticks: the stop request is polled at least this often.
 pub const LOOP_TICK: Duration = Duration::from_secs(1);
 
+/// Story 12.42: how often the cancel that a stop which could not be saved
+/// owes the queued runs is tried again.
+const QUEUED_CANCEL_EVERY: jiff::SignedDuration = jiff::SignedDuration::from_secs(5);
+
 impl ScheduleLoop {
     pub fn new(parts: LoopParts) -> ScheduleLoop {
         ScheduleLoop {
@@ -1095,6 +1102,7 @@ impl ScheduleLoop {
             parts,
             held: false,
             stopping: Vec::new(),
+            queued_owed: None,
             waiting_owed: false,
             looked: false,
             tries: std::collections::HashMap::new(),
@@ -1160,6 +1168,7 @@ impl ScheduleLoop {
         self.read_hold();
         self.cancel_let_go();
         let now = self.parts.clock.now();
+        self.cancel_queued_owed(now);
         let mut first: Option<ScheduleError> = None;
         let sync = self.sync(now).await;
         self.note("sync", sync, &mut first);
@@ -1258,8 +1267,14 @@ impl ScheduleLoop {
             }
             (false, _) => "until this server restarts",
         };
+        // Story 12.42: and what such a stop may not prevent.
+        let queued = if self.parts.store.unsaved_stop().owes_cancel() {
+            format!(". {}", am_store::QUEUED_CAN_START)
+        } else {
+            String::new()
+        };
         tracing::warn!(
-            "agentic stop: every run this server drives is stopped at its next safe point, and nothing starts on its own {until}"
+            "agentic stop: every run this server drives is stopped at its next safe point, and nothing starts on its own {until}{queued}"
         );
         let driven = self.parts.driver.driving();
         self.parts.driver.cancel_all();
@@ -1272,6 +1287,33 @@ impl ScheduleLoop {
         self.warned.retain(|w| !w.starts_with("agentic stop:"));
         self.waiting_owed = true;
         self.cancel_owed(&owner);
+    }
+
+    /// Story 12.42 (DR-621): while a stop that could not be saved still owes
+    /// the queued runs their cancel, the store's writer is asked to try again
+    /// every [`QUEUED_CANCEL_EVERY`]; the log says when it is done.
+    fn cancel_queued_owed(&mut self, now: Timestamp) {
+        const FAILED: &str = "the queued runs";
+        let unsaved = self.parts.store.unsaved_stop();
+        if unsaved.owes_cancel() {
+            let since = *self.queued_owed.get_or_insert(now);
+            // A clock that was set back does not put the next try off.
+            if now >= since && now.duration_since(since) < QUEUED_CANCEL_EVERY {
+                return;
+            }
+            self.queued_owed = Some(now);
+            if let Err(e) = self.parts.store.writer().cancel_owed_runs() {
+                self.warn_once(format!(
+                    "{FAILED} of a stop that could not be saved are not cancelled ({e}). {}",
+                    am_store::QUEUED_CAN_START
+                ));
+            }
+        }
+        if self.queued_owed.is_some() && !unsaved.owes_cancel() {
+            self.queued_owed = None;
+            self.warned.retain(|w| !w.starts_with(FAILED));
+            tracing::info!("{FAILED} of a stop that could not be saved are cancelled");
+        }
     }
 
     /// The first cancel of the waiting runs a stop owes. When the runs

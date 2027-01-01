@@ -16,4 +16,10 @@ held: boolean,
  * Story 12.32 (DR-586): a stop that could not be saved holds, with or
  * without a saved one: until the server restarts, whatever is released.
  */
-heldUntilRestart: boolean, runningWorkflows: number, branchesInFlight: number, approvedCalls: number, waitingRuns: number, activeSchedules: number, queuedRuns: number, stoppedSchedules: number, };
+heldUntilRestart: boolean, 
+/**
+ * Story 12.42 (DR-621): the cancel of the `queuedRuns` failed with that
+ * stop, and is tried again: until it is done they can start after a
+ * restart.
+ */
+queuedCancelOwed: boolean, runningWorkflows: number, branchesInFlight: number, approvedCalls: number, waitingRuns: number, activeSchedules: number, queuedRuns: number, stoppedSchedules: number, };
