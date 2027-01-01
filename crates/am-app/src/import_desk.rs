@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use am_api::{ImportFileDto, ImportReviewDto, ImportSectionDto, ImportTextDto, UntrustedTextDto};
-use am_config::department::{FileChange, ImportPlan, ImportRefusal, plan_import, taken_files};
+use am_config::department::{
+    FileChange, ImportFile, ImportPlan, ImportRefusal, plan_import, taken_files,
+};
 use am_domain::widening::WideningKind;
 use am_domain::{Actor, BoxFuture};
 use am_server::{ImportApplyRefusal, ImportRefusalKind};
@@ -220,18 +222,21 @@ fn lines(key: &str, all: impl IntoIterator<Item = String>) -> Vec<UntrustedTextD
 fn files(plan: &ImportPlan) -> Vec<ImportFileDto> {
     // A new file has no diff, so its own text is shown: what no section has
     // a line for (an MCP server's address, a cap) is read there. A plan
-    // with errors may hold a key, and is not applied: no text.
-    let added = |path: &str| {
-        let write = plan.writes.iter().find(|w| w.path == path)?;
-        plan.can_apply()
-            .then(|| String::from_utf8_lossy(&write.after).into_owned())
+    // with errors may hold a key, and is not applied: no text. The plan has
+    // the text itself when a model's name in it is a key (story 12.66).
+    let added = |f: &ImportFile| {
+        let write = plan.writes.iter().find(|w| w.path == f.path)?;
+        plan.can_apply().then(|| match &f.diff {
+            Some(shown) => shown.clone(),
+            None => String::from_utf8_lossy(&write.after).into_owned(),
+        })
     };
     plan.files
         .iter()
         .enumerate()
         .map(|(i, f)| {
             let text = match f.change {
-                FileChange::New => added(&f.path),
+                FileChange::New => added(f),
                 FileChange::Changed => f.diff.clone(),
                 FileChange::Unchanged => None,
             };

@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
+use am_domain::model_keys::{names_a_model, without_names};
+use am_domain::redaction::{MARKER, key_shaped_model, shown_model};
 use am_domain::widening::Widening;
 
 use crate::canon::{self, Doc, FileKind};
@@ -277,7 +279,9 @@ pub struct ImportFile {
     pub change: FileChange,
     /// Lowercase hex sha256 of the bytes the import would write.
     pub sha256: String,
-    /// A changed file's unified line diff.
+    /// A changed file's unified line diff. A new file has one only when its
+    /// text says a key that was typed as a model's name: the text to show in
+    /// place of its bytes (story 12.66).
     pub diff: Option<String>,
 }
 
@@ -1123,6 +1127,13 @@ pub fn plan_import(
         overlay.insert(path.clone(), bytes.clone());
     }
 
+    let (after_findings, parts) =
+        load_exact_parts(root, overlay.clone(), LoadOptions::default())
+            .map_err(|_| ImportRefusal::NotFound(root.display().to_string()))?;
+    let empty = before.empty_grants();
+    let after = parts.as_ref().unwrap_or(&empty);
+    let hidden = key_names(base.iter().chain(files));
+
     // Files: the imported ones, and the merged company.yaml / tools.yaml.
     let mut listed: Vec<ImportFile> = Vec::new();
     for path in taken.keys().chain(merged.iter()) {
@@ -1130,12 +1141,23 @@ pub fn plan_import(
             continue;
         };
         let (change, diff) = match base.get(path) {
-            None => (FileChange::New, None),
+            None => {
+                let text = String::from_utf8_lossy(after);
+                let shown = if can_hide(path, &text, &hidden) {
+                    marked(&text, &hidden)
+                } else {
+                    SPELLED_NOTE.to_string()
+                };
+                (FileChange::New, (shown != text).then_some(shown))
+            }
             Some(b) if b == after => (FileChange::Unchanged, None),
             Some(b) => {
-                let lines = secret_lines(path, after);
+                let mut lines = secret_lines(path, after);
+                lines.extend(unread_key_lines(path, after));
+                lines.sort_unstable();
+                lines.dedup();
                 let diff = if lines.is_empty() {
-                    linediff::unified(path, b, after)
+                    shown_diff(path, b, after, &hidden)
                 } else {
                     secret_note(&lines)
                 };
@@ -1183,9 +1205,6 @@ pub fn plan_import(
         }
     }
 
-    let (after_findings, parts) =
-        load_exact_parts(root, overlay.clone(), LoadOptions::default())
-            .map_err(|_| ImportRefusal::NotFound(root.display().to_string()))?;
     let mut errors: Vec<Finding> = added_errors(loaded.findings.clone(), after_findings)
         .into_iter()
         .filter(|f| f.severity == Severity::Error)
@@ -1200,11 +1219,9 @@ pub fn plan_import(
     )
     .map_err(|_| ImportRefusal::NotFound(root.display().to_string()))?;
 
-    let empty = before.empty_grants();
-    let after = parts.as_ref().unwrap_or(&empty);
     let was = Lists::of(&before);
     let now = Lists::of(after);
-    let instructions = instructions(&before, after, &taken, &base);
+    let instructions = instructions(&before, after, &taken, &base, &hidden);
     // Story 4.38: imported is every workflow and seat file the plan lists,
     // changed or not (as 4.11b's pause); the outside workflows are read
     // from the project as it is (the import does not write them).
@@ -1282,7 +1299,13 @@ pub fn plan_import(
         schedules: new_lines(&was.schedules, &now.schedules),
         hosts: new_lines(&was.hosts, &now.hosts),
         capabilities: new_lines(&was.capabilities, &now.capabilities),
-        accounts: new_lines(&was.accounts, &now.accounts),
+        // By the real names: a key swapped for another is still listed.
+        accounts: now
+            .accounts
+            .into_iter()
+            .filter(|(real, _)| !was.accounts.contains_key(real))
+            .map(|(_, shown)| shown)
+            .collect(),
         accepts: new_lines(&was.accepts, &now.accepts),
         hand_offs: new_lines(&was.hand_offs, &now.hand_offs),
         event_triggers: new_lines(&was.event_triggers, &now.event_triggers),
@@ -1299,6 +1322,112 @@ fn secret_note(lines: &[u32]) -> String {
         "not shown: it holds a secret-looking value ({}); keys live in the Keychain, never in a project file",
         at.join(", ")
     )
+}
+
+/// Stands for a text that says a name of [`key_names`] in another spelling.
+const SPELLED_NOTE: &str = "not shown: it holds a model's name that looks like a key, spelled so that it cannot be hidden alone";
+
+/// Story 12.66: the models' names in `files` that are shaped as keys, which
+/// the plan never shows. They are read from the YAML, by the rule of
+/// `key_models`: a seat that does not load has them, too.
+fn key_names<'a>(files: impl Iterator<Item = (&'a String, &'a Vec<u8>)>) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (path, bytes) in files {
+        let kind = match canon::kind_of(path) {
+            None if path == DEPARTMENT_FILE => FileKind::Company,
+            Some(
+                kind @ (FileKind::Company
+                | FileKind::Seat
+                | FileKind::Prices
+                | FileKind::Capabilities),
+            ) => kind,
+            _ => continue,
+        };
+        if let Ok(doc) = canon::parse(kind, &String::from_utf8_lossy(bytes)) {
+            each_text(&doc.tree, &mut Vec::new(), &mut |place, text| {
+                if names_a_model(place) && key_shaped_model(text) {
+                    names.insert(text.to_string());
+                }
+            });
+        }
+    }
+    names
+}
+
+/// Calls `found` with each key and each value of `node`, and its place.
+fn each_text(node: &Node, place: &mut Vec<String>, found: &mut dyn FnMut(&[String], &str)) {
+    match &node.kind {
+        Kind::Map(entries) => {
+            for (key, value) in entries {
+                place.push(key.name.clone());
+                found(place, &key.name);
+                each_text(value, place, found);
+                place.pop();
+            }
+        }
+        Kind::Seq(items) => items.iter().for_each(|item| each_text(item, place, found)),
+        Kind::Str(text) => found(place, text),
+        // A name of digits alone is a number to YAML.
+        _ => node.raw.iter().for_each(|raw| found(place, raw)),
+    }
+}
+
+/// Whether the marker can take the place of each of `hidden` in `text`, of
+/// the file `path`: not when the file spells one in another way than it is
+/// read (a YAML escape).
+fn can_hide(path: &str, text: &str, hidden: &BTreeSet<String>) -> bool {
+    let Some(kind) = canon::kind_of(path) else {
+        return true;
+    };
+    if hidden.is_empty() || canon::parse(kind, text).is_err() {
+        return true;
+    }
+    // A plain word, as the marker's bracket begins a list in YAML.
+    let clean = without_names(text, hidden).replace(MARKER, "redacted");
+    let Ok(doc) = canon::parse(kind, &clean) else {
+        return false;
+    };
+    let mut hides = true;
+    each_text(&doc.tree, &mut Vec::new(), &mut |_, text| {
+        hides &= without_names(text, hidden) == text;
+    });
+    hides
+}
+
+/// `text` with the marker in place of each of `hidden`, said in words above.
+fn marked(text: &str, hidden: &BTreeSet<String>) -> String {
+    let shown = without_names(text, hidden);
+    if shown == text {
+        return shown;
+    }
+    format!("{MARKER} stands for a model's name that looks like a key\n{shown}")
+}
+
+/// Story 12.66: the diff of `before` to `after`, without `hidden`. The marker
+/// is put in the finished diff: in the files it could make two different
+/// lines the same.
+fn shown_diff(path: &str, before: &[u8], after: &[u8], hidden: &BTreeSet<String>) -> String {
+    for side in [before, after] {
+        if !can_hide(path, &String::from_utf8_lossy(side), hidden) {
+            return SPELLED_NOTE.to_string();
+        }
+    }
+    marked(&linediff::unified(path, before, after), hidden)
+}
+
+/// The lines of a seat file that is no YAML with a word shaped as a key: no
+/// model can be read there, so each word is looked at.
+fn unread_key_lines(path: &str, bytes: &[u8]) -> Vec<u32> {
+    let text = String::from_utf8_lossy(bytes);
+    if canon::kind_of(path) != Some(FileKind::Seat) || canon::parse(FileKind::Seat, &text).is_ok() {
+        return Vec::new();
+    }
+    let apart = |c: char| c.is_whitespace() || "\"'`,;()[]{}<>".contains(c);
+    (1..)
+        .zip(text.lines())
+        .filter(|(_, line)| line.split(apart).any(key_shaped_model))
+        .map(|(at, _)| at)
+        .collect()
 }
 
 /// Where an imported `company.yaml`/`department.yaml` or `tools.yaml` is
@@ -1509,7 +1638,9 @@ struct Lists {
     schedules: BTreeSet<String>,
     hosts: BTreeSet<String>,
     capabilities: BTreeSet<String>,
-    accounts: BTreeSet<String>,
+    /// Each line with a model's real name, to compare by, to the line as it
+    /// is shown (story 12.66).
+    accounts: BTreeMap<String, String>,
     accepts: BTreeSet<String>,
     hand_offs: BTreeSet<String>,
     event_triggers: BTreeSet<String>,
@@ -1550,23 +1681,20 @@ impl Lists {
                         setting.provider
                     ));
                     if setting.provider != am_domain::capability::BUILTIN_PROVIDER {
-                        l.accounts.insert(format!(
+                        let line = format!(
                             "{} (seat {id}, the provider of {})",
                             setting.provider,
                             cap.id()
-                        ));
+                        );
+                        l.accounts.insert(line.clone(), line);
                     }
                 }
             }
-            if let Some(m) = &s.model {
+            let named = s.model.iter().map(|m| ("its model", m));
+            for (what, m) in named.chain(s.fallback.iter().map(|m| ("a fallback model", m))) {
+                let line = |model: &str| format!("{} (seat {id}, {what} {model})", m.account);
                 l.accounts
-                    .insert(format!("{} (seat {id}, its model {})", m.account, m.model));
-            }
-            for m in &s.fallback {
-                l.accounts.insert(format!(
-                    "{} (seat {id}, a fallback model {})",
-                    m.account, m.model
-                ));
+                    .insert(line(&m.model), line(&shown_model(&m.model)));
             }
         }
         for (id, w) in &snap.workflows {
@@ -1641,7 +1769,8 @@ impl Lists {
                 l.hosts.insert(format!("Source {id}: {h}"));
             }
             if let Some(a) = &s.account {
-                l.accounts.insert(format!("{a} (Source {id})"));
+                let line = format!("{a} (Source {id})");
+                l.accounts.insert(line.clone(), line);
             }
         }
         for (id, t) in &snap.tables {
@@ -1681,12 +1810,14 @@ fn replaced<'a, T: PartialEq + 'a>(
 
 /// Every instruction text the import adds or changes, in full (AD-38):
 /// seat bodies, goals and backstories, SKILL.md and skill reference files,
-/// step instructions. A text holding a secret-looking value is not shown.
+/// step instructions. A text holding a secret-looking value is not shown;
+/// the marker stands in place of each of `hidden` (story 12.66).
 fn instructions(
     before: &ConfigSnapshot,
     after: &ConfigSnapshot,
     taken: &BTreeMap<String, Vec<u8>>,
     base: &BTreeMap<String, Vec<u8>>,
+    hidden: &BTreeSet<String>,
 ) -> Vec<InstructionText> {
     let mut out = Vec::new();
     let changed = |path: &str| taken.get(path).is_some_and(|b| base.get(path) != Some(b));
@@ -1695,10 +1826,12 @@ fn instructions(
             return;
         }
         let lines = secret_lines(file, text.as_bytes());
-        let text = if lines.is_empty() {
-            text.to_string()
-        } else {
+        let text = if !lines.is_empty() {
             secret_note(&lines)
+        } else if can_hide(file, text, hidden) {
+            without_names(text, hidden)
+        } else {
+            SPELLED_NOTE.to_string()
         };
         out.push(InstructionText {
             file: file.to_string(),
@@ -1728,11 +1861,19 @@ fn instructions(
                             push(path, "the seat's backstory".into(), story);
                         }
                     }
-                    None => push(
-                        path,
-                        "the seat file (it does not load as it is)".into(),
-                        &String::from_utf8_lossy(&taken[path]),
-                    ),
+                    None => {
+                        let lines = unread_key_lines(path, &taken[path]);
+                        let text = if lines.is_empty() {
+                            String::from_utf8_lossy(&taken[path]).into_owned()
+                        } else {
+                            secret_note(&lines)
+                        };
+                        push(
+                            path,
+                            "the seat file (it does not load as it is)".into(),
+                            &text,
+                        );
+                    }
                 }
             }
             ["skills", _, "SKILL.md"] => push(

@@ -1309,6 +1309,11 @@ path = "tests/trust/widening_reload_first_load.rs"
 name = "rule_12_model_name_keys"
 path = "tests/trust/rule_12_model_name_keys.rs"
 
+# Story 12.66 (DR-659): an import opened in the app shows no such key.
+[[test]]
+name = "rule_12_import_model_names"
+path = "tests/trust/rule_12_import_model_names.rs"
+
 # Story 4.11b: the import Proposal applies only from the UI class with the
 # confirm token, recomputed from its stored bytes.
 [[test]]

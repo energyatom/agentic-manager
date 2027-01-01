@@ -1,0 +1,230 @@
+---
+title: "An import shows no key that was typed as a model's name"
+type: bugfix
+ticket: '66'
+created: '2027-01-02'
+status: built
+baseline_revision: '74f4c141053b086053a0e7cf5f2e96fd7b71d6b2'
+route: full
+route_source: pinned
+risk: high
+review: quick
+review_source: pinned
+lenses_ran: [quick]
+review_loop_iteration: 0
+followup_review_recommended: true
+context: ['{project-root}/AGENTS.md']
+warnings: []
+deferred: []
+source_seal: c339acf3f918cad8f29c5559adc8b5590169b86a42e83bba3dcd827ecde5ce2a
+---
+
+<intent-contract>
+
+## Intent
+
+**Problem:** Story 12.49 refuses an import with a key-shaped model's name, but the review still shows the name (DR-659): in the list "Accounts named", and in the diff of a file from which the import takes such a name out. Nothing is stored.
+
+**Approach:** `plan_import` puts the marker (`[redacted]`) in the name's place, by story 12.49's rule and with its functions, so the web page, the terminal and the API all get it. The trust test of 12.49 loses its exception.
+
+## Boundaries & Constraints
+
+**Always:**
+- Source changes in `crates/am-config/src/department.rs` only.
+- What is refused stays the same; the plan's fingerprint, `writes`, paths and ids stay the same.
+- A diff that hides a name says so in words, and every other line of it stays, with the same `-`, `+` and hunk headers.
+- A change from one key-shaped name to another is still listed under "Accounts named".
+- Every real model's name is shown as today. Canary values only in tests.
+
+**Never:**
+- No change in `key_models.rs`, `model_names.rs`, `import_desk.rs` or the web page (story 12.67 holds the first two).
+- No new dependency, no migration, no weakened test. `department_import` and `widening_import_dialog` pass unchanged.
+
+## I/O & Edge-Case Matrix
+
+| Scenario | Input / State | Expected Output / Behavior | Error Handling |
+|----------|--------------|---------------------------|----------------|
+| Seat's model | The import's seat has a canary as `model.model` | Refused; the Account's line reads `<account> (seat <id>, its model [redacted])` | As today |
+| Fallback | A canary under `fallback` | Refused; the line reads `… a fallback model [redacted])` | As today |
+| Company default | The project's `company.yaml` has a canary as `default_model.model`; the import changes a team | Refused; the canary is nowhere in the answer | As today |
+| Taken out | The project's seat has a canary (as model, or as a fallback); the import's seat has a real name | Can be applied; the diff has `-` with the marker, `+` with the real name, all other lines, and words that say a name is hidden | None |
+| Swapped | The project has canary A, the import canary B | Refused; the Account's line is still listed, with the marker | As today |
+| In other words | The project's seat had canary C as its model; a workflow's step or the seat's text, in the import, mentions C | The marker stands in the instruction text and in that file's diff | None |
+| Spelled another way | The project's file spells the name with a YAML escape (`"sk\x2dQ7zcanary9"`) | The diff is replaced by words that say why; neither spelling is shown | None |
+| Real names | Each name of `fixtures/model-names/real.txt`, brought in and taken out | Shown in full in the list and the diff; no words about a hidden name | None |
+
+</intent-contract>
+
+## Code Map
+
+- `crates/am-config/src/department.rs` -- all the source change:
+  - `plan_import` (1050): `before` (the project's snapshot), `after` (the overlay's, empty when it cannot be read), the `diff` at 1135-1143, `accounts: new_lines(&was.accounts, &now.accounts)` at 1285, the call of `instructions` at 1207.
+  - `Lists::of` (1530): the two lines with `m.model`, at 1561-1570. The other lists hold no model's name.
+  - `instructions` (1685): `push` shows a text in full unless `secret_lines` finds a whole key in it.
+  - `secret_note` (1296): the words in place of a diff whose new side holds a key. Unchanged.
+- `am_domain::redaction::{shown_model, key_shaped_model, MARKER}` -- the rule of 12.49. Reuse.
+- `am_domain::model_keys::without_names(text, &BTreeSet<String>)` -- puts the marker in place of names, and of their key-shaped parts, in any text. Leaves pieces of up to 4 characters. Reuse.
+- `crate::writer::secret_lines(path, bytes)` -- non-empty when a file still has a key-shaped model's name after YAML is read, whatever its spelling.
+- `crates/am-app/src/department.rs` `print_plan` (terminal, and the applier's preview) and `crates/am-app/src/import_desk.rs` (the route) -- show the plan's strings as they are; nothing to change.
+- `crates/am-e2e/tests/trust/rule_12_model_name_keys.rs` -- `CANARIES`, `no_import_records_a_key_as_a_models_name` with the exception (373-382). The first canary is a whole key: a project that holds it does not load, so use `CANARIES[1..]` for "Taken out".
+- `crates/am-e2e/tests/trust/widening_import_dialog.rs` -- the rig of the route (`served_with`, `upload`, `log_to`); copy what is needed into the new test, do not edit this file.
+- `fixtures/projects/valid-ui-unheld` -- a project with teams `core` and `support` and no seat.
+
+## Tasks & Acceptance
+
+**Execution:**
+- [x] `crates/am-config/tests/import_model_names.rs` (new) -- each matrix row on `plan_import` -- the plan is what every surface shows. Check the exact lines of a diff for "Taken out", and no `Q7z` in `format!("{:?}")` of `files`, `instructions`, `accounts`, `errors`, `widenings` and `not_imported`.
+- [x] `crates/am-e2e/tests/trust/rule_12_model_name_keys.rs` -- drop the exception: the whole output holds no `Q7z`, and the marker stands in "Accounts named"; add the fallback, the company default, and "Taken out" on the terminal.
+- [x] `crates/am-e2e/tests/trust/rule_12_import_model_names.rs` (new, with its `[[test]]` in `crates/am-e2e/Cargo.toml`) -- the same four cases through `POST /api/v1/imports/zip/{name}` and, for "Taken out", `GET /api/v1/imports/{id}` and the first call of the apply: no answer and no byte of the log file holds `Q7z`, and the marker is there.
+- [x] `crates/am-config/src/department.rs` -- collect the key-shaped names of both snapshots (each seat's `model` and `fallback`, the company's `default_model`); keep the comparison of the Accounts on the real names and show each line with `shown_model`; put the marker in the finished diff and in the instruction texts with `without_names`; add the words to a diff that hides a name; if the earlier file with the names taken out still fails `secret_lines`, or no longer reads as its kind, show words in place of the diff.
+
+**Acceptance Criteria:**
+- Given any canary in any place of a model's name, when an import is opened in the app or in the terminal, then the answer, the output and the log hold no piece of it, and the marker stands in its place.
+- Given an import that was refused before this story, when it is opened, then it is refused with the same errors; given one that could be applied, then it still can.
+
+## Implementation Notes
+
+- Planning: an import whose own `company.yaml` has a canary as its company default is not refused today, as that setting is not imported; the review names only the key `default_model`. Its raw bytes may be kept in the import's record (`taken_files`). Refusing or changing that is outside this ticket ("what is refused stays the same") and is a security question for the owner; the PR reports what a check shows.
+
+### Red run
+
+Before any `src/` change, 2027-01-02, with `export CARGO_TARGET_DIR=~/cargo-target/s1266`:
+`cargo nextest run --manifest-path /Users/hiteshmamgain/Developer/agentic-manager/.claude/worktrees/s1266/Cargo.toml -p am-config -p am-e2e --no-fail-fast -E 'binary(import_model_names) | binary(rule_12_model_name_keys) | binary(rule_12_import_model_names)'`
+
+The first lines of each failure (an answer's headers and the rest of a printed plan are left out at `[...]`), then the end of the output:
+
+```text
+    thread 'a_seats_model_is_listed_with_the_marker' (93754720) panicked at crates/am-config/tests/import_model_names.rs:136:9:
+    assertion failed: plan.accounts.contains(&MODEL_LINE.to_string())
+
+    thread 'a_name_spelled_with_an_escape_hides_the_diff' (93754791) panicked at crates/am-config/tests/import_model_names.rs:263:9:
+    --- a/seats/helper.md
+    +++ b/seats/helper.md
+    @@ -5,7 +5,7 @@
+     team: core
+     model:
+       account: local-lmstudio
+    -  model: "sk\x2dQ7zcanary9"
+    +  model: "example-model"
+
+    thread 'a_fallback_is_listed_with_the_marker' (93754825) panicked at crates/am-config/tests/import_model_names.rs:149:9:
+    assertion failed: plan.accounts.contains(&FALLBACK_LINE.to_string())
+
+    thread 'a_name_swapped_for_another_is_still_listed' (93754830) panicked at crates/am-config/tests/import_model_names.rs:219:13:
+    assertion `left == right` failed
+      left: ["local-lmstudio (seat helper, its model sk-ant-api03-Q7zcanary-0123456789-w9Kx)"]
+     right: ["local-lmstudio (seat helper, its model [redacted])"]
+
+    thread 'a_held_name_said_in_other_words_is_the_marker' (93754899) panicked at crates/am-config/tests/import_model_names.rs:243:13:
+    assertion `left == right` failed
+      left: "Ask 'sk-Q7zcanary9' first."
+     right: "Ask '[redacted]' first."
+
+    thread 'a_name_taken_out_is_the_marker_in_a_whole_diff' (93754907) panicked at crates/am-config/tests/import_model_names.rs:189:13:
+    --- a/seats/helper.md
+    +++ b/seats/helper.md
+    @@ -5,7 +5,7 @@
+     team: core
+     model:
+       account: local-lmstudio
+    -  model: "sk-Q7zcanary9"
+    +  model: "example-model"
+
+    thread 'an_import_that_takes_the_name_out_shows_the_marker' (93754953) panicked at crates/am-e2e/tests/trust/rule_12_model_name_keys.rs:470:13:
+    [...]
+      | -  model: "sk-Q7zcanary9"
+      | +  model: "example-model"
+
+    thread 'a_name_the_import_takes_out_is_the_marker' (93754892) panicked at crates/am-e2e/tests/trust/rule_12_import_model_names.rs:251:26:
+    HTTP/1.1 200 OK
+    [...]
+    {"errors":[],"files":[{"change":"changed","diff":{"label":"import:file-0:diff","text":"--- a/seats/helper.md\n+++ b/seats/helper.md\n@@ -5,7 +5,7 @@\n team: core\n model:\n   account: local-lmstudio\n-  model: \"sk-Q7zcanary9\"\n+  model: \"example-model\"\n [...]
+
+    thread 'a_name_the_import_brings_is_the_marker' (93754926) panicked at crates/am-e2e/tests/trust/rule_12_import_model_names.rs:212:26:
+    HTTP/1.1 200 OK
+    [...] "sections":[{"heading":"Accounts","key":"accounts","lines":[{"label":"import:accounts-0","text":"local-lmstudio (seat helper, its model sk-Q7zcanary9)","untrusted":true}, [...]
+
+    thread 'no_import_records_a_key_as_a_models_name' (93756043) panicked at crates/am-e2e/tests/trust/rule_12_model_name_keys.rs:398:5:
+    [...]
+    Accounts named:
+      | local-lmstudio (seat d1-e1, its model sk-Q7zcanary9)
+
+────────────
+     Summary [  30.930s] 22 tests run: 12 passed, 10 failed, 0 skipped
+        FAIL [   0.341s] ( 1/22) am-config::import_model_names a_seats_model_is_listed_with_the_marker
+        FAIL [   0.401s] ( 2/22) am-config::import_model_names a_name_spelled_with_an_escape_hides_the_diff
+        FAIL [   0.420s] ( 3/22) am-config::import_model_names a_fallback_is_listed_with_the_marker
+        FAIL [   0.465s] ( 4/22) am-config::import_model_names a_name_swapped_for_another_is_still_listed
+        FAIL [   0.694s] ( 6/22) am-config::import_model_names a_held_name_said_in_other_words_is_the_marker
+        FAIL [   0.704s] ( 7/22) am-config::import_model_names a_name_taken_out_is_the_marker_in_a_whole_diff
+        FAIL [   2.000s] ( 9/22) am-e2e::rule_12_model_name_keys an_import_that_takes_the_name_out_shows_the_marker
+        FAIL [   4.494s] (13/22) am-e2e::rule_12_import_model_names a_name_the_import_takes_out_is_the_marker
+        FAIL [   7.473s] (16/22) am-e2e::rule_12_import_model_names a_name_the_import_brings_is_the_marker
+        FAIL [   7.024s] (17/22) am-e2e::rule_12_model_name_keys no_import_records_a_key_as_a_models_name
+error: test run failed
+```
+
+Guards, which pass today and must go on passing:
+
+- "Real names": `every_real_models_name_is_shown`.
+- "Company default": `the_companys_default_is_not_shown_when_a_team_changes` (the plan), `an_import_over_a_company_default_that_is_a_key_does_not_show_it` (the terminal) and `the_companys_default_is_not_shown` (the route). The new `company.yaml` still holds the name, so `secret_note` already stands in place of its diff.
+- The other eight passes are story 12.49's own tests, unchanged.
+
+### Red run of the review's findings
+
+Before the fixes of the review, 2027-01-02, the command above without `binary(rule_12_model_name_keys)`:
+
+```text
+     Summary [  16.412s] 17 tests run: 12 passed, 5 failed, 0 skipped
+        FAIL [   0.301s] ( 2/17) am-config::import_model_names a_held_name_said_with_an_escape_hides_that_diff
+        FAIL [   0.348s] ( 3/17) am-config::import_model_names a_key_in_a_comment_is_not_called_a_models_name
+        FAIL [   0.482s] ( 4/17) am-config::import_model_names a_seat_that_does_not_read_shows_no_key
+        FAIL [   0.524s] ( 6/17) am-config::import_model_names a_name_without_an_account_is_hidden_in_other_words
+        FAIL [   2.551s] (13/17) am-e2e::rule_12_import_model_names a_new_file_that_says_the_name_shows_the_marker
+error: test run failed
+```
+
+### Checked, not changed: a key as the import's own company default is recorded
+
+An import of a `company.yaml` with a team and a canary as `default_model.model` is accepted today, and `import_proposal_files` then holds the file's bytes, the canary too (a temporary check in the terminal, removed again; the app's upload records through the same `taken_files`). The review does not show it. Refusing it would change what is refused, which the ticket rules out: an owner decision, in the PR.
+
+## Plan Change Log
+
+- Review, 2027-01-02: one source change outside `department.rs`. The app shows a new file's own bytes (`crates/am-app/src/import_desk.rs`, `files`), which `plan_import` cannot mark, as `writes` must stay exact. The plan now gives the marked text in `ImportFile.diff` of a new file, only when a name is hidden in it, and the desk shows that. The task's brief allows `import_desk.rs` if needed; the ticket names `department.rs` only.
+- Review: the names come from the YAML of the project's and the import's files, not from the snapshots (this replaces the second point of the Design Notes): a seat that does not load has no model in a snapshot.
+
+## Review Triage Log
+
+Quick review, one reviewer, 5 findings, all real and all fixed, each with a test that failed first:
+
+- A new file that repeats a held name was shown raw in the app: fixed (see the change log). `a_new_file_that_says_the_name_shows_the_marker`
+- An imported seat that is no YAML showed its model's key: its text and its diff are replaced by the note when a word in it is shaped as a key. `a_seat_that_does_not_read_shows_no_key`
+- A name without its Account was not hidden in other words: fixed. `a_name_without_an_account_is_hidden_in_other_words`
+- A held name with a YAML escape in another file was shown in its diff: that diff is replaced by words. `a_held_name_said_with_an_escape_hides_that_diff`
+- A key in a comment was called a model's name: fixed. `a_key_in_a_comment_is_not_called_a_models_name`
+
+Left: in a seat that is no YAML, a name spelled with an escape is not recognised, as nothing reads it.
+
+## Auto Run Result
+
+- After the review's fixes: all of am-config, each import test of am-app and am-e2e, and `rule_12_model_name_keys`: 813 run, 813 passed. Clippy with `-D warnings` on am-config, am-app and am-e2e: clean.
+- Seen once, before the review's fixes: `a_seats_proposal_with_a_key_as_a_models_name_leaves_no_byte` (story 12.49) failed with `state.db-wal holds the key`, then passed 15 times alone and 4 times in its set. The cause is not known. It does not go through `plan_import`. It looks for 3 bytes in the WAL, which could match by chance; a rare leak is not ruled out.
+- A separate verify-only security review follows, as the ticket asks.
+
+## Design Notes
+
+- The diff is made from the real bytes and the marker is put in its text afterwards. Masking both sides first could make two different lines look the same and drop a change from the review.
+- The names come from the YAML of the files (see the Plan Change Log).
+- The comparison of the Accounts stays on the real names, as two masked lines would be equal and a swapped key would leave no line.
+
+## Verification
+
+**Commands** (each with `export CARGO_TARGET_DIR=~/cargo-target/s1266` first, from the worktree):
+- `cargo nextest run -p am-config -E 'binary(import_model_names) | binary(department_import) | binary(key_models)'` -- expected: all pass
+- `cargo nextest run -p am-e2e -E 'binary(rule_12_model_name_keys) | binary(rule_12_import_model_names) | binary(widening_import_dialog)'` -- expected: all pass
+- `cargo clippy -p am-config -p am-e2e --all-targets -- -D warnings` -- expected: clean
+- `just check` in the commit's hook -- expected: passes
+
+## Finishes
+
+- finished 2027-01-01T22:56:15Z, source c339acf3f918
