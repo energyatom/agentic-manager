@@ -23,7 +23,7 @@
 ## Always (unchanged)
 - Plan size estimates report code lines and test lines separately. The overrun stop is about 4,000 lines of code (owner, 2026-11-24): a story whose code estimate or actual code nears or passes that stops and is reported, never split without the owner.
 - Tests first: the red run (command + failing output) is logged before any src/ change.
-- Builders follow the workflow as written and try `/verify` before the commit; when it is refused, the PR notes that (owner, 2027-01-01, relayed by the manager).
+- Builders follow the workflow as written and try `/verify` before the commit; when it is refused, the PR notes that (owner, 2027-01-01, relayed by the manager). They skip it, and note that in the PR, when it asks for trust in the repo's commands, which only the owner gives, or when it would run cargo in the main checkout (manager, 2027-01-02).
 - One story = one squash commit. Planning documents are never edited to fit the code.
 - Any commit that touches an xtask check, a security panel or a confirmation flow gets a verify-only review pass, however small the commit (owner, 2026-12-29).
 - A verify-only pass on a change of a CI workflow or of security goes to a separate reviewer, not to the agent that merges (owner, 2026-12-30).
