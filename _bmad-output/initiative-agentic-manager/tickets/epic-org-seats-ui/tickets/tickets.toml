@@ -908,9 +908,9 @@ notes = ["Security: a verify-only review pass by a separate reviewer, not the ag
 [[entry]]
 id = 72
 type = "story"
-title = "Two Accounts added at the same moment are both added"
-description = "(Manager, 2027-01-01; register DR-437, must close.) The test `two_adds_at_once_take_turns_and_the_chain_verifies` (`crates/am-app/tests/user_accounts.rs:892`) fails by chance and stops merges: it failed on macOS CI on PRs that do not touch it (PR 419's first run, PR 421; run 53137212096, job 164558751400) and passed when run again. The second add was refused with 'Something this was built on changed since you were shown it'. **Cause** (proven by the builder with a forced order, 20 of 20): the two looks at the Accounts file differ. The confirmation is bound to the hash of the whole file (`Reads::digest`, `crates/am-app/src/accounts/add.rs:50`, used at `:265` and compared at `:412`), so an add is refused when another one is saved between its question and its answer. AD-15 asks for exactly that. The later look, under `user.lock` (`Reads::still`, `:61`), lets another Account's write through, which AD-15 does not allow. The test expects both adds to succeed, and that depends on the order. **Decided** (owner, 2027-01-01, relayed by the manager): option B. AD-15 stays as written. **This story** makes the look under the lock as strict as the first one: any change of the file's bytes since the question refuses the add, also one that the app made for another Account. Nothing is added and no key is stored, and the person is told to start again. The test gets a forced order and expects what AD-15 says. **Limits.** `change_card.rs`, `replace_key.rs`, `remove.rs` and `migrate.rs` keep their binding to the whole file and are not changed. Nothing that is refused today is let through. No retry and no wait in the app or the test. (The title is older than the decision and stays, because the plan file carries it.)"
-verify = "Written first, failing every time and not by chance: another Account is added after the first look and before the lock is taken, in `accounts_card.rs` during the key check; the add is refused, no Account is added, no key is stored, and the audit chain verifies; today it goes on. With a forced order in `user_accounts.rs`, an add that waits between its question and its answer while another one finishes is refused in the same words, and it succeeds when it is started again; then both are in the file, with one `account_added` entry each. `an_add_planned_on_an_older_state_is_refused` passes unchanged. The test that failed by chance, with its forced order, passes 200 times in a row alone and 50 times under load."
+title = "An add is refused whenever the Accounts file changed since its question"
+description = "(Manager, 2027-01-01; register DR-437, must close.) The test `two_adds_at_once_take_turns_and_the_chain_verifies` (`crates/am-app/tests/user_accounts.rs:892`) fails by chance and stops merges: it failed on macOS CI on PRs that do not touch it (PR 419's first run, PR 421; run 53137212096, job 164558751400) and passed when run again. The second add was refused with 'Something this was built on changed since you were shown it'. **Cause** (proven by the builder with a forced order, 20 of 20): the two looks at the Accounts file differ. The confirmation is bound to the hash of the whole file (`Reads::digest`, `crates/am-app/src/accounts/add.rs:50`, used at `:265` and compared at `:412`), so an add is refused when another one is saved between its question and its answer. AD-15 asks for exactly that. The later look, under `user.lock` (`Reads::still`, `:61`), lets another Account's write through, which AD-15 does not allow. The test expects both adds to succeed, and that depends on the order. **Decided** (owner, 2027-01-01, relayed by the manager): option B. AD-15 stays as written. **This story** makes the look under the lock as strict as the first one: any change of the file's bytes since the question refuses the add, also one that the app made for another Account. Nothing is added and no key is stored, and the person is told to start again. The test gets a forced order and expects what AD-15 says. **Limits.** `change_card.rs`, `replace_key.rs`, `remove.rs` and `migrate.rs` keep their binding to the whole file and are not changed. Nothing that is refused today is let through. No retry and no wait in the app; the test waits only to force its order. (Until r49 the title was 'Two Accounts added at the same moment are both added', from before the decision; the plan file keeps that name.)"
+verify = "Written first, failing every time and not by chance: `an_account_added_during_the_key_check_refuses_the_add` in `accounts_card.rs`, where another Account is added after the first look and before the lock is taken; the add is refused, no Account is added, no key is stored, and the audit chain verifies; before this story it went on. `any_other_change_during_the_key_check_still_refuses_the_add` holds beside it. With a forced order in `user_accounts.rs`, an add that waits between its question and its answer while another one finishes is refused in the same words, and it succeeds when it is started again; then both are in the file, with one `account_added` entry each. `an_add_planned_on_an_older_state_is_refused` passes unchanged. The test that failed by chance, with its forced order, passes 200 times in a row alone and 50 times under load."
 covers = []
 after = []
 hitl = false
@@ -921,7 +921,7 @@ notes = [
   "The builder sets the status with `tickets.py mark`, never by hand (owner, 2027-01-01, relayed by the manager).",
 ]
 
-# 2027-01-01 (r47): 73 to 75 are from the review of story 11 (PR 428, not merged yet). 73 is security and must close; 74 and 75 join the cleanup queue.
+# 2027-01-01 (r47): 73 to 75 are from the review of story 11 (PR 428, merged as d1dfbb3). 73 is security and must close; 74 and 75 join the cleanup queue.
 [[entry]]
 id = 73
 type = "story"
@@ -958,13 +958,24 @@ hitl = false
 risk = "low"
 
 [[entry]]
+id = 76
+type = "story"
+title = "Cleanup: a write by the app itself is not called a change from outside"
+description = "(Sofia, 2027-01-01: cleanup queue; register DR-655.) Files: `crates/am-app/src/user.rs` and `crates/am-app/tests/user_accounts.rs`. `Standing::read_with` reads the Accounts file and its latest History entry without `user.lock`. While another process of the app writes, the two can disagree, and the person is told to undo a change that they never made. **This story** gives that case its own words: the Accounts were being saved at that moment, start again. If the plan finds no safe way to tell the two cases apart, the one refusal names both causes. In `two_adds_at_once_take_turns_and_the_chain_verifies`, an add that fails before its question makes the test fail with that add's error; today the other add waits at the barrier for ever. **Limits.** Everything that is refused today is still refused, and nothing is written in either case. `user.lock` is never held while a person is asked. The comparisons under the lock are not changed (DR-656 is the owner's)."
+verify = "Written first, failing: with a write of the app held between the file and its History entry, a command that reads at that moment is refused, writes nothing and does not tell the person to undo a change; a real change from outside is refused in today's words. A trial change that makes one add fail before its question fails the test within its limit, with that add's error; the plan holds the output."
+covers = []
+after = [72]
+hitl = false
+risk = "low"
+
+[[entry]]
 id = 14
 type = "story"
 title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, the web lint and unit tests and Playwright on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 72, 73, 74, 75]
+after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 72, 73, 74, 75, 76]
 hitl = false
 risk = "low"
 
