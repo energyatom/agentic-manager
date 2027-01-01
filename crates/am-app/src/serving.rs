@@ -12,7 +12,8 @@
 //!   file directly in a Source's drop folder (story 12.33; a copy is
 //!   usually 0644), its archive folder (12.34) or `drop/` itself (12.37;
 //!   Finder writes one there) is made owner-only first and then checked
-//!   like the rest.
+//!   like the rest. So is Finder's `.DS_Store`, and no other file, directly
+//!   in `drop-archive/` or in the runtime folder itself (12.44).
 //! - [`write_cli_token`]: the token's 64 hex digits in
 //!   `AppDataLayout::cli_token(pid)` = `<app data dir>/serving/<pid>.token`,
 //!   0600 in the 0700 `serving` folder (both created owner-only), beside
@@ -137,8 +138,9 @@ impl am_server::PinCheck for ProjectPin {
 /// Refuses the start when a folder the server keeps state in, or anything
 /// inside it at any depth, is not owner-only. The person's own files in the
 /// project's drop folders and their archives, and directly in `drop/`, are
-/// made owner-only on the way (stories 12.33, 12.34, 12.37). The caller
-/// holds the project's lock, so no load moves files meanwhile.
+/// made owner-only on the way (stories 12.33, 12.34, 12.37), as is Finder's
+/// `.DS_Store` directly in `drop-archive/` or the runtime folder (12.44). The
+/// caller holds the project's lock, so no load moves files meanwhile.
 pub fn owner_only_at_start(
     places: &Places,
     runtime: Option<&RuntimeLayout>,
@@ -193,6 +195,7 @@ fn owner_only_tree(top: &Path, what: &str, runtime: Option<&RuntimeLayout>) -> R
     match std::fs::symlink_metadata(top) {
         Ok(m) => {
             let drops = runtime.map(|rt| Drops {
+                runtime: rt.dir().to_path_buf(),
                 drops: rt.drops(),
                 archives: rt.drop_archives(),
                 owner: m.uid(),
@@ -210,9 +213,10 @@ fn owner_only_tree(top: &Path, what: &str, runtime: Option<&RuntimeLayout>) -> R
 
 /// The Sources' drop folders (story 12.33, DR-587) and archive folders
 /// (12.34, DR-590): `drops` and `archives` each hold one folder for each
-/// Source, and `owner` owns the runtime folder.
+/// Source, both lie in the folder `runtime`, and `owner` owns that one.
 #[cfg(unix)]
 struct Drops {
+    runtime: PathBuf,
     drops: PathBuf,
     archives: PathBuf,
     owner: u32,
@@ -223,14 +227,20 @@ impl Drops {
     /// Whether the entry `m` at `path` is the person's own file, put
     /// directly in a Source's drop folder, moved from there to its archive
     /// folder, or directly in `drop/` (story 12.37, DR-596: Finder writes
-    /// one there). A file with another name (a hard link) is not: its mode
-    /// is that name's too, wherever it lies.
+    /// one there), or the file Finder writes directly in `drop-archive/` or
+    /// in the runtime folder (12.44, DR-623). The runtime folder also holds
+    /// the database and the audit key, so in these two only that exact name
+    /// counts. A file with another name (a hard link) is not: its mode is
+    /// that name's too, wherever it lies.
     fn holds(&self, path: &Path, m: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
         let folder = path.parent();
         let holder = folder.and_then(Path::parent);
         let drops = Some(self.drops.as_path());
-        (folder == drops || holder == drops || holder == Some(self.archives.as_path()))
+        let archives = Some(self.archives.as_path());
+        let finders = path.file_name() == Some(".DS_Store".as_ref())
+            && (folder == archives || folder == Some(self.runtime.as_path()));
+        (folder == drops || holder == drops || holder == archives || finders)
             && m.file_type().is_file()
             && m.nlink() == 1
             && m.uid() == self.owner
@@ -594,10 +604,11 @@ mod tests {
 
     use super::ForegroundInput;
 
-    /// Story 12.33: in a drop folder, and (12.37) directly in `drop/`, a
-    /// loose file of another owner and one that was replaced after it was
-    /// looked at are refused, and no mode changes. (A test cannot make a file
-    /// of another owner, so the runtime folder's owner is another one here.)
+    /// Story 12.33: in a drop folder, (12.37) directly in `drop/`, and (12.44)
+    /// as Finder's file in `drop-archive/` or the runtime folder, a loose file
+    /// of another owner and one that was replaced after it was looked at are
+    /// refused, and no mode changes. (A test cannot make a file of another
+    /// owner, so the runtime folder's owner is another one here.)
     #[cfg(unix)]
     #[test]
     fn a_loose_file_of_another_owner_or_a_replaced_one_is_refused() {
@@ -605,7 +616,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rt = am_domain::RuntimeLayout::at(dir.path().to_path_buf());
         std::fs::create_dir_all(rt.drop("source-1")).unwrap();
-        for folder in [rt.drop("source-1"), rt.drops()] {
+        std::fs::create_dir(rt.drop_archives()).unwrap();
+        for (folder, name) in [
+            (rt.drop("source-1"), "a.txt"),
+            (rt.drops(), "a.txt"),
+            (rt.drop_archives(), ".DS_Store"),
+            (rt.dir().to_path_buf(), ".DS_Store"),
+        ] {
             let loose = |name: &str| {
                 let path = folder.join(name);
                 std::fs::write(&path, "x").unwrap();
@@ -613,10 +630,11 @@ mod tests {
                 let m = std::fs::symlink_metadata(&path).unwrap();
                 (path, m)
             };
-            let (path, m) = loose("a.txt");
+            let (path, m) = loose(name);
             let (other, _) = loose("b.txt");
             let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().mode() & 0o777;
             let drops = |owner| super::Drops {
+                runtime: rt.dir().to_path_buf(),
                 drops: rt.drops(),
                 archives: rt.drop_archives(),
                 owner,
@@ -627,7 +645,7 @@ mod tests {
             assert!(err.to_string().contains("chmod 600"), "{err}");
             assert_eq!(mode(&path), 0o644);
 
-            // `a.txt` is now a link to `b.txt`, looked at while it was a file.
+            // The file is now a link to `b.txt`, looked at while it was a file.
             std::fs::remove_file(&path).unwrap();
             std::os::unix::fs::symlink(&other, &path).unwrap();
             let mine = drops(m.uid());

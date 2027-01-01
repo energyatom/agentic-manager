@@ -2130,6 +2130,46 @@ fn a_finder_file_directly_in_drop_does_not_block_the_start_and_is_never_loaded()
     assert_eq!(holding, [finder], "only the Finder file holds its bytes");
 }
 
+/// Story 12.44 (DR-623, AD-13): the `.DS_Store` (0644) that Finder writes
+/// directly in `drop-archive/` or in the runtime folder itself does not keep
+/// the app from starting. The start makes it owner-only, with its bytes as
+/// they were, and nothing of it reaches the project's records.
+#[test]
+fn a_finder_file_in_the_archive_or_runtime_folder_does_not_block_the_start() {
+    const CANARY: &str = "finder-canary-44d0";
+    let e = Env::new();
+    let root = e.valid("p");
+    let layout = e.base().project(&e.open_once(&root));
+    let archives = layout.drop_archives();
+    if !archives.exists() {
+        std::fs::create_dir(&archives).unwrap();
+    }
+    std::fs::set_permissions(&archives, PermissionsExt::from_mode(0o700)).unwrap();
+    for folder in [archives.as_path(), layout.dir()] {
+        let finder = folder.join(".DS_Store");
+        std::fs::write(&finder, CANARY).unwrap();
+        std::fs::set_permissions(&finder, PermissionsExt::from_mode(0o644)).unwrap();
+
+        let mut serve = e.serve(&root, &[]);
+        serve.wait_serving();
+        assert_eq!(mode(&finder), 0o600);
+        serve.stop(&root);
+
+        assert_eq!(std::fs::read(&finder).unwrap(), CANARY.as_bytes());
+        let holding: Vec<PathBuf> = files_under(layout.dir())
+            .into_iter()
+            .filter(|path| {
+                let bytes = std::fs::read(path).unwrap();
+                bytes
+                    .windows(CANARY.len())
+                    .any(|part| part == CANARY.as_bytes())
+            })
+            .collect();
+        assert_eq!(holding, [finder.as_path()], "only the Finder file holds it");
+        std::fs::remove_file(&finder).unwrap();
+    }
+}
+
 /// Story 12.34 (DR-590, AD-13): a file others can read (0644) is dropped and
 /// loaded while the app runs. The load archives it owner-only, with its bytes
 /// and its time as they were, so the next start is not refused.
