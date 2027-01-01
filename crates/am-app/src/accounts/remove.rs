@@ -230,10 +230,10 @@ impl Whole {
     }
 
     /// Whether `now`, read under the lock, still stands where this read
-    /// stood: the app's own write of another Account may have come between.
-    fn still(&self, now: &Whole, id: &str) -> bool {
-        self.standing
-            .still(&now.standing, id, self.standing.file.has(id))
+    /// stood: the file's bytes too, so the app's own write of another
+    /// Account since then refuses the removal (AD-15; story 5.77).
+    fn still(&self, now: &Whole) -> bool {
+        self.standing.file.sha256 == now.standing.file.sha256
             && self.scan.uses == now.scan.uses
             && self.scan.unreachable == now.scan.unreachable
             && self.sentence == now.sentence
@@ -246,6 +246,8 @@ enum Planned {
     Finish {
         sentence: String,
         binding: String,
+        /// The file's hash the sentence is bound to.
+        sha256: Option<String>,
     },
 }
 
@@ -262,7 +264,11 @@ fn finish(ask: &RemoveAsk, standing: &Standing, known: &Known) -> Planned {
         &format!("{:?}", standing.file.sha256),
         &known.seq.to_string(),
     ]);
-    Planned::Finish { sentence, binding }
+    Planned::Finish {
+        sentence,
+        binding,
+        sha256: standing.file.sha256.clone(),
+    }
 }
 
 fn planned(desk: &Desk, ask: &RemoveAsk) -> Result<Planned, AccountRefusal> {
@@ -349,7 +355,9 @@ fn blocked(desk: &Desk, id: &str, whole: &Whole) -> Result<(), AccountRefusal> {
 
 pub(super) fn plan(desk: &Desk, ask: &RemoveAsk) -> Result<RemovePlanned, AccountRefusal> {
     match planned(desk, ask)? {
-        Planned::Finish { sentence, binding } => Ok(RemovePlanned::Finish { sentence, binding }),
+        Planned::Finish {
+            sentence, binding, ..
+        } => Ok(RemovePlanned::Finish { sentence, binding }),
         Planned::Whole(whole) => {
             blocked(desk, &ask.id, &whole)?;
             Ok(RemovePlanned::Confirm {
@@ -371,8 +379,12 @@ pub(super) fn remove(
     person_only(by)?;
     let (places, id, keep_key) = (&desk.places, ask.id.as_str(), ask.keep_key);
     let whole = match planned(desk, ask)? {
-        Planned::Finish { binding: now, .. } if now == binding => {
-            return finish_left(desk, id, keep_key, told);
+        Planned::Finish {
+            binding: now,
+            sha256,
+            ..
+        } if now == binding => {
+            return finish_left(desk, id, keep_key, sha256.as_deref(), told);
         }
         Planned::Whole(whole) if whole.binding(ask) == binding => whole,
         _ => return Err(changed(id)),
@@ -385,7 +397,7 @@ pub(super) fn remove(
     let Planned::Whole(now) = planned(desk, ask)? else {
         return Err(changed(id));
     };
-    if since.iter().any(|e| !locked.settled.contains(e)) || !whole.still(&now, id) {
+    if since.iter().any(|e| !locked.settled.contains(e)) || !whole.still(&now) {
         return Err(changed(id));
     }
     let Whole {
@@ -563,11 +575,13 @@ fn done(id: &str, words: String, entry_id: Option<String>) -> AccountDoneDto {
 /// The end of a removal the person confirmed whose Account has left the
 /// file: nothing is typed again and nothing deleted. The lock settles the cut
 /// write, which commits its `removed`; with none, the end is recorded here
-/// with a History entry that changes nothing.
+/// with a History entry that changes nothing, unless the file is no longer
+/// the one (`shown`, its hash) the sentence was bound to.
 fn finish_left(
     desk: &Desk,
     id: &str,
     keep_key: bool,
+    shown: Option<&str>,
     told: &mut String,
 ) -> Result<AccountDoneDto, AccountRefusal> {
     let places = &desk.places;
@@ -600,6 +614,9 @@ fn finish_left(
     let Some(built_on) = now.file.sha256.as_deref() else {
         return Err(gone_file());
     };
+    if shown != Some(built_on) {
+        return Err(changed(id));
+    }
     let outcome = if before.found {
         match desk.secrets.exists(id) {
             Ok(true) => key_use::KEPT,
