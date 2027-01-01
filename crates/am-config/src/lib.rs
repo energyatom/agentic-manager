@@ -12,7 +12,7 @@
 //! across files; secret-looking values are errors; YAML comments are warnings
 //! because the app's writer does not keep them. A seat's capabilities are
 //! expanded into its grants by the fixed table in `am_domain::capability`
-//! (AD-46); a skill never adds a grant (AD-38).
+//! (AD-46); a seat's first skill adds `read_skill_file` and no other grant (AD-38).
 //!
 //! [`ConfigWriter`] is the only code that writes these files: canonical key
 //! order, Markdown bodies kept byte for byte, atomic replace, History through

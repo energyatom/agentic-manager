@@ -589,7 +589,13 @@ describe("the card", () => {
   it("attaches a skill by S, a filter and Return, and detaches with Delete", async () => {
     const { posts } = rig();
     const skills = await region("Skills");
-    expect(skills.textContent).toContain("Skills add instructions, never access.");
+    // Story 5.57: word for word as in EXPERIENCE.md (Skills), and the old words are gone.
+    expect(
+      within(skills).getByText(
+        "A skill adds instructions. The first one also lets this seat read the skill's own files.",
+      ),
+    ).toBeTruthy();
+    expect(skills.textContent).not.toContain("never access");
     expect(within(skills).getByText("1 reference file")).toBeTruthy();
     fireEvent.click(within(skills).getByRole("button", { name: "Attach skill…" }));
     const filter = screen.getByRole("combobox", { name: "Filter skills" });

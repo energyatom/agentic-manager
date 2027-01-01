@@ -266,7 +266,7 @@ test("goal, backstory and tint are edits of the seat's file, each with Undo", as
   await expect.poll(() => text(served, "d1-e1")).toContain("tint: plum");
 });
 
-test("a skill gives instructions and no access, by keyboard alone", async ({ page, served }) => {
+test("a further skill gives instructions and no access, by keyboard alone", async ({ page, served }) => {
   await openOrg(page, served);
   const sheet = await openCard(page, "d1-e1", "D1-E1");
   const reach = async () => [

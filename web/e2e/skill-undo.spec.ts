@@ -6,6 +6,7 @@
 import type { Locator, Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { axeFor } from "./axe";
 import { expect, test } from "./server";
 
 type Served = { origin: string; pairingCode: string; project: string; cliToken(): string };
@@ -106,4 +107,44 @@ test("with another skill left, detaching one and its Undo ask nothing", async ({
   await expect(review(page)).toHaveCount(0);
   await expect(card(sheet, "asking")).toBeVisible();
   expect(file(served)).toBe(both);
+});
+
+// Story 5.57 (register DR-612): the caption says what a first skill gives.
+// 1024×700 is the minimum window (DESIGN.md, Layout).
+test.describe("in the smallest window", () => {
+  test.use({ viewport: { width: 1024, height: 700 } });
+
+  test("the Skills caption fits the card in light and dark, with no axe violation", async ({ page, served }) => {
+    const sheet = await openCard(page, served);
+    const caption = skills(sheet).getByText(
+      "A skill adds instructions. The first one also lets this seat read the skill's own files.",
+      { exact: true },
+    );
+    await expect(caption).toBeVisible();
+    await expect(skills(sheet)).not.toContainText("never access");
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+      await caption.scrollIntoViewIfNeeded();
+      await expect(caption).toBeInViewport({ ratio: 1 });
+      const cut = await caption.evaluate((el) => {
+        const text = document.createRange();
+        text.selectNodeContents(el);
+        const words = text.getBoundingClientRect();
+        const card = el.closest("[role=dialog]")!.getBoundingClientRect();
+        // A pixel either way is rounding.
+        return (
+          words.left < card.left - 1 ||
+          words.right > card.right + 1 ||
+          el.scrollWidth > el.clientWidth + 1 ||
+          el.scrollHeight > el.clientHeight + 1
+        );
+      });
+      expect(cut, `${colorScheme}: the caption is cut`).toBe(false);
+      const seen = await (await axeFor(page)).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
+      expect(
+        seen.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(" | ")}`),
+        colorScheme,
+      ).toEqual([]);
+    }
+  });
 });

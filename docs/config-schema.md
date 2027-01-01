@@ -272,7 +272,7 @@ skill attached, plus the built-in tools of no capability and the MCP tools
 it lists in `tools:`. Listing a built-in tool whose capability is off is an
 error ("switch on browse"; `write_document` comes only from
 `write_documents`, so naming it in `tools:` grants nothing), as is `write_file` without a `read_write` folder,
-and a provider Account of the wrong kind. A skill never adds a grant.
+and a provider Account of the wrong kind. A skill adds no other grant.
 
 ### Allowed hosts (story 1.14, AD-48)
 
@@ -342,7 +342,8 @@ error.
 
 ## Skills: `skills/<id>/`
 
-An Agent Skills folder: instructions, never access.
+An Agent Skills folder: instructions. A seat's first skill also lets the seat
+read its skills' own files (`read_skill_file`).
 
 ```text
 skills/brief/

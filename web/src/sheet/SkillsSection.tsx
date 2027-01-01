@@ -1,7 +1,8 @@
 // Story 5.17 (EXPERIENCE "Skills"; AD-38): the seat's skills. A skill adds
-// instructions and never access: a tool it asks for is shown as granted or
-// not, and giving it is a change of its own in Tools & connectors. S or the
-// button opens the project's skills; Return attaches; Delete detaches.
+// instructions; the first one also lets the seat read the skill's own files.
+// A tool a skill asks for is shown as granted or not, and giving it is a change
+// of its own in Tools & connectors. S or the button opens the project's skills;
+// Return attaches; Delete detaches.
 import { useId, useRef, useState } from "react";
 import type { SkillCardDto } from "../api/generated/SkillCardDto";
 import { Section, useFloating } from "./Section";
@@ -110,7 +111,9 @@ export function SkillsSection({ skills, attaching, onAttaching, onChange, onAddT
           />
         )}
       </div>
-      <p className="sheet-hint">Skills add instructions, never access.</p>
+      <p className="sheet-hint">
+        A skill adds instructions. The first one also lets this seat read the skill's own files.
+      </p>
     </Section>
   );
 }
