@@ -610,6 +610,53 @@ fn a_thinking_model_is_noted() {
     ));
 }
 
+/// Story 12.49 (security review): what a seat is told of a model whose name is
+/// shaped as a key shows the marker, and gives no command with it: these words
+/// reach the log file, the terminal and the picker.
+#[test]
+fn no_words_about_a_model_show_a_key_shaped_name() {
+    for canary in [
+        "sk-ant-api03-Q7zcanary-0123456789-w9Kx",
+        "sk-Q7zcanary9",
+        "Q7z4canary8Kd02w9KxTm31PbV5canar",
+        "vendor/sk-Q7zcanary9",
+        "my sk-Q7zcanary9",
+    ] {
+        for account in [LMSTUDIO, OLLAMA] {
+            let mut f = facts();
+            f.local.insert(account.into(), healthy(Vec::new()));
+            f.models.insert(
+                choice(account, canary),
+                ModelFact {
+                    thinks: Some(true),
+                    ..ModelFact::default()
+                },
+            );
+            f.default_model = Some(choice(account, canary));
+            for own in [Some(choice(account, canary)), None] {
+                let route = resolve_seat(&seat("Eta", "Researcher", own, Vec::new()), &f);
+                let listed = route
+                    .warnings
+                    .iter()
+                    .find(|w| w.contains("does not list [redacted]"));
+                assert!(listed.is_some(), "{:?}", route.warnings);
+                assert!(
+                    route
+                        .notes
+                        .iter()
+                        .any(|n| n.starts_with("[redacted] thinks before it answers")),
+                    "{:?}",
+                    route.notes
+                );
+                for words in route.warnings.iter().chain(&route.notes) {
+                    assert!(!words.contains("Q7z"), "{words}");
+                    assert!(!words.contains("ollama pull"), "{words}");
+                }
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------ row 9
 
 #[test]

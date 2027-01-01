@@ -652,6 +652,40 @@ async fn a_seats_own_model_and_fallbacks_are_shown() {
     assert_eq!(p.review, None, "a model on this Mac needs no approval");
 }
 
+/// Story 12.49 (security review): the picker's JSON for a seat whose file holds
+/// a key as its model and its fallback shows it in none of its words. Only the
+/// `model` values hold it: the page matches the file's own value by them.
+#[tokio::test]
+async fn the_pickers_words_do_not_show_a_key_shaped_name() {
+    // A project with the first, a whole key, does not load.
+    for canary in &CANARIES[1..] {
+        for account in [LMSTUDIO, OLLAMA] {
+            let own = format!(
+                "model:\n  account: {account}\n  model: \"{canary}\"\nfallback:\n  - account: {account}\n    model: \"{canary}\"\n"
+            );
+            let r = local_rig(
+                &LocalWire::both_running(),
+                seat("Scout", "Analyst", &own),
+                &[],
+            );
+            let p = r.picker("scout").await;
+            assert!(
+                p.warnings
+                    .iter()
+                    .any(|w| w.contains("does not list [redacted]")),
+                "{:?}",
+                p.warnings
+            );
+            let mut json = serde_json::to_value(&p).unwrap();
+            json["current"]["model"] = "".into();
+            json["fallback"][0]["model"] = "".into();
+            let json = json.to_string();
+            assert!(!json.contains("Q7z"), "{json}");
+            assert!(!json.contains("ollama pull"), "{json}");
+        }
+    }
+}
+
 /// Row "Human seat": no groups and no model. A seat there is not is `None`.
 #[tokio::test]
 async fn a_human_seat_has_no_models() {
@@ -1323,6 +1357,35 @@ async fn a_key_named_as_the_model_of_a_test_is_not_sent_and_not_stored() {
             let e = done.expect_err("refused");
             assert_eq!(e.kind, TestRefusalKind::Refused, "{}", e.words);
             refuses_a_key(&e.words, canary);
+        }
+    }
+}
+
+/// Story 12.49 (DR-635): a key picked as a seat's model, or as its fallback,
+/// is refused by the plan and by the save, and no byte of it is kept.
+#[tokio::test]
+async fn a_key_picked_as_a_seats_model_is_not_written() {
+    for canary in CANARIES {
+        for slot in [ModelSlot::Model, ModelSlot::Fallback] {
+            let wire = LocalWire::new();
+            let r = local_rig(&wire, seat("Scout", "Analyst", ""), &[]);
+            let before = r.text(SCOUT);
+            let ask = r.ask(slot, Some((LMSTUDIO, canary)));
+            let words = [
+                r.desk.plan_set(&ask).expect_err("the plan").words,
+                r.desk.set(owner(), ask, None).expect_err("the save").words,
+            ];
+            for words in words {
+                assert!(!words.contains("Q7z"), "{words}");
+                assert!(words.contains(SCOUT), "{words}");
+            }
+            assert_eq!(r.text(SCOUT), before);
+            assert!(r.history().is_empty());
+            let db = r.opened.layout.state_db();
+            assert_eq!(
+                places_of(&r.home.tree(), Some(&db), canary),
+                Vec::<String>::new()
+            );
         }
     }
 }

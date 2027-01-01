@@ -36,6 +36,7 @@ use am_config::user_accounts::LoadedAccounts;
 use am_domain::chips::{FileChip, FileProbeFact, ProbeFact, chips as chips_of, file_chips};
 use am_domain::local::ContextWindows;
 use am_domain::net::{LOCAL_LMSTUDIO, LOCAL_OLLAMA, reserved_local_account};
+use am_domain::redaction::shown_model;
 use am_domain::routing::ModelChoice;
 use am_domain::shell;
 use am_domain::{AuditEvent, AuditSink, EgressDirectory, LlmProvider, ProviderError};
@@ -1208,7 +1209,7 @@ pub(super) fn chips(
             out,
             "{} › {}",
             one_line(&pair.account),
-            one_line(&pair.model)
+            one_line(&shown_model(&pair.model))
         );
         for chip in chips_of(&model_facts, &cost, probe.as_ref(), &destination) {
             let _ = writeln!(out, "  {}", chip.words());

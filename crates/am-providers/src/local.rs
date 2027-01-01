@@ -46,6 +46,7 @@ use std::time::Duration;
 
 use am_domain::local::{DEFAULT_CONTEXT_WINDOW, KnownWindow, WindowRead, WindowSource, thousands};
 use am_domain::net::{LOCAL_LMSTUDIO, reserved_local_account};
+use am_domain::redaction::shown_model;
 use am_domain::{
     BodyChunks, Caller, EgressClient, EgressError, Endpoint, HttpRequest, LocalHealth, LocalModel,
     LocalModelKind,
@@ -639,7 +640,12 @@ async fn window_at(
         server,
         limits,
     };
-    let say = Say { account, model };
+    // Story 12.49: the words are kept with the run; a key-shaped name is not.
+    let shown = shown_model(model);
+    let say = Say {
+        account,
+        model: &shown,
+    };
     let models = match discover_at(egress.clone(), account, endpoint, server, limits).await {
         LocalHealth::Healthy { models, .. } => models,
         LocalHealth::Unhealthy { why } => {
@@ -654,7 +660,7 @@ async fn window_at(
             // Q4: refuse only when nothing is declared; no load is tried.
             return match declared {
                 None => WindowRead::Refused(format!(
-                    "{state}, so the context window of `{model}` cannot be read, and \
+                    "{state}, so the context window of `{shown}` cannot be read, and \
                      models/capabilities.yaml gives none; nothing was sent"
                 )),
                 Some(c) => capped_declared(&say, c, &state),
@@ -734,7 +740,7 @@ async fn window_at(
             tokens,
             source: WindowSource::Provider,
             warning: Some(format!(
-                "`{model}` on `{account}` could not be loaded ({why}), so its context window is \
+                "`{shown}` on `{account}` could not be loaded ({why}), so its context window is \
                  not known; it was checked against {} tokens (its maximum is {}, never used \
                  by default); load the model in the server, then run the step again",
                 thousands(u64::from(tokens)),
@@ -750,7 +756,7 @@ async fn window_at(
             tokens: DEFAULT_CONTEXT_WINDOW,
             source: WindowSource::Default,
             warning: Some(format!(
-                "the context window of `{model}` on `{account}` is not known ({why}, and \
+                "the context window of `{shown}` on `{account}` is not known ({why}, and \
                  models/capabilities.yaml gives none), so it was checked against {} tokens; load \
                  the model in the server, then run the step again",
                 thousands(u64::from(DEFAULT_CONTEXT_WINDOW)),

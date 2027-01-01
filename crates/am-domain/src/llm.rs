@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::content::{
     EngineResult, FileKind, Instruction, TrustedInput, UntrustedContent, UntrustedData,
 };
+use crate::redaction::shown_model;
 use crate::{BoxFuture, CancelSignal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,7 +291,8 @@ pub fn check_files(
                     media_type: f.media_type.clone(),
                     model: model.to_string(),
                     message: format!(
-                        "The files in this call to {model} come to {sum} bytes once base64-encoded for sending, over its limit of {limit} bytes per request. Send fewer or smaller files. Nothing was sent."
+                        "The files in this call to {} come to {sum} bytes once base64-encoded for sending, over its limit of {limit} bytes per request. Send fewer or smaller files. Nothing was sent.",
+                        shown_model(model)
                     ),
                 });
             }
@@ -492,7 +494,8 @@ impl ProviderError {
             media_type: media_type.to_string(),
             model: model.to_string(),
             message: format!(
-                "The model {model} cannot read {file_name} ({media_type}). Choose a model that reads this file type, or route the file to another seat. Nothing was sent."
+                "The model {} cannot read {file_name} ({media_type}). Choose a model that reads this file type, or route the file to another seat. Nothing was sent.",
+                shown_model(model)
             ),
         }
     }
@@ -512,7 +515,8 @@ impl ProviderError {
             media_type: media_type.to_string(),
             model: model.to_string(),
             message: format!(
-                "{file_name} ({media_type}) is {bytes} bytes, {encoded} bytes once base64-encoded for sending, over the limit of {limit} bytes that {model} takes. Send a smaller file. Nothing was sent."
+                "{file_name} ({media_type}) is {bytes} bytes, {encoded} bytes once base64-encoded for sending, over the limit of {limit} bytes that {} takes. Send a smaller file. Nothing was sent.",
+                shown_model(model)
             ),
         }
     }

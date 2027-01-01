@@ -5,6 +5,7 @@
 //! same `ContextWindows` port, with the same reply budget and count.
 
 use am_domain::local::{ContextWindows, KnownWindow, WindowRead, WindowSource, thousands};
+use am_domain::redaction::shown_model;
 use am_domain::{ChatRequest, CheckedWindow};
 
 /// Story 3.13 (AD-31; owner, 2026-12-04, verbatim: "for local Accounts
@@ -78,8 +79,11 @@ pub async fn checked_request(
     account: &str,
     mut request: ChatRequest,
 ) -> Result<(ChatRequest, Option<String>), String> {
-    let model = request.model.clone();
-    match windows.window(account.to_string(), model.clone()).await {
+    let model = shown_model(&request.model);
+    match windows
+        .window(account.to_string(), request.model.clone())
+        .await
+    {
         WindowRead::NotChecked => Err(format!(
             "the context window of `{model}` on `{account}` is not checked here, so nothing was sent"
         )),

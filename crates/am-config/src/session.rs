@@ -693,12 +693,7 @@ impl Inner {
         }
         let before_bytes: &[u8] = before.map_or(&[], Vec::as_slice);
         let after_bytes: &[u8] = disk.as_deref().unwrap_or(&[]);
-        let secrets = secret_lines(file, after_bytes);
-        let diff = if secrets.is_empty() {
-            linediff::unified(file, before_bytes, after_bytes)
-        } else {
-            secret_note(&secrets)
-        };
+        let (diff, secrets) = shown_diff(file, before_bytes, after_bytes);
         // The errors this change adds to the accepted bytes with every other
         // pending change in place (what a Reload would check).
         let mut base = st.accepted.clone();
@@ -828,7 +823,9 @@ pub(crate) fn scan(root: &Path) -> BTreeMap<String, Vec<u8>> {
 /// sets of files (an empty file is the same as no file): both sides' bytes
 /// (empty when absent), the unified diff (or, when the new bytes hold a
 /// secret-looking value, the worded note that replaces it, as a Reload's
-/// announcement does) and whether they hold one.
+/// announcement does) and whether they hold one. Story 12.49: whether the
+/// old bytes hold one (`before_secret`), whose diff is replaced too, as it
+/// shows the lines taken out.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FileChange {
     pub file: String,
@@ -836,6 +833,7 @@ pub struct FileChange {
     pub after: Vec<u8>,
     pub diff: String,
     pub secret: bool,
+    pub before_secret: bool,
 }
 
 impl std::fmt::Debug for FileChange {
@@ -845,6 +843,7 @@ impl std::fmt::Debug for FileChange {
             .field("before_bytes", &self.before.len())
             .field("after_bytes", &self.after.len())
             .field("secret", &self.secret)
+            .field("before_secret", &self.before_secret)
             .finish()
     }
 }
@@ -860,14 +859,10 @@ pub fn file_changes(
         .map(|file| {
             let b = before.get(&file).cloned().unwrap_or_default();
             let a = after.get(&file).cloned().unwrap_or_default();
-            let secrets = secret_lines(&file, &a);
-            let diff = if secrets.is_empty() {
-                linediff::unified(&file, &b, &a)
-            } else {
-                secret_note(&secrets)
-            };
+            let (diff, secrets) = shown_diff(&file, &b, &a);
             FileChange {
                 secret: !secrets.is_empty(),
+                before_secret: !secret_lines(&file, &b).is_empty(),
                 file,
                 before: b,
                 after: a,
@@ -875,6 +870,23 @@ pub fn file_changes(
             }
         })
         .collect()
+}
+
+/// The diff of `file` from `before` to `after` as it is shown, a worded note
+/// in its place when either side holds a secret-looking value, and the lines
+/// of `after` that hold one.
+fn shown_diff(file: &str, before: &[u8], after: &[u8]) -> (String, Vec<u32>) {
+    let secrets = secret_lines(file, after);
+    let diff = if !secrets.is_empty() {
+        secret_note(&secrets)
+    } else if !secret_lines(file, before).is_empty() {
+        format!(
+            "The diff of {file} is not shown: the earlier content holds a secret-looking value, which this change takes out."
+        )
+    } else {
+        linediff::unified(file, before, after)
+    };
+    (diff, secrets)
 }
 
 /// A file's content for comparing disk with the accepted bytes: an empty

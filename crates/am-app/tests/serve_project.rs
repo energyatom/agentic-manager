@@ -1452,6 +1452,63 @@ async fn a_key_named_as_the_model_of_a_test_is_refused_by_the_route() {
     assert!(!printed.contains("Q7z"), "{printed}");
 }
 
+/// Story 12.49 (DR-653): an approved copy of a config file that holds a key
+/// as a model's name, put there as a project approved before this story has
+/// it: the start and `agentic status` say how many and what to do, and never
+/// the name. A project with none says nothing of it.
+#[test]
+fn a_start_and_status_count_the_keys_an_approved_copy_holds() {
+    let e = Env::new();
+    let root = e.valid("counted");
+    e.open_once(&root);
+    let status = |root: &Path| {
+        let out = e
+            .cmd(&["status", "--project", root.to_str().unwrap()])
+            .output()
+            .unwrap();
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    let advice = "replace the key at its provider";
+    assert!(!status(&root).contains(advice), "{}", status(&root));
+
+    let mut files = am_config::grant_files(&root);
+    let prices = files.get_mut("models/prices.yaml").unwrap();
+    *prices = String::from_utf8(prices.clone())
+        .unwrap()
+        .replace("example-large", "vendor/sk-Q7zcanary9")
+        .into_bytes();
+    let store = am_store::Store::open(&e.layout(&root).state_db()).unwrap();
+    store
+        .writer()
+        .approve_grant_set(
+            am_domain::HumanActor::new("owner", "Owner").into(),
+            am_store::GrantApproval {
+                reason: am_store::GrantReason::FirstLoad,
+                files,
+                outside_edits: Vec::new(),
+                widened: Vec::new(),
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let mut serve = e.serve(&root, &[]);
+    serve.wait_serving();
+    serve.stop(&root);
+    while let Ok(line) = serve.lines.recv_timeout(Duration::from_secs(1)) {
+        serve.seen.push(line);
+    }
+    for said in [serve.seen.join("\n"), status(&root)] {
+        assert!(said.contains(advice), "{said}");
+        assert!(said.contains("1 stored model name "), "{said}");
+        assert!(!said.contains("Q7z"), "{said}");
+    }
+}
+
 /// The lines the server in this process prints, and its project's writer.
 static PRINTED: Mutex<String> = Mutex::new(String::new());
 static WRITER: Mutex<Option<am_store::Writer>> = Mutex::new(None);
