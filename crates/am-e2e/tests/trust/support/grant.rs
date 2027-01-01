@@ -249,8 +249,9 @@ pub async fn served_on(cli: Cli, root: PathBuf) -> Served {
         limits: am_engine::limits::ExecLimits::new(),
         raw_stream: None,
     };
+    let hold = store.unsaved_stop();
     let driver: Arc<dyn RunDriver> =
-        am_app::serve_driver::ServeDriver::new(ctx, root.clone(), store.clone());
+        am_app::serve_driver::ServeDriver::holding(ctx, root.clone(), store.clone(), hold);
     let reloader = am_app::grant_hold::reloader(&cli.places, &root, store.clone(), &project_id);
     let (listener, port) = bind(0).await.unwrap();
     let state = AppState::builder(port)

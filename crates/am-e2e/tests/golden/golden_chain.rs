@@ -305,7 +305,7 @@ async fn run_chain(g: &Golden, extra: Vec<EventSpec>) -> Chain {
         })
     };
     let store = Arc::new(Store::open(&db).unwrap());
-    let driver = ServeDriver::new(
+    let driver = ServeDriver::holding(
         RunContext {
             places: cli.places.clone(),
             identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
@@ -317,6 +317,7 @@ async fn run_chain(g: &Golden, extra: Vec<EventSpec>) -> Chain {
         },
         root.clone(),
         store.clone(),
+        store.unsaved_stop(),
     );
     let mut l = ScheduleLoop::new(LoopParts {
         clock: clock.clone() as Arc<dyn Clock>,

@@ -78,12 +78,10 @@ struct Inner {
 }
 
 impl ServeDriver {
-    pub fn new(ctx: RunContext, root: PathBuf, store: Arc<Store>) -> Arc<ServeDriver> {
-        ServeDriver::holding(ctx, root, store, UnsavedStop::default())
-    }
-
-    /// Story 12.32: [`ServeDriver::new`], which also starts nothing of its
-    /// own while `unsaved` holds.
+    /// A driver that starts nothing of its own while `unsaved` holds (story
+    /// 12.32). That is always the hold of `store`
+    /// ([`Store::unsaved_stop`]): a stop never sets another one, so there is
+    /// no constructor that makes one (story 12.41, DR-613).
     pub fn holding(
         ctx: RunContext,
         root: PathBuf,

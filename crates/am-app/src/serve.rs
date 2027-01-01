@@ -852,3 +852,38 @@ fn stop_signal() -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let _ = tokio::signal::ctrl_c().await;
     })
 }
+
+/// Story 12.41 (test-support only, never in the binary): an open project's
+/// scheduler and Sources as `serve` wires them, for a test that asks each
+/// part by itself. In a running server the scheduler answers for the others.
+#[cfg(feature = "test-support")]
+pub mod testing {
+    use super::*;
+
+    pub struct Attached {
+        /// It starts a due fire through the run driver or the Sources.
+        pub schedules: am_engine::scheduler::ScheduleLoop,
+        pub sources: crate::web_sources::ProjectSources,
+    }
+
+    /// `opened`, at `root`, attached by the server's own code.
+    pub fn attach(parts: ServeParts, opened: &Opened, root: &Path) -> Result<Attached, String> {
+        const PORT: u16 = 1;
+        let host = Host {
+            places: parts.owner.places,
+            identity: parts.owner.identity,
+            terminal: Mutex::new(Some(parts.owner.terminal)),
+            secrets: parts.secrets,
+            egress: parts.egress,
+            output: parts.output,
+            extend: parts.extend,
+            locale: parts.locale,
+            port: PORT,
+        };
+        let (_, engines) = host.attach(AppState::builder(PORT), opened, root)?;
+        Ok(Attached {
+            schedules: engines.schedules,
+            sources: engines.sources,
+        })
+    }
+}
