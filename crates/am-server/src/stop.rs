@@ -238,7 +238,7 @@ pub(crate) async fn state(State(state): State<AppState>) -> Response {
     let unsaved = state.unsaved_stop();
     let found = crate::runs::read(&state, move |r| {
         let owed = unsaved.owes_cancel();
-        let queued_runs = r.queued_by_active_triggers()?;
+        let queued_runs = r.queued_that_a_stop_cancels()?;
         let mut branches = 0;
         for run in &driven {
             branches += r

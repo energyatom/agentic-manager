@@ -1333,7 +1333,7 @@ fn a_server_cancels_the_queued_runs_of_an_unsaved_stop_or_says_that_they_can_sta
         state.contains("\"queuedCancelOwed\":true")
     };
 
-    let waits = reader().queued_by_active_triggers().unwrap();
+    let waits = reader().queued_that_a_stop_cancels().unwrap();
     assert_eq!((run("r-one").as_str(), waits), ("queued", 1));
 
     let (code, _, said) = ask(port, ("POST", STOP), &by_token, "{}");

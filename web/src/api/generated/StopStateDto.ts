@@ -4,8 +4,9 @@
  * Story 5.6 (DR-248): `GET /api/v1/stop`: whether Stop everything holds,
  * and what a stop would end now: the runs this server drives, their
  * branches in flight, the approved calls running now, the runs that wait
- * for a person, the active schedules and triggers and their queued runs
- * (cancelled with the pause); `stoppedSchedules` are those a stop paused.
+ * for a person, the active schedules and triggers, and the queued runs that
+ * it cancels: theirs, and (story 12.46) those that a hand-off made, not one
+ * that a person queued; `stoppedSchedules` are those a stop paused.
  */
 export type StopStateDto = { 
 /**
