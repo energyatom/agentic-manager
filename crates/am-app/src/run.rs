@@ -3609,10 +3609,11 @@ fn ask_the_server(
                 );
                 // Story 12.42: what such a stop may not prevent.
                 match crate::stop_hold::unsaved_hold(&ctx.places, layout) {
-                    Ok(unsaved) if unsaved.owes_cancel => {
-                        let _ = writeln!(err, "agentic: {}", am_store::QUEUED_CAN_START);
+                    Ok(unsaved) => {
+                        if let Some(words) = unsaved.can_start() {
+                            let _ = writeln!(err, "agentic: {words}");
+                        }
                     }
-                    Ok(_) => {}
                     Err(why) => {
                         let _ = writeln!(err, "agentic: {why}");
                     }
@@ -3707,20 +3708,40 @@ fn stop_directly(
     // project closes.
     drop(opened);
     // Story 12.47: so what became of a run is read only now.
-    for (id, why) in &did.refused {
+    for (id, was_queued, why) in &did.refused {
         if am_store::Reader::open(&state_db)
             .and_then(|r| r.run(id))
             .is_ok_and(|r| r.is_some_and(|r| r.status == CANCELLED))
         {
             let _ = writeln!(out, "run {id} cancelled");
-            did.queued += 1;
+            if *was_queued {
+                did.queued += 1;
+            } else {
+                did.stopped += 1;
+            }
         } else {
             let _ = writeln!(err, "agentic: run {id} was not cancelled: {why}");
             did.code = EXIT_ERRORS;
         }
     }
-    if unsaved.owes_cancel() {
-        let _ = writeln!(err, "agentic: {}", crate::stop_hold::QUEUED_LEFT);
+    // Story 12.65: and of a hand-off that made no run yet.
+    for (id, workflow) in &did.undelivered {
+        let now = am_store::Reader::open(&state_db).and_then(|r| r.delivery(id));
+        if now.is_ok_and(|d| d.is_some_and(|d| d.status == CANCELLED)) {
+            let _ = writeln!(
+                out,
+                "hand-off {id} into {workflow} cancelled: it was not delivered yet"
+            );
+        } else {
+            let _ = writeln!(
+                err,
+                "agentic: hand-off {id} into {workflow} was not cancelled: it is not delivered yet, and its run can still start"
+            );
+            did.code = EXIT_ERRORS;
+        }
+    }
+    if let Some(left) = crate::stop_hold::left(&unsaved) {
+        let _ = writeln!(err, "agentic: {left}");
     }
     match did.flag {
         Flag::Saved(paused) if did.read => {
@@ -3754,9 +3775,13 @@ struct Did {
     stopped: usize,
     /// The queued runs cancelled.
     queued: usize,
-    /// The queued runs whose cancel was refused, and why. The writer may have
-    /// cancelled one before it was asked, or may still do it.
-    refused: Vec<(String, String)>,
+    /// The runs whose cancel was refused, whether each was queued, and why.
+    /// The writer may have cancelled one before it was asked, or may still do
+    /// it.
+    refused: Vec<(String, bool, String)>,
+    /// Story 12.65: the hand-offs that had made no run before the stop, each
+    /// with the workflow it goes into.
+    undelivered: Vec<(String, String)>,
 }
 
 /// [`stop_directly`], on the project it opened.
@@ -3777,6 +3802,14 @@ fn stop_opened(
         stopped: before.stopped,
         queued: 0,
         refused: Vec::new(),
+        undelivered: opened
+            .store
+            .reader()
+            .and_then(|r| r.pending_hand_offs())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| (d.id, d.to_workflow))
+            .collect(),
     };
     // Story 4.5: pausing a schedule cancels its queued catch-up runs in the
     // stop's own transaction; the queued runs read before it name them.
@@ -3840,7 +3873,12 @@ fn stop_opened(
     }
     did.queued = with_schedules.len();
     // Review R9: never said after a run (or a load) was stopped.
-    if runs.is_empty() && before.stopped == 0 && !before.a_load && did.queued == 0 {
+    if runs.is_empty()
+        && before.stopped == 0
+        && !before.a_load
+        && did.queued == 0
+        && did.undelivered.is_empty()
+    {
         let _ = writeln!(out, "{}", nothing_running(project));
     }
     let (queued, stopping): (Vec<RunRow>, Vec<RunRow>) =
@@ -3870,10 +3908,7 @@ fn stop_opened(
                 }
                 started_hand_offs(&opened.layout.state_db(), &run.id, out, err);
             }
-            Err(e) => {
-                let _ = writeln!(err, "agentic: run {} was not cancelled: {e}", run.id);
-                did.code = EXIT_ERRORS;
-            }
+            Err(e) => did.refused.push((run.id.clone(), false, e.to_string())),
         }
     }
     for run in queued.iter().rev() {
@@ -3887,7 +3922,7 @@ fn stop_opened(
                 let _ = writeln!(out, "run {} cancelled", run.id);
                 did.queued += 1;
             }
-            Err(e) => did.refused.push((run.id.clone(), e.to_string())),
+            Err(e) => did.refused.push((run.id.clone(), true, e.to_string())),
         }
     }
     did

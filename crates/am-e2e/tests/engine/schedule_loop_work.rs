@@ -18,7 +18,8 @@
 //!   the loop, which cancels every run it drives and from then on starts
 //!   nothing until a restart: a due fire is skipped (audited, advanced,
 //!   never caught up) and a person's queued run stays queued. One that a
-//!   hand-off made is cancelled (epic connectors-sources story 46).
+//!   hand-off made is cancelled (epic connectors-sources story 46), and so is
+//!   a hand-off that made none yet (story 65).
 //!
 //! API pinned in `support/schedule.rs`. FakeClock and FakeLlm only.
 //! Written before the loop exists (tester, 2026-12-12).
@@ -56,9 +57,13 @@ use am_store::{HandOffPayload, Reader, StopRequest, WriteCommand};
 use am_testkit::{FakeClock, FakeLlm};
 use fanout::*;
 use handoff::{
-    RECV_WF, SENDER, TAKEN, TAKER, kill_on, receiver_runs, receiving, sending_to_workflow,
+    RECV_WF, SENDER, TAKEN, TAKER, deliver, into_workflow, kill_on, receiver_runs, receiving,
+    sending_to_workflow,
 };
-use review::{drafts, failures, gated_flow, person_review, verdicts};
+use review::{
+    PRODUCER, ai_review, approve, drafts, failures, gated_flow, person_review, returned,
+    says_in_turn, verdicts, with_review,
+};
 use schedule::*;
 use support::*;
 
@@ -619,8 +624,9 @@ async fn a_stop_that_cannot_be_written_ends_a_sources_start() {
 }
 
 /// Story 12.30 (DR-579): what else the loop starts by itself sees a stop
-/// that could not be written: a due fire is skipped, and a queued run and a
-/// pending hand-off stay where they are.
+/// that could not be written: a due fire is skipped, a queued run stays where
+/// it is, and a pending hand-off is not delivered (story 65: it is
+/// cancelled).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_that_cannot_be_written_holds_all_the_loop_starts() {
     let s = shared();
@@ -676,7 +682,8 @@ async fn a_stop_that_cannot_be_written_holds_all_the_loop_starts() {
     assert_eq!(skips(&s.db).len(), 1, "the due fire is skipped");
     let r = Reader::open(&s.db).unwrap();
     assert_eq!(r.run(&queued).unwrap().unwrap().status, "queued");
-    assert_eq!(r.pending_hand_offs().unwrap().len(), 1);
+    assert!(r.pending_hand_offs().unwrap().is_empty());
+    assert!(receiver_runs(&s.db).is_empty(), "it was delivered");
 }
 
 /// Story 12.32 (DR-589): the log names `agentic stop --release` only for a
@@ -940,6 +947,19 @@ fn serving(
     watched_loop(store, clock, driver.clone(), &no_schedules(), watch)
 }
 
+/// `agentic stop`, which the loop takes at this tick.
+async fn ask_to_stop(layout: &RuntimeLayout, l: &mut am_engine::scheduler::ScheduleLoop) {
+    let request = StopRequest {
+        pid: std::process::id(),
+        started_at: STARTED.into(),
+        runs: vec![],
+        nonce: "nonce-test-46".into(),
+    };
+    am_store::write_stop_request(layout, &request).unwrap();
+    tick(l).await;
+    assert!(l.held());
+}
+
 async fn a_hand_offs_run_behind_another() -> HandedOff {
     let s = shared();
     let layout = runtime(s.dir.path());
@@ -1006,15 +1026,7 @@ impl HandedOff {
 
     /// `agentic stop`, which the loop takes at this tick.
     async fn stop(&mut self) {
-        let request = StopRequest {
-            pid: std::process::id(),
-            started_at: STARTED.into(),
-            runs: vec![],
-            nonce: "nonce-test-46".into(),
-        };
-        am_store::write_stop_request(&self.layout, &request).unwrap();
-        tick(&mut self.l).await;
-        assert!(self.l.held());
+        ask_to_stop(&self.layout, &mut self.l).await;
     }
 
     /// The same, with neither its flag nor any cancel written.
@@ -1144,4 +1156,341 @@ async fn a_hand_off_run_queued_before_an_unsaved_stop_does_not_start_after_the_r
     );
     h.is_cancelled_by_the_person(&delivery);
     assert_eq!(h.status(&h.mine), "succeeded");
+}
+
+// ------------------------------------------------------------ story 65
+
+/// Epic connectors-sources story 65's rig: `agentic serve`'s loop beside one
+/// run of the sending workflow, whose hand-off made no run yet.
+struct Undelivered {
+    s: Shared,
+    layout: RuntimeLayout,
+    clock: Arc<FakeClock>,
+    driver: Arc<FakeDriver>,
+    l: am_engine::scheduler::ScheduleLoop,
+    sender: String,
+    /// The receiver's model.
+    taker: Arc<FakeLlm>,
+}
+
+impl Undelivered {
+    fn new(s: Shared, sender: String) -> Undelivered {
+        let layout = runtime(s.dir.path());
+        let clock = FakeClock::at(MONDAY);
+        let taker = texts(&[TAKEN]);
+        let driver = FakeDriver::new(&s.db).with(receiving(vec![step(TAKER, taker.clone())]));
+        let l = serving(&s.store, &clock, &driver, &layout);
+        Undelivered {
+            s,
+            layout,
+            clock,
+            driver,
+            l,
+            sender,
+            taker,
+        }
+    }
+
+    /// The run was killed before its one delivery made a run.
+    async fn pending() -> Undelivered {
+        let s = shared();
+        let plan = sending_to_workflow(
+            step(SENDER, texts(&["sent"])),
+            Some(step("after", hangs())),
+            HandOffPayload::Output,
+        );
+        let sender = kill_on(&s.db, &plan, |r| !r.pending_hand_offs().unwrap().is_empty()).await;
+        Undelivered::new(s, sender)
+    }
+
+    /// The run was killed while an AI seat was to review its hand-off.
+    async fn held_for_an_ai() -> Undelivered {
+        let s = shared();
+        let sender = kill_on(&s.db, &ai_reviewed(approve(), 2), |r| {
+            r.runs().unwrap().iter().any(|run| {
+                let sent = r.deliveries_of_run(&run.id).unwrap();
+                sent.iter().any(|d| d.review.as_deref() == Some("held"))
+            })
+        })
+        .await;
+        Undelivered::new(s, sender)
+    }
+
+    fn sql(&self, text: &str) {
+        let db = rusqlite::Connection::open(&self.s.db).unwrap();
+        db.execute_batch(text).unwrap();
+    }
+
+    fn reader(&self) -> Reader {
+        Reader::open(&self.s.db).unwrap()
+    }
+
+    fn sent(&self) -> am_store::DeliveryRow {
+        let mut sent = self.reader().deliveries_of_run(&self.sender).unwrap();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        sent.remove(0)
+    }
+
+    fn status(&self) -> String {
+        self.reader().run(&self.sender).unwrap().unwrap().status
+    }
+
+    async fn stop(&mut self) {
+        ask_to_stop(&self.layout, &mut self.l).await;
+    }
+
+    /// `agentic stop`, with neither its flag nor any cancel written.
+    async fn stop_unsaved(&mut self) {
+        self.sql(
+            "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+             BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;
+             CREATE TRIGGER no_cancel BEFORE UPDATE ON runs WHEN NEW.status = 'cancelled'
+             BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;
+             CREATE TRIGGER no_drop BEFORE UPDATE ON handoff_deliveries WHEN NEW.status = 'cancelled'
+             BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+        );
+        self.stop().await;
+        assert!(self.l.unsaved_stop().holds());
+        assert_eq!(self.sent().status, "pending");
+    }
+
+    fn writes_work_again(&self) {
+        self.sql("DROP TRIGGER no_drop; DROP TRIGGER no_cancel; DROP TRIGGER no_stop");
+    }
+
+    async fn seconds(&mut self, n: u32) {
+        for _ in 0..n {
+            self.clock.advance(jiff::SignedDuration::from_secs(1));
+            tick(&mut self.l).await;
+            self.driver.settle();
+        }
+    }
+
+    /// Every handle on the store goes, then it is opened anew.
+    fn restart(&mut self) {
+        let spare = tempfile::tempdir().unwrap();
+        let other = Arc::new(am_store::Store::open(&spare.path().join("state.db")).unwrap());
+        self.l = serving(&other, &self.clock, &self.driver, &self.layout);
+        self.s.store = other;
+        self.s.store = Arc::new(am_store::Store::open(&self.s.db).unwrap());
+        self.l = serving(&self.s.store, &self.clock, &self.driver, &self.layout);
+        assert!(!self.l.held());
+    }
+
+    fn release(&self) {
+        am_engine::scheduler::release_stop(&self.s.store, owner(), self.clock.now()).unwrap();
+    }
+
+    /// What `agentic resume` and the loop do next: nothing comes of the
+    /// hand-off, and no model is called for it.
+    async fn nothing_starts(&mut self) {
+        assert!(deliver(&self.s.db).is_empty(), "it was delivered");
+        self.seconds(3).await;
+        let runs = receiver_runs(&self.s.db);
+        assert!(runs.is_empty(), "the hand-off made a run: {runs:#?}");
+        assert_eq!(self.taker.calls(), 0);
+    }
+
+    /// The hand-off is cancelled once, by the person, and its payload kept.
+    fn is_cancelled(&self, was: &am_store::DeliveryRow) {
+        let mut cancelled = journal(&self.s.db).entries("handoff.cancelled");
+        cancelled.retain(|e| e["target"] == was.id.as_str());
+        assert_eq!(cancelled.len(), 1, "{cancelled:#?}");
+        let entry = &cancelled[0];
+        assert_eq!(entry["actor"], serde_json::to_value(owner()).unwrap());
+        assert_eq!(entry["args"]["run_id"], self.sender.as_str(), "{entry}");
+        let review = was.review.as_ref().map(|_| "cancelled".to_string());
+        let want = am_store::DeliveryRow {
+            status: "cancelled".into(),
+            review,
+            ..was.clone()
+        };
+        assert_eq!(self.sent(), want);
+    }
+}
+
+/// A run whose output goes into the receiving workflow once an AI seat,
+/// which answers `verdict`, approved it.
+fn ai_reviewed(verdict: String, max_returns: u32) -> RunPlan {
+    with_review(
+        plan(vec![step(PRODUCER, drafts())]),
+        into_workflow(PRODUCER, HandOffPayload::Output),
+        ai_review(PRODUCER, says_in_turn(&[verdict]), max_returns, None),
+    )
+}
+
+/// Story 65 (DR-648; AD-20; owner: "a stop cancels a hand-off whose delivery
+/// is pending"): after the release, `agentic resume` ends the sending run and
+/// no run comes of its hand-off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delivery_pending_at_a_stop_makes_no_run_after_the_release() {
+    let mut u = Undelivered::pending().await;
+    let was = u.sent();
+
+    u.stop().await;
+    u.seconds(2).await;
+    u.release();
+    let again = sending_to_workflow(
+        step(SENDER, texts(&["sent"])),
+        Some(step("after", texts(&["done"]))),
+        HandOffPayload::Output,
+    );
+    let ended = handoff::resume(&u.s.db, &u.sender, &again).await;
+
+    assert_eq!(ended.status, "succeeded", "{ended:?}");
+    u.nothing_starts().await;
+    u.is_cancelled(&was);
+}
+
+/// Story 65 with a stop that cannot be saved: the cancel is owed until writes
+/// work, and is made without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cancel_of_a_pending_delivery_is_owed_by_an_unsaved_stop() {
+    let mut u = Undelivered::pending().await;
+    let was = u.sent();
+    u.stop_unsaved().await;
+    u.seconds(6).await;
+    assert!(u.l.unsaved_stop().owes_cancel(), "its cancel is not owed");
+
+    u.writes_work_again();
+    u.seconds(5).await;
+
+    assert!(!u.l.unsaved_stop().owes_cancel());
+    u.is_cancelled(&was);
+    u.restart();
+    u.nothing_starts().await;
+}
+
+/// Story 65: the server ends with that cancel still owed, and writes work
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delivery_pending_at_an_unsaved_stop_makes_no_run_after_the_restart() {
+    let mut u = Undelivered::pending().await;
+    let was = u.sent();
+    u.stop_unsaved().await;
+    u.writes_work_again();
+
+    u.restart();
+
+    u.nothing_starts().await;
+    u.is_cancelled(&was);
+}
+
+/// Story 65, option B (owner, 2027-01-02): Stop everything through the server
+/// also cancels an interrupted run whose hand-off is held for an AI review;
+/// after the release `agentic resume` finds nothing to restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_run_held_for_an_ai_review_is_cancelled_by_a_stop_through_the_server() {
+    let mut u = Undelivered::held_for_an_ai().await;
+    let was = u.sent();
+
+    u.stop().await;
+    u.release();
+
+    assert_eq!(u.status(), "cancelled");
+    let left = u.reader().interrupted_runs().unwrap();
+    assert!(left.is_empty(), "`agentic resume` restarts {left:#?}");
+    u.nothing_starts().await;
+    u.is_cancelled(&was);
+}
+
+/// Option B with a stop that cannot be saved: owed for longer than the loop
+/// itself tries, and made once writes work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cancel_of_a_run_held_for_an_ai_review_is_owed_by_an_unsaved_stop() {
+    let mut u = Undelivered::held_for_an_ai().await;
+    let was = u.sent();
+    u.stop_unsaved().await;
+    u.seconds(12).await;
+    assert_ne!(u.status(), "cancelled", "no write can cancel it yet");
+    assert!(u.l.unsaved_stop().owes_cancel(), "its cancel is not owed");
+
+    u.writes_work_again();
+    u.seconds(5).await;
+
+    assert_eq!(u.status(), "cancelled");
+    assert!(!u.l.unsaved_stop().owes_cancel());
+    u.is_cancelled(&was);
+}
+
+/// Option B: the server ends with that cancel still owed, and writes work
+/// again: `agentic resume` finds nothing to restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_held_for_an_ai_review_at_an_unsaved_stop_is_cancelled_by_the_restart() {
+    let mut u = Undelivered::held_for_an_ai().await;
+    let was = u.sent();
+    u.stop_unsaved().await;
+    u.writes_work_again();
+
+    u.restart();
+
+    assert_eq!(u.status(), "cancelled");
+    assert!(u.reader().interrupted_runs().unwrap().is_empty());
+    u.nothing_starts().await;
+    u.is_cancelled(&was);
+}
+
+/// Story 65: a run that was at work at the stop ends its AI review after it:
+/// the hand-off that this approves is cancelled in the approval's own commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_off_an_ai_approves_after_the_stop_is_never_delivered() {
+    let s = shared();
+    let stopper = am_store::Store::open(&s.db).unwrap();
+    let (db, pending) = (s.db.clone(), Arc::new(Mutex::new(Vec::new())));
+    let seen = pending.clone();
+    let probe: am_engine::run::CommitProbe = Arc::new(move |_n: u64| {
+        let r = Reader::open(&db).unwrap();
+        seen.lock()
+            .unwrap()
+            .push(r.pending_hand_offs().unwrap().len());
+        let run = &r.runs().unwrap()[0].id;
+        let sent = r.deliveries_of_run(run).unwrap();
+        if sent.iter().any(|d| d.review.as_deref() == Some("held"))
+            && r.global_stop().unwrap().is_none()
+        {
+            let stop = WriteCommand::SetGlobalStop { nonce: None };
+            stopper.writer().exec(owner(), stop).unwrap();
+        }
+    });
+    let ended = am_engine::run::run_plan_probed(
+        &s.store,
+        owner(),
+        "manual",
+        &ai_reviewed(approve(), 2),
+        tokio_util::sync::CancellationToken::new(),
+        None,
+        probe,
+    )
+    .await
+    .unwrap();
+
+    let mut u = Undelivered::new(s, ended.run_id.clone());
+    assert!(u.reader().global_stop().unwrap().is_some(), "no stop");
+    let verdicts = verdicts(&u.s.db, &ended.run_id);
+    assert_eq!(verdicts.len(), 1, "the review did not end: {ended:?}");
+    assert_eq!(u.sent().status, "cancelled");
+    let pending = pending.lock().unwrap().clone();
+    assert!(pending.iter().all(|n| *n == 0), "{pending:?}");
+    u.release();
+    u.nothing_starts().await;
+}
+
+/// Option B stops at what the server drives (its driver stops that at a safe
+/// point) and at a hand-off that a person reviews, which an AI review passed
+/// on to one is too: both stay as they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_driven_run_and_one_passed_on_to_a_person_are_not_cancelled_as_interrupted() {
+    let mut u = Undelivered::held_for_an_ai().await;
+    u.driver.claim(&u.sender);
+    let was = (u.status(), u.sent());
+    u.stop().await;
+    assert_eq!((u.status(), u.sent()), was, "the driver's to stop");
+
+    let s = shared();
+    let asked = handoff::drive(&s.store, &ai_reviewed(returned("Not yet."), 0)).await;
+    assert!(asked.item.is_some(), "no person was asked: {asked:?}");
+    let mut u = Undelivered::new(s, asked.run_id);
+    let was = (u.status(), u.sent());
+    u.stop().await;
+    assert_eq!((u.status(), u.sent()), was, "a person's to decide");
 }

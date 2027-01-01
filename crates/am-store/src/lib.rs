@@ -208,7 +208,9 @@ pub use sources::{
     START_FAILURES_MAX, SourceRecordRow, StoreSourceState, TraceSeeds,
 };
 pub use stop::{StopBy, StopCall};
-pub use stop_flag::{GlobalStop, HeldFire, PAUSED_STOP, QUEUED_CAN_START, UnsavedStop};
+pub use stop_flag::{
+    GlobalStop, HeldFire, INTERRUPTED_CAN_START, PAUSED_STOP, QUEUED_CAN_START, UnsavedStop,
+};
 pub use stop_request::{
     StopRequest, take_serve_stop_request, take_stop_request, write_stop_request,
 };
@@ -2588,16 +2590,7 @@ impl Store {
                     let r = match &cmd {
                         Command::Write(cmd) => {
                             let r = apply(&mut conn, &actor, cmd, &hold);
-                            // Held before the next command, so that no event
-                            // is committed between the stop and its hold.
-                            if matches!(**cmd, WriteCommand::SetGlobalStop { .. })
-                                && matches!(actor, Actor::Human { .. })
-                            {
-                                match &r {
-                                    Ok(()) => hold.cancelled(),
-                                    Err(_) => hold.hold_for(&actor),
-                                }
-                            }
+                            stop_flag::after(&conn, &actor, cmd, &r, &hold);
                             r
                         }
                         Command::Resolve(resolve) => apply_resolve(&mut conn, &actor, resolve),
@@ -4313,6 +4306,17 @@ pub(crate) fn execute(
         | WriteCommand::SettleAndFinishStep { step_run_id, .. }
         | WriteCommand::SettleAndFinishDocumentStep { step_run_id, .. } => {
             entries.extend(handoff::on_success(tx, step_run_id, &now)?);
+            entries.extend(stop_flag::cancel_sent(tx, unsaved, step_run_id, &now)?);
+        }
+        WriteCommand::CommitReview {
+            review_step_run_id, ..
+        } => {
+            entries.extend(stop_flag::cancel_sent(
+                tx,
+                unsaved,
+                review_step_run_id,
+                &now,
+            )?);
         }
         _ => {}
     }

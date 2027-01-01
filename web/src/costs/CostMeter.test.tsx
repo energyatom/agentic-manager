@@ -28,6 +28,7 @@ const RUNS: StopStateDto = {
   approvedCalls: 0,
   queuedRuns: 0,
   waitingRuns: 0,
+  interruptedRuns: 0,
   activeSchedules: 0,
   stoppedSchedules: 0,
 };
