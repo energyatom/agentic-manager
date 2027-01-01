@@ -1,8 +1,9 @@
-//! A path in a command that a message suggests (story 12.43, DR-622).
+//! A path, or a model's name, in a command that a message suggests (stories
+//! 12.43 and 12.45; DR-622, DR-627).
 //!
-//! A person pastes such a command into a shell, so the path must be one
-//! plain argument there, whatever the file is called. Every message that
-//! puts a path into a command builds it here; nothing here runs anything.
+//! A person pastes such a command into a shell, so the value must be one
+//! plain argument there, whatever it holds. Every message that puts one into
+//! a command builds it here; nothing here runs anything.
 
 use std::path::Path;
 
@@ -11,6 +12,9 @@ use crate::text::is_hidden;
 /// Why a message gives no command.
 const NOT_GIVEN: &str =
     "no command is given to paste, because the path holds characters that are not safe to paste";
+
+/// Why a message gives no command for a model's name ([`shell_value`]).
+pub const NO_MODEL_COMMAND: &str = "no command is given to paste, because the model's name starts with a dash or holds characters that are not safe to paste";
 
 fn unsafe_to_show(c: char) -> bool {
     c.is_control() || is_hidden(c)
@@ -44,23 +48,37 @@ pub fn shown_path(path: &Path) -> String {
 /// for such bytes in a path that was made text before).
 pub fn shell_path(path: &Path) -> Option<String> {
     let text = path.to_str()?;
+    if text.starts_with('-') {
+        quoted(&format!("./{text}"))
+    } else {
+        quoted(text)
+    }
+}
+
+/// `value`, which is no path (a model's name), as one argument for a POSIX
+/// shell, quoted as [`shell_path`] quotes (story 12.45, DR-627). `None` for
+/// the characters that gives none for, and for a leading dash: a command
+/// would take the value for an option, and `./` would make it another value.
+pub fn shell_value(value: &str) -> Option<String> {
+    if value.starts_with('-') {
+        return None;
+    }
+    quoted(value)
+}
+
+fn quoted(text: &str) -> Option<String> {
     if text
         .chars()
         .any(|c| unsafe_to_show(c) || c == char::REPLACEMENT_CHARACTER)
     {
         return None;
     }
-    let text = if text.starts_with('-') {
-        format!("./{text}")
-    } else {
-        text.to_string()
-    };
     let plain = !text.is_empty()
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "/._-+@:,".contains(c));
     Some(if plain {
-        text
+        text.to_string()
     } else {
         format!("'{}'", text.replace('\'', "'\\''"))
     })
@@ -153,6 +171,27 @@ mod tests {
             }
         }
         assert_eq!(shown_path(Path::new("/a\n\u{202E}b")), "/a\\n\\u{202e}b");
+    }
+
+    /// A value that is no path: never another value, so no `./`.
+    #[test]
+    fn a_value_is_quoted_as_a_path_is_but_never_changed() {
+        for (value, want) in [
+            ("qwen3.5:9b", Some("qwen3.5:9b")),
+            ("org/model-1.2", Some("org/model-1.2")),
+            ("a b", Some("'a b'")),
+            ("it's;$(x)`y`", Some("'it'\\''s;$(x)`y`'")),
+            ("~/m", Some("'~/m'")),
+            ("", Some("''")),
+            ("-rf", None),
+            ("--a b", None),
+            ("a\nb", None),
+            ("a\u{1b}[2J", None),
+            ("a\u{202E}b", None),
+            ("a\u{200B}b", None),
+        ] {
+            assert_eq!(shell_value(value).as_deref(), want, "{value:?}");
+        }
     }
 
     #[cfg(unix)]

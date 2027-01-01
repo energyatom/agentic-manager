@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::local::{LocalHealth, LocalModel, LocalModelKind};
 use crate::net::{LOCAL_LMSTUDIO, LOCAL_OLLAMA};
+use crate::shell;
 
 /// One Account › Model.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -367,10 +368,16 @@ pub fn resolve_seat(seat: &SeatInput, facts: &RouteFacts) -> SeatRoute {
                         m.model
                     )
                 } else {
-                    format!(
-                        "Ollama does not list {model}. Pull it with `ollama pull {model}`, or choose another model for {name}.",
-                        model = m.model
-                    )
+                    let shown = shell::shown(&m.model);
+                    match shell::shell_value(&m.model) {
+                        Some(model) => format!(
+                            "Ollama does not list {shown}. Pull it with `ollama pull {model}`, or choose another model for {name}."
+                        ),
+                        None => format!(
+                            "Ollama does not list {shown} ({}). Correct the name where it is set, or choose another model for {name}.",
+                            shell::NO_MODEL_COMMAND
+                        ),
+                    }
                 });
             }
             _ => {}

@@ -491,6 +491,40 @@ async fn a_typed_model_is_shown_unless_it_is_shaped_as_a_key() {
     }
 }
 
+/// Story 12.45, review: a refusal that writes a control character of the
+/// typed model as `\u{000A}` hides a key there too.
+#[tokio::test]
+async fn a_key_typed_as_the_model_is_hidden_with_a_control_character_in_it() {
+    let env = env();
+    let term = FakeTerminal::new();
+    term.line("oa");
+    term.line(KEY_OA);
+    let args = ["add", "oa", "--provider", "openai"];
+    let (code, text) = run(&env, term, FakeSecretStore::new(), FakeEgress::new(), &args).await;
+    assert_eq!(code, 0, "{text}");
+    for typed in [
+        "sk-Q7zcanary\nx",
+        "sk-Q7zcanary\u{1b}x",
+        "sk-Q7zcanary\tx",
+        "sk-Q7zcanary\u{202E}x",
+    ] {
+        let egress = FakeEgress::new();
+        let gone = openai(404, "invalid_request_error", "model_not_found", "Gone.");
+        egress.respond("https://", gone);
+        let (code, text) = run(
+            &env,
+            FakeTerminal::piped(),
+            FakeSecretStore::with("oa", KEY_OA),
+            egress,
+            &["test", "oa", "--model", typed],
+        )
+        .await;
+        assert_eq!(code, 1, "{typed:?}: {text}");
+        assert!(text.contains("has no model '<model>'"), "{typed:?}: {text}");
+        assert!(!text.contains("Q7z"), "{typed:?}: {text}");
+    }
+}
+
 /// A body longer than what is kept is cut inside its JSON: the message is
 /// still text, not JSON.
 #[tokio::test]

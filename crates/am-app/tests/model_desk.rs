@@ -36,8 +36,13 @@ mod local_servers;
 
 use local_servers::{
     Answer, Home, LMS_CHAT, LMS_LOADED, LMS_MODELS, LocalWire, Lookups, Recording, add_keyed,
-    add_keyless, home,
+    add_keyless, home, on_wire, typed,
 };
+
+#[path = "support/pasted.rs"]
+mod pasted;
+
+use pasted::{CONTROL_NAMES, ODD, ODD_NAMES, assert_suggests_value};
 
 const LMSTUDIO: &str = "local-lmstudio";
 const OLLAMA: &str = "local-ollama";
@@ -1219,6 +1224,111 @@ async fn a_second_test_waits_its_turn() {
     gated.go.add_permits(1);
     assert!(first.await.unwrap().unwrap().passed);
     assert!(r.desk.test(owner(), ask()).await.unwrap().passed);
+}
+
+// ------------------------------------------- a model's name in a command
+
+/// The files of a project that imported a department whose seat `scout`
+/// names the model `name` on this Mac's Ollama.
+fn imported(home: &Home, name: &str) -> Vec<(String, String)> {
+    let write = |root: &std::path::Path, file: &str, text: &str| {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let source = home.dir.path().join("source");
+    write(&source, "company.yaml", &company("EUR", None));
+    // A JSON string is a YAML one, its escapes included.
+    let quoted = serde_json::to_string(name).unwrap();
+    let scout = seat("Scout", "Analyst", &model(OLLAMA, &quoted));
+    write(&source, SCOUT, &scout);
+    let target = home.dir.path().join("target");
+    let own = "schema_version: 2\nname: Receiving\ntimezone: UTC\ncurrency: EUR\n";
+    write(&target, "company.yaml", own);
+
+    let department = am_config::department::export(&source, "core").unwrap();
+    let plan = am_config::department::plan_import(&target, &department.files).unwrap();
+    assert!(plan.can_apply(), "{:#?}", plan.errors);
+    let files: Vec<(String, String)> = plan
+        .writes
+        .into_iter()
+        .map(|w| (w.path, String::from_utf8(w.after).unwrap()))
+        .collect();
+    assert!(files.iter().any(|(file, _)| file == SCOUT));
+    files
+}
+
+/// What is said of the model `name` of an imported seat: in its picker, that
+/// Ollama does not list it, and by `agentic accounts probe`, that an added
+/// Ollama Account is not probed.
+async fn words_for(name: &str) -> (String, String) {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let base = "http://127.0.0.1:11500";
+    let add = ["add", "olla", "--provider", "ollama", "--base-url", base];
+    let (code, all) = typed(&home, &keychain, &["olla"], &add).await;
+    assert_eq!(code, 0, "{all}");
+    let files = imported(&home, name);
+    let files: Vec<(&str, String)> = files
+        .iter()
+        .map(|(file, text)| (file.as_str(), text.clone()))
+        .collect();
+    let wire = LocalWire::both_running();
+    let r = rig(home, &keychain, &files, over(wire));
+
+    let p = r.picker("scout").await;
+    assert_eq!(p.current.as_ref().map(|c| c.model.as_str()), Some(name));
+    let pull = p
+        .warnings
+        .iter()
+        .find(|w| w.starts_with("Ollama does not list"))
+        .unwrap_or_else(|| panic!("{:?}", p.warnings))
+        .clone();
+    let root = r.root.to_str().unwrap();
+    let args = ["probe", "olla", name, "--project", root];
+    let ran = on_wire(&r.home, &keychain, &LocalWire::new(), &args).await;
+    assert!(ran.hops.is_empty(), "{:?}", ran.urls());
+    // A name with a leading dash is no model to the command line.
+    let code = if name.starts_with('-') { 2 } else { 1 };
+    assert_eq!(ran.code, code, "{}", ran.all());
+    (pull, ran.err.trim_end_matches('\n').to_string())
+}
+
+/// Story 12.45 (DR-627): an imported seat's model name is one plain argument
+/// of each command the app suggests for it, or there is no command.
+#[tokio::test]
+async fn an_imported_models_name_is_one_argument_of_a_suggested_command() {
+    for name in ODD_NAMES
+        .into_iter()
+        .chain([ODD.trim_start_matches('-')])
+        .chain(CONTROL_NAMES)
+    {
+        let (pull, test) = words_for(name).await;
+        assert_suggests_value(&pull, &["ollama", "pull"], name);
+        if !name.starts_with('-') {
+            let before = ["agentic", "accounts", "test", "olla", "--model"];
+            assert_suggests_value(&test, &before, name);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_models_name_reads_as_before() {
+    for name in ["qwen3.5:9b", "org/model-1.2"] {
+        let (pull, test) = words_for(name).await;
+        assert_eq!(
+            pull,
+            format!(
+                "Ollama does not list {name}. Pull it with `ollama pull {name}`, or choose another model for Scout."
+            )
+        );
+        assert_eq!(
+            test,
+            format!(
+                "agentic: the Account 'olla' is an Ollama Account added on this Mac, and such an Account is not probed in this version; `agentic accounts test olla --model {name}` calls it once. Nothing was sent and nothing was stored"
+            )
+        );
+    }
 }
 
 // ------------------------------------------------------------ a cloud test

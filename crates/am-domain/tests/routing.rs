@@ -19,6 +19,11 @@ use am_domain::routing::{
     display, model_list, resolve_seat,
 };
 
+#[path = "../../am-app/tests/support/pasted.rs"]
+mod pasted;
+
+use pasted::{CONTROL_NAMES, ODD, ODD_NAMES, assert_suggests_value};
+
 const LMSTUDIO: &str = "local-lmstudio";
 const OLLAMA: &str = "local-ollama";
 
@@ -504,6 +509,37 @@ fn warnings_name_the_gap_and_never_refuse() {
         &resolve_seat(&alone, &facts()),
         "not running"
     ));
+}
+
+/// Story 12.45 (DR-627): the command that pulls a model takes the name as
+/// one plain argument, whatever a seat's file or the company's names.
+#[test]
+fn the_pull_command_takes_the_models_name_as_one_argument() {
+    let mut f = facts();
+    f.local.insert(OLLAMA.into(), healthy(Vec::new()));
+    let told = |model: Option<ModelChoice>, f: &RouteFacts| {
+        let route = resolve_seat(&seat("Eta", "Researcher", model, Vec::new()), f);
+        let words = route.warnings.iter().find(|w| w.contains("does not list"));
+        words.expect("the warning").clone()
+    };
+    for name in ODD_NAMES
+        .into_iter()
+        .chain([ODD.trim_start_matches('-')])
+        .chain(CONTROL_NAMES)
+    {
+        let words = told(Some(choice(OLLAMA, name)), &f);
+        assert_suggests_value(&words, &["ollama", "pull"], name);
+        f.default_model = Some(choice(OLLAMA, name));
+        assert_eq!(told(None, &f), words);
+    }
+    for name in ["qwen3.5:9b", "org/model-1.2"] {
+        assert_eq!(
+            told(Some(choice(OLLAMA, name)), &f),
+            format!(
+                "Ollama does not list {name}. Pull it with `ollama pull {name}`, or choose another model for Eta."
+            )
+        );
+    }
 }
 
 // ------------------------------------------------------------ row 7
