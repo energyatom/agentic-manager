@@ -697,7 +697,7 @@ async fn list_shows_the_local_accounts_with_no_user_accounts_or_an_unreadable_fi
     assert!(
         ran_loose
             .err
-            .contains(&format!("chmod 700 '{}'", dir.display())),
+            .contains(&am_domain::shell::owner_only(&dir, "700")),
         "today's words: {}",
         ran_loose.all()
     );
