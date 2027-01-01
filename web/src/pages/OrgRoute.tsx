@@ -49,9 +49,11 @@ export interface OrgRouteProps {
   onOpen(target: OpenTarget): void;
   /** Where Accounts are added and managed. */
   onAccounts?(): void;
+  /** Story 5.11: reads again whether the project is held, after an import. */
+  onHold?(): void;
 }
 
-export function OrgRoute({ org, api, bus, edits, onOpen, onAccounts = () => {} }: OrgRouteProps) {
+export function OrgRoute({ org, api, bus, edits, onOpen, onAccounts = () => {}, onHold = () => {} }: OrgRouteProps) {
   const [live, setLive] = useState<LiveState>(EMPTY_LIVE);
   const [budgets, setBudgets] = useState<BudgetsDto | null>(null);
   const [items, setItems] = useState<OpenItems | null>(null);
@@ -156,7 +158,7 @@ export function OrgRoute({ org, api, bus, edits, onOpen, onAccounts = () => {} }
         waiting={waiting}
         budgets={budgets}
         items={items}
-        editor={edits === undefined ? undefined : { api, edits, onAccounts }}
+        editor={edits === undefined ? undefined : { api, edits, onAccounts, onHold }}
         onOpen={onOpen}
       />
     </>

@@ -18,9 +18,18 @@ export interface SentenceListProps {
   /** The plain list's own classes. */
   listClass: string;
   itemClass: string;
+  /** What the untrusted well is headed, when the text is not from the project's own files. */
+  flag?: string | undefined;
 }
 
-export function SentenceList({ sentences, label, ordered, listClass, itemClass }: SentenceListProps) {
+export function SentenceList({
+  sentences,
+  label,
+  ordered,
+  listClass,
+  itemClass,
+  flag = UNTRUSTED_LABEL,
+}: SentenceListProps) {
   const labelId = `untrusted-${useId().replace(/[^A-Za-z0-9]/g, "")}`;
   const List = ordered ? "ol" : "ul";
   const fenced = sentences.filter((s) => s.untrusted);
@@ -30,7 +39,7 @@ export function SentenceList({ sentences, label, ordered, listClass, itemClass }
       {fenced.length > 0 && (
         <div className="untrusted-well" role="group" aria-labelledby={labelId}>
           <p id={labelId} className="untrusted-label">
-            {UNTRUSTED_LABEL}
+            {flag}
           </p>
           <List className="untrusted-list" aria-label={label}>
             {fenced.map((sentence, i) => (

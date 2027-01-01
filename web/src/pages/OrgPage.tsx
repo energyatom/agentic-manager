@@ -577,6 +577,11 @@ export function OrgPage({ org, live, waiting, budgets, items = null, storage = p
               Add team
             </button>
           )}
+          {edit.enabled && (
+            <button type="button" className="button-secondary" aria-haspopup="dialog" onClick={edit.importDepartment}>
+              Import department…
+            </button>
+          )}
           <div className="segmented" role="group" aria-label="Show">
             <button type="button" className="segment" aria-pressed={noneOpen} onClick={() => setAll(false)}>
               Teams

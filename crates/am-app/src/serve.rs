@@ -382,6 +382,11 @@ impl Host {
                 o.layout.knowledge_dir(),
                 recent.clone(),
             ))
+            // Epic org-seats-ui story 11 (AD-13, AD-38): a zip opened in the
+            // app, read by the isolated parser alone.
+            .import_desk(Arc::new(crate::import_desk::desk(
+                project, &o.store, places,
+            )))
             // Story 4.2 (AD-9): the caps the budgets route shows, from the
             // project's current config.
             .budget_source(Arc::new(crate::budgets::ProjectBudgets::new(

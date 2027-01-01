@@ -25,12 +25,15 @@ export function reviewLabel(count: number): string {
   return count === 1 ? "Review 1 change…" : `Review ${count} changes…`;
 }
 
+/** With no sentence nothing widens, and the change is confirmed all the same. */
 export function dialogTitle(count: number): string {
+  if (count === 0) return "Confirm this change";
   return count === 1 ? "Review 1 change" : `Review ${count} changes`;
 }
 
 /** The widening button, named by its effect (mockups/key-seat-sheet.html §2). */
 export function confirmLabel(count: number): string {
+  if (count === 0) return "Yes, make this change";
   return count === 1 ? "Yes, allow this access" : `Yes, apply all ${count}`;
 }
 

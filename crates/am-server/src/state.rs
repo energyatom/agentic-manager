@@ -72,6 +72,9 @@ struct Shared {
     config_updater: Mutex<Option<Arc<dyn crate::config_update::ConfigUpdater>>>,
     /// Story 4.11b: am-app's import applier, released with the writer.
     import_applier: Mutex<Option<Arc<dyn crate::import::ImportApplier>>>,
+    /// Epic org-seats-ui story 11: am-app's import desk, released with the
+    /// writer.
+    import_desk: Mutex<Option<Arc<dyn crate::import::ImportDesk>>>,
     /// Story 5.3: am-app's seat sheet editor, released with the writer.
     config_editor: Mutex<Option<Arc<dyn crate::config_edit::ConfigEditor>>>,
     /// Story 5.5a: am-app's Accounts desk, released with the writer.
@@ -134,6 +137,7 @@ pub struct AppStateBuilder {
     config_reloader: Option<Arc<dyn crate::reload::ConfigReloader>>,
     config_updater: Option<Arc<dyn crate::config_update::ConfigUpdater>>,
     import_applier: Option<Arc<dyn crate::import::ImportApplier>>,
+    import_desk: Option<Arc<dyn crate::import::ImportDesk>>,
     config_editor: Option<Arc<dyn crate::config_edit::ConfigEditor>>,
     accounts_desk: Option<Arc<dyn crate::accounts::AccountsDesk>>,
     model_desk: Option<Arc<dyn crate::models::ModelDesk>>,
@@ -357,6 +361,14 @@ impl AppStateBuilder {
         self
     }
 
+    /// Epic org-seats-ui story 11 (AD-13, AD-15): am-app's import desk, the
+    /// one way the UI-class routes read a zip and show an import for
+    /// review. Without one, both refuse in words.
+    pub fn import_desk(mut self, desk: Arc<dyn crate::import::ImportDesk>) -> Self {
+        self.import_desk = Some(desk);
+        self
+    }
+
     /// Story 5.3 (AD-15, AD-16): am-app's seat sheet editor, the one way
     /// the UI-class edit, undo, redo and restore routes write a config
     /// file, and the source of the sheet, History and outside-change reads.
@@ -426,6 +438,7 @@ impl AppStateBuilder {
                 config_reloader: Mutex::new(self.config_reloader),
                 config_updater: Mutex::new(self.config_updater),
                 import_applier: Mutex::new(self.import_applier),
+                import_desk: Mutex::new(self.import_desk),
                 config_editor: Mutex::new(self.config_editor),
                 accounts_desk: Mutex::new(self.accounts_desk),
                 model_desk: Mutex::new(self.model_desk),
@@ -472,6 +485,7 @@ impl AppState {
             config_reloader: None,
             config_updater: None,
             import_applier: None,
+            import_desk: None,
             config_editor: None,
             accounts_desk: None,
             model_desk: None,
@@ -593,6 +607,7 @@ impl AppState {
         install(&s.config_reloader, parts.config_reloader);
         install(&s.config_updater, parts.config_updater);
         install(&s.import_applier, parts.import_applier);
+        install(&s.import_desk, parts.import_desk);
         install(&s.config_editor, parts.config_editor);
         install(&s.accounts_desk, parts.accounts_desk);
         install(&s.model_desk, parts.model_desk);
@@ -714,6 +729,16 @@ impl AppState {
             .clone()
     }
 
+    /// Epic org-seats-ui story 11: the import desk, if the server was given
+    /// one.
+    pub(crate) fn import_desk(&self) -> Option<Arc<dyn crate::import::ImportDesk>> {
+        self.shared
+            .import_desk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Story 5.3: the seat sheet editor, if the server was given one.
     pub(crate) fn config_editor(&self) -> Option<Arc<dyn crate::config_edit::ConfigEditor>> {
         self.shared
@@ -796,6 +821,12 @@ impl AppState {
         // Story 4.11b: so does the import applier.
         self.shared
             .import_applier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        // Epic org-seats-ui story 11: so does the import desk.
+        self.shared
+            .import_desk
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();

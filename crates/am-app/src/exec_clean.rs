@@ -22,6 +22,9 @@
 
 use std::ffi::OsString;
 
+/// The mode's name, for a `main` that runs it.
+pub use am_mcp::EXEC_CLEAN;
+
 #[cfg(target_os = "linux")]
 const FD_DIR: &str = "/proc/self/fd";
 #[cfg(target_os = "macos")]

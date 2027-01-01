@@ -52,6 +52,7 @@ pub mod grant_hold;
 mod host_pace;
 pub mod identity;
 pub mod import_apply;
+pub mod import_desk;
 pub mod key_use;
 pub mod lineage;
 pub mod locale;

@@ -18,16 +18,28 @@
 //!
 //! No engine, Assistant, Proposal, CLI or terminal path reaches the
 //! applier's write: only this UI-class handler holds it.
+//!
+//! Epic org-seats-ui story 11 (AD-13, AD-38), both UI class:
+//! - `POST /api/v1/imports/zip/{name}`: the body is a zip. am-app's
+//!   [`ImportDesk`] has the isolated parser read it, plans it and records
+//!   the import Proposal; the answer is the review.
+//! - `GET /api/v1/imports/{id}`: that review, planned again from what was
+//!   recorded: the files an import never takes are no longer listed.
+//!
+//! The review carries the plan's fingerprint as `shown`. An apply that
+//! sends it is refused, 409 `import-changed`, when the plan is another one
+//! by now, before any token is issued.
 
 use am_api::{
-    ApplyPreviewDto, ImportAppliedDto, ImportApplyBody, ImportProposalDto, UntrustedTextDto,
+    ApplyPreviewDto, ImportAppliedDto, ImportApplyBody, ImportProposalDto, ImportReviewDto,
+    UntrustedTextDto,
 };
-use am_domain::Actor;
 use am_domain::widening::{Widening, WideningConsent};
+use am_domain::{Actor, BoxFuture};
 use axum::Extension;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{FromRequest, Path, Request, State};
+use axum::http::{StatusCode, header};
 use axum::response::Response;
 
 use crate::envelope;
@@ -37,6 +49,10 @@ use crate::state::AppState;
 
 /// The confirm token's decision prefix.
 const IMPORT: &str = "import";
+
+/// The largest zip taken, in bytes: what the isolated parser reads of one
+/// file (AD-13).
+pub(crate) const LARGEST_ZIP: usize = 32 * 1024 * 1024;
 
 /// What an import's apply would write, for the person to read before
 /// confirming: the diff (untrusted: imported text), the words, what it
@@ -73,6 +89,8 @@ pub enum ImportRefusalKind {
     Invalid,
     /// The record cannot be read or does not match its hashes.
     Unreadable,
+    /// The parser cannot be isolated, so no zip is read (AD-13).
+    Paused,
     /// Anything else; the words say what was written.
     Failed,
 }
@@ -104,6 +122,23 @@ pub trait ImportApplier: Send + Sync {
     ) -> Result<ImportAppliedDto, ImportApplyRefusal>;
 }
 
+/// Epic org-seats-ui story 11: am-app's import desk, which opens a zip for
+/// review. It writes nothing but the import Proposal. What it answers is
+/// redacted, with hidden characters escaped.
+pub trait ImportDesk: Send + Sync {
+    /// The zip `name`, read by the isolated parser alone, planned, and
+    /// recorded by `by` when it can be applied.
+    fn open(
+        &self,
+        by: Actor,
+        name: String,
+        zip: Vec<u8>,
+    ) -> BoxFuture<Result<ImportReviewDto, ImportApplyRefusal>>;
+    /// The review of the import Proposal `id`, planned again against the
+    /// project as it is now. Writes nothing.
+    fn review(&self, id: &str) -> Result<ImportReviewDto, ImportApplyRefusal>;
+}
+
 /// The person who confirms: the owner at the app's window (AD-15; the
 /// writer and the store refuse any other actor).
 fn owner() -> Actor {
@@ -113,14 +148,17 @@ fn owner() -> Actor {
     }
 }
 
+const IMPORT_AFRESH: &str = "Import the department again to record it afresh.";
+
 fn refusal_response(r: ImportApplyRefusal) -> Response {
-    let words = redacted::text(&r.words);
+    // The words may quote the import.
+    let words = am_domain::text::escape_hidden(&redacted::text(&r.words)).0;
     match r.kind {
         ImportRefusalKind::NotFound => envelope::error(
             StatusCode::NOT_FOUND,
             "import-not-found",
             &words,
-            Some("Run `agentic import` again to record the import."),
+            Some("Import the department again."),
         ),
         ImportRefusalKind::Applied => {
             envelope::error(StatusCode::CONFLICT, "import-applied", &words, None)
@@ -141,13 +179,19 @@ fn refusal_response(r: ImportApplyRefusal) -> Response {
             StatusCode::CONFLICT,
             "import-unreadable",
             &words,
-            Some("Run `agentic import` again to record the import afresh."),
+            Some(IMPORT_AFRESH),
+        ),
+        ImportRefusalKind::Paused => envelope::error(
+            StatusCode::CONFLICT,
+            "import-paused",
+            &words,
+            Some("Restart the app, then import again. If it still says this, reinstall the app."),
         ),
         ImportRefusalKind::Failed => envelope::error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "import-failed",
             &words,
-            Some("Run `agentic status` before trying again."),
+            Some("Check what the words say was written before trying again."),
         ),
     }
 }
@@ -156,8 +200,17 @@ fn unavailable() -> Response {
     envelope::error(
         StatusCode::CONFLICT,
         "import-unavailable",
-        "This server was started without the project's import applier, so it applies no import. Nothing was written.",
-        Some("Open the project with `agentic serve --project <folder>`."),
+        "This server was started without the project's import desk, so it opens and applies no import. Nothing was written.",
+        Some("Open the project in the app again."),
+    )
+}
+
+fn too_large() -> Response {
+    envelope::error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "import-too-large",
+        "A department zip is at most 32 MB. Nothing was read or written.",
+        Some("Export the department again without its large files."),
     )
 }
 
@@ -176,7 +229,9 @@ fn preview_dto(id: &str, p: &ImportPreview) -> ApplyPreviewDto {
         .iter()
         .enumerate()
         .map(|(i, w)| UntrustedTextDto {
-            text: w.sentence.clone(),
+            // As the review shows it: redacted, then hidden characters
+            // escaped.
+            text: am_domain::text::escape_hidden(&redacted::text(&w.sentence)).0,
             label: format!("import:{id}:widening-{i}"),
             untrusted: true,
         })
@@ -203,13 +258,53 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
             StatusCode::CONFLICT,
             "import-unreadable",
             &redacted::text(&words),
-            Some("Run `agentic import` again to record the import afresh."),
+            Some(IMPORT_AFRESH),
         ),
         Err(_) => envelope::internal(),
     }
 }
 
-/// `POST /api/v1/imports/{id}/apply {confirmToken?}`: the guard has
+/// `POST /api/v1/imports/zip/{name}`: the body is the zip. The guard has
+/// checked the session, its CSRF value and the Origin (UI class).
+pub(crate) async fn open_zip(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    let declared = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > LARGEST_ZIP as u64) {
+        return too_large();
+    }
+    let zip = match Bytes::from_request(request, &state).await {
+        Ok(zip) => zip,
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return too_large(),
+        Err(_) => return envelope::bad_request("The zip did not arrive whole."),
+    };
+    let Some(desk) = state.import_desk() else {
+        return unavailable();
+    };
+    match desk.open(owner(), name, zip.to_vec()).await {
+        Ok(review) => redacted::json(StatusCode::OK, &review),
+        Err(refusal) => refusal_response(refusal),
+    }
+}
+
+/// `GET /api/v1/imports/{id}` (UI class).
+pub(crate) async fn review(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(desk) = state.import_desk() else {
+        return unavailable();
+    };
+    match tokio::task::spawn_blocking(move || desk.review(&id)).await {
+        Ok(Ok(review)) => redacted::json(StatusCode::OK, &review),
+        Ok(Err(refusal)) => refusal_response(refusal),
+        Err(_) => envelope::internal(),
+    }
+}
+
+/// `POST /api/v1/imports/{id}/apply {shown?, confirmToken?}`: the guard has
 /// checked the session, its CSRF value and the Origin (UI class).
 pub(crate) async fn apply(
     State(state): State<AppState>,
@@ -225,11 +320,12 @@ pub(crate) async fn apply(
             Err(_) => {
                 crate::guard::burn_in(&state, &body);
                 return envelope::bad_request(
-                    "The body must be JSON {} on the first call and {\"confirmToken\": \"<token>\"} on the second.",
+                    "The body must be JSON {\"shown\"?: \"<fingerprint>\"}, with \"confirmToken\": \"<token>\" on the second call.",
                 );
             }
         }
     };
+    let shown = body.shown;
     let token = body.confirm_token;
     let burn = |state: &AppState| {
         if let Some(t) = &token {
@@ -265,6 +361,14 @@ pub(crate) async fn apply(
             return envelope::internal();
         }
     };
+    if shown.is_some_and(|s| s != preview.fingerprint) {
+        burn(&state);
+        return refusal_response(ImportApplyRefusal {
+            kind: ImportRefusalKind::Changed,
+            words: "The project or the import changed since it was shown. Nothing was written."
+                .into(),
+        });
+    }
     let decision = format!("{IMPORT}#{}", preview.fingerprint);
     let item = format!("import:{id}");
     let req = crate::confirm::Request {
@@ -302,5 +406,23 @@ pub(crate) async fn apply(
                 Err(_) => envelope::internal(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Story 5.11, review round 1: a refusal may quote the import.
+    #[tokio::test]
+    async fn a_refusals_words_have_their_hidden_characters_escaped() {
+        let r = refusal_response(ImportApplyRefusal {
+            kind: ImportRefusalKind::Invalid,
+            words: "unknown team 'a\u{202E}b'".into(),
+        });
+        let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!text.contains('\u{202E}'), "{text}");
+        assert!(text.contains(r"a\\u{202E}b"), "{text}");
     }
 }

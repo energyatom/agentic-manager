@@ -171,6 +171,16 @@ fn expected() -> Vec<RouteSpec> {
             RouteClass::UiClass,
             true,
         ),
+        // Story 5.11 (AD-13, AD-15, AD-38): a person opens a zip in the
+        // window, which records an import Proposal, and reads its review;
+        // neither is the CLI token's.
+        spec(
+            "POST",
+            "/api/v1/imports/zip/{name}",
+            RouteClass::UiClass,
+            true,
+        ),
+        spec("GET", "/api/v1/imports/{id}", RouteClass::UiClass, false),
         // Story 4.14: `agentic open`, the CLI token only.
         spec("POST", "/api/v1/open", RouteClass::CliClass, true),
         // Story 5.3 (R4, AD-15): the seat sheet and Settings › History.

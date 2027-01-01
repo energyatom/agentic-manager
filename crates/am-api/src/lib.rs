@@ -823,11 +823,68 @@ impl std::fmt::Debug for ReloadBody {
     }
 }
 
-/// Story 4.11b: `POST /api/v1/imports/{id}/apply`'s body: `{}` on the
+/// Epic org-seats-ui story 11 (AD-15, AD-38): an opened import, for a
+/// person to review before they apply it. `id` is the recorded import
+/// Proposal, none when `errors` says why it cannot be applied. `shown` is
+/// the plan's fingerprint, sent back on both calls of the apply. Every
+/// string that came from the import is untrusted text, redacted, with its
+/// hidden characters written out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ImportReviewDto {
+    pub id: Option<String>,
+    pub source: UntrustedTextDto,
+    pub shown: String,
+    /// What it adds, as counts: "adds 2 tools and 1 schedule".
+    pub summary: String,
+    pub files: Vec<ImportFileDto>,
+    pub sections: Vec<ImportSectionDto>,
+    pub instructions: Vec<ImportTextDto>,
+    pub errors: Vec<UntrustedTextDto>,
+}
+
+/// One file of an import: `new` (`diff` is its whole text), `changed` (its
+/// diff) or `unchanged`. An import with errors has no text of a new file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ImportFileDto {
+    pub path: UntrustedTextDto,
+    pub change: String,
+    pub diff: Option<UntrustedTextDto>,
+}
+
+/// One kind of thing an import brings; never without a line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ImportSectionDto {
+    pub key: String,
+    pub heading: String,
+    pub lines: Vec<UntrustedTextDto>,
+}
+
+/// One instruction text written outside the project, in full: its file and
+/// what it is there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ImportTextDto {
+    pub file: UntrustedTextDto,
+    pub what: String,
+    pub text: UntrustedTextDto,
+}
+
+/// Story 4.11b: `POST /api/v1/imports/{id}/apply`'s body: no token on the
 /// first call, the confirm token on the second. `Debug` never shows it.
-#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// `shown`, on both: the fingerprint of the review the person read.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
 pub struct ImportApplyBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_token: Option<String>,
 }
@@ -835,6 +892,7 @@ pub struct ImportApplyBody {
 impl std::fmt::Debug for ImportApplyBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImportApplyBody")
+            .field("shown", &self.shown)
             .field(
                 "confirm_token",
                 &self.confirm_token.as_ref().map(|_| "<token>"),
@@ -863,8 +921,9 @@ pub struct ImportProposalDto {
 
 /// Story 4.11b: an import applied: its History entries, the seed files
 /// copied into the runtime folder and the schedules paused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct ImportAppliedDto {
     pub id: String,
     pub history_ids: Vec<String>,

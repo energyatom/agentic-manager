@@ -492,6 +492,17 @@ pub(crate) fn untrusted_lines(text: &str) -> String {
     segmented(&am_domain::redaction::redact(text)).0
 }
 
+/// Text from outside as a page shows it (epic org-seats-ui story 11):
+/// redacted first, then every hidden character written as `\u{XXXX}`.
+pub(crate) fn shown_text(text: &str) -> String {
+    neutralised(&am_domain::redaction::redact(text))
+}
+
+/// [`shown_text`] in one line.
+pub(crate) fn shown_line(text: &str) -> String {
+    one_line(&am_domain::redaction::redact(text))
+}
+
 /// Model text as the terminal shows it ([`segmented`]), then the end of
 /// the output and, when any character was escaped, one line saying how
 /// many. Story 2.5, review round 1, I4 (AD-17): the text is redacted before

@@ -69,11 +69,48 @@ struct Applier {
     knowledge: PathBuf,
 }
 
-fn refuse(kind: ImportRefusalKind, words: impl Into<String>) -> ImportApplyRefusal {
+pub(crate) fn refuse(kind: ImportRefusalKind, words: impl Into<String>) -> ImportApplyRefusal {
     ImportApplyRefusal {
         kind,
         words: words.into(),
     }
+}
+
+/// The import Proposal `id`, its hashes checked, and not applied yet.
+pub(crate) fn stored(store: &Store, id: &str) -> Result<ImportProposal, ImportApplyRefusal> {
+    let reader = store
+        .reader()
+        .map_err(|e| refuse(ImportRefusalKind::Failed, e.to_string()))?;
+    let record = match reader.import_proposal(id) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return Err(refuse(
+                ImportRefusalKind::NotFound,
+                format!("There is no import Proposal {id}. Nothing was written."),
+            ));
+        }
+        Err(e) => {
+            return Err(refuse(
+                ImportRefusalKind::Unreadable,
+                format!("{e}. Nothing was written."),
+            ));
+        }
+    };
+    if record.applied.is_some() {
+        return Err(refuse(
+            ImportRefusalKind::Applied,
+            format!("The import Proposal {id} was applied already. Nothing was written."),
+        ));
+    }
+    Ok(record)
+}
+
+/// Why an import has no plan: `why`, in words.
+pub(crate) fn unplanned(why: impl std::fmt::Display) -> ImportApplyRefusal {
+    refuse(
+        ImportRefusalKind::Invalid,
+        format!("The import cannot be planned against the project as it is now: {why}"),
+    )
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -91,37 +128,8 @@ impl Applier {
     /// The import Proposal `id`, not applied, and its plan recomputed from
     /// its stored bytes; refused when it cannot be applied as it is.
     fn planned(&self, id: &str) -> Result<(ImportProposal, ImportPlan), ImportApplyRefusal> {
-        let reader = self
-            .store
-            .reader()
-            .map_err(|e| refuse(ImportRefusalKind::Failed, e.to_string()))?;
-        let record = match reader.import_proposal(id) {
-            Ok(Some(r)) => r,
-            Ok(None) => {
-                return Err(refuse(
-                    ImportRefusalKind::NotFound,
-                    format!("There is no import Proposal {id}. Nothing was written."),
-                ));
-            }
-            Err(e) => {
-                return Err(refuse(
-                    ImportRefusalKind::Unreadable,
-                    format!("{e}. Nothing was written."),
-                ));
-            }
-        };
-        if record.applied.is_some() {
-            return Err(refuse(
-                ImportRefusalKind::Applied,
-                format!("The import Proposal {id} was applied already. Nothing was written."),
-            ));
-        }
-        let plan = plan_import(&self.root, &record.files).map_err(|e| {
-            refuse(
-                ImportRefusalKind::Invalid,
-                format!("The import cannot be planned against the project as it is now: {e}"),
-            )
-        })?;
+        let record = stored(&self.store, id)?;
+        let plan = plan_import(&self.root, &record.files).map_err(unplanned)?;
         if !plan.can_apply() {
             let errors: Vec<String> = plan.errors.iter().map(|f| format!("- {f}")).collect();
             return Err(refuse(

@@ -378,10 +378,44 @@ pub async fn zip_entries(
     let root = am_domain::GrantRoot::new("import", folder, am_domain::workspace::Access::Read);
     let extractor = am_extract::Extractor::new(command, caps);
     let name = name.to_string_lossy();
-    match extractor
+    let answer = extractor
         .extract_file(&root, &name, am_extract::ExtractKind::Zip)
-        .await
-    {
+        .await;
+    entries_of(&name, answer)
+}
+
+/// Epic org-seats-ui story 11 (AD-13): [`zip_entries`] for the zip `name`
+/// whose bytes the app holds already: the extract child, built from
+/// `isolated` through [`IsolatedCommand::checked_for`] the project at
+/// `root`, gets them on its standard input.
+pub async fn zip_bytes_entries(
+    isolated: &IsolatedCommand,
+    root: &Path,
+    name: &str,
+    bytes: Vec<u8>,
+    caps: am_extract::ExtractCaps,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let extractor = am_extract::Extractor::new(isolated.checked_for(root)?, caps);
+    let zip = am_domain::UntrustedData::file(
+        name,
+        am_domain::FilePart {
+            name: name.to_string(),
+            media_type: "application/zip".into(),
+            bytes,
+        },
+    );
+    let answer = extractor
+        .extract_untrusted(&zip, am_extract::ExtractKind::Zip)
+        .await;
+    entries_of(name, answer)
+}
+
+/// The child's answer for the zip `name`: its entries, or why not.
+fn entries_of(
+    name: &str,
+    answer: Result<am_extract::Extraction, am_extract::Refusal>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    match answer {
         Ok(am_extract::Extraction::Entries(parts)) => Ok(parts
             .into_iter()
             .filter_map(|part| match part.content() {
