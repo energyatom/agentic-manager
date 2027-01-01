@@ -589,6 +589,18 @@ hitl = false
 risk = "medium"
 notes = ["One fire that starts twice costs money: a verify-only review pass by a separate reviewer, not the agent that merges."]
 
+# 2027-01-01 (manager, must close): 64 and epic 5 story 72 stand at the front of the builder's queue, because these two tests stop merges and commits by chance.
+[[entry]]
+id = 64
+type = "story"
+title = "The test of a file still being written does not depend on a fast machine"
+description = "(Manager, 2027-01-01; register DR-643, must close.) The test `links_and_files_being_written_are_not_claimed` (`crates/am-e2e/tests/trust/connectors_incremental.rs:67`) failed story 46's commit gate twice on a busy machine. It writes `fresh.txt` and expects the load to pass over it as still being written. The app says so for 2 s after the last change (`SETTLE`, `crates/am-connectors/src/local_repository.rs:36`). When the load takes longer than that to look, the file has settled and is loaded, which is right: the fault is in the test. **This story** keeps the file recently changed until the load has looked, for example by a writer that goes on until the load ends. The plan looks for other tests that count on the same 2 s and mends those in the same way. **Limits.** Tests only: `SETTLE` and the app's rule stay. No assertion gets weaker, and nothing is skipped or tried again. If the cause is in the app after all, the builder stops and it goes to Sofia."
+verify = "Written first, failing every time: with a wait of 3 s between the writing of `fresh.txt` and the load, the test as it is today fails. With the mend it passes with that same wait, 50 times in a row alone and 20 times under load. A trial change that takes the 2 s rule out of the app makes it fail."
+covers = ["R1"]
+after = []
+hitl = false
+risk = "low"
+
 # 2026-12-30 (Sofia, DR-564): 27 builds before the connectors that can cost money (6, 8 and 12).
 [[entry]]
 id = 27
@@ -876,7 +888,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check` and CI on main are green, including the connectors_* trust tests and the injection pack, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
+after = [1, 24, 2, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 27, 28, 29, 18, 3, 4, 5, 6, 7, 17, 8, 9, 10, 11, 22, 23, 19, 12, 13, 14]
 hitl = false
 risk = "low"
 

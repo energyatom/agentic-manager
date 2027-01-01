@@ -884,6 +884,22 @@ hitl = false
 risk = "medium"
 notes = ["Security: a verify-only review pass by a separate reviewer, not the agent that merges."]
 
+# 2027-01-01 (manager, must close): 72 and epic 12 story 64 stand at the front of the builder's queue, because these two tests stop merges and commits by chance. 71 is the live chat trial (PR 424).
+[[entry]]
+id = 72
+type = "story"
+title = "Two Accounts added at the same moment are both added"
+description = "(Manager, 2027-01-01; register DR-437, must close.) The test `two_adds_at_once_take_turns_and_the_chain_verifies` (`crates/am-app/tests/user_accounts.rs:892`) fails by chance and stops merges: it failed on macOS CI on PRs that do not touch it (PR 419's first run, PR 421; run 53137212096, job 164558751400) and passed when run again. The second add was refused with 'Something this was built on changed since you were shown it'. **Probable cause** (Sofia, from reading the code, not proven): a fault in the app, not only in the test. The look under `user.lock` lets another Account's write come between (`Reads::still`, `crates/am-app/src/accounts/add.rs:61`). The look before it does not: the confirmation is bound to the hash of the whole Accounts file (`Reads::digest`, `:50`, used at `:265` and compared at `:412`). So an add is refused when another one is saved between its question and its answer. It fails safe: no Account is added and no key is stored. **This story** first proves the cause and the plan says which it is, the app or the test. Then it makes the smallest change: if it is the app, both looks allow the same thing, a write by the app of another Account, and nothing else. If AD-15 or AD-17 asks for the binding as it is, or the change would let anything more through, the builder stops and it goes to the owner through Sofia. **Limits.** A change to this Account, to its key, to what names it or to what cannot be reached is still refused, and so is a change of the file from outside the app. No retry, no wait and no weaker assertion in the test."
+verify = "Written first, failing every time and not by chance: a test holds the first add between its question and its answer, lets the second one finish, and then lets the first go on; both succeed, both are in the file, and the audit chain verifies. With the same hold, each of these is still refused, with no Account added and no key stored: the same id added by another process, the file changed by hand, a new project that names the id, and a key for the id that appeared in the Keychain. The test that failed by chance passes 200 times in a row alone and 50 times under load, with its assertions unchanged."
+covers = []
+after = []
+hitl = false
+risk = "high"
+notes = [
+  "It may change what a confirmation is bound to: a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "The same binding may stand in `change_card.rs`, `replace_key.rs` and `remove.rs`. The plan says whether it does; this story changes only the add.",
+]
+
 [[entry]]
 id = 14
 type = "story"
@@ -891,7 +907,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, the web lint and unit tests and Playwright on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69]
+after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 72]
 hitl = false
 risk = "low"
 
