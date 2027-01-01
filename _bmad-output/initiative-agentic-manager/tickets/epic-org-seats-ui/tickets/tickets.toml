@@ -603,6 +603,7 @@ hitl = false
 risk = "medium"
 notes = [
   "If the fix changes the server or a CI workflow, the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "Done by its fallback on 2027-01-01 (PR 413, commit fe16010): the cause is not found, a failing browser test now names the lost request, and DR-526 stays open. The low findings are DR-632 and DR-633.",
 ]
 
 # 2027-01-01 (owner): the caption follows the UX spec, which PR 407 changed.
