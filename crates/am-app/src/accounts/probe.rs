@@ -186,7 +186,7 @@ pub(super) async fn probe(
     if target.cloud
         && let Ok(Some(layout)) =
             crate::runtime::recorded_runtime(places, ctx.identity.as_ref(), &root)
-        && crate::stop_hold::unsaved_hold(places, &layout) == Ok(true)
+        && crate::stop_hold::unsaved_hold(places, &layout).is_ok_and(|u| u.holds)
     {
         return refuse(format!(
             "the Account '{id}' is not probed: {}. {CLOUD_NOT_DONE}",

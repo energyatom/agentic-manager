@@ -1237,6 +1237,144 @@ fn a_stop_all_in_the_app_that_could_not_be_saved_holds_until_a_restart() {
     serve.stop(&root);
 }
 
+/// Story 12.42 (DR-621): the stop could not be saved and the run in the queue
+/// could not be cancelled. Until it is, the answer, the app's state, `agentic
+/// status` and `agentic stop` say that it can start after a restart; the
+/// running server cancels it by itself as soon as it can be written. A server
+/// that ends before that says so in its log and on its error output.
+#[test]
+fn a_server_cancels_the_queued_runs_of_an_unsaved_stop_or_says_that_they_can_start() {
+    use am_store::Reader;
+    const STOP: &str = "/api/v1/stop";
+    const CAN_START: &str = "can start after a restart";
+    const ENDED: &str = "The server has ended";
+    const NO_CANCEL: &str =
+        "CREATE TRIGGER no_cancel BEFORE UPDATE ON runs WHEN NEW.status = 'cancelled'
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;";
+    let e = Env::new();
+    let root = e.dir.path().join("projects/p");
+    am_testkit::copy_tree(&am_testkit::fixture("projects/drop-folder"), &root);
+    std::fs::write(
+        root.join("workflows/timed.yaml"),
+        "schema_version: 2\nname: Timed\nteam: core\ndescription: One step on a schedule.\ntriggers:\n  - schedule:\n      cron: \"0 0 1 1 *\"\n      catch_up: once\nsteps:\n  - id: say\n    seat: keeper\n    instruction: Say hello in one line.\n",
+    )
+    .unwrap();
+    let root = root.canonicalize().unwrap();
+    let layout = e.base().project(&e.open_once(&root));
+    let (store, _) = am_store::open_runtime(&layout, "seed".into()).unwrap();
+    let confirmed = am_store::GrantApproval {
+        reason: am_store::GrantReason::FirstLoad,
+        files: am_config::grant_files(&root),
+        outside_edits: Vec::new(),
+        widened: Vec::new(),
+    };
+    let owner = am_domain::HumanActor::new("owner", "Owner");
+    store
+        .writer()
+        .approve_grant_set(owner.into(), confirmed)
+        .unwrap();
+    drop(store);
+    let reader = || Reader::open(&layout.state_db()).unwrap();
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + WAIT;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let status = || {
+        let args = ["status", "--project", root.to_str().unwrap()];
+        let ran = e.cmd(&args).stdin(Stdio::null()).output().unwrap();
+        assert!(ran.status.success(), "{ran:?}");
+        String::from_utf8(ran.stdout).unwrap()
+    };
+    let run = |id: &str| reader().run(id).unwrap().unwrap().status;
+
+    let mut serve = e.serve(&root, &[]);
+    let port = serve.wait_serving();
+    until("the schedule", &|| {
+        !reader().schedules().unwrap().is_empty()
+    });
+    let db = rusqlite::Connection::open(layout.state_db()).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    // One catch-up run of the active schedule, queued behind a run that goes
+    // on, so nothing starts it.
+    let queue = |id: &str| {
+        db.execute(
+            "INSERT INTO runs (id, workflow, origin, status, created_at, updated_at)
+             VALUES (?1, 'timed', 'catch-up', 'queued', ?2, ?2)",
+            [id, &am_store::ts(am_store::now())],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO fires (trigger_id, scheduled_for, fired_at, kind, run_id)
+             SELECT id, ?2, ?2, 'catch_up', ?1 FROM triggers",
+            [id, &am_store::ts(am_store::now())],
+        )
+        .unwrap();
+    };
+    db.execute_batch(
+        "BEGIN IMMEDIATE;
+         INSERT INTO runs (id, workflow, origin, status, created_at, updated_at)
+         VALUES ('r-before', 'timed', 'manual', 'running', '2026-12-01T09:00:00.000Z', '2026-12-01T09:00:00.000Z');
+         UPDATE triggers SET state = 'active', next_fire = '2099-01-01T00:00:00.000Z';
+         CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;
+         COMMIT;",
+    )
+    .unwrap();
+    queue("r-one");
+    db.execute_batch(NO_CANCEL).unwrap();
+    let app_data = am_domain::runtime::AppDataLayout::new(e.app_data());
+    let token = std::fs::read_to_string(app_data.cli_token(serve.pid())).unwrap();
+    let by_token = [("X-AM-CLI-Token", token.trim())];
+    let owed = || {
+        let (_, _, state) = ask(port, ("GET", STOP), &by_token, "");
+        state.contains("\"queuedCancelOwed\":true")
+    };
+
+    let waits = reader().queued_by_active_triggers().unwrap();
+    assert_eq!((run("r-one").as_str(), waits), ("queued", 1));
+
+    let (code, _, said) = ask(port, ("POST", STOP), &by_token, "{}");
+    assert_eq!(code, 500, "{said}");
+    assert!(said.contains(CAN_START), "{said}");
+    assert!(owed(), "the app's state does not say it");
+    assert!(status().contains(CAN_START), "{}", status());
+    if cfg!(target_os = "macos") {
+        let stop = ["stop", "--project", root.to_str().unwrap()];
+        let ran = e.cmd(&stop).stdin(Stdio::null()).output().unwrap();
+        let told = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.status.code(), Some(1), "{told}");
+        assert!(told.contains(CAN_START), "{told}");
+    }
+    assert_eq!(run("r-one"), "queued");
+
+    // The cancel can be written again, and nothing else is asked.
+    db.execute_batch("DROP TRIGGER no_cancel").unwrap();
+    until("the cancel", &|| run("r-one") == "cancelled");
+    until("the state", &|| !owed());
+    let told = status();
+    assert!(told.contains("could not be saved"), "{told}");
+    assert!(!told.contains(CAN_START), "{told}");
+
+    // A second one, whose cancel never can be.
+    queue("r-two");
+    db.execute_batch(NO_CANCEL).unwrap();
+    let (code, _, said) = ask(port, ("POST", STOP), &by_token, "{}");
+    assert_eq!(code, 500, "{said}");
+    serve.stop(&root);
+    assert_eq!(run("r-two"), "queued");
+    let shown: Vec<String> = serve.lines.iter().collect();
+    let last = |lines: &str| {
+        let line = lines.lines().find(|l| l.contains(ENDED));
+        line.is_some_and(|l| l.contains(CAN_START))
+    };
+    assert!(last(&shown.join("\n")), "{shown:#?}");
+    let log = std::fs::read_to_string(layout.logs().join(am_app::logging::LOG_FILE)).unwrap();
+    assert!(last(&log), "{log}");
+}
+
 /// Story 12.40 (DR-605): "Test this model" on an Account off this Mac asks
 /// the same hold as the stop route sets, in the real server. The project was
 /// never approved, which refuses the test right after the stop is asked: even

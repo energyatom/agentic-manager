@@ -559,6 +559,159 @@ async fn a_run_an_event_queued_before_a_stop_that_was_not_saved_is_cancelled() {
     assert_eq!(ended[0]["actor"], serde_json::to_value(owner()).unwrap());
 }
 
+/// What the log says of the queued runs while their cancel is owed (story 42).
+const CAN_START: &str = "can start after a restart";
+
+/// Story 42's rig: an event queued a run of `wf-b`, then an `agentic stop`
+/// was taken while neither its flag nor the cancel could be written, then a
+/// person queued a run of `wf-c`.
+struct Owed {
+    s: Shared,
+    layout: RuntimeLayout,
+    clock: std::sync::Arc<FakeClock>,
+    driver: std::sync::Arc<FakeDriver>,
+    config: Config,
+    l: am_engine::scheduler::ScheduleLoop,
+    queued: String,
+    mine: String,
+    fault: rusqlite::Connection,
+}
+
+async fn a_stop_whose_cancel_is_owed() -> Owed {
+    let s = shared();
+    let layout = stop_folder(s.dir.path());
+    let clock = FakeClock::at(MONDAY);
+    let driver = FakeDriver::new(&s.db)
+        .with(plan_of("wf-b", "B."))
+        .with(plan_of("wf-c", "C."));
+    let config = triggers(vec![event("wf-b", &completed("wf-a"))], 3);
+    let mut l = serving_loop(&s.store, &clock, driver.clone(), &config, &layout);
+    tick(&mut l).await;
+    resume_all(&s.store, &s.db);
+    run_manual(&s.store, &plan_of("wf-a", "A before the stop.")).await;
+    let queued = runs_of(&s.db, "wf-b")[0].id.clone();
+
+    let fault = rusqlite::Connection::open(&s.db).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TRIGGER no_cancel BEFORE UPDATE ON runs WHEN NEW.status = 'cancelled'
+             BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+        )
+        .unwrap();
+    ask_a_stop_that_cannot_be_saved(&s.db, &layout);
+    tick(&mut l).await;
+    assert!(l.unsaved_stop().holds());
+    let mine = am_store::new_id();
+    let queue = WriteCommand::QueueRun {
+        run_id: mine.clone(),
+        workflow: "wf-c".into(),
+        origin: "manual".into(),
+    };
+    s.store.writer().exec(owner(), queue).unwrap();
+    let owed = Owed {
+        s,
+        layout,
+        clock,
+        driver,
+        config,
+        l,
+        queued,
+        mine,
+        fault,
+    };
+    assert_eq!(owed.status(&owed.queued), "queued");
+    owed
+}
+
+impl Owed {
+    fn status(&self, run: &str) -> String {
+        let r = Reader::open(&self.s.db).unwrap();
+        r.run(run).unwrap().unwrap().status
+    }
+
+    fn writes_work_again(&self) {
+        self.fault
+            .execute_batch("DROP TRIGGER no_cancel; DROP TRIGGER no_stop")
+            .unwrap();
+    }
+
+    /// The queued run is cancelled as a saved stop cancels it: one entry, the
+    /// person's.
+    fn is_cancelled_once_by_the_person(&self) {
+        assert_eq!(self.status(&self.queued), "cancelled");
+        let ended: Vec<Value> = entries_of(&self.s.db, "run.finished")
+            .into_iter()
+            .filter(|e| e["target"] == self.queued.as_str())
+            .collect();
+        assert_eq!(ended.len(), 1, "{ended:#?}");
+        assert_eq!(ended[0]["args"]["reason"], "stopped", "{}", ended[0]);
+        assert_eq!(ended[0]["actor"], serde_json::to_value(owner()).unwrap());
+    }
+}
+
+/// Epic connectors-sources story 42 (DR-621; AD-20): a run waits in the
+/// queue, a person's stop cannot be written and neither can the cancel of
+/// that run. Writes work again, no other command comes and the server ends:
+/// the writer cancels the run before it closes the database, so it does not
+/// start after the restart. The run that a person queued after the stop does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_queued_before_an_unsaved_stop_does_not_start_after_the_restart() {
+    let mut o = a_stop_whose_cancel_is_owed().await;
+    o.writes_work_again();
+
+    // The restart: every handle on the store goes, then it is opened anew.
+    drop(o.l);
+    drop(o.s.store);
+    let store = arc(am_store::Store::open(&o.s.db).unwrap());
+    o.s.store = store.clone();
+    o.l = serving_loop(&store, &o.clock, o.driver.clone(), &o.config, &o.layout);
+    for _ in 0..3 {
+        tick(&mut o.l).await;
+    }
+    o.driver.settle();
+    assert_eq!(
+        o.driver.calls(),
+        ["cancel_all", "queued:wf-c"],
+        "the run queued before the stop started after the restart"
+    );
+    o.is_cancelled_once_by_the_person();
+    assert_eq!(o.status(&o.mine), "succeeded");
+}
+
+/// Story 42: while the server runs, the cancel is tried again every five
+/// seconds with no other command; until it is done the log says what it
+/// means.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cancel_an_unsaved_stop_owes_is_tried_again_while_the_server_runs() {
+    let log = capture();
+    let mut o = a_stop_whose_cancel_is_owed().await;
+    let second = jiff::SignedDuration::from_secs(1);
+    for _ in 0..12 {
+        o.clock.advance(second);
+        tick(&mut o.l).await;
+    }
+    assert_eq!(o.status(&o.queued), "queued", "no write can cancel it yet");
+    let said = log.text();
+    assert!(said.contains(CAN_START), "{said}");
+
+    o.writes_work_again();
+    let before = log.text().len();
+    for _ in 0..5 {
+        o.clock.advance(second);
+        tick(&mut o.l).await;
+    }
+    o.is_cancelled_once_by_the_person();
+    assert_eq!(o.status(&o.mine), "queued", "a person's run is left alone");
+    for _ in 0..12 {
+        o.clock.advance(second);
+        tick(&mut o.l).await;
+    }
+    o.is_cancelled_once_by_the_person();
+    let after = log.text()[before..].to_string();
+    assert!(!after.contains(CAN_START), "{after}");
+    assert!(after.contains("are cancelled"), "{after}");
+}
+
 /// Verify: adding a cross-department event trigger without the confirm
 /// token is refused. A new event trigger starts `paused:owner` (Q1); one
 /// from another team is resumed only confirmed (the API after its

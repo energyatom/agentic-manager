@@ -2882,7 +2882,7 @@ fn status_redacted(
         .and_then(|layout| crate::stop_hold::unsaved_hold(places, &layout))
         .unwrap_or_else(|why| {
             let _ = writeln!(err, "agentic: {why}");
-            false
+            crate::stop_hold::Unsaved::default()
         });
     if let Some(line) = crate::stop_hold::held_line(places, &project, unsaved) {
         let _ = writeln!(out, "{line}");
@@ -3564,10 +3564,10 @@ fn ask_the_server(
                 not_persisted = false;
                 // Story 12.32: an earlier stop may hold beyond the release.
                 match crate::stop_hold::unsaved_hold(&ctx.places, layout) {
-                    Ok(false) => {}
-                    Ok(true) => {
+                    Ok(unsaved) if unsaved.holds => {
                         let _ = writeln!(out, "agentic: {}", crate::stop_hold::UNSAVED_TOO);
                     }
+                    Ok(_) => {}
                     Err(why) => {
                         let _ = writeln!(err, "agentic: {why}");
                     }
@@ -3578,6 +3578,16 @@ fn ask_the_server(
                     err,
                     "agentic: the server took the request, and its stop flag is not written yet (it holds until it restarts); run `agentic status` to see whether everything is stopped"
                 );
+                // Story 12.42: what such a stop may not prevent.
+                match crate::stop_hold::unsaved_hold(&ctx.places, layout) {
+                    Ok(unsaved) if unsaved.owes_cancel => {
+                        let _ = writeln!(err, "agentic: {}", am_store::QUEUED_CAN_START);
+                    }
+                    Ok(_) => {}
+                    Err(why) => {
+                        let _ = writeln!(err, "agentic: {why}");
+                    }
+                }
             }
         }
     }
@@ -3661,6 +3671,25 @@ fn stop_directly(
             return EXIT_ERRORS;
         }
     };
+    let unsaved = opened.store.unsaved_stop();
+    let code = stop_opened(&opened, project, before, out, err);
+    // Story 12.42: the writer tries the queued runs' cancel once more as the
+    // project closes.
+    drop(opened);
+    if unsaved.owes_cancel() {
+        let _ = writeln!(err, "agentic: {}", crate::stop_hold::QUEUED_LEFT);
+    }
+    code
+}
+
+/// [`stop_directly`], on the project it opened.
+fn stop_opened(
+    opened: &crate::runtime::Opened,
+    project: &Path,
+    before: Before,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     // Story 4.4 (R6, AD-20): Stop everything is persisted first, as the
     // owner, so nothing starts on its own from here on, a restart included:
     // the flag set and every active schedule paused with reason stop.

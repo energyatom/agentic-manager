@@ -397,6 +397,76 @@ async fn stop_with_no_server_names_the_queued_catch_up_run_it_cancels() {
     );
 }
 
+/// Epic connectors-sources story 42 (DR-621): `agentic stop` with no server
+/// whose flag cannot be written. When the queued run cannot be cancelled
+/// either, it says that the run can start after a restart; once it can be, the
+/// run is cancelled and nothing says so.
+#[tokio::test]
+async fn an_unsaved_stop_with_no_server_says_whether_queued_runs_can_start() {
+    let env = env();
+    let root = env.copy_of("hand-offs");
+    let id = env.active_schedule(&root, "wf-any");
+    let queued = am_store::new_id();
+    let fire = |run_id: String, at: &str| am_store::CatchUpRun {
+        run_id,
+        scheduled_for: at.into(),
+    };
+    am_store::Store::open(&env.layout(&root).state_db())
+        .unwrap()
+        .writer()
+        .exec(
+            Actor::System {
+                component: "scheduler".into(),
+            },
+            WriteCommand::RecordCatchUp {
+                trigger_id: id,
+                first: fire(am_store::new_id(), "2026-12-15T08:00:00Z"),
+                queued: vec![fire(queued.clone(), "2026-12-22T08:00:00Z")],
+                dropped: None,
+                missed: am_store::MissedFires {
+                    count: 2,
+                    at_least: false,
+                    first: "2026-12-15T08:00:00Z".into(),
+                    last: "2026-12-22T08:00:00Z".into(),
+                },
+                next_fire: "2026-12-29T08:00:00Z".into(),
+            },
+        )
+        .unwrap();
+    let status = || {
+        let run = env.reader(&root).run(&queued).unwrap().unwrap();
+        run.status
+    };
+    let db = rusqlite::Connection::open(env.layout(&root).state_db()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_stop BEFORE INSERT ON global_stop
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;
+         CREATE TRIGGER no_cancel BEFORE UPDATE ON runs WHEN NEW.status = 'cancelled'
+         BEGIN SELECT RAISE(ABORT, 'test fault: this commit fails'); END;",
+    )
+    .unwrap();
+
+    let failed = env.stop(&root);
+    assert_eq!(failed.code, 1, "{}", failed.all());
+    assert_eq!(status(), "queued");
+    assert!(
+        failed.err.contains("can start after a restart"),
+        "{}",
+        failed.all()
+    );
+
+    db.execute_batch("DROP TRIGGER no_cancel").unwrap();
+    let stopped = env.stop(&root);
+    assert_eq!(stopped.code, 1, "{}", stopped.all());
+    assert!(!env.held(&root), "it was saved");
+    assert_eq!(status(), "cancelled");
+    assert!(
+        !stopped.all().contains("can start after a restart"),
+        "{}",
+        stopped.all()
+    );
+}
+
 /// `agentic stop --release` from piped input is refused, nothing written;
 /// on a terminal, once the owner types `release`, the flag is cleared
 /// with one entry naming the person, and no schedule is resumed. A

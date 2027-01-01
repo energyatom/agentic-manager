@@ -207,7 +207,7 @@ pub use sources::{
     START_FAILURES_MAX, SourceRecordRow, StoreSourceState, TraceSeeds,
 };
 pub use stop::{StopBy, StopCall};
-pub use stop_flag::{GlobalStop, HeldFire, PAUSED_STOP, UnsavedStop};
+pub use stop_flag::{GlobalStop, HeldFire, PAUSED_STOP, QUEUED_CAN_START, UnsavedStop};
 pub use stop_request::{
     StopRequest, take_serve_stop_request, take_stop_request, write_stop_request,
 };
@@ -1920,6 +1920,9 @@ pub(crate) enum Command {
     /// A config intent or its commit, which only the ConfigHistory
     /// implementations send (story 4.18b).
     ConfigIntent(ConfigIntent),
+    /// The cancel an unsaved stop still owes, tried again, which only
+    /// [`Writer::cancel_owed_runs`] sends (story 12.42).
+    CancelOwed,
 }
 
 /// Config History (AD-16, story 1.8, see [`StoreConfigHistory`]); story
@@ -2495,6 +2498,17 @@ impl Writer {
         self.send(actor, Command::ConfigIntent(cmd))
     }
 
+    /// Story 12.42 (DR-621): tries again to cancel the queued runs that a
+    /// stop which could not be saved still owes their cancel
+    /// ([`UnsavedStop::owes_cancel`]); nothing when none is owed. Audited as
+    /// the person who stopped, whoever asks.
+    pub fn cancel_owed_runs(&self) -> Result<(), StoreError> {
+        let asks = Actor::System {
+            component: "scheduler".into(),
+        };
+        self.send(asks, Command::CancelOwed)
+    }
+
     fn send(&self, actor: Actor, cmd: Command) -> Result<(), StoreError> {
         let (rtx, rrx) = mpsc::channel();
         self.inner
@@ -2563,21 +2577,19 @@ impl Store {
             .name("am-store-writer".into())
             .spawn(move || {
                 let mut conn = conn;
-                // Story 12.39: the person whose unsaved stop still owes the
-                // queued runs their cancel.
-                let mut owed: Option<Actor> = None;
                 while let Ok((actor, cmd, reply)) = rx.recv() {
                     let r = match &cmd {
                         Command::Write(cmd) => {
                             let r = apply(&mut conn, &actor, cmd, &hold);
                             // Held before the next command, so that no event
                             // is committed between the stop and its hold.
-                            if r.is_err()
-                                && matches!(**cmd, WriteCommand::SetGlobalStop { .. })
+                            if matches!(**cmd, WriteCommand::SetGlobalStop { .. })
                                 && matches!(actor, Actor::Human { .. })
                             {
-                                hold.hold();
-                                owed = Some(actor.clone());
+                                match &r {
+                                    Ok(()) => hold.cancelled(),
+                                    Err(_) => hold.hold_for(&actor),
+                                }
                             }
                             r
                         }
@@ -2612,16 +2624,19 @@ impl Store {
                             tx.commit()?;
                             Ok(())
                         })(),
+                        Command::CancelOwed => stop_flag::cancel_owed(&mut conn, &hold),
                     };
                     let _ = reply.send(r);
                     // After the answer: what runs is told to stop first. One
-                    // that fails is tried again after the next command.
-                    if let Some(by) = &owed
-                        && stop_flag::cancel_queued(&mut conn, by).is_ok()
-                    {
-                        owed = None;
+                    // that fails is tried again after the next command, and
+                    // when it is asked for (story 12.42).
+                    if !matches!(cmd, Command::CancelOwed) {
+                        let _ = stop_flag::cancel_owed(&mut conn, &hold);
                     }
                 }
+                // Story 12.42: the last try. What is still owed after it can
+                // start after a restart; `UnsavedStop` says so.
+                let _ = stop_flag::cancel_owed(&mut conn, &hold);
                 // The connection closes first, then the project lock goes.
                 drop(conn);
                 drop(lock);
