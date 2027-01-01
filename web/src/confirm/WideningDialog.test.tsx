@@ -158,6 +158,33 @@ describe("the privilege-widening confirmation dialog", () => {
     expect(within(dialog).getByRole("alert").textContent).toBe("This confirmation is not valid. Review it again.");
   });
 
+  // Story 5.11: an import that widens nothing is confirmed all the same.
+  it("with no sentence asks for the change without saying that it widens anything", () => {
+    for (const confirmWords of [undefined, "Duplicate alpha"]) {
+      render(
+        <WideningDialog
+          open
+          sentences={[]}
+          words={WORDS}
+          sourceIdsToType={[]}
+          pageCount={0}
+          busy={false}
+          refusal={null}
+          {...(confirmWords === undefined ? {} : { confirmWords })}
+          oneLead="This can widen what the project's seats can touch."
+          onKeep={vi.fn()}
+          onConfirm={vi.fn()}
+        />,
+      );
+      const dialog = screen.getByRole("dialog", { name: "Confirm this change" });
+      expect(dialog.textContent).not.toMatch(/widen|\b0\b/i);
+      expect(within(dialog).getByText(WORDS)).toBeTruthy();
+      expect(within(dialog).getByRole("button", { name: "Keep current access" })).toBe(document.activeElement);
+      expect(within(dialog).getByRole("button", { name: confirmWords ?? "Yes, make this change" })).toBeTruthy();
+      cleanup();
+    }
+  });
+
   it("disables the widening button while a confirm is on its way", () => {
     const { dialog } = open({ busy: true });
     expect(within(dialog).getByRole("button", { name: "Yes, apply all 3" }).hasAttribute("disabled")).toBe(true);

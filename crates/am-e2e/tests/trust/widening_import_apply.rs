@@ -302,7 +302,14 @@ async fn after_a_stop_that_leaves_errors_applying_again_is_refused_naming_valida
     let r = p.apply(&s, &id, &with_token(&token)).await;
     std::fs::set_permissions(&workflows, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(r.status, 500, "{}", r.text());
-    assert!(r.body.contains("agentic validate"), "{}", r.body);
+    // Story 5.11: the app's import dialog shows these words, so they name no
+    // command; they still say that the apply waits for the errors.
+    assert!(!r.body.contains("agentic "), "{}", r.body);
+    assert!(
+        r.body.contains("refused until they are fixed"),
+        "{}",
+        r.body
+    );
     assert!(recorded(&cli, &root).applied.is_none());
 
     let before = project_tree(&root);

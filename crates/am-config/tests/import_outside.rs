@@ -168,6 +168,25 @@ fn the_fingerprint_covers_the_list_and_is_unchanged_when_nothing_outside_is_reac
     assert!(q.outside_paused.is_empty(), "{:#?}", q.outside_paused);
 }
 
+/// Epic org-seats-ui story 11, review round 1: a gate's line says whether a
+/// person or an AI decides it, and that can change with no write, seed or
+/// widening of the import changing.
+#[test]
+fn the_fingerprint_covers_who_decides_each_review_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = copy(&dir);
+    let mut p = plan(&root, &import_of(&root));
+    let gate = |who: &str| {
+        vec![format!(
+            "flow/check: a review gate decided by seat x, {who}"
+        )]
+    };
+    p.review_gates = gate("a person");
+    let person = p.fingerprint();
+    p.review_gates = gate("an AI seat");
+    assert_ne!(p.fingerprint(), person);
+}
+
 fn uses(hand_offs: &[(&str, &str)], seats: &[(&str, &str, SeatUse)]) -> WorkflowUses {
     WorkflowUses {
         hand_offs: hand_offs

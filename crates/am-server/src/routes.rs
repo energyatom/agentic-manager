@@ -259,6 +259,15 @@ fn shipped() -> Vec<Route> {
         // Story 4.11b: import Proposals, applied from the UI class only.
         Route::read("/api/v1/imports", CliClass, crate::import::list),
         Route::change("/api/v1/imports/{id}/apply", UiClass, crate::import::apply),
+        // Epic org-seats-ui story 11 (AD-13, AD-15, AD-38): a zip opened in
+        // the app, and the import it recorded read again.
+        Route::change(
+            "/api/v1/imports/zip/{name}",
+            UiClass,
+            crate::import::open_zip,
+        )
+        .taking(crate::import::LARGEST_ZIP),
+        Route::read("/api/v1/imports/{id}", UiClass, crate::import::review),
         // Story 4.14 (AD-13): `agentic open`, the CLI token only (a session
         // is refused in the handler); the server opens the browser itself.
         Route::change(wizard::OPEN_PATH, CliClass, crate::open::open),

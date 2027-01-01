@@ -7,12 +7,12 @@ import type { UntrustedTextDto } from "../api/generated/UntrustedTextDto";
 import { UNTRUSTED_LABEL } from "./confirm";
 import "./confirm.css";
 
-export function UntrustedBlock({ text }: { text: UntrustedTextDto }) {
+export function UntrustedBlock({ text, flag = UNTRUSTED_LABEL }: { text: UntrustedTextDto; flag?: string }) {
   const labelId = `untrusted-${useId().replace(/[^A-Za-z0-9]/g, "")}`;
   return (
     <div className="untrusted-well" role="group" aria-labelledby={labelId}>
       <p id={labelId} className="untrusted-label">
-        {UNTRUSTED_LABEL}
+        {flag}
       </p>
       <pre className="untrusted-text untrusted-pre">{text.text}</pre>
     </div>

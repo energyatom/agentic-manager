@@ -103,7 +103,7 @@ pub use config_edit::{ConfigEditor, EditRefusal, EditRefusalKind, UndoPlan};
 pub use config_update::{ConfigUpdater, UpdateRefusal};
 pub use events::{EventLog, watch_runs};
 pub use fixture::*;
-pub use import::{ImportApplier, ImportApplyRefusal, ImportPreview, ImportRefusalKind};
+pub use import::{ImportApplier, ImportApplyRefusal, ImportDesk, ImportPreview, ImportRefusalKind};
 pub use inbox::PinCheck;
 pub use models::{
     ModelDesk, ModelSlot, SetModelAsk, SetModelPlan, TestModelAsk, TestRefusal, TestRefusalKind,

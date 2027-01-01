@@ -248,8 +248,10 @@ jobs:
         run: bash .github/retry.sh cargo fetch --locked
       - name: Generated types match am-api
         run: cargo xtask gen-types --check
-      - name: Build the agentic binary (embeds web/dist)
-        run: cargo build -p am-app --bin agentic
+      # Epic org-seats-ui story 11: `agentic-extract` too, the parser that
+      # reads an imported zip; the servers find it beside them.
+      - name: Build the agentic binary (embeds web/dist) and its parser
+        run: cargo build -p am-app --bin agentic --bin agentic-extract
       # Story 5.5a (AD-15 *Test server*): the browser tests' own server, with
       # its Keychain in memory, and the scan that finds its marker there.
       - name: Build the browser tests' server

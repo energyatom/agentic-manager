@@ -9,6 +9,7 @@ import type { OrgChangedDto } from "../api/generated/OrgChangedDto";
 import type { OrgDto } from "../api/generated/OrgDto";
 import type { SeatDto } from "../api/generated/SeatDto";
 import type { TeamDto } from "../api/generated/TeamDto";
+import { ImportDialog } from "../imports/ImportDialog";
 import type { EditsStore } from "../sheet/edits";
 import type { ChartNode } from "./chart";
 import { isUnder, managerOf, moveDown, moveUp } from "./moves";
@@ -20,6 +21,8 @@ export interface OrgEditing {
   api: Api;
   edits: EditsStore;
   onAccounts(): void;
+  /** Story 5.11: reads again whether the project is held. */
+  onHold(): void;
 }
 
 /** The card to select once the chart shows the change; `fresh` when it is new. */
@@ -31,6 +34,7 @@ export interface Made {
 type Shown =
   | { kind: "add-seat"; under: SeatDto | null; team: { id: string; name: string } }
   | { kind: "add-team" }
+  | { kind: "import" }
   | { kind: "move"; seat: SeatDto }
   | { kind: "remove"; seat: SeatDto }
   | { kind: "menu"; node: ChartNode; x: number; y: number };
@@ -222,6 +226,24 @@ export function useOrgEditor({ org, editing, say, sayToo, siblingsOf, focusCard,
             onClose={close}
           />
         );
+      case "import":
+        return (
+          <ImportDialog
+            api={editing.api}
+            edits={editing.edits}
+            onClose={close}
+            onImported={(_, source) => {
+              close();
+              editing.edits.tell(`Imported "${source}". Any schedule it brings stays paused until you resume it in Workflows.`);
+              editing.edits.bump();
+              editing.onHold();
+            }}
+            onStopped={() => {
+              editing.edits.bump();
+              editing.onHold();
+            }}
+          />
+        );
       case "move":
         return (
           <MoveTo
@@ -271,6 +293,7 @@ export function useOrgEditor({ org, editing, say, sayToo, siblingsOf, focusCard,
     made,
     addTo,
     addTeam: () => setShown({ kind: "add-team" }),
+    importDepartment: () => setShown({ kind: "import" }),
     menu,
     onKey,
     takes,

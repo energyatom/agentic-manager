@@ -449,6 +449,7 @@ function Ready({
           busy={snap.review.busy}
           refusal={null}
           confirmWords={snap.review.confirmWords}
+          flag={snap.review.flag}
           // A copy of a seat may widen nothing and is confirmed all the same.
           oneLead="This can widen what the project's seats can touch, so it needs your confirmation."
           onKeep={() => edits.keepCurrent()}

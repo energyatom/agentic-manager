@@ -30,6 +30,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use am_app::cli::OwnerSide;
+use am_app::exec_clean::EXEC_CLEAN;
 use am_app::locale::SystemLocale;
 use am_app::runtime::Places;
 use am_app::serve::{ServeOutput, ServeParts, serve};
@@ -204,8 +205,20 @@ fn said(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+fn main() {
+    // Epic org-seats-ui story 11 (AD-13): the isolated parser is started
+    // through this mode, first in `main`, as `agentic` does.
+    let mut raw = std::env::args_os().skip(1);
+    if raw.next().is_some_and(|a| a == EXEC_CLEAN) {
+        let not_started = am_app::exec_clean::run(raw.collect());
+        eprintln!("{}", not_started.reason);
+        std::process::exit(not_started.code);
+    }
+    served();
+}
+
 #[tokio::main]
-async fn main() {
+async fn served() {
     am_app::logging::install_stderr();
     am_app::logging::install_panic_hook();
     println!("AGENTIC E2E TEST SERVER: keys in memory, answers from a file");

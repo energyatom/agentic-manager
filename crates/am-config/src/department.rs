@@ -820,6 +820,11 @@ impl ImportPlan {
         for d in &self.dashboards_shown {
             text.push_str(&format!("d\0{}\0{}\n", d.dashboard, d.why));
         }
+        // Epic org-seats-ui story 11: each gate's line says whether a person
+        // or an AI decides it (none: 4.40's fingerprint).
+        for gate in &self.review_gates {
+            text.push_str(&format!("g\0{gate}\n"));
+        }
         sha256_hex(text.as_bytes())
     }
 }

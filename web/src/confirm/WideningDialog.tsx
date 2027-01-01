@@ -43,6 +43,8 @@ export interface WideningDialogProps {
   listLead?: string;
   /** Story 5.10: the same over a single change. */
   oneLead?: string;
+  /** Story 5.11: what the untrusted well is headed, when it does not quote the project's own files. */
+  flag?: string | undefined;
   onKeep(): void;
   /** Confirms, with the Source ids as the person typed them. */
   onConfirm(typedSourceIds: string[]): void;
@@ -59,6 +61,7 @@ export function WideningDialog({
   confirmWords,
   listLead = "Each one widens what the project's seats can touch. They apply together, or not at all.",
   oneLead = "This widens what the project's seats can touch.",
+  flag,
   onKeep,
   onConfirm,
 }: WideningDialogProps) {
@@ -132,7 +135,7 @@ export function WideningDialog({
           {dialogTitle(count)}
         </h2>
         <p id={leadId} className="widening-lead">
-          {count === 1 ? oneLead : listLead}
+          {count === 0 ? "Nothing is written until you confirm it." : count === 1 ? oneLead : listLead}
         </p>
         {count !== pageCount && (
           <p className="widening-changed">
@@ -146,6 +149,7 @@ export function WideningDialog({
           ordered
           listClass="widening-list"
           itemClass="widening-item"
+          flag={flag}
         />
         {words !== "" && <p className="widening-words">{words}</p>}
         {sourceIdsToType.length > 0 && (
@@ -198,7 +202,7 @@ export function WideningDialog({
           </button>
         </div>
         <p className="widening-foot">
-          {count === 1
+          {count <= 1
             ? "Return keeps current access."
             : `Return keeps current access. One confirmation covers the ${count} listed changes.`}
         </p>

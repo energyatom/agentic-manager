@@ -1330,6 +1330,11 @@ path = "tests/trust/widening_import_outside.rs"
 name = "widening_import_traced"
 path = "tests/trust/widening_import_traced.rs"
 
+# Story 5.11: a zip opened in the app, its review, and its apply.
+[[test]]
+name = "widening_import_dialog"
+path = "tests/trust/widening_import_dialog.rs"
+
 [[test]]
 name = "widening_reload_cleanup_delete"
 path = "tests/trust/widening_reload_cleanup_delete.rs"

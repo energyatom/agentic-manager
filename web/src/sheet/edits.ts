@@ -14,10 +14,11 @@
 // undo or change it shows. What must be judged by the chart as it is now, a key
 // that moves a seat, waits here until that read is drawn.
 import type { Api } from "../api/client";
+import type { ApiError } from "../api/generated/ApiError";
 import type { ConfirmIssuedDto } from "../api/generated/ConfirmIssuedDto";
 import type { UndoneDto } from "../api/generated/UndoneDto";
 import type { UntrustedTextDto } from "../api/generated/UntrustedTextDto";
-import { TOKEN_WAIT_MS, TokenWaiter } from "../confirm/confirm";
+import { confirmLabel, TOKEN_WAIT_MS, TokenWaiter } from "../confirm/confirm";
 import { errorWords, readable } from "./models";
 
 /** How long the toast stays (EXPERIENCE.md: 6 seconds). */
@@ -79,12 +80,24 @@ export interface EditReview {
   words: string;
   /** The confirming button's words, naming the effect. */
   confirmWords: string;
+  /** What the untrusted well is headed, when it does not quote the project's own files. */
+  flag?: string | undefined;
   /** The confirmed call is on its way. */
   busy: boolean;
 }
 
 /** How a command that may be confirmed ended. */
-export type Outcome<T> = { kind: "done"; data: T } | { kind: "kept" } | { kind: "refused"; words: string };
+export type Outcome<T> =
+  | { kind: "done"; data: T }
+  | { kind: "kept" }
+  /** `code`: the server's, when it was the server that refused. */
+  | { kind: "refused"; words: string; code?: string };
+
+const refusedBy = (error: ApiError): { kind: "refused"; words: string; code: string } => ({
+  kind: "refused",
+  words: errorWords(error),
+  code: error.code,
+});
 
 /** Story 5.49: something that is judged by the chart, and so waits until the chart shows the last change. */
 export interface ChartWait {
@@ -184,12 +197,13 @@ export class EditsStore {
   /**
    * Posts `body` to `path`. When the server asks for a confirmation, waits for
    * the person's answer to `review`; a yes posts the same body with its token.
+   * Without `confirmWords` the button is named by how much is allowed.
    */
-  async run<T>(path: string, body: object, confirmWords: string): Promise<Outcome<T>> {
+  async run<T>(path: string, body: object, confirmWords?: string, flag?: string): Promise<Outcome<T>> {
     // One confirmation at a time: the dialog is modal, the keys are not.
     if (this.#answer !== null) return { kind: "kept" };
     const first = await readable(this.#api.post<T | ConfirmIssuedDto>(path, body));
-    if (!first.ok) return { kind: "refused", words: errorWords(first.error) };
+    if (!first.ok) return refusedBy(first.error);
     if (first.status !== 202) return { kind: "done", data: first.data as T };
     const issued = first.data as ConfirmIssuedDto;
     if (!(await this.#waiter.wait(issued.requestId, TOKEN_WAIT_MS))) {
@@ -200,10 +214,12 @@ export class EditsStore {
       };
     }
     if (this.#answer !== null) return { kind: "kept" };
+    const sentences = issued.preview?.widenings ?? [];
     const review: EditReview = {
-      sentences: issued.preview?.widenings ?? [],
+      sentences,
       words: issued.words,
-      confirmWords,
+      confirmWords: confirmWords ?? confirmLabel(sentences.length),
+      flag,
       busy: false,
     };
     return new Promise((done) => {
@@ -231,7 +247,7 @@ export class EditsStore {
           }
           this.#set({ review: { ...review, busy: true } });
           const second = await readable(this.#api.post<T>(path, { ...body, confirmToken }));
-          end(second.ok ? { kind: "done", data: second.data } : { kind: "refused", words: errorWords(second.error) });
+          end(second.ok ? { kind: "done", data: second.data } : refusedBy(second.error));
         },
       };
       this.#set({ review });

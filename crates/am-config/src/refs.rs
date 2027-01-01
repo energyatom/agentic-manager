@@ -697,7 +697,7 @@ fn check(r: &PendingRef, known: &Known, rep: &mut Report) {
                         want.as_str()
                     ),
                     format!(
-                        "{choice} a {} Account (provider {providers}) from this Mac's Accounts (`agentic accounts list`)",
+                        "{choice} a {} Account (provider {providers}) from this Mac's Accounts (Models & Costs lists them)",
                         want.as_str()
                     ),
                 );
