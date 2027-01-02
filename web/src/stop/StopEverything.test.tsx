@@ -22,6 +22,7 @@ const NOTHING: StopStateDto = {
   approvedCalls: 0,
   queuedRuns: 0,
   waitingRuns: 0,
+  interruptedRuns: 0,
   activeSchedules: 0,
   stoppedSchedules: 0,
 };
@@ -115,6 +116,14 @@ describe("what will stop, in words", () => {
       "Cancels 3 queued runs and pauses 2 schedules. Nothing is deleted; you resume each schedule yourself.",
     );
     expect(words({ queuedRuns: 1 })).toBe("Cancels 1 queued run. Nothing is deleted.");
+  });
+  it("names the interrupted runs it cancels, whose hand-off waits for an AI review (DR-648)", () => {
+    expect(words({ interruptedRuns: 1 })).toBe(
+      "Cancels 1 interrupted run whose hand-off waits for an AI review. Nothing is deleted.",
+    );
+    expect(words({ interruptedRuns: 2, queuedRuns: 1 })).toBe(
+      "Cancels 2 interrupted runs whose hand-offs wait for an AI review and cancels 1 queued run. Nothing is deleted.",
+    );
   });
   it("with nothing running, says what it holds back; unread, claims no count", () => {
     expect(words({})).toBe("Nothing is running now. Nothing starts on its own until you release it.");
@@ -402,6 +411,11 @@ describe("A stop that could not be saved", () => {
     expect(banner()!.textContent).toContain(words);
     cleanup();
     rig(UNSAVED);
+    expect(banner()!.textContent).not.toContain("in the queue");
+    cleanup();
+    // Story 12.65 (DR-648): an interrupted run alone is not in the queue.
+    rig({ ...UNSAVED, interruptedRuns: 1, queuedCancelOwed: true });
+    expect(banner()!.textContent).toContain("`agentic resume` can still start an interrupted run again");
     expect(banner()!.textContent).not.toContain("in the queue");
   });
 

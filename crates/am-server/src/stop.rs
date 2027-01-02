@@ -5,8 +5,9 @@
 //!   persisted global stop flag set as the person, every active schedule
 //!   paused with reason stop, then every run this server drives cancelled
 //!   at its next safe point, and every run that waits for a person
-//!   cancelled with its Inbox item (story 5.6); the answer says what it
-//!   stopped. `GET` says what that would be, and whether the stop holds. One
+//!   cancelled with its Inbox item (story 5.6), and every interrupted one
+//!   whose hand-off is held for an AI review (story 12.65); the answer says
+//!   what it stopped. `GET` says what that would be, and whether the stop holds. One
 //!   whose flag cannot be written holds until the server restarts, and the
 //!   answer says so (story 12.32).
 //! - `POST /api/v1/stop/release`: only a person's browser session releases
@@ -81,10 +82,10 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Response {
         driver.cancel_all();
     }
     let stopped = count(driven.len());
-    let (waiting, complete) = cancel_waiting(&state, None).await;
-    let cancelled = match waiting {
-        0 => String::new(),
-        n => format!(", {} cancelled", plural(n, "waiting run")),
+    let done = cancel_waiting(&state, None).await;
+    let cancelled = match done.words() {
+        Some(runs) => format!(", {runs} cancelled"),
+        None => String::new(),
     };
     if !driven.is_empty() {
         tokio::spawn(cancel_late_waiting(state.clone(), driven));
@@ -99,11 +100,14 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Response {
         Err(e) => {
             let queued = queued_can_start(&unsaved);
             tracing::warn!(error = %e, "Stop everything could not be saved; this server starts nothing on its own until it restarts.{queued}");
-            let left = if complete {
-                ""
-            } else {
-                " A run that waits for you could not be cancelled: its Inbox item can still be answered."
-            };
+            let mut left = String::new();
+            if done.waiting_left {
+                left.push_str(" A run that waits for you could not be cancelled: its Inbox item can still be answered.");
+            }
+            // Said already when the store's writer keeps trying.
+            if done.interrupted_left && !queued.contains(am_store::INTERRUPTED_CAN_START) {
+                left.push_str(" An interrupted run, whose hand-off waits for an AI review, could not be cancelled: `agentic resume` can still start it again.");
+            }
             return envelope::error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "stop-not-persisted",
@@ -118,28 +122,40 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Response {
         }
     };
     let paused_words = paused.map_or("the schedules".into(), |n| plural(n, "schedule"));
-    if !complete {
+    if !done.complete() {
+        let left = match (done.waiting_left, done.interrupted_left) {
+            (true, false) => {
+                "a run that waits for you could not be cancelled: its Inbox item can still be answered"
+            }
+            (false, _) => {
+                "an interrupted run, whose hand-off waits for an AI review, could not be cancelled: `agentic resume` can still start it again after the release"
+            }
+            (true, true) => {
+                "a run that waits for you and an interrupted run, whose hand-off waits for an AI review, could not be cancelled: the Inbox item can still be answered, and `agentic resume` can still start the interrupted run again after the release"
+            }
+        };
         return envelope::error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "stop-incomplete",
             &format!(
-                "Everything is stopped ({}{cancelled}, {paused_words} paused), but a run that waits for you could not be cancelled: its Inbox item can still be answered.{}",
+                "Everything is stopped ({}{cancelled}, {paused_words} paused), but {left}.{}",
                 plural(stopped, "running workflow"),
                 earlier(&unsaved)
             ),
             Some("Press Stop all again."),
         );
     }
-    let cancelled = match waiting {
-        0 => String::new(),
-        n => format!(", cancelled {}", plural(n, "waiting run")),
+    let cancelled = match done.words() {
+        Some(runs) => format!(", cancelled {runs}"),
+        None => String::new(),
     };
     redacted::json(
         StatusCode::OK,
         &StopDto {
             held: true,
             stopped_runs: stopped,
-            waiting_runs: waiting,
+            waiting_runs: done.waiting,
+            interrupted_runs: done.interrupted,
             paused_schedules: paused.unwrap_or(0),
             words: format!(
                 "Stopped {}{cancelled} and paused {paused_words}; nothing starts on its own until Stop everything is released (`agentic stop --release`, or the app's release). A run you start yourself runs, only that run.{}",
@@ -161,12 +177,12 @@ pub(crate) fn earlier(unsaved: &UnsavedStop) -> &'static str {
 }
 
 /// Story 12.42: what the words about a stop that could not be saved add
-/// while the queued runs are not cancelled.
+/// while the queued runs (or, story 12.65, an interrupted run that it stops)
+/// are not cancelled.
 fn queued_can_start(unsaved: &UnsavedStop) -> String {
-    if unsaved.owes_cancel() {
-        format!(" {}", am_store::QUEUED_CAN_START)
-    } else {
-        String::new()
+    match unsaved.can_start() {
+        Some(words) => format!(" {words}"),
+        None => String::new(),
     }
 }
 
@@ -179,27 +195,74 @@ fn driving(state: &AppState) -> Vec<String> {
     state.run_driver().map(|d| d.driving()).unwrap_or_default()
 }
 
+/// What [`cancel_waiting`] did: how many runs of each kind it cancelled, and
+/// whether one of a kind is left.
+#[derive(Default)]
+struct Cancelled {
+    waiting: u32,
+    waiting_left: bool,
+    interrupted: u32,
+    interrupted_left: bool,
+}
+
+impl Cancelled {
+    fn complete(&self) -> bool {
+        !self.waiting_left && !self.interrupted_left
+    }
+
+    /// The runs cancelled, in words; `None` for none.
+    fn words(&self) -> Option<String> {
+        let runs: Vec<String> = [
+            (self.waiting, "waiting run"),
+            (self.interrupted, "interrupted run"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, kind)| plural(n, kind))
+        .collect();
+        (!runs.is_empty()).then(|| runs.join(" and "))
+    }
+}
+
 /// Story 5.6 (DR-248): the stop of the runs that wait for a person and that
-/// this server does not drive (`am_engine::scheduler::cancel_waiting`);
-/// `only` names the runs to look at (`None`: all). How many were cancelled,
-/// and whether every one was.
-async fn cancel_waiting(state: &AppState, only: Option<Vec<String>>) -> (u32, bool) {
+/// this server does not drive (`am_engine::scheduler::cancel_waiting`), and
+/// (story 12.65, option B) of the interrupted ones whose hand-off is held for
+/// an AI review; `only` names the runs to look at (`None`: all).
+async fn cancel_waiting(state: &AppState, only: Option<Vec<String>>) -> Cancelled {
+    use am_engine::scheduler::{cancel_interrupted_report, cancel_waiting};
+    let unread = Cancelled {
+        waiting_left: true,
+        interrupted_left: true,
+        ..Cancelled::default()
+    };
     let (Some(db), Some(writer)) = (state.project_db(), state.project_writer()) else {
-        return (0, false);
+        return unread;
     };
     let driven = driving(state);
+    let unsaved = state.unsaved_stop();
     let done = tokio::task::spawn_blocking(move || {
-        let reader = Reader::open(&db)?;
-        am_engine::scheduler::cancel_waiting(&reader, &writer, &owner(), &driven, only.as_deref())
+        let (reader, by, only) = (Reader::open(&db)?, owner(), only.as_deref());
+        let (waiting, left) = cancel_waiting(&reader, &writer, &by, &driven, only)?;
+        let (interrupted, failed) =
+            cancel_interrupted_report(&reader, &writer, &by, &driven, only, &[], &unsaved)?;
+        for (_, why) in &failed {
+            tracing::warn!(error = %why, "Stop everything could not cancel an interrupted run");
+        }
+        Ok::<_, am_store::StoreError>(Cancelled {
+            waiting,
+            waiting_left: left > 0,
+            interrupted,
+            interrupted_left: !failed.is_empty(),
+        })
     })
     .await;
     match done {
-        Ok(Ok((cancelled, failed))) => (cancelled, failed == 0),
+        Ok(Ok(done)) => done,
         Ok(Err(e)) => {
-            tracing::warn!(error = %e, "the waiting runs could not be read");
-            (0, false)
+            tracing::warn!(error = %e, "the runs that a stop cancels could not be read");
+            unread
         }
-        Err(_) => (0, false),
+        Err(_) => unread,
     }
 }
 
@@ -221,8 +284,8 @@ async fn cancel_late_waiting(state: AppState, driven: Vec<String>) {
         if gone.is_empty() {
             continue;
         }
-        let (_, complete) = cancel_waiting(&state, Some(gone)).await;
-        if !complete && tries < LATE_TRIES {
+        let done = cancel_waiting(&state, Some(gone)).await;
+        if !done.complete() && tries < LATE_TRIES {
             tries += 1;
             continue;
         }
@@ -247,14 +310,18 @@ pub(crate) async fn state(State(state): State<AppState>) -> Response {
                 .filter(|s| s.branch_key.is_some() && s.status == "running")
                 .count();
         }
-        let waiting = r.waiting_runs()?;
+        let not_driven =
+            |runs: Vec<String>| count(runs.iter().filter(|id| !driven.contains(id)).count());
+        let waiting_runs = not_driven(r.waiting_runs()?);
+        let interrupted_runs = not_driven(r.runs_held_for_an_ai()?);
         Ok(StopStateDto {
             held: r.global_stop()?.is_some(),
             held_until_restart: unsaved.holds(),
-            queued_cancel_owed: owed && queued_runs > 0,
+            queued_cancel_owed: owed && (queued_runs > 0 || interrupted_runs > 0),
             running_workflows: count(driven.len()),
             branches_in_flight: count(branches),
-            waiting_runs: count(waiting.iter().filter(|id| !driven.contains(id)).count()),
+            waiting_runs,
+            interrupted_runs,
             approved_calls: approved,
             active_schedules: r.triggers_in(am_store::ACTIVE)?,
             queued_runs,
@@ -309,6 +376,7 @@ pub(crate) async fn release(
                     held: unsaved,
                     stopped_runs: 0,
                     waiting_runs: 0,
+                    interrupted_runs: 0,
                     paused_schedules: 0,
                     words: format!(
                         "{released}: {fires} missed during the stop skipped and logged, not caught up; no schedule was resumed.{queued}"

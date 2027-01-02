@@ -48,10 +48,9 @@ pub(crate) fn held_line(places: &Places, project: &Path, unsaved: Unsaved) -> Op
         .ok()
         .and_then(|db| am_store::Reader::open(&db).ok()?.global_stop().ok()?);
     let starts = "nothing starts on its own, and a run you start yourself runs only that run";
-    let queued = if unsaved.owes_cancel {
-        format!(". {}", am_store::QUEUED_CAN_START)
-    } else {
-        String::new()
+    let queued = match unsaved.can_start() {
+        Some(words) => format!(". {words}"),
+        None => String::new(),
     };
     match (flag, unsaved.holds) {
         (Some(flag), false) => Some(format!(
@@ -82,16 +81,48 @@ const SERVER_ANSWERS: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Story 12.42: what is said when this process closed the project after a
 /// stop that could not be saved, with the queued runs still not cancelled.
-pub(crate) const QUEUED_LEFT: &str = "Stop everything could not be saved, and the runs already in the queue could not be cancelled: they can start after a restart. To keep them from starting, run `agentic stop` before the next start of `agentic serve`";
+const QUEUED_LEFT: &str = "Stop everything could not be saved, and the runs already in the queue could not be cancelled: they can start after a restart. To keep them from starting, run `agentic stop` before the next start of `agentic serve`";
+
+/// Story 12.65: the same of an interrupted run whose hand-off waits for an AI
+/// review.
+const INTERRUPTED_LEFT: &str = "Stop everything could not be saved, and an interrupted run, whose hand-off waits for an AI review, could not be cancelled: `agentic resume` can still start it again. To cancel it, run `agentic stop`";
+
+/// What is said, once the project is closed, of a stop that could not be
+/// saved and that still owes a cancel.
+pub(crate) fn left(unsaved: &am_store::UnsavedStop) -> Option<&'static str> {
+    if unsaved.owes_queued() {
+        Some(QUEUED_LEFT)
+    } else if unsaved.owes_cancel() {
+        Some(INTERRUPTED_LEFT)
+    } else {
+        None
+    }
+}
 
 /// What the project's server says of a stop that could not be saved.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Unsaved {
     /// It holds.
     pub holds: bool,
-    /// Story 12.42: there are queued runs, and it still owes them their
-    /// cancel.
-    pub owes_cancel: bool,
+    /// Story 12.42: there are queued runs (or, story 12.65, interrupted ones
+    /// that it stops), and it still owes them their cancel.
+    owes_cancel: bool,
+    queued: bool,
+    interrupted: bool,
+}
+
+impl Unsaved {
+    /// What can still start, in words, while it owes a cancel.
+    pub(crate) fn can_start(&self) -> Option<String> {
+        let words: Vec<&str> = [
+            (self.queued, am_store::QUEUED_CAN_START),
+            (self.interrupted, am_store::INTERRUPTED_CAN_START),
+        ]
+        .into_iter()
+        .filter_map(|(any, words)| (self.owes_cancel && any).then_some(words))
+        .collect();
+        (!words.is_empty()).then(|| words.join(" "))
+    }
 }
 
 /// Story 12.32 (DR-586): whether the server that holds the project of
@@ -115,6 +146,8 @@ pub(crate) fn unsaved_hold(
         .map(|state| Unsaved {
             holds: state["heldUntilRestart"] == true,
             owes_cancel: state["queuedCancelOwed"] == true,
+            queued: state["queuedRuns"].as_u64() != Some(0),
+            interrupted: state["interruptedRuns"].as_u64().is_some_and(|n| n > 0),
         })
         .map_err(|why| {
             format!(

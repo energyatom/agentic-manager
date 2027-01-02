@@ -15,7 +15,7 @@
 
 use am_domain::config_names::is_config_id;
 use am_domain::{Actor, Taint};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 
 use crate::{Entry, NewBranch, StoreError, flag, taint_of};
@@ -1130,25 +1130,86 @@ pub(crate) fn stop(tx: &Transaction, run_id: &str, now: &str) -> Result<Vec<Entr
 }
 
 /// Epic connectors-sources story 46 (DR-628): every run that a hand-off made
-/// and that still waits in the queue, with its delivery.
-pub(crate) fn queued_runs(
-    conn: &rusqlite::Connection,
-) -> Result<Vec<(String, String)>, StoreError> {
+/// and that still waits in the queue, with its delivery and the run that
+/// sent it.
+fn queued_runs(conn: &Connection) -> Result<Vec<(String, String, String)>, StoreError> {
     let mut st = conn.prepare(
-        "SELECT id, handoff_id FROM runs WHERE origin = 'handoff' AND status = 'queued' ORDER BY created_at, id",
+        "SELECT id, handoff_id, COALESCE(parent_run, '') FROM runs WHERE origin = 'handoff' AND status = 'queued' ORDER BY created_at, id",
     )?;
     let rows = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
     Ok(rows)
 }
 
+/// Story 65 (DR-648): every delivery into another workflow that made no run
+/// yet (of `sender` only, when given), with the run that sent it. One held
+/// for its review is not among them.
+pub(crate) fn undelivered(
+    conn: &Connection,
+    sender: Option<&str>,
+) -> Result<Vec<(String, String)>, StoreError> {
+    let mut st = conn.prepare(
+        "SELECT id, from_run FROM handoff_deliveries
+          WHERE status = 'pending' AND to_step IS NULL AND review IS NOT 'held'
+            AND (?1 IS NULL OR from_run = ?1)
+          ORDER BY created_at, rowid",
+    )?;
+    let rows = st
+        .query_map(params![sender], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// How many hand-offs [`cancel_queued`] cancels: each is, or would become,
+/// one queued run.
+pub(crate) fn queued_count(conn: &Connection) -> Result<usize, StoreError> {
+    Ok(queued_runs(conn)?.len() + undelivered(conn, None)?.len())
+}
+
+/// Story 65: the delivery `id`, sent by `from_run` and made no run, ends
+/// `cancelled` by a Stop everything. Its payload is kept.
+pub(crate) fn cancel_undelivered(
+    tx: &Transaction,
+    id: String,
+    from_run: &str,
+    now: &str,
+) -> Result<Entry, StoreError> {
+    tx.execute(
+        "UPDATE handoff_deliveries SET status = 'cancelled', ended_at = ?2 WHERE id = ?1 AND status = 'pending'",
+        params![id, now],
+    )?;
+    let args = json!({"reason": "stopped", "run_id": from_run});
+    Ok(("handoff.cancelled".into(), id, Some(args)))
+}
+
 /// Story 46 (AD-20; owner, 2027-01-01): Stop everything cancels
 /// [`queued_runs`] (never started, nothing spent). Each delivery stays
-/// `delivered`, with its payload, so nothing is delivered again.
-pub(crate) fn cancel_queued(tx: &Transaction, now: &str) -> Result<Vec<Entry>, StoreError> {
+/// `delivered`, with its payload, so nothing is delivered again. Story 65:
+/// and every one of [`undelivered`]. `mark`: the audit log's newest entry at
+/// a stop whose cancel comes late, which leaves what a run that began after
+/// it sent; `None` for a stop that is made now.
+pub(crate) fn cancel_queued(
+    tx: &Transaction,
+    mark: Option<i64>,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    let left = |sender: &str| -> Result<bool, StoreError> {
+        Ok(match mark {
+            Some(mark) => crate::stop_flag::began(tx, sender)? > mark,
+            None => false,
+        })
+    };
     let mut entries = Vec::new();
-    for (run, delivery) in queued_runs(tx)? {
+    for (id, sender) in undelivered(tx, None)? {
+        if !left(&sender)? {
+            entries.push(cancel_undelivered(tx, id, &sender, now)?);
+        }
+    }
+    for (run, delivery, sender) in queued_runs(tx)? {
+        if left(&sender)? {
+            continue;
+        }
         tx.execute(
             "UPDATE runs SET status = 'cancelled', updated_at = ?2, finished_at = ?2 WHERE id = ?1 AND status = 'queued'",
             params![run, now],

@@ -184,6 +184,10 @@ pub struct StopDto {
     /// with their Inbox items closed `run_cancelled`.
     #[serde(default)]
     pub waiting_runs: u32,
+    /// Story 12.65 (DR-648): the interrupted runs whose hand-off was held for
+    /// an AI review, cancelled.
+    #[serde(default)]
+    pub interrupted_runs: u32,
     pub paused_schedules: u32,
     pub words: String,
 }
@@ -192,8 +196,9 @@ pub struct StopDto {
 /// and what a stop would end now: the runs this server drives, their
 /// branches in flight, the approved calls running now, the runs that wait
 /// for a person, the active schedules and triggers, and the queued runs that
-/// it cancels: theirs, and (story 12.46) those that a hand-off made, not one
-/// that a person queued; `stoppedSchedules` are those a stop paused.
+/// it cancels: theirs, (story 12.46) those that a hand-off made and (story
+/// 12.65) each hand-off that made none yet, not one that a person queued;
+/// `stoppedSchedules` are those a stop paused.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -204,15 +209,19 @@ pub struct StopStateDto {
     /// without a saved one: until the server restarts, whatever is released.
     #[serde(default)]
     pub held_until_restart: bool,
-    /// Story 12.42 (DR-621): the cancel of the `queuedRuns` failed with that
-    /// stop, and is tried again: until it is done they can start after a
-    /// restart.
+    /// Story 12.42 (DR-621): the cancel of the `queuedRuns` (or, story 12.65,
+    /// of the `interruptedRuns`) failed with that stop, and is tried again:
+    /// until it is done they can start after a restart.
     #[serde(default)]
     pub queued_cancel_owed: bool,
     pub running_workflows: u32,
     pub branches_in_flight: u32,
     pub approved_calls: u32,
     pub waiting_runs: u32,
+    /// Story 12.65: the interrupted runs whose hand-off is held for an AI
+    /// review.
+    #[serde(default)]
+    pub interrupted_runs: u32,
     pub active_schedules: u32,
     pub queued_runs: u32,
     pub stopped_schedules: u32,

@@ -5,8 +5,9 @@
  * and what a stop would end now: the runs this server drives, their
  * branches in flight, the approved calls running now, the runs that wait
  * for a person, the active schedules and triggers, and the queued runs that
- * it cancels: theirs, and (story 12.46) those that a hand-off made, not one
- * that a person queued; `stoppedSchedules` are those a stop paused.
+ * it cancels: theirs, (story 12.46) those that a hand-off made and (story
+ * 12.65) each hand-off that made none yet, not one that a person queued;
+ * `stoppedSchedules` are those a stop paused.
  */
 export type StopStateDto = { 
 /**
@@ -19,8 +20,13 @@ held: boolean,
  */
 heldUntilRestart: boolean, 
 /**
- * Story 12.42 (DR-621): the cancel of the `queuedRuns` failed with that
- * stop, and is tried again: until it is done they can start after a
- * restart.
+ * Story 12.42 (DR-621): the cancel of the `queuedRuns` (or, story 12.65,
+ * of the `interruptedRuns`) failed with that stop, and is tried again:
+ * until it is done they can start after a restart.
  */
-queuedCancelOwed: boolean, runningWorkflows: number, branchesInFlight: number, approvedCalls: number, waitingRuns: number, activeSchedules: number, queuedRuns: number, stoppedSchedules: number, };
+queuedCancelOwed: boolean, runningWorkflows: number, branchesInFlight: number, approvedCalls: number, waitingRuns: number, 
+/**
+ * Story 12.65: the interrupted runs whose hand-off is held for an AI
+ * review.
+ */
+interruptedRuns: number, activeSchedules: number, queuedRuns: number, stoppedSchedules: number, };

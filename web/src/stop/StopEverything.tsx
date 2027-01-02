@@ -33,7 +33,8 @@ export function willStop(state: StopStateDto | null): string {
   if (state === null) {
     return "Stops every running workflow, cancels the runs that wait for you and pauses every schedule. Nothing is deleted; you resume each schedule yourself.";
   }
-  const { runningWorkflows, branchesInFlight, approvedCalls, waitingRuns, activeSchedules, queuedRuns } = state;
+  const { runningWorkflows, branchesInFlight, approvedCalls, waitingRuns, interruptedRuns, activeSchedules, queuedRuns } =
+    state;
   const parts: string[] = [];
   if (runningWorkflows > 0) {
     const branches =
@@ -47,7 +48,13 @@ export function willStop(state: StopStateDto | null): string {
   if (waitingRuns > 1) {
     parts.push(`cancels ${waitingRuns} runs that wait for you (their Inbox items close as run cancelled)`);
   }
-  // Story 12.46 (DR-628): a hand-off's queued run too, which no schedule owns.
+  // Story 12.65 (DR-648).
+  if (interruptedRuns === 1) parts.push("cancels 1 interrupted run whose hand-off waits for an AI review");
+  if (interruptedRuns > 1) {
+    parts.push(`cancels ${interruptedRuns} interrupted runs whose hand-offs wait for an AI review`);
+  }
+  // Story 12.46 (DR-628): a hand-off's queued run too, which no schedule owns
+  // (story 12.65: and a hand-off that made none yet).
   if (queuedRuns > 0) parts.push(`cancels ${count(queuedRuns, "queued run")}`);
   if (activeSchedules > 0) parts.push(`pauses ${count(activeSchedules, "schedule")}`);
   const last = parts.pop();
@@ -120,12 +127,17 @@ export function StopButton({ stop }: { stop: Stop }) {
 }
 
 /** What the banner says of the stop that holds. */
-function holdWords({ held, heldUntilRestart, queuedCancelOwed }: StopStateDto): string {
+function holdWords({ held, heldUntilRestart, queuedCancelOwed, queuedRuns, interruptedRuns }: StopStateDto): string {
   if (!heldUntilRestart) return "Nothing starts on its own until you release it.";
-  // Story 12.42 (DR-621).
-  const queued = queuedCancelOwed
-    ? " Runs already in the queue can start after a restart until they are cancelled; the server keeps trying."
-    : "";
+  // Story 12.42 (DR-621); story 12.65 (DR-648): an interrupted run's too.
+  let queued = "";
+  if (queuedCancelOwed && queuedRuns > 0) {
+    queued += " Runs already in the queue can start after a restart until they are cancelled; the server keeps trying.";
+  }
+  if (queuedCancelOwed && interruptedRuns > 0) {
+    queued +=
+      " `agentic resume` can still start an interrupted run again, whose hand-off waits for an AI review, until that run is cancelled; the server keeps trying.";
+  }
   if (!held) {
     return `This stop is in force now, but it could not be saved, so it will not hold after a restart. Nothing starts on its own until the server restarts; Release cannot end it.${queued}`;
   }
