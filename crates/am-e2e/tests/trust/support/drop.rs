@@ -191,13 +191,20 @@ impl Env {
     }
 
     /// Writes `name` in `source`'s drop folder, modified a minute ago (a
-    /// file whose writing has finished).
+    /// file whose writing has finished). It is written and settled outside
+    /// the folder and moved in, so that a watch never sees it new (story
+    /// 12.64: on a busy machine the gap between a write and the settling
+    /// was long enough for a load to pass over it and a later one to take it).
     pub fn put(&self, source: &str, name: &str, bytes: &[u8]) -> PathBuf {
         let dir = self.drop_dir(source);
         private_dir(&dir);
+        let staging = self.dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let staged = staging.join(format!("{source}-{name}"));
+        std::fs::write(&staged, bytes).unwrap();
+        settle(&staged);
         let path = dir.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        settle(&path);
+        std::fs::rename(&staged, &path).unwrap();
         path
     }
 
@@ -297,6 +304,37 @@ pub fn settle(path: &Path) {
     let f = std::fs::File::options().write(true).open(path).unwrap();
     f.set_modified(SystemTime::now() - Duration::from_secs(60))
         .unwrap();
+}
+
+/// A writer that keeps a file recently changed (its bytes written again
+/// every 50 ms) until [`KeepWriting::stop`], so that a file "being written"
+/// stays so however long a slow machine takes to get to it (story 12.64).
+pub struct KeepWriting {
+    done: Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl KeepWriting {
+    /// Starts writing over `path`, which must exist.
+    pub fn start(path: PathBuf) -> KeepWriting {
+        use std::sync::atomic::Ordering;
+        let bytes = std::fs::read(&path).unwrap();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let thread = std::thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                std::fs::write(&path, &bytes).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        KeepWriting { done, thread }
+    }
+
+    /// Stops the writer and waits for it.
+    pub fn stop(self) {
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.thread.join().unwrap();
+    }
 }
 
 /// sha256 hex of `bytes`.
