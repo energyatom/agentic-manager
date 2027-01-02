@@ -237,8 +237,12 @@ async fn a_new_file_that_says_the_name_shows_the_marker() {
         )
     };
     for (said, shown) in [
-        ("sk-Q7zcanary9", "instruction: \"Call [redacted] now.\""),
-        ("sk\\x2dQ7zcanary9", "not shown"),
+        (
+            "sk-Q7zcanary9",
+            Some("instruction: \"Call [redacted] now.\""),
+        ),
+        // What cannot be shown cannot be approved (AD-38).
+        ("sk\\x2dQ7zcanary9", None),
     ] {
         let (cli, p) = holding(SEAT, &seat("sk-Q7zcanary9", REAL)).await;
         let s = p.rig.sign_in().await;
@@ -247,10 +251,13 @@ async fn a_new_file_that_says_the_name_shows_the_marker() {
             ("workflows/weekly.yaml", flow(said)),
         ];
         let review = review_of(&upload_all(&p, &s, &files).await);
-        assert!(review.id.is_some(), "it can be applied");
-        let new = review.files.iter().find(|f| f.change == "new").unwrap();
-        let text = &new.diff.as_ref().expect("its text").text;
-        assert!(text.contains(shown), "{text}");
+        assert_eq!(review.id.is_some(), shown.is_some(), "it can be applied");
+        assert_eq!(review.errors.is_empty(), shown.is_some());
+        if let Some(shown) = shown {
+            let new = review.files.iter().find(|f| f.change == "new").unwrap();
+            let text = &new.diff.as_ref().expect("its text").text;
+            assert!(text.contains(shown), "{text}");
+        }
         clean_log(&cli, &p.root);
     }
 }

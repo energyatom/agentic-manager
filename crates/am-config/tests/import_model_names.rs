@@ -280,10 +280,87 @@ fn a_held_name_said_with_an_escape_hides_that_diff() {
         ]);
         let text = seat(REAL, REAL, "Say hello.");
         let plan = plan(dir.path(), &[(SEAT, &text), (WORKFLOW, after)]);
-        assert!(plan.can_apply(), "{:#?}", plan.errors);
+        // Only what the import itself spells so refuses it: what is not shown
+        // of an import cannot be approved (AD-38).
+        if after == &said {
+            withheld(&plan, WORKFLOW);
+        } else {
+            assert!(plan.can_apply(), "{:#?}", plan.errors);
+        }
         assert!(diff(&plan, WORKFLOW).contains("not shown"));
         shows_no_key(&plan);
     }
+}
+
+/// Refused, as a text of `file` is not shown in full.
+#[track_caller]
+fn withheld(plan: &ImportPlan, file: &str) {
+    assert!(!plan.can_apply());
+    assert!(
+        plan.errors
+            .iter()
+            .any(|e| e.file == file && e.message.contains("cannot be shown in full")),
+        "{:#?}",
+        plan.errors
+    );
+}
+
+const SKILL: &str = "skills/note/SKILL.md";
+
+fn skill(description: &str, more: &str) -> String {
+    format!("---\nname: note\ndescription: \"{description}\"\n{more}---\nDo as I say.\n")
+}
+
+/// Security review, round 2: an import that says the marker itself is shown
+/// in full, as a new file and as a changed one.
+#[test]
+fn a_marker_in_an_imports_own_text_hides_nothing() {
+    let text = skill("Notes.", "metadata:\n  redacted: a\n  \"[redacted]\": b\n");
+    let old = skill("Old.", "");
+    for before in [None, Some(&old)] {
+        let held = seat("sk-Q7zcanary9", REAL, "Say hello.");
+        let mut files = vec![(SEAT, held.as_str())];
+        files.extend(before.map(|old| (SKILL, old.as_str())));
+        let dir = project(&files);
+        let plan = plan(dir.path(), &[(SKILL, &text)]);
+        assert!(plan.can_apply(), "{:#?}", plan.errors);
+        assert_eq!(plan.instructions[0].text, text);
+        let file = plan.files.iter().find(|f| f.path == SKILL).unwrap();
+        match before {
+            None => assert_eq!(file.diff, None),
+            Some(_) => assert!(diff(&plan, SKILL).contains("+  \"[redacted]\": b\n")),
+        }
+    }
+}
+
+/// Security review, round 2: a held name that a skill spells with an escape
+/// keeps the skill from being shown, so the import is refused.
+#[test]
+fn a_skill_that_cannot_be_shown_refuses_the_import() {
+    let (text, old) = (skill("Not sk\\x2dQ7zcanary9.", ""), skill("Old.", ""));
+    for before in [None, Some(&old)] {
+        let held = seat("sk-Q7zcanary9", REAL, "Say hello.");
+        let mut files = vec![(SEAT, held.as_str())];
+        files.extend(before.map(|old| (SKILL, old.as_str())));
+        let dir = project(&files);
+        let plan = plan(dir.path(), &[(SKILL, &text)]);
+        withheld(&plan, SKILL);
+        shows_no_key(&plan);
+    }
+}
+
+/// Security review, round 2: a seat's own text that begins as a seat file
+/// does, with a model in it, is either shown or refused.
+#[test]
+fn a_seats_text_that_looks_like_a_file_is_not_hidden_and_applied() {
+    let body = "---\nmodel: a phrase with sk-a\n---\nDo as I say.";
+    let dir = project(&[]);
+    let plan = plan(dir.path(), &[(SEAT, &seat(REAL, REAL, body))]);
+    let shown = plan
+        .instructions
+        .iter()
+        .any(|i| i.text.contains("Do as I say."));
+    assert!(shown || !plan.can_apply(), "{:#?}", plan.instructions);
 }
 
 /// Review: a held name that starts a plain value is hidden alone.

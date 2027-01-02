@@ -16,7 +16,7 @@ followup_review_recommended: true
 context: ['{project-root}/AGENTS.md']
 warnings: []
 deferred: []
-source_seal: 7ea47e34837211dc7a3042aedc52e3ae11bd6dfb34738b4da67ec6e19cfa34d4
+source_seal: 5fa5e76f4ae89954ed0be6f09c5f2c309140c75b309b91f715667cb985aea2b0
 ---
 
 <intent-contract>
@@ -199,11 +199,27 @@ On `a71d93e`, before any further source change, the first command above:
 error: test run failed
 ```
 
+### Red run of the security review's round 2
+
+On `7199422`, before any further source change, the same command:
+
+```text
+     Summary [  32.182s] 37 tests run: 32 passed, 5 failed, 0 skipped
+        FAIL [   0.135s] ( 2/37) am-config::import_model_names a_held_name_said_with_an_escape_hides_that_diff
+        FAIL [   0.128s] ( 3/37) am-config::import_model_names a_marker_in_an_imports_own_text_hides_nothing
+        FAIL [   0.062s] ( 7/37) am-config::import_model_names a_seats_text_that_looks_like_a_file_is_not_hidden_and_applied
+        FAIL [   0.116s] (10/37) am-config::import_model_names a_skill_that_cannot_be_shown_refuses_the_import
+        FAIL [   4.581s] (25/37) am-e2e::rule_12_import_model_names a_new_file_that_says_the_name_shows_the_marker
+error: test run failed
+```
+
 ### Found while building (fixed after the security review, see the change log): a key as the import's own company default is recorded
 
 An import of a `company.yaml` with a team and a canary as `default_model.model` is accepted today, and `import_proposal_files` then holds the file's bytes, the canary too (a temporary check in the terminal, removed again; the app's upload records through the same `taken_files`). The review does not show it. Refusing it would change what is refused, which the ticket rules out: an owner decision, in the PR.
 
 ## Plan Change Log
+
+- Security review, round 2, of `7199422`, 2027-01-02: an import could still be applied while a note stood for its own text. Now a file of which any text of the import is withheld is an error, so the import is refused (decided by the manager, for the owner to overrule). The one case left that hides a diff without a refusal is the project's own earlier file with the name spelled by an escape. A marker that the import's text says itself no longer counts as a hidden name. The same rule closes an older way, found here: a seat's own text that begins as a seat file does, with a model in it, was replaced by a note and applied, in a project with no key at all.
 
 - Security review of `a71d93e`, 2027-01-02, two changes:
   - The names to hide came from every file of the import, also from ones that refuse nothing (`models/prices.yaml`, a dropped `default_model`). So an import could name a phrase there, have its own instructions hidden, and still be applied (AD-38). Now only names that the project holds are hidden; names of the import are added only when a key in it already refused it.
@@ -227,7 +243,9 @@ Security review (separate, verify-only), both must-fix findings fixed with tests
 Left, both low:
 
 - The lines for teams, gates and hosts, the errors and the widenings do not hide a name that the project holds and the import repeats there.
-- When a file of the project or of the import spells such a name with an escape, that file's whole diff is not shown, and the import can still be applied.
+- When the project's own earlier file spells such a name with an escape, that file's whole diff is not shown, and the import can still be applied. Its instruction texts are shown.
+
+Round 2, one must-fix finding, fixed with tests that failed first: `a_marker_in_an_imports_own_text_hides_nothing`, `a_skill_that_cannot_be_shown_refuses_the_import`, `a_seats_text_that_looks_like_a_file_is_not_hidden_and_applied`, and `a_held_name_said_with_an_escape_hides_that_diff` and `a_new_file_that_says_the_name_shows_the_marker` changed to expect the refusal.
 
 ## Auto Run Result
 
@@ -253,3 +271,4 @@ Left, both low:
 
 - finished 2027-01-01T22:56:15Z, source c339acf3f918
 - finished 2027-01-01T23:31:19Z, source 7ea47e348372
+- finished 2027-01-02T00:09:12Z, source 5fa5e76f4ae8

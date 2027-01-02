@@ -1174,6 +1174,8 @@ pub fn plan_import(
 
     // Files: the imported ones, and the merged company.yaml / tools.yaml.
     let mut listed: Vec<ImportFile> = Vec::new();
+    // The files with a text of the import that a note stands for.
+    let mut withheld: BTreeSet<String> = BTreeSet::new();
     for path in taken.keys().chain(merged.iter()) {
         let Some(after) = overlay.get(path) else {
             continue;
@@ -1184,6 +1186,7 @@ pub fn plan_import(
                 let shown = if can_hide(path, &text, &hidden) {
                     marked(&text, &hidden)
                 } else {
+                    withheld.insert(path.clone());
                     SPELLED_NOTE.to_string()
                 };
                 (FileChange::New, (shown != text).then_some(shown))
@@ -1194,10 +1197,14 @@ pub fn plan_import(
                 lines.extend(unread_key_lines(path, after));
                 lines.sort_unstable();
                 lines.dedup();
-                let diff = if lines.is_empty() {
-                    shown_diff(path, b, after, &hidden)
-                } else {
+                let diff = if !lines.is_empty() {
+                    withheld.insert(path.clone());
                     secret_note(&lines)
+                } else if !can_hide(path, &String::from_utf8_lossy(after), &hidden) {
+                    withheld.insert(path.clone());
+                    SPELLED_NOTE.to_string()
+                } else {
+                    shown_diff(path, b, after, &hidden)
                 };
                 (FileChange::Changed, Some(diff))
             }
@@ -1239,7 +1246,23 @@ pub fn plan_import(
 
     let was = Lists::of(&before);
     let now = Lists::of(after);
-    let instructions = instructions(&before, after, &taken, &base, &hidden);
+    let instructions = instructions(&before, after, &taken, &base, &hidden, &mut withheld);
+    // A person approves only what the review shows (AD-38): no text of the
+    // import is both withheld and applied.
+    for path in withheld {
+        if !errors.iter().any(|f| f.file == path) {
+            errors.push(Finding {
+                message: format!(
+                    "the import's {path} cannot be shown in full: a text in it holds, or is read as holding, a model's name that looks like a key"
+                ),
+                file: path,
+                line: 1,
+                severity: Severity::Error,
+                fix: "take the name out of the file, or write it without a YAML escape, and import again"
+                    .into(),
+            });
+        }
+    }
     // Story 4.38: imported is every workflow and seat file the plan lists,
     // changed or not (as 4.11b's pause); the outside workflows are read
     // from the project as it is (the import does not write them).
@@ -1400,8 +1423,20 @@ fn can_hide(path: &str, text: &str, hidden: &BTreeSet<String>) -> bool {
     if hidden.is_empty() || canon::parse(kind, text).is_err() {
         return true;
     }
-    // A plain word, as the marker's bracket begins a list in YAML.
-    let clean = without_names(text, hidden).replace(MARKER, "redacted");
+    // A plain word in the marker's place, as its bracket begins a list in
+    // YAML. The text may say the marker or any word itself, so the word is
+    // one it does not have, and its own markers are put back.
+    let unused = |taken: &str| {
+        (0u32..)
+            .map(|n| format!("word{n}x"))
+            .find(|w| w != taken && !text.contains(w.as_str()))
+            .unwrap_or_default()
+    };
+    let own = unused("");
+    let word = unused(&own);
+    let clean = without_names(&text.replace(MARKER, &own), hidden)
+        .replace(MARKER, &word)
+        .replace(&own, MARKER);
     let Ok(doc) = canon::parse(kind, &clean) else {
         return false;
     };
@@ -1423,12 +1458,11 @@ fn marked(text: &str, hidden: &BTreeSet<String>) -> String {
 
 /// Story 12.66: the diff of `before` to `after`, without `hidden`. The marker
 /// is put in the finished diff: in the files it could make two different
-/// lines the same.
+/// lines the same. A note stands for it when the project's own side cannot be
+/// shown; the caller has looked at the import's.
 fn shown_diff(path: &str, before: &[u8], after: &[u8], hidden: &BTreeSet<String>) -> String {
-    for side in [before, after] {
-        if !can_hide(path, &String::from_utf8_lossy(side), hidden) {
-            return SPELLED_NOTE.to_string();
-        }
+    if !can_hide(path, &String::from_utf8_lossy(before), hidden) {
+        return SPELLED_NOTE.to_string();
     }
     marked(&linediff::unified(path, before, after), hidden)
 }
@@ -1833,13 +1867,15 @@ fn replaced<'a, T: PartialEq + 'a>(
 /// Every instruction text the import adds or changes, in full (AD-38):
 /// seat bodies, goals and backstories, SKILL.md and skill reference files,
 /// step instructions. A text holding a secret-looking value is not shown;
-/// the marker stands in place of each of `hidden` (story 12.66).
+/// the marker stands in place of each of `hidden` (story 12.66). A file with
+/// a text that is not shown is put in `withheld`.
 fn instructions(
     before: &ConfigSnapshot,
     after: &ConfigSnapshot,
     taken: &BTreeMap<String, Vec<u8>>,
     base: &BTreeMap<String, Vec<u8>>,
     hidden: &BTreeSet<String>,
+    withheld: &mut BTreeSet<String>,
 ) -> Vec<InstructionText> {
     let mut out = Vec::new();
     let changed = |path: &str| taken.get(path).is_some_and(|b| base.get(path) != Some(b));
@@ -1848,12 +1884,15 @@ fn instructions(
             return;
         }
         let lines = secret_lines(file, text.as_bytes());
-        let text = if !lines.is_empty() {
-            secret_note(&lines)
-        } else if can_hide(file, text, hidden) {
+        let text = if lines.is_empty() && can_hide(file, text, hidden) {
             without_names(text, hidden)
         } else {
-            SPELLED_NOTE.to_string()
+            withheld.insert(file.to_string());
+            if lines.is_empty() {
+                SPELLED_NOTE.to_string()
+            } else {
+                secret_note(&lines)
+            }
         };
         out.push(InstructionText {
             file: file.to_string(),
