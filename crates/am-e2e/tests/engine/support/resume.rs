@@ -614,6 +614,21 @@ pub fn step_is(reader: &Reader, key: &str, status: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Drops the triggers of `table`, so a test can write a row as an older
+/// version left it.
+pub fn drop_triggers(c: &rusqlite::Connection, table: &str) {
+    let named: Vec<String> = c
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1")
+        .unwrap()
+        .query_map([table], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for name in named {
+        c.execute_batch(&format!("DROP TRIGGER {name}")).unwrap();
+    }
+}
+
 /// Every model call of the one run, and of `key`'s attempts.
 pub fn calls_of_step(reader: &Reader, key: &str) -> Vec<am_store::CallRow> {
     let Some(run) = reader.runs().unwrap().into_iter().next() else {

@@ -321,11 +321,22 @@ fn no_such_account(did_not: &str) -> String {
 /// server logs it, and a key stands only in the Keychain. Asked before
 /// anything is opened, sent or stored; the words do not repeat it.
 pub(crate) fn key_as_model(model: &str) -> Option<String> {
-    am_domain::redaction::key_shaped_model(model).then(|| {
-        format!(
-            "the model's name looks like a key: it has the form of a provider's key, or 16 or more letters, digits, `+` or `=` in a row with a digit among them. It is not repeated here. Nothing was sent and nothing was stored. A key belongs on {CARD}. If this was one, replace it at its provider: it may still stand where it was typed, such as a terminal's history or a seat's file"
-        )
-    })
+    am_domain::redaction::key_shaped_model(model).then(key_as_model_words)
+}
+
+/// [`key_as_model`]'s words for a name the app itself hid (story 12.67): the
+/// page is given the marker for such a name, and the marker is no model's
+/// name, so one that comes back is not called, picked or written.
+pub(crate) fn hidden_model(model: &str) -> Option<String> {
+    model
+        .contains(am_domain::redaction::MARKER)
+        .then(key_as_model_words)
+}
+
+fn key_as_model_words() -> String {
+    format!(
+        "the model's name looks like a key: it has the form of a provider's key, or 16 or more letters, digits, `+` or `=` in a row with a digit among them. It is not repeated here. Nothing was sent and nothing was stored. A key belongs on {CARD}. If this was one, replace it at its provider: it may still stand where it was typed, such as a terminal's history or a seat's file"
+    )
 }
 
 impl Stop {

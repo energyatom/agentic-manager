@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use am_api::{GoalDto, GuidanceDto, HatDto, OrgDto, SeatDto, TeamDto};
 use am_domain::Clock;
+use am_domain::redaction::shown_model;
 
 /// "Goal G1", as the page and the toast name a CEO goal.
 pub(crate) fn goal_label(id: &str) -> String {
@@ -135,7 +136,7 @@ fn loaded_org(
                 reports_to: seat.reports_to.clone(),
                 human: seat.role == crate::routing::HUMAN_ROLE,
                 account: seat.model.as_ref().map(|m| m.account.clone()),
-                model: seat.model.as_ref().map(|m| m.model.clone()),
+                model: seat.model.as_ref().map(|m| shown_model(&m.model)),
                 tint: seat.avatar.as_ref().map(|a| a.tint.clone()),
                 step_keys,
             }

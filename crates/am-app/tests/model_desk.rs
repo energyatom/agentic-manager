@@ -652,11 +652,11 @@ async fn a_seats_own_model_and_fallbacks_are_shown() {
     assert_eq!(p.review, None, "a model on this Mac needs no approval");
 }
 
-/// Story 12.49 (security review): the picker's JSON for a seat whose file holds
-/// a key as its model and its fallback shows it in none of its words. Only the
-/// `model` values hold it: the page matches the file's own value by them.
+/// Story 12.49 (security review), story 12.67 (4): the picker's JSON for a
+/// seat whose file holds a key as its model and its fallback shows it nowhere.
+/// The page finds the value in use by the marker.
 #[tokio::test]
-async fn the_pickers_words_do_not_show_a_key_shaped_name() {
+async fn the_picker_does_not_show_a_key_shaped_name() {
     // A project with the first, a whole key, does not load.
     for canary in &CANARIES[1..] {
         for account in [LMSTUDIO, OLLAMA] {
@@ -676,14 +676,118 @@ async fn the_pickers_words_do_not_show_a_key_shaped_name() {
                 "{:?}",
                 p.warnings
             );
-            let mut json = serde_json::to_value(&p).unwrap();
-            json["current"]["model"] = "".into();
-            json["fallback"][0]["model"] = "".into();
-            let json = json.to_string();
+            let json = serde_json::to_string(&p).unwrap();
             assert!(!json.contains("Q7z"), "{json}");
             assert!(!json.contains("ollama pull"), "{json}");
+            assert_eq!(p.current.as_ref().unwrap().model, HIDDEN);
+            assert_eq!(p.fallback[0].model, HIDDEN);
         }
     }
+}
+
+/// What the picker says for a key-shaped name.
+const HIDDEN: &str = "[redacted]";
+
+/// Story 12.67 (4): the names of an Account's rows come from every file of the
+/// project. Hidden ones are one row, which the page finds as the current one.
+#[tokio::test]
+async fn hidden_names_of_an_account_are_one_row() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    add_keyless(&home, &keychain, "box", LOOPBACK).await;
+    let own = "model:\n  account: box\n  model: \"sk-Q7zcanary9\"\nfallback:\n  - account: box\n    model: \"vendor/sk-Q7zcanary9\"\n  - account: box\n    model: real-model\n";
+    let files = [
+        ("company.yaml", company("EUR", None)),
+        (SCOUT, seat("Scout", "Analyst", "")),
+    ];
+    let r = rig(home, &keychain, &files, over(LocalWire::new()));
+    // A project that holds such a default does not open: edited afterwards.
+    let default = company("EUR", Some(("box", "Q7z4canary8Kd02w9KxTm31PbV5canar")));
+    std::fs::write(r.root.join("company.yaml"), default).unwrap();
+    std::fs::write(r.root.join(SCOUT), seat("Scout", "Analyst", own)).unwrap();
+    let (file, facts) = capabilities(
+        "openai-compatible",
+        "sk-Q7zcanary9",
+        "    context_window: 65536\n",
+    );
+    std::fs::create_dir_all(r.root.join("models")).unwrap();
+    std::fs::write(r.root.join(file), facts).unwrap();
+    let p = r.picker("scout").await;
+    let json = serde_json::to_string(&p).unwrap();
+    assert!(!json.contains("Q7z"), "{json}");
+    let mut names: Vec<&str> = group(&p, "box")
+        .rows
+        .iter()
+        .map(|r| r.model.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, [HIDDEN, "real-model"]);
+    // The row is the current model's own, not another hidden one's.
+    let current = p.current.as_ref().unwrap();
+    assert_eq!(row(&p, "box", HIDDEN), current);
+    assert_eq!(
+        chip(current, "Context 65,536"),
+        known("Known from models/capabilities.yaml")
+    );
+}
+
+/// Story 12.67 (4): the marker is no model's name. A pick or a test of it is
+/// refused in the words for a key, and the file keeps what it had.
+#[tokio::test]
+async fn the_marker_is_not_picked_or_tested() {
+    let own = model(LMSTUDIO, LOADED);
+    let wire = LocalWire::both_running();
+    let r = local_rig(&wire, seat("Scout", "Analyst", &own), &[]);
+    let before = r.text(SCOUT);
+    for slot in [ModelSlot::Model, ModelSlot::Fallback] {
+        for name in [HIDDEN, "vendor/[redacted]"] {
+            let ask = r.ask(slot, Some((LMSTUDIO, name)));
+            let plan = r.desk.plan_set(&ask).unwrap_err();
+            let set = r.desk.set(owner(), ask, None).unwrap_err();
+            for e in [plan, set] {
+                assert_eq!(e.kind, EditRefusalKind::Invalid, "{}", e.words);
+                refuses_a_key(&e.words, "sk-Q7zcanary9");
+            }
+        }
+    }
+    let hops = wire.hops().len();
+    let e = r
+        .desk
+        .test(owner(), test_ask(LMSTUDIO, HIDDEN, FREE))
+        .await
+        .expect_err("refused");
+    assert_eq!(e.kind, TestRefusalKind::Refused, "{}", e.words);
+    refuses_a_key(&e.words, "sk-Q7zcanary9");
+    assert_eq!(wire.hops().len(), hops, "nothing is sent");
+    assert_eq!(r.probes(), 0);
+    assert_eq!(r.text(SCOUT), before);
+    assert!(r.history().is_empty());
+}
+
+/// Story 12.67 (4): a save of the card that leaves the model alone does not
+/// touch it. The writer refuses every save of a file that holds a key, and
+/// does not show it.
+#[tokio::test]
+async fn a_save_of_the_card_leaves_a_hidden_model_as_it_is() {
+    let own = format!("model:\n  account: {LMSTUDIO}\n  model: \"sk-Q7zcanary9\"\n");
+    let r = local_rig(
+        &LocalWire::both_running(),
+        seat("Scout", "Analyst", &own),
+        &[],
+    );
+    let saved = r.editor.edit(
+        owner(),
+        "scout",
+        "instructions",
+        "Other words.",
+        &r.sha(SCOUT),
+    );
+    let e = saved.expect_err("the file holds a key");
+    assert!(e.words.contains("secret-looking value"), "{}", e.words);
+    assert!(!e.words.contains("Q7z"), "{}", e.words);
+    let text = r.text(SCOUT);
+    assert!(text.contains(&own), "{text}");
+    assert!(!text.contains(HIDDEN), "{text}");
 }
 
 /// Row "Human seat": no groups and no model. A seat there is not is `None`.

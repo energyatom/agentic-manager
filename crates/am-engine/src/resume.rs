@@ -28,7 +28,7 @@
 //! Nothing settled is sent again, no finished tool call runs again and no
 //! finished step starts again. No money cap is checked (epic 4).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -537,7 +537,8 @@ struct Rebuilt {
     /// The last tool turn, whose tool calls did not all finish.
     pending: Option<PendingTurn>,
     first: Option<FirstTry>,
-    at: usize,
+    /// The link the turns go on at, or why it cannot be told (story 12.67).
+    at: Result<usize, String>,
     /// A try left for a retry whose run-log line was never written.
     words_due: Option<(String, String)>,
     /// R9: a switch from this link's left try, whose `model.fallback_used`
@@ -574,20 +575,70 @@ fn calls_in(json: &str) -> Option<Vec<ToolCall>> {
         .collect()
 }
 
-/// The index of the link a try was made on (0 when none matches). Story
-/// 12.49: the journal holds the marker for a model's name that is shaped as
-/// a key, and an older row may hold the name itself.
-fn link_of(links: &[ModelLink], call: &CallRow) -> usize {
-    links
-        .iter()
-        .position(|l| {
-            Some(l.account.as_str()) == call.account.as_deref()
-                && call
-                    .model
-                    .as_deref()
-                    .is_some_and(|m| m == l.model || m == shown_model(&l.model))
-        })
-        .unwrap_or(0)
+/// The index of the link each try of an attempt was made on (0 when none
+/// matches), in `calls`' order. Story 12.49: the journal holds the marker for
+/// a model's name that is shaped as a key, and an older row may hold the name
+/// itself. Story 12.67: two such names of one Account are told apart by the
+/// order of the tries ([`reachable`]); `Err` in words when that is not
+/// enough, as another model than the run had is never called.
+///
+/// `overflow` is the answered overflow's count of calls and its link.
+fn links_of_calls(
+    links: &[ModelLink],
+    calls: &[CallRow],
+    overflow: Option<(usize, usize)>,
+) -> Vec<Result<usize, String>> {
+    let mut from = BTreeSet::from([0]);
+    let mut told = Vec::new();
+    for (k, call) in calls.iter().enumerate() {
+        if let Some((_, link)) = overflow.filter(|(before, _)| *before == k) {
+            from = BTreeSet::from([link]);
+        }
+        let fits: BTreeSet<usize> = (0..links.len())
+            .filter(|i| {
+                let l = &links[*i];
+                Some(l.account.as_str()) == call.account.as_deref()
+                    && call
+                        .model
+                        .as_deref()
+                        .is_some_and(|m| m == l.model || m == shown_model(&l.model))
+            })
+            .collect();
+        from = reachable(&from, &fits, call.try_kind.as_ref());
+        let one_model = |of: &BTreeSet<usize>| {
+            let first = of.first().copied().unwrap_or(0);
+            of.iter()
+                .all(|i| links[*i].model == links[first].model)
+                .then_some(first)
+        };
+        told.push(one_model(&fits).or_else(|| one_model(&from)).ok_or_else(|| {
+            format!(
+                "two models of its chain on the Account {} have names that look like keys, and the journal holds neither name, so it cannot be told which of them it was on; nothing was sent. Give the seat real model names, then run it again",
+                call.account.as_deref().unwrap_or_default()
+            )
+        }));
+    }
+    told
+}
+
+/// Of the links that fit a try, those it can have been on after a try on one
+/// of `from`: a retry stays on its link, a fallback goes to a later one (a
+/// skipped link leaves no row), and a turn's first try stays too, or is back
+/// on link 0 when its request holds a file. All that fit when the order says
+/// nothing (an older row has no kind) or does not agree.
+fn reachable(
+    from: &BTreeSet<usize>,
+    fits: &BTreeSet<usize>,
+    kind: Option<&TryKind>,
+) -> BTreeSet<usize> {
+    let can = |i: &usize| match kind {
+        Some(TryKind::Fallback) => from.first().is_some_and(|f| i > f),
+        Some(TryKind::Retry) => from.contains(i),
+        Some(TryKind::First) => *i == 0 || from.contains(i),
+        None => true,
+    };
+    let left: BTreeSet<usize> = fits.iter().copied().filter(can).collect();
+    if left.is_empty() { fits.clone() } else { left }
 }
 
 /// The conversation of the attempt `row` as the journal holds it, after its
@@ -726,20 +777,25 @@ fn rebuild(
     // same turn on the next link.
     let mut words_due = None;
     let mut switch_due = None;
-    let (first, at) = match calls.last() {
-        None => (None, 0),
-        Some(last) if served.iter().any(|s| s.id == last.id) => (None, link_of(links, last)),
-        Some(last) => {
+    let overflow = reader
+        .overflow_of(&row.id)?
+        .filter(|o| o.applied_at.is_some())
+        .and_then(|o| {
+            Some((
+                o.calls_before.try_into().ok()?,
+                o.link_index.try_into().ok()?,
+            ))
+        });
+    let told = links_of_calls(links, &calls, overflow);
+    let (first, at) = match calls.last().zip(told.last().cloned()) {
+        None => (None, Ok(0)),
+        Some((last, at)) if served.iter().any(|s| s.id == last.id) => (None, at),
+        Some((last, at)) => {
             let Some(turn) = last.turn else {
                 return Ok(Err(
                     "its last try was not journaled with its turn (its turns were not journaled by this version); nothing was sent".into(),
                 ));
             };
-            let idx = link_of(links, last);
-            let made = calls
-                .iter()
-                .filter(|c| c.turn == Some(turn) && link_of(links, c) == idx && c.status != "lost")
-                .count() as u32;
             // Review round 2, R1 (Q2 per turn): a turn is sent again once
             // after a restart; a second lost try of it is not sent a third
             // time.
@@ -758,34 +814,48 @@ fn rebuild(
             // try left with its line written left the link.
             let retry = last.status == "lost"
                 || (last.left_reason == Some(LeftReason::Transient) && last.left_words.is_none());
-            if retry && made < MAX_TRIES {
-                if last.status != "lost" {
-                    words_due = Some((
-                        last.id.clone(),
-                        format!(
-                            "{} failed; tried again after a restart.",
-                            links[idx].display
-                        ),
-                    ));
+            match at {
+                // Told to the caller, which knows the link when an overflow
+                // that was answered holds it.
+                Err(why) => (None, Err(why)),
+                Ok(idx) => {
+                    let made = calls
+                        .iter()
+                        .zip(&told)
+                        .filter(|(c, at)| {
+                            c.turn == Some(turn) && c.status != "lost" && **at == Ok(idx)
+                        })
+                        .count() as u32;
+                    if retry && made < MAX_TRIES {
+                        if last.status != "lost" {
+                            words_due = Some((
+                                last.id.clone(),
+                                format!(
+                                    "{} failed; tried again after a restart.",
+                                    links[idx].display
+                                ),
+                            ));
+                        }
+                        let first = FirstTry {
+                            turn,
+                            kind: TryKind::Retry,
+                            tries: made,
+                        };
+                        (Some(first), Ok(idx))
+                    } else if last.status != "lost" && idx + 1 < links.len() {
+                        switch_due = Some((idx, last.clone()));
+                        let first = FirstTry {
+                            turn,
+                            kind: TryKind::Fallback,
+                            tries: 0,
+                        };
+                        (Some(first), Ok(idx + 1))
+                    } else {
+                        return Ok(Err(
+                            "its model chain had ended before the restart, so its turn is not tried again; nothing was sent".into(),
+                        ));
+                    }
                 }
-                let first = FirstTry {
-                    turn,
-                    kind: TryKind::Retry,
-                    tries: made,
-                };
-                (Some(first), idx)
-            } else if last.status != "lost" && idx + 1 < links.len() {
-                switch_due = Some((idx, last.clone()));
-                let first = FirstTry {
-                    turn,
-                    kind: TryKind::Fallback,
-                    tries: 0,
-                };
-                (Some(first), idx + 1)
-            } else {
-                return Ok(Err(
-                    "its model chain had ended before the restart, so its turn is not tried again; nothing was sent".into(),
-                ));
             }
         }
     };
@@ -1015,7 +1085,7 @@ impl Run<'_> {
                     kind: TryKind::Fallback,
                     tries: 0,
                 });
-                at = from + 1;
+                at = Ok(from + 1);
                 // One `model.fallback_used` entry per answer, also across a
                 // kill (R9's rule).
                 let since = o.applied_at.clone().unwrap_or_default();
@@ -1053,6 +1123,11 @@ impl Run<'_> {
                 }
             }
         }
+        // Story 12.67: before its tool calls and its next model call.
+        let at = match at {
+            Ok(at) => at,
+            Err(why) => return fail(why, progress),
+        };
         // Q4: the cap minus what the attempt used before the kill.
         let used = self
             .resuming

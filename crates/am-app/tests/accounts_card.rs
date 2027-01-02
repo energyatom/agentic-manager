@@ -1872,6 +1872,15 @@ async fn the_default_model_and_the_prices_day_show_for_the_open_project() {
     .unwrap();
     let models = card(&cards(&desk).await, "cloud").models.clone();
     assert_eq!(models, ["example-default", "example-large"]);
+    // Story 12.67: a key typed as the default model is not on the page.
+    std::fs::write(
+        root.join("company.yaml"),
+        format!("{COMPANY}default_model:\n  account: cloud\n  model: sk-Q7zcanary9\n"),
+    )
+    .unwrap();
+    let all = cards(&desk).await;
+    assert_eq!(card(&all, "cloud").models, ["[redacted]", "example-large"]);
+    assert!(!serde_json::to_string(&all).unwrap().contains("Q7z"));
     assert_eq!(shown(&cards(&env.desk()).await), (None, None), "no project");
 }
 

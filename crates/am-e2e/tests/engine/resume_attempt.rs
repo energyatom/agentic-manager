@@ -1010,6 +1010,198 @@ async fn a_lost_try_on_a_fallback_is_reissued_on_the_same_link() {
     assert_eq!(reissue.try_kind, Some(am_store::TryKind::Retry));
 }
 
+// ------------------------------------------------ story 12.67, point 5
+
+const HIDDEN_ZERO: &str = "sk-Q7zcanary9";
+const HIDDEN_ONE: &str = "Q7z4canary8Kd02w9KxTm31PbV5canar";
+
+/// `two_step` whose `draft` has link 0 (`models[0]` on `zero`) and one
+/// fallback (`models[1]` on `one`, whose Account is `account`).
+fn two_models(
+    models: [&str; 2],
+    zero: &Arc<Brain>,
+    (account, one): (&str, &Arc<Brain>),
+) -> RunPlan {
+    let mut p = two_step(Brain::new().arc());
+    p.steps[0].provider = zero.clone();
+    p.steps[0].model = models[0].into();
+    p.steps[0].fallbacks = vec![ModelLink {
+        account: account.into(),
+        model: models[1].into(),
+        display: "The fallback".into(),
+        provider: one.clone(),
+        price: cloud(),
+    }];
+    p
+}
+
+/// Killed while link 1 is called, after link 0 refused the key.
+async fn killed_on_the_fallback(db: &Path, models: [&str; 2], account: &str) -> String {
+    let zero = Brain::new().account("one-account").fail_at(1, 401).arc();
+    let one = Brain::new().account(account).hang_before(1).arc();
+    let run = kill_in_call(db, &two_models(models, &zero, (account, &one)), &one).await;
+    assert_eq!((zero.calls(), one.calls()), (1, 1));
+    run
+}
+
+/// The calls of the run resumed on fresh models, by link, and its end.
+async fn resumed_on(
+    db: &Path,
+    run: &str,
+    models: [&str; 2],
+    account: &str,
+) -> (usize, usize, String) {
+    let zero = Brain::new().account("one-account").arc();
+    let one = Brain::new().account(account).arc();
+    let done = resumed(db, run, &two_models(models, &zero, (account, &one))).await;
+    (zero.calls(), one.calls(), done.outcome.status)
+}
+
+/// A chain of three hidden models of one Account, killed after one switch: a
+/// link that was skipped leaves no row, so the switch may have been to link 1
+/// or to link 2. The resume cannot tell, so it calls no model, and the Inbox
+/// asks the person.
+#[tokio::test]
+async fn a_resume_does_not_guess_between_two_hidden_models_of_an_account() {
+    let (dir, db) = fresh_db();
+    let chain = |zero: &Arc<Brain>, one: &Arc<Brain>, two: &Arc<Brain>| {
+        let mut p = two_models([HIDDEN_ZERO, HIDDEN_ONE], zero, ("one-account", one));
+        p.steps[0].fallbacks.push(ModelLink {
+            account: "one-account".into(),
+            model: "vendor/sk-Q7zcanary9".into(),
+            display: "The last".into(),
+            provider: two.clone(),
+            price: cloud(),
+        });
+        p
+    };
+    let brain = || Brain::new().account("one-account");
+    let (zero, one) = (brain().fail_at(1, 401).arc(), brain().hang_before(1).arc());
+    let run = kill_in_call(&db, &chain(&zero, &one, &brain().arc()), &one).await;
+
+    let fresh = [brain().arc(), brain().arc(), brain().arc()];
+    let done = resumed(&db, &run, &chain(&fresh[0], &fresh[1], &fresh[2])).await;
+
+    let called: Vec<usize> = fresh.iter().map(|b| b.calls()).collect();
+    assert_eq!(called, [0, 0, 0], "no model is called");
+    assert_eq!(done.outcome.status, "failed");
+    let j = journal(&db);
+    assert!(j.calls.iter().all(|c| c.settled), "{:#?}", j.calls);
+    assert_eq!(j.calls.len(), 2, "no new call: {:#?}", j.calls);
+    let asks: Vec<_> = j
+        .items
+        .iter()
+        .filter(|i| i.kind == InboxKind::Failure)
+        .collect();
+    assert_eq!(asks.len(), 1, "{:#?}", j.items);
+    let words = format!("{:?}", asks[0]);
+    for part in ["two models", "one-account", "nothing was sent"] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
+    for (path, bytes) in bytes_under(dir.path()) {
+        assert!(!holds(&bytes, "Q7z"), "a canary in {}", path.display());
+    }
+    assert_ledger_reconciles(&db, &run);
+}
+
+/// Two hidden models of one Account, killed on link 1 in the turn after the
+/// switch: a turn's first try stays on its link, or is back on link 0 when
+/// its request holds a file, and the journal does not say which. The resume
+/// cannot tell, so it calls neither, and the Inbox asks the person.
+#[tokio::test]
+async fn a_resume_does_not_guess_on_a_turn_after_the_switch() {
+    let (_dir, db) = fresh_db();
+    let models = [HIDDEN_ZERO, HIDDEN_ONE];
+    let zero = Brain::new().account("one-account").fail_at(1, 401).arc();
+    let one = Brain::new().account("one-account").hang_before(2).arc();
+    let plan = two_models(models, &zero, ("one-account", &one));
+    let run = kill_in_call(&db, &plan, &one).await;
+    assert_eq!((zero.calls(), one.calls()), (1, 2));
+    let last = journal(&db).calls.into_iter().max_by_key(|c| c.call_seq);
+    let last = last.unwrap();
+    assert_eq!(
+        (last.turn, last.try_kind),
+        (Some(2), Some(am_store::TryKind::First))
+    );
+
+    let (zero, one, status) = resumed_on(&db, &run, models, "one-account").await;
+
+    assert_eq!((zero, one), (0, 0), "no model is called");
+    assert_eq!(status, "failed");
+    let j = journal(&db);
+    assert_eq!(j.calls.len(), 3, "no new call: {:#?}", j.calls);
+    let asks: Vec<_> = j
+        .items
+        .iter()
+        .filter(|i| i.kind == InboxKind::Failure)
+        .collect();
+    assert_eq!(asks.len(), 1, "{:#?}", j.items);
+    let words = format!("{:?}", asks[0]);
+    assert!(words.contains("two models"), "{words}");
+    assert!(!words.contains("Q7z"), "{words}");
+    assert_ledger_reconciles(&db, &run);
+}
+
+/// Two hidden models of one Account, killed on link 0, in its first call and
+/// after a served turn: no try was a switch, so the run is still on link 0.
+#[tokio::test]
+async fn a_resume_stays_on_the_first_of_two_hidden_models() {
+    let models = [HIDDEN_ZERO, HIDDEN_ONE];
+    for call in [1, 2] {
+        let (_dir, db) = fresh_db();
+        let zero = Brain::new().account("one-account").hang_before(call).arc();
+        let one = Brain::new().account("one-account").arc();
+        let run = kill_in_call(
+            &db,
+            &two_models(models, &zero, ("one-account", &one)),
+            &zero,
+        )
+        .await;
+        let (zero, one, status) = resumed_on(&db, &run, models, "one-account").await;
+        assert_eq!((one, status.as_str()), (0, "succeeded"), "call {call}");
+        assert!(zero >= 1, "call {call}");
+    }
+}
+
+/// What can be told goes on as before: by the one switch a chain of two has,
+/// by the Account, by the one name that is hidden, and by the names an older
+/// row still holds.
+#[tokio::test]
+async fn a_resume_goes_on_when_the_hidden_model_can_be_told() {
+    for (models, account) in [
+        ([HIDDEN_ZERO, HIDDEN_ONE], "one-account"),
+        ([HIDDEN_ZERO, HIDDEN_ONE], "another-account"),
+        (["example-local", HIDDEN_ONE], "one-account"),
+        ([HIDDEN_ONE, HIDDEN_ONE], "another-account"),
+    ] {
+        let (_dir, db) = fresh_db();
+        let run = killed_on_the_fallback(&db, models, account).await;
+        let (zero, one, status) = resumed_on(&db, &run, models, account).await;
+        assert_eq!(status, "succeeded", "{models:?} on {account}");
+        assert_eq!(zero, 0, "{models:?} on {account}");
+        assert!(one >= 1, "{models:?} on {account}");
+    }
+
+    let (_dir, db) = fresh_db();
+    let models = [HIDDEN_ZERO, HIDDEN_ONE];
+    let run = killed_on_the_fallback(&db, models, "one-account").await;
+    let older = rusqlite::Connection::open(&db).unwrap();
+    drop_triggers(&older, "model_calls");
+    for (seq, model) in [(1, HIDDEN_ZERO), (2, HIDDEN_ONE)] {
+        let n = older
+            .execute(
+                "UPDATE model_calls SET model = ?1 WHERE call_seq = ?2",
+                rusqlite::params![model, seq],
+            )
+            .unwrap();
+        assert_eq!(n, 1, "the row of call {seq}");
+    }
+    drop(older);
+    let (zero, one, status) = resumed_on(&db, &run, models, "one-account").await;
+    assert_eq!((zero, status.as_str()), (0, "succeeded"));
+    assert!(one >= 1);
+}
+
 // ------------------------------------------------------------ row 19
 
 /// Row 19 (AD-16): a plan from another snapshot is refused naming both

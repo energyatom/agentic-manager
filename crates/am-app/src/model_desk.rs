@@ -27,6 +27,7 @@ use am_domain::chips::{
     thousands,
 };
 use am_domain::net::{LOCAL_LMSTUDIO, LOCAL_OLLAMA, reserved_local_account};
+use am_domain::redaction::{key_shaped_model, shown_model};
 use am_domain::routing::{
     AccountGroup, Cost, ModelChoice, RouteFacts, SeatInput, SeatRoute, Source, cost_of, display,
     model_list, resolve_seat, row_warnings, struggles,
@@ -43,8 +44,8 @@ use am_store::{FileProbeRow, ProbeRow, Store};
 
 use crate::accounts::probe::{Found, Over, chip_names, display_zone, probe_open};
 use crate::accounts::{
-    Blocks, EgressFactory, OLLAMA_PROVIDER, OPENAI_COMPATIBLE_PROVIDER, key_as_model, local_server,
-    one_line, probe,
+    Blocks, EgressFactory, OLLAMA_PROVIDER, OPENAI_COMPATIBLE_PROVIDER, hidden_model, key_as_model,
+    local_server, one_line, probe,
 };
 use crate::config_edit::Editor;
 use crate::run::PinnedAccounts;
@@ -200,7 +201,7 @@ impl Desk {
             .iter()
             .map(|f| FallbackDto {
                 account: f.account.clone(),
-                model: f.model.clone(),
+                model: shown_model(&f.model),
                 label: display(f, &facts),
             })
             .collect();
@@ -242,7 +243,7 @@ impl Desk {
             return Err(refused("Only a person tests a model. Nothing was sent."));
         }
         // Before the cost: a refusal there names the model.
-        if let Some(words) = key_as_model(&ask.model) {
+        if let Some(words) = key_as_model(&ask.model).or_else(|| hidden_model(&ask.model)) {
             return Err(refused(&words));
         }
         let Some(_turn) = Turn::take(&self) else {
@@ -548,9 +549,17 @@ impl Rows<'_> {
         let id = &group.account;
         let typed = crate::routing::provider_of(id, &self.project.accounts.loaded)
             == Some(OPENAI_COMPATIBLE_PROVIDER);
+        // The hidden names of an Account are one row, the seat's own model's
+        // if it is one: the page tells rows apart by their model.
+        let current = self.route.model.as_ref().filter(|m| m.account == *id);
+        let names = || group.models.iter().map(|m| &m.model);
+        let hidden = names()
+            .find(|m| key_shaped_model(m) && current.is_some_and(|c| c.model == **m))
+            .or_else(|| names().find(|m| key_shaped_model(m)));
         let rows: Vec<ModelRowDto> = group
             .models
             .iter()
+            .filter(|m| !key_shaped_model(&m.model) || Some(&m.model) == hidden)
             .map(|m| self.row(&ModelChoice::new(id, &m.model)))
             .collect();
         ModelGroupDto {
@@ -679,7 +688,9 @@ impl Rows<'_> {
         };
         ModelRowDto {
             account: choice.account.clone(),
-            model: choice.model.clone(),
+            // Story 12.67: the page finds the value in use by the marker,
+            // and a marker that comes back is refused.
+            model: shown_model(&choice.model),
             recommended: self
                 .route
                 .recommended
