@@ -339,53 +339,157 @@ async fn no_approval_takes_in_a_key_as_a_fields_name_under_a_model() {
     clean(&db, "a field's name");
 }
 
+/// Story 12.66 (DR-659): the review in the terminal shows the marker, too.
 #[tokio::test]
 async fn no_import_records_a_key_as_a_models_name() {
     for canary in CANARIES {
-        let cli = support::cli();
-        let (template, facts) = import::sample();
-        let team = facts["teams"][0]["id"].as_str().unwrap().to_string();
-        let (department, seat, _) = import::edited_department(&cli, &template, &team);
-        let text = std::fs::read_to_string(department.join(&seat)).unwrap();
-        let kept: Vec<&str> = text.lines().collect();
-        assert_eq!(kept[0], "---");
-        // The seat's own model goes, if it has one; the canary comes.
-        let mut out = vec![
-            "---".to_string(),
-            format!("model:\n  account: local-lmstudio\n  model: \"{canary}\""),
-        ];
-        let mut inside = false;
-        for line in &kept[1..] {
-            inside = line.starts_with("model:") || (inside && line.starts_with(' '));
-            if !inside {
-                out.push(line.to_string());
+        no_import_records(
+            &format!("model:\n  account: local-lmstudio\n  model: \"{canary}\""),
+            "its model [redacted])",
+        )
+        .await;
+        no_import_records(
+            &format!(
+                "model:\n  account: local-lmstudio\n  model: example-local\nfallback:\n  - account: local-ollama\n    model: \"{canary}\""
+            ),
+            "a fallback model [redacted])",
+        )
+        .await;
+    }
+}
+
+/// What the terminal said, with the lines it cut put together again: a cut
+/// may stand inside a name.
+fn whole(ran: &import::Ran) -> String {
+    ran.all().replace("\n  | ", "")
+}
+
+/// An import whose seat has `models` is refused, leaves no trace and lists
+/// the Account with `marked`.
+async fn no_import_records(models: &str, marked: &str) {
+    let cli = support::cli();
+    let (template, facts) = import::sample();
+    let team = facts["teams"][0]["id"].as_str().unwrap().to_string();
+    let (department, seat, _) = import::edited_department(&cli, &template, &team);
+    let text = std::fs::read_to_string(department.join(&seat)).unwrap();
+    let kept: Vec<&str> = text.lines().collect();
+    assert_eq!(kept[0], "---");
+    // The seat's own models go, if it has some; the canary comes.
+    let mut out = vec!["---".to_string(), models.to_string()];
+    let mut inside = false;
+    for line in &kept[1..] {
+        inside = line.starts_with("model:")
+            || line.starts_with("fallback:")
+            || (inside && line.starts_with(' '));
+        if !inside {
+            out.push(line.to_string());
+        }
+    }
+    std::fs::write(department.join(&seat), out.join("\n") + "\n").unwrap();
+
+    let root = cli.dir.path().join("projects/target");
+    copy_files(&template, &root);
+    let root = root.canonicalize().unwrap();
+    cli.open_once(&root);
+    let before = import::project_tree(&root);
+    let ran = import::import_cli(&cli, &department, &root).await;
+    assert_ne!(ran.code, 0, "{}", ran.all());
+    let said = whole(&ran);
+    assert!(!said.contains("Q7z"), "{}", ran.all());
+    let accounts = said.split_once("Accounts named").unwrap().1;
+    let accounts = accounts.split_once("Privilege-widening").unwrap().0;
+    assert!(accounts.contains(marked), "{}", ran.all());
+    assert!(ran.all().contains(&seat), "{}", ran.all());
+    assert_eq!(import::project_tree(&root), before);
+    let db = cli.db(&root);
+    let all = am_store::Reader::open(&db).unwrap().import_proposals();
+    assert!(all.unwrap().is_empty());
+    clean(&db, "import");
+}
+
+/// A project that holds `held` in `file`, and what `agentic import` of
+/// `brought` in `as_file` said; the database has no piece of a canary.
+async fn imported_over(
+    (file, held): (&str, &str),
+    (as_file, brought): (&str, &str),
+) -> import::Ran {
+    let cli = support::cli();
+    let root = cli.copy_of("valid-ui-unheld");
+    cli.open_once(&root);
+    let source = cli.dir.path().join("department");
+    for (at, text) in [(root.join(file), held), (source.join(as_file), brought)] {
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        let before = std::fs::read_to_string(&at).unwrap_or_default();
+        std::fs::write(at, before + text).unwrap();
+    }
+    let ran = import::import_cli(&cli, &source, &root).await;
+    clean(&cli.db(&root), file);
+    ran
+}
+
+/// Story 12.66: the company's default, beside a team the import changes.
+#[tokio::test]
+async fn an_import_over_a_company_default_that_is_a_key_does_not_show_it() {
+    // A project with the first, a whole key, does not load.
+    for canary in &CANARIES[1..] {
+        let held = format!("default_model:\n  account: local-lmstudio\n  model: \"{canary}\"\n");
+        let team = "schema_version: 2\nteams:\n  - id: core\n    name: Core group\n";
+        let ran = imported_over(("company.yaml", &held), ("department.yaml", team)).await;
+        assert_ne!(ran.code, 0, "{}", ran.all());
+        assert!(ran.all().contains("company.yaml"), "{}", ran.all());
+        assert!(!whole(&ran).contains("Q7z"), "{}", ran.all());
+    }
+}
+
+/// Security review of 12.66: a key in what an import drops of its
+/// `company.yaml` is refused, and the file's bytes are not recorded.
+#[tokio::test]
+async fn a_key_in_a_dropped_setting_of_an_import_is_never_recorded() {
+    let team = "schema_version: 2\nteams:\n  - id: core\n    name: Core group\n";
+    for text in [
+        format!("# was {}\n{team}", CANARIES[0]),
+        format!(
+            "{team}default_model:\n  account: local-lmstudio\n  model: \"{}\"\n",
+            CANARIES[1]
+        ),
+    ] {
+        let ran = imported_over(("company.yaml", ""), ("company.yaml", &text)).await;
+        assert_ne!(ran.code, 0, "{}", ran.all());
+        assert!(!whole(&ran).contains("Q7z"), "{}", ran.all());
+    }
+}
+
+/// Story 12.66: an import that takes the name out can be applied, and its
+/// diff shows the marker.
+#[tokio::test]
+async fn an_import_that_takes_the_name_out_shows_the_marker() {
+    let seat = |model: &str, fallback: &str| {
+        format!(
+            "---\nschema_version: 2\nname: Helper\nrole: Analyst\nteam: core\nmodel:\n  account: local-lmstudio\n  model: \"{model}\"\nfallback:\n  - account: local-ollama\n    model: \"{fallback}\"\ncapabilities:\n  folder_access:\n    on: false\n---\nSay hello.\n"
+        )
+    };
+    let (file, real) = ("seats/helper.md", "example-model");
+    for canary in &CANARIES[1..] {
+        for (held, gone, comes) in [
+            (
+                seat(canary, real),
+                "-  model: \"[redacted]\"",
+                "+  model: \"example-model\"",
+            ),
+            (
+                seat(real, canary),
+                "-    model: \"[redacted]\"",
+                "+    model: \"example-model\"",
+            ),
+        ] {
+            let ran = imported_over((file, &held), (file, &seat(real, real))).await;
+            assert_eq!(ran.code, 0, "{}", ran.all());
+            let said = whole(&ran);
+            assert!(!said.contains("Q7z"), "{}", ran.all());
+            for words in [gone, comes, "a model's name"] {
+                assert!(said.contains(words), "{}", ran.all());
             }
         }
-        std::fs::write(department.join(&seat), out.join("\n") + "\n").unwrap();
-
-        let root = cli.dir.path().join("projects/target");
-        copy_files(&template, &root);
-        let root = root.canonicalize().unwrap();
-        cli.open_once(&root);
-        let before = import::project_tree(&root);
-        let ran = import::import_cli(&cli, &department, &root).await;
-        assert_ne!(ran.code, 0, "{}", ran.all());
-        // Open (story 12.49's PR): the preview's list "Accounts named" still
-        // says the model on the terminal. It is built in the import code,
-        // which another story holds; nothing else may say it.
-        let said: Vec<String> = ran.all().lines().map(String::from).collect();
-        let listed = said.iter().position(|l| l.contains("Accounts named"));
-        let refusal = said.iter().position(|l| l.contains("Privilege-widening"));
-        let (listed, refusal) = (listed.unwrap(), refusal.unwrap());
-        for line in said[..listed].iter().chain(&said[refusal..]) {
-            assert!(!line.contains("Q7z"), "{}", ran.all());
-        }
-        assert!(ran.all().contains(&seat), "{}", ran.all());
-        assert_eq!(import::project_tree(&root), before);
-        let db = cli.db(&root);
-        let all = am_store::Reader::open(&db).unwrap().import_proposals();
-        assert!(all.unwrap().is_empty());
-        clean(&db, "import");
     }
 }
 
