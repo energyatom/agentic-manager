@@ -874,7 +874,7 @@ risk = "low"
 id = 67
 type = "story"
 title = "Cleanup: a test's own server always gets its answer through"
-description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-570 (1), DR-633 and DR-638.) Files: the test client and server helper of `crates/am-e2e/tests/trust/support/`. Under load, tests of `widening_account_card.rs`, `widening_import_apply` and `rule_15_inbox.rs` got no answer from the loopback server; the client stops reading after 5 s. The plan finds the cause first: a slow answer, a lost one or a closed connection. It compares them with DR-526. **Limits.** Tests only. A longer limit or a retry alone is not a fix. A cause in the app goes to Sofia as a story of its own."
+description = "(Owner, 2027-01-01, relayed by the manager: cleanup queue; register DR-570 (1), DR-633, DR-638 and DR-670.) Files: the test client and server helper of `crates/am-e2e/tests/trust/support/`. Under load, tests of `widening_account_card.rs`, `widening_import_apply`, `rule_15_inbox.rs` and `proposal_apply_owner_child.rs` got no answer from the loopback server; the client stops reading after 5 s. The plan finds the cause first: a slow answer, a lost one or a closed connection. It compares them with DR-526. **Limits.** Tests only. A longer limit or a retry alone is not a fix. A cause in the app goes to Sofia as a story of its own."
 verify = "The plan names the cause with its evidence, or what was tried. A failing test says which request got no answer and after how long. The tests pass 50 times in a row alone and 20 times under load."
 covers = []
 after = []
@@ -942,13 +942,16 @@ notes = [
 id = 74
 type = "story"
 title = "Cleanup: the import's review shows everything before the confirmation"
-description = "(Sofia, 2027-01-01: cleanup queue; register DR-650.) Files: the import dialog in `web/src/`, its routes in `crates/am-server/` and the plan in `crates/am-config/src/department.rs`. The review that is read again after a change also lists the files that an import never takes. The content of a seed file is shown as that of other new files is. A seat with no model of its own gets a line that names the company's default Account. An import that sets a Source to `cleanup: delete` is refused when the zip is opened, not after the confirmation. Words that quote a refused zip stand in the marked block for outside text. If EXPERIENCE.md has no words for a point, that point goes to Sally through Sofia. **Limits.** What is refused and what is confirmed stay the same; a refusal may only come earlier."
-verify = "Written first, failing: one test for each of the five points. The tests of story 11 pass with their assertions unchanged."
+description = "(Sofia, 2027-01-01: cleanup queue; register DR-650 and DR-667.) Files: the import dialog in `web/src/`, its routes in `crates/am-server/` and the plan in `crates/am-config/src/department.rs`. The review that is read again after a change also lists the files that an import never takes. The content of a seed file is shown as that of other new files is. A seat with no model of its own gets a line that names the company's default Account. An import that sets a Source to `cleanup: delete` is refused when the zip is opened, not after the confirmation. Words that quote a refused zip stand in the marked block for outside text. When a file of the project spells a key-shaped model's name with a YAML escape, the review today says 'not shown' for its whole diff (epic 12 story 66): the other changed lines are shown, without the name or a piece of it, or, if that is not safe, such an import cannot be confirmed until the file is mended. If EXPERIENCE.md has no words for a point, that point goes to Sally through Sofia. **Limits.** What is refused and what is confirmed stay the same; a refusal may only come earlier."
+verify = "Written first, failing: one test for each of the six points. The tests of story 11 pass with their assertions unchanged."
 covers = []
 after = [11, 73]
 hitl = false
 risk = "medium"
-notes = ["It changes what a person sees before a confirmation: a verify-only review pass by a separate reviewer, not the agent that merges."]
+notes = [
+  "It changes what a person sees before a confirmation: a verify-only review pass by a separate reviewer, not the agent that merges.",
+  "It starts only when epic 12 story 66 (PR 440) is merged, which changes the same file, and never beside epic 12 story 69.",
+]
 
 [[entry]]
 id = 75
@@ -974,13 +977,14 @@ risk = "high"
 notes = [
   "Model: Opus. Security and confirmation: tests first, and the commit gets a verify-only review pass by a separate reviewer, not the agent that merges.",
   "It shares no source file with story 73 or epic 12 story 49.",
+  "Merged on 2027-01-02 (PR 436, commit 15c2643). DR-656 is closed; the gap in the rollback was real and is closed too. The low findings are DR-665.",
 ]
 
 [[entry]]
 id = 76
 type = "story"
 title = "Cleanup: a write by the app itself is not called a change from outside"
-description = "(Sofia, 2027-01-01: cleanup queue; register DR-655.) Files: `crates/am-app/src/user.rs` and `crates/am-app/tests/user_accounts.rs`. `Standing::read_with` reads the Accounts file and its latest History entry without `user.lock`. While another process of the app writes, the two can disagree, and the person is told to undo a change that they never made. **This story** gives that case its own words: the Accounts were being saved at that moment, start again. If the plan finds no safe way to tell the two cases apart, the one refusal names both causes. In `two_adds_at_once_take_turns_and_the_chain_verifies`, an add that fails before its question makes the test fail with that add's error; today the other add waits at the barrier for ever. **Limits.** Everything that is refused today is still refused, and nothing is written in either case. `user.lock` is never held while a person is asked. The comparisons under the lock are not changed (story 77 does that); if `Standing::still` has no user left after 72 and 77, it is removed here."
+description = "(Sofia, 2027-01-01: cleanup queue; register DR-655.) Files: `crates/am-app/src/user.rs` and `crates/am-app/tests/user_accounts.rs`. `Standing::read_with` reads the Accounts file and its latest History entry without `user.lock`. While another process of the app writes, the two can disagree, and the person is told to undo a change that they never made. **This story** gives that case its own words: the Accounts were being saved at that moment, start again. If the plan finds no safe way to tell the two cases apart, the one refusal names both causes. In `two_adds_at_once_take_turns_and_the_chain_verifies`, an add that fails before its question makes the test fail with that add's error; today the other add waits at the barrier for ever. Added 2027-01-02 (DR-665, from story 77's review): a test for an Accounts file that cannot be read under a migration's lock, in `accounts_migrate.rs`; and the plan says what a person is told when another save lands between the release of `user.lock` and the restore of a rollback. AD-15 (1) forbids holding the lock there, so the order stays; only words may change, in `migrate.rs`. **Limits.** Everything that is refused today is still refused, and nothing is written in either case. `user.lock` is never held while a person is asked. The comparisons under the lock are not changed (story 77 does that); if `Standing::still` has no user left after 72 and 77, it is removed here."
 verify = "Written first, failing: with a write of the app held between the file and its History entry, a command that reads at that moment is refused, writes nothing and does not tell the person to undo a change; a real change from outside is refused in today's words. A trial change that makes one add fail before its question fails the test within its limit, with that add's error; the plan holds the output."
 covers = []
 after = [72, 77]
