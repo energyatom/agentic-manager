@@ -75,10 +75,15 @@ async fn links_and_files_being_written_are_not_claimed() {
     std::fs::write(&other, b"two names\n").unwrap();
     drop_rig::settle(&other);
     std::fs::hard_link(&other, env.drop_dir("drops").join("hard.txt")).unwrap();
-    // Written just now: still being written as far as a load can tell.
-    std::fs::write(env.drop_dir("drops").join("fresh.txt"), b"half").unwrap();
+    // Written just now, and written again until the load is over: still
+    // being written as far as a load can tell, however long it takes to
+    // look (a busy machine can take longer than the app's 2 s rule).
+    let fresh = env.drop_dir("drops").join("fresh.txt");
+    std::fs::write(&fresh, b"half").unwrap();
+    let writer = drop_rig::KeepWriting::start(fresh);
 
     let ran = env.load("drops").await;
+    writer.stop();
     assert_eq!(ran.code, 0, "{}", ran.all());
     let records = env.records("drops");
     assert_eq!(records.len(), 1, "{records:?}");
